@@ -5815,6 +5815,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             }
         }
 
+        private const string WordsOnlyNote = "Search by meaning is temporarily unavailable: the embedding service is unreachable or busy. " +
+            "Everything was searched by words only: try other words before concluding that nothing is known.";
+
         [PostgreSqlFact]
         public async Task MemorySearchAndGetHideStorageTopologyBehindNeutralResults()
         {
@@ -5830,12 +5833,42 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await queue.EnqueueAsync(
                     fixture.UserId, fixture.AgentId,
                     MemoryEditAction.Remember, "The alpha shell preference is strict error handling.");
+                // Said in another conversation; in this one, before a compaction and after it.
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var said = new NpgsqlCommand("""
+                        INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (gen_random_uuid(), @owner, @agent, 'Terminal');
+                        INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
+                        SELECT gen_random_uuid(), @owner, id, 'user', 'The alpha terminal preference is a dark theme.', '2025-12-31T12:00:00Z'
+                        FROM conversations WHERE agent_id=@agent AND title='Terminal';
+                        UPDATE messages SET content='The alpha font preference is large.' WHERE conversation_id=@conversation AND content='First user';
+                        INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
+                        VALUES (gen_random_uuid(), @owner, @conversation, 'user', 'The alpha colour preference is visible above.', '2026-01-01T00:00:02.5Z');
+                        UPDATE messages SET content='What are my alpha preferences?' WHERE conversation_id=@conversation AND content='Second user';
+                        WITH compaction AS (
+                            INSERT INTO conversation_compactions (id, owner_user_id, conversation_id, status, cutoff_kind, cutoff_source_id, cutoff_created_at,
+                                source_unit_count, source_rendered_tokens, source_digest, output_rendered_tokens, context_tokens_before, context_tokens_after,
+                                context_maximum_tokens, context_usage_unit, model, content, recent_content, completed_at, provider_id, provider_name,
+                                provider_type, provider_base_url, provider_model, provider_request_timeout_seconds, provider_configuration)
+                            SELECT gen_random_uuid(), @owner, @conversation, 'succeeded', 'ordinary_turn', m.id, clock_timestamp(), 1, 20, repeat('b', 64),
+                                100, 180, 120, 200, 'tokens', 'summary-model', 'Summary of the earlier work.', '', clock_timestamp(),
+                                p.id, p.name, p.type, p.base_url, 'summary-model', p.request_timeout_seconds, p.configuration
+                            FROM messages m CROSS JOIN (SELECT * FROM providers LIMIT 1) p
+                            WHERE m.conversation_id=@conversation AND m.content='Earlier assistant' RETURNING id)
+                        UPDATE execution_scopes SET active_compaction_id=(SELECT id FROM compaction) WHERE conversation_id=@conversation AND kind='ordinary';
+                        """, connection);
+                    said.Parameters.AddWithValue("owner", fixture.UserId);
+                    said.Parameters.AddWithValue("agent", fixture.AgentId);
+                    said.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                    await said.ExecuteNonQueryAsync();
+                }
                 var providerCalls = 0;
                 using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls switch
                 {
                     1 => Sse(HttpStatusCode.OK,
                         ToolStream("memory_search_neutral", MemoryTools.SearchName,
-                            "{\"query\":\"please recall alpha preferences\",\"limit\":3}")),
+                            "{\"query\":\"please recall alpha preferences\"}")),
                     2 => Sse(HttpStatusCode.OK,
                         ToolStream("memory_get_neutral", MemoryTools.GetName,
                             JsonSerializer.Serialize(new { id = MemoryTools.StableId(page.Id) }))),
@@ -5857,22 +5890,29 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
                 using var search = JsonDocument.Parse(executions[0].ProviderResultContent!);
                 var results = search.RootElement.GetProperty("results").EnumerateArray().ToArray();
-                Assert.Equal(2, results.Length);
+                // A saved memory says when it was last changed; a message says when, by whom and in which conversation it was
+                // written, so that the model can tell the two apart and weigh them (owner's coordinator, 2026-12-31). What
+                // stays hidden: which table or index a hit comes from, scores, and curation's internal states.
+                Assert.Equal(4, results.Length);
                 Assert.All(results, result =>
                 {
                     Assert.StartsWith("memory:", result.GetProperty("id").GetString(),
                         StringComparison.Ordinal);
                     Assert.False(string.IsNullOrWhiteSpace(result.GetProperty("snippet").GetString()));
-                    Assert.Equal(2, result.EnumerateObject().Count());
+                    string[] fields = result.TryGetProperty("from", out _) ? ["id", "when", "from", "conversation", "snippet"] : ["id", "updated", "snippet"];
+                    Assert.Equal(fields, result.EnumerateObject().Select(property => property.Name));
                 });
+                Assert.Equal(2, results.Count(result => result.TryGetProperty("updated", out _)));
                 Assert.Contains(results, result => result.GetProperty("id").GetString()
                     == MemoryTools.StableId(page.Id));
-                // The unavailable embedding provider narrowed recall; say so rather than
-                // presenting saved memories alone as complete recall.
-                Assert.Equal(
-                    "Conversation-history recall is temporarily unavailable: the embedding service is unreachable or busy. " +
-                    "Only saved memories were searched; missing results are not proof of absence.",
-                    search.RootElement.GetProperty("note").GetString());
+                // The message a summary replaced is found; the one after it and the question itself are in the model's context.
+                Assert.Equal([("Terminal", "The alpha terminal preference is a dark theme."), ("this conversation", "The alpha font preference is large.")],
+                    results.Where(result => result.TryGetProperty("from", out _))
+                        .Select(result => (result.GetProperty("conversation").GetString()!, result.GetProperty("snippet").GetString()!))
+                        .OrderBy(result => result.Item1, StringComparer.Ordinal));
+                // Without the embedding provider the search went by words; say so rather than
+                // presenting that as complete recall.
+                Assert.Equal(WordsOnlyNote, search.RootElement.GetProperty("note").GetString());
 
                 using var get = JsonDocument.Parse(executions[1].ProviderResultContent!);
                 Assert.True(get.RootElement.GetProperty("found").GetBoolean());
@@ -5884,7 +5924,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // content and receipts, with no database tier or index internals. A curated memory's title and path are
                 // within it: they are the header its search snippet already shows and what the owner sees in the Wiki,
                 // and they name no tier (no source kind appears; curation_status already tells curated from pending).
-                Assert.Equal(["id", "title", "path", "content"], memory.EnumerateObject().Select(property => property.Name));
+                Assert.Equal(["id", "title", "path", "updated", "content"], memory.EnumerateObject().Select(property => property.Name));
                 Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("title").GetString()));
                 Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("path").GetString()));
                 Assert.DoesNotContain(get.RootElement.EnumerateObject().Concat(memory.EnumerateObject()),
@@ -5952,10 +5992,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 using var search = JsonDocument.Parse(executions[0].ProviderResultContent!);
                 Assert.Equal(MemoryTools.StableId(page.Id),
                     Assert.Single(search.RootElement.GetProperty("results").EnumerateArray()).GetProperty("id").GetString());
-                Assert.Equal(
-                    "Conversation-history recall is temporarily unavailable: the embedding service is unreachable or busy. " +
-                    "Only saved memories were searched; missing results are not proof of absence.",
-                    search.RootElement.GetProperty("note").GetString());
+                Assert.Equal(WordsOnlyNote, search.RootElement.GetProperty("note").GetString());
                 Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
             }
             finally
@@ -5998,8 +6035,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
                 using var search = JsonDocument.Parse(executions[0].ProviderResultContent!);
                 Assert.Empty(search.RootElement.GetProperty("results").EnumerateArray());
-                Assert.Contains("Only saved memories were searched",
-                    search.RootElement.GetProperty("note").GetString(), StringComparison.Ordinal);
+                Assert.Equal("Search by meaning is unavailable: no usable embedding provider is configured (the owner can set one in Settings). " +
+                    "Everything was searched by words only: try other words before concluding that nothing is known.",
+                    search.RootElement.GetProperty("note").GetString());
                 using var get = JsonDocument.Parse(executions[1].ProviderResultContent!);
                 Assert.True(get.RootElement.GetProperty("found").GetBoolean());
                 Assert.Equal(MemoryTools.StableId(page.Id),

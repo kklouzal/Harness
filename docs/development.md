@@ -65,6 +65,8 @@ Recovery belongs to the workflow that owns the operation. Keep attempts, deadlin
 
 A tool may accept a non-canonical argument only when it has exactly one meaning and cannot widen scope (for example a bare memory UUID, an empty optional hint, an explicit-offset timestamp). It reports the canonical form in one short `note` on the successful result (`ToolResultNote`); destructive or security-relevant input stays strictly validated. Type coercion and argument-name aliases (`ArgumentAliases`) are not per-tool parser logic.
 
+A result that carries stored text (memories, messages, skills) is written with `ModelInputJson.SerializeStored`: letters of every language stay readable, which costs the model far fewer tokens than `\uXXXX`, control characters stay escaped, and `<` is escaped so that no stored text reads as a chat template's markup.
+
 New user requests, task guidance, historical evidence submitted to a separate summarizer, and later notifications for previously accepted background work have their own input contracts. They do not replace the original tool response. For Chat Completions visual attachments, retain the textual tool receipt before adding the provider's separate visual input.
 
 ### Tool calls returned as text

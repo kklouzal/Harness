@@ -105,8 +105,8 @@ public sealed class UnifiedMemorySearchTests
         Guid page = Guid.NewGuid(), other = Guid.NewGuid(), last = Guid.NewGuid();
         ActiveMemoryCandidate Passage(Guid source, string header, string content) =>
             new(Guid.NewGuid().ToString(), true, source, "Neo", header, content, DateTime.UtcNow, null, true, 1);
-        IReadOnlyList<(Guid Id, string Snippet)> Results(int limit, params ActiveMemoryCandidate[] ranked) =>
-            MemoryRecallSearch.ToolResults(ranked, limit, new HashSet<string>(StringComparer.Ordinal));
+        IReadOnlyList<MemoryRecallSearch.PageHit> Results(int limit, params ActiveMemoryCandidate[] ranked) =>
+            MemoryRecallSearch.ToolResults(ranked, limit, RecallWords.Parse("Neo's salmon"), new HashSet<string>(StringComparer.Ordinal));
 
         var results = Results(3,
             Passage(page, "Page: Neo › Health", "Allergic to salmon."), Passage(page, "Page: Neo › Walks", "Walks at eight."),

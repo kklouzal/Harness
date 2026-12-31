@@ -1,0 +1,366 @@
+using System.Text.Json;
+using Npgsql;
+using Xunit;
+using static Harness.Server.Tests.ActiveMemoryTestSupport;
+
+namespace Harness.Server.Tests;
+
+/// <summary>memory_search and memory_get over real rows: what is found, from whom, and what stays out.</summary>
+public sealed class MemoryRecallToolPostgreSqlTests
+{
+    private sealed class Scene : IAsyncDisposable
+    {
+        private readonly PrivatePostgresSchema _schema = new();
+        private ProviderConfig _provider = null!;
+        internal Services Services = null!;
+        internal Guid Owner, Agent, Conversation;
+        internal string Cs => _schema.ConnectionString;
+
+        internal static async Task<Scene> CreateAsync()
+        {
+            var scene = new Scene();
+            await scene._schema.InitializeAsync();
+            scene.Owner = await scene.OwnerAsync();
+            await ConfigureAsync(scene.Cs, reranker: false);
+            scene.Services = Create(scene.Cs);
+            scene._provider = (await scene.Services.Registry.GetDefaultEmbeddingAsync(scene.Owner, CancellationToken.None))!;
+            scene.Agent = await scene.AgentAsync(scene.Owner);
+            scene.Conversation = await scene.ConversationAsync("Now");
+            return scene;
+        }
+
+        public ValueTask DisposeAsync() => _schema.DisposeAsync();
+
+        internal async Task<Guid> OwnerAsync() =>
+            (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(Cs, $"recall-{Guid.NewGuid():N}", "Recall"))).Id;
+
+        internal Task<Guid> AgentAsync(Guid owner) => ScalarAsync<Guid>(
+            "INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (gen_random_uuid(), @owner, 'Agent', 'Prompt') RETURNING id", ("owner", owner));
+
+        internal Task<Guid> ConversationAsync(string title, Guid? agent = null, Guid? owner = null) => ScalarAsync<Guid>(
+            "INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (gen_random_uuid(), @owner, @agent, @title) RETURNING id",
+            ("owner", owner ?? Owner), ("agent", agent ?? Agent), ("title", title));
+
+        /// <summary>A stored message; indexed for the search by meaning, as the index worker would, unless told otherwise.</summary>
+        internal async Task<Guid> MessageAsync(string text, Guid? conversation = null, string role = "user", Guid? run = null, int sequence = 0,
+            string at = "2026-05-04T12:30:00Z", bool indexed = true)
+        {
+            var id = Guid.NewGuid();
+            await ExecuteAsync("""
+                INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at)
+                SELECT @id, owner_user_id, id, @run, CASE WHEN @run IS NULL THEN NULL ELSE @sequence END, @role, @text, @at::timestamptz
+                FROM conversations WHERE id=@conversation;
+                DELETE FROM memory_index_jobs WHERE source_message_id=@id;
+                INSERT INTO agent_memories (memory_id, owner_user_id, agent_id, conversation_id, source_message_id, role, content, content_hash,
+                    embedding, embedding_provider, embedding_model, embedding_dimensions, index_version, created_at, embedding_provider_fingerprint)
+                SELECT gen_random_uuid(), c.owner_user_id, c.agent_id, c.id, @id, @role, @text, sha256(convert_to(@text, 'UTF8')),
+                    @embedding::public.vector, @provider, @model, @dimensions, @version, @at::timestamptz, @fingerprint
+                FROM conversations c WHERE c.id=@conversation AND @indexed;
+                """, ("id", id), ("conversation", conversation ?? Conversation), ("run", run ?? (object)DBNull.Value), ("sequence", sequence), ("role", role),
+                ("text", text), ("at", at), ("indexed", indexed),
+                ("embedding", MemoryStore.ToVectorLiteral(Embedding.Vector(EmbeddingTaskFormats.Document(_provider, null, text)))),
+                ("provider", _provider.Id.ToString("D")), ("model", _provider.Model), ("dimensions", Dimensions),
+                ("version", AttachmentIndexProjection.Version), ("fingerprint", EmbeddingIndexProfile.Fingerprint(_provider)));
+            return id;
+        }
+
+        internal Task<Guid> RunAsync(Guid conversation, bool multiUser = false, string? requestId = null) => ScalarAsync<Guid>("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at, multi_user_channel, request_id)
+            VALUES (gen_random_uuid(), @owner, @conversation, 'succeeded', clock_timestamp(), @multi, COALESCE(@request, gen_random_uuid()::text)) RETURNING id
+            """, ("owner", Owner), ("conversation", conversation), ("multi", multiUser), ("request", requestId ?? (object)DBNull.Value));
+
+        internal MemoryRecallTool Tool(Guid? agent = null, Guid? owner = null) => new(owner ?? Owner, agent ?? Agent, Conversation,
+            new MemoryWikiStore(Cs), new MemoryEditQueue(Cs), Services.Store, null);
+
+        internal async Task<JsonElement> SearchAsync(string query, int limit = MemoryTools.DefaultSearchLimit, bool embeddings = true,
+            MessagesInContext? inContext = null, Guid? agent = null)
+        {
+            Services.Embedding.Failure = embeddings ? null : new HttpRequestException("The stand-in embedding service is down.");
+            using var result = JsonDocument.Parse(await Tool(agent).SearchAsync(new(query, limit), Guid.NewGuid(), inContext, CancellationToken.None));
+            return result.RootElement.Clone();
+        }
+
+        internal async Task<JsonElement> GetAsync(string id, Guid? agent = null)
+        {
+            using var result = JsonDocument.Parse(await Tool(agent).GetAsync(new("memory", Guid.Parse(id["memory:".Length..])), CancellationToken.None));
+            return result.RootElement.Clone();
+        }
+
+        internal async Task ExecuteAsync(string sql, params (string, object)[] values) => await ScalarAsync<object?>(sql, values);
+
+        internal async Task<T> ScalarAsync<T>(string sql, params (string Name, object Value)[] values)
+        {
+            await using var connection = new NpgsqlConnection(Cs);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand(sql, connection);
+            foreach (var (name, value) in values)
+                if (value is DBNull) command.Parameters.Add(name, name == "run" ? NpgsqlTypes.NpgsqlDbType.Uuid : NpgsqlTypes.NpgsqlDbType.Text).Value = value;
+                else command.Parameters.AddWithValue(name, value);
+            return (T)(await command.ExecuteScalarAsync())!;
+        }
+    }
+
+    private static string[] Snippets(JsonElement result) =>
+        [.. result.GetProperty("results").EnumerateArray().Select(hit => hit.GetProperty("snippet").GetString()!)];
+
+    private static JsonElement Hit(JsonElement result, string containing) =>
+        Assert.Single(result.GetProperty("results").EnumerateArray(), hit => hit.GetProperty("snippet").GetString()!.Contains(containing, StringComparison.Ordinal));
+
+    [PostgreSqlFact]
+    public async Task PagesThatOnlyTouchTheTopicNoLongerHideTheMessageThatAnswers()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var wiki = new MemoryWikiStore(scene.Cs);
+        foreach (var (path, text) in new[] { ("home/garden", "The garden pump runs at six."), ("home/heating", "The heating pump is loud."),
+            ("home/pond", "The pond pump is new."), ("home/cellar", "The cellar pump starts by itself."), ("home/car", "The fuel pump was replaced."),
+            ("home/boat", "The bilge pump needs a check."), ("home/pool", "The pool pump runs at night.") })
+            await wiki.UpsertAsync(scene.Owner, scene.Agent, path, path[5..], text);
+        await IndexPassagesAsync(scene.Services.Store);
+        var workshop = await scene.ConversationAsync("Workshop");
+        await scene.MessageAsync("Which fuse fits the greenhouse pump?", workshop, at: "2026-05-04T12:29:00Z");
+        await scene.MessageAsync("For the greenhouse pump use fuse F7.", workshop, "assistant");
+
+        foreach (var embeddings in new[] { true, false })
+        {
+            var result = await scene.SearchAsync("fuse of the greenhouse pump", embeddings: embeddings);
+            Assert.Equal(6, Snippets(result).Length);
+            // Both messages are there, before the pages that only share the word pump.
+            Assert.All(Snippets(result)[..2], snippet => Assert.Contains("greenhouse", snippet, StringComparison.Ordinal));
+            var answer = Hit(result, "F7");
+            Assert.Equal(["id", "when", "from", "conversation", "snippet"], answer.EnumerateObject().Select(property => property.Name));
+            Assert.Equal("agent", answer.GetProperty("from").GetString());
+            Assert.Equal("Workshop", answer.GetProperty("conversation").GetString());
+            Assert.Equal(RuntimeContextStatusService.LocalDateTime(new DateTimeOffset(2026, 5, 4, 12, 30, 0, TimeSpan.Zero), InstanceTimeZone.Current),
+                answer.GetProperty("when").GetString());
+            var page = result.GetProperty("results").EnumerateArray().First(hit => !hit.TryGetProperty("from", out _));
+            Assert.Equal(["id", "updated", "snippet"], page.EnumerateObject().Select(property => property.Name));
+            Assert.Equal(!embeddings, result.TryGetProperty("note", out var note));
+            if (!embeddings) Assert.Equal("Search by meaning is temporarily unavailable: the embedding service is unreachable or busy. " +
+                "Everything was searched by words only: try other words before concluding that nothing is known.", note.GetString());
+        }
+        // One result: the best hit wins.
+        Assert.Contains("greenhouse", Assert.Single(Snippets(await scene.SearchAsync("fuse of the greenhouse pump", 1))), StringComparison.Ordinal);
+    }
+
+    // Both ways to search read one condition (MemoryStore.RecallableSql), so a message is found by both or by neither.
+    [PostgreSqlFact]
+    public async Task BothSearchesFindTheSameMessagesAndOnlyThoseTheAgentMayRecall()
+    {
+        await using var scene = await Scene.CreateAsync();
+        const string text = "The harbour lamp stays green";
+        async Task<Guid> Said(string what, Guid? agent = null, Guid? owner = null, Guid? run = null, Guid? conversation = null, int sequence = 0) =>
+            await scene.MessageAsync($"{text} {what}.", conversation ?? await scene.ConversationAsync(what, agent, owner), sequence == 0 ? "user" : "assistant", run, sequence);
+        await Said("plainly");
+        await Said("elsewhere", agent: await scene.AgentAsync(scene.Owner));
+        var stranger = await scene.OwnerAsync();
+        await Said("abroad", await scene.AgentAsync(stranger), stranger);
+        await scene.ExecuteAsync("UPDATE messages SET transcript_hidden_by=gen_random_uuid() WHERE id=@id", ("id", await Said("rewound")));
+        var hidden = await scene.ConversationAsync("Hidden");
+        var hiddenRun = await scene.RunAsync(hidden);
+        await Said("undone", conversation: hidden, run: hiddenRun);
+        await scene.ExecuteAsync("UPDATE runs SET transcript_hidden_by=gen_random_uuid() WHERE id=@id", ("id", hiddenRun));
+        var partly = await scene.ConversationAsync("Partly");
+        var partlyRun = await scene.RunAsync(partly);
+        await Said("before", conversation: partly, run: partlyRun);
+        await Said("afterwards", conversation: partly, run: partlyRun, sequence: 4);
+        await scene.ExecuteAsync("UPDATE runs SET visible_through_sequence=2 WHERE id=@id", ("id", partlyRun));
+        await scene.ExecuteAsync("INSERT INTO agent_memory_recall_suppressions (owner_user_id, agent_id, memory_id, request_id) VALUES (@owner, @agent, @id, @id)",
+            ("owner", scene.Owner), ("agent", scene.Agent), ("id", await Said("forgotten")));
+        await scene.ExecuteAsync("""
+            INSERT INTO agent_memory_recall_suppressions (owner_user_id, agent_id, memory_id, request_id)
+            SELECT owner_user_id, agent_id, memory_id, memory_id FROM agent_memories WHERE source_message_id=@id
+            """, ("id", await Said("withdrawn")));
+        var deleted = await scene.ConversationAsync("Deleted");
+        await Said("deleted", conversation: deleted);
+        await scene.ExecuteAsync("DELETE FROM conversations WHERE id=@id", ("id", deleted));
+        // A shared channel without memory lookups: a private chat of the owner finds what was said there (docs/memory.md);
+        // a lookup inside the channel is refused before any search.
+        var channel = await scene.ConversationAsync("Harbour channel");
+        await Said("inshore", conversation: channel, run: await scene.RunAsync(channel, multiUser: true));
+        await scene.ExecuteAsync("""
+            WITH account AS (INSERT INTO channel_accounts (id, name, type, configuration, enabled, authentication_state)
+                VALUES (gen_random_uuid(), 'Channel', 'test', '{}', TRUE, 'not_required') RETURNING id)
+            INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id, display_name, conversation_kind,
+                native_conversation_id, routing_mode, channel_mode, enabled, multi_user)
+            SELECT gen_random_uuid(), @owner, account.id, @agent, @conversation, 'Shared', 'group', 'shared', 'single', 'text', TRUE, TRUE FROM account
+            """, ("owner", scene.Owner), ("agent", scene.Agent), ("conversation", channel));
+        Task<string[]> Refused(Guid conversation) => scene.ScalarAsync<string[]>("SELECT harness_run_tool_exclusions(@owner, @conversation)",
+            ("owner", scene.Owner), ("conversation", conversation));
+        Assert.Equal(MultiUserMemoryLookups.RetrievalTools, await Refused(channel));
+        Assert.Empty(await Refused(scene.Conversation));
+
+        string[] expected = ["before", "inshore", "plainly"];
+        foreach (var embeddings in new[] { true, false })
+            Assert.Equal(expected, Snippets(await scene.SearchAsync("harbour lamp green", 12, embeddings))
+                .Select(snippet => snippet[(text.Length + 1)..].TrimEnd('.')).Order(StringComparer.Ordinal));
+        // The same condition holds for reading one of them by its id.
+        foreach (var (what, readable) in new[] { ("plainly", true), ("inshore", true), ("elsewhere", false), ("abroad", false), ("rewound", false),
+            ("undone", false), ("afterwards", false), ("forgotten", false), ("withdrawn", false) })
+        {
+            var id = await scene.ScalarAsync<Guid>("SELECT id FROM messages WHERE content LIKE '%' || @what || '.'", ("what", what));
+            Assert.Equal(readable, (await scene.GetAsync(MemoryTools.StableId(id))).GetProperty("found").GetBoolean());
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task AHitNamesWhoWroteItAndNeverAnId()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var shared = await scene.ConversationAsync("Harbour channel");
+        await scene.MessageAsync("[user: Mara (mara_h)]: The lantern code is Heron.", shared, run: await scene.RunAsync(shared, multiUser: true));
+        var direct = await scene.ConversationAsync("Direct messages");
+        var directRun = await scene.RunAsync(direct);
+        await scene.MessageAsync("The lantern oil is in the shed.", direct, run: directRun);
+        await scene.ExecuteAsync("""
+            WITH account AS (INSERT INTO channel_accounts (id, name, type, configuration, enabled, authentication_state)
+                VALUES (gen_random_uuid(), 'Channel', 'test', '{}', TRUE, 'not_required') RETURNING id)
+            INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind, native_conversation_id,
+                native_user_id, native_user_display_name, native_message_id, content, channel_mode, status, conversation_id, run_id, sender_label)
+            SELECT gen_random_uuid(), @owner, account.id, 'event', 'message', 'direct', 'room', 'native-4711', 'Joel', 'message', 'text', 'text', 'admitted',
+                @conversation, @run, '' FROM account
+            """, ("owner", scene.Owner), ("conversation", direct), ("run", directRun));
+        var woken = await scene.ConversationAsync("Night shift");
+        await scene.MessageAsync("The lantern check ended with exit code 0.", woken, run: await scene.RunAsync(woken, requestId: "wake:" + Guid.NewGuid()));
+        await scene.MessageAsync("The lantern glass was cleaned today.", scene.Conversation);
+
+        foreach (var embeddings in new[] { true, false })
+        {
+            var result = await scene.SearchAsync("lantern", 12, embeddings);
+            Assert.Equal("Mara (mara_h)", Hit(result, "Heron").GetProperty("from").GetString());
+            Assert.Equal("Joel", Hit(result, "oil").GetProperty("from").GetString());
+            Assert.Equal("Harness", Hit(result, "exit code").GetProperty("from").GetString());
+            Assert.Equal("user", Hit(result, "glass").GetProperty("from").GetString());
+            Assert.Equal("this conversation", Hit(result, "glass").GetProperty("conversation").GetString());
+            Assert.DoesNotContain("4711", result.GetRawText(), StringComparison.Ordinal);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task WhatTheContextStillHoldsIsLeftOutAndWhatASummaryReplacedIsFound()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var run = await scene.RunAsync(scene.Conversation);
+        var summarized = await scene.MessageAsync("The orchard gate opens inwards.", at: "2026-05-01T08:00:00Z");
+        var visible = await scene.MessageAsync("The orchard gate has a brass handle.", at: "2026-05-02T08:00:00Z");
+        var question = await scene.MessageAsync("What about the orchard gate?", run: run, at: "2026-05-03T08:00:00Z");
+        await scene.MessageAsync("I will look up the orchard gate.", role: "assistant", run: run, sequence: 3, at: "2026-05-03T08:01:00Z");
+        // Asked before, word for word: the question is no answer, what followed it is.
+        var earlier = await scene.ConversationAsync("Earlier");
+        await scene.MessageAsync("What about the orchard gate?", earlier);
+        await scene.MessageAsync("The orchard gate was painted in May.", earlier, "assistant");
+        HarnessDurableMessage Held(Guid id, Guid? runId, int? sequence, string content) => new(id, runId, sequence, "user", content, DateTime.UtcNow);
+        var context = new MessagesInContext(run, [Held(visible, null, null, "The orchard gate has a brass handle."),
+            Held(question, run, 0, "What about the orchard gate?")], []);
+        foreach (var embeddings in new[] { true, false })
+        {
+            Assert.Equal(["The orchard gate opens inwards.", "The orchard gate was painted in May."],
+                Snippets(await scene.SearchAsync("orchard gate", 12, embeddings, context)).Order(StringComparer.Ordinal));
+            // After a compaction the run's own earlier messages count by what that load kept.
+            var compacted = new MessagesInContext(run, [Held(Guid.NewGuid(), run, 5, "Go on.")], []);
+            Assert.Contains("I will look up the orchard gate.", Snippets(await scene.SearchAsync("orchard gate", 12, embeddings, compacted)));
+        }
+        Assert.Equal("The orchard gate opens inwards.", (await scene.GetAsync(MemoryTools.StableId(summarized))).GetProperty("memory").GetProperty("content").GetString());
+    }
+
+    [PostgreSqlFact]
+    public async Task WithoutEmbeddingsNamesAsWrittenAndRareWordsAreFound()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await new MemoryWikiStore(scene.Cs).UpsertAsync(scene.Owner, scene.Agent, "server/files", "Files", "The proxy is configured in reverse-proxy.toml only.");
+        await IndexPassagesAsync(scene.Services.Store);
+        // Never indexed: the index worker needs an embedding provider for that.
+        async Task Said(string text) => await scene.MessageAsync(text, await scene.ConversationAsync("Server"), indexed: false);
+        await Said("I pinned the image in docker-compose.yml yesterday.");
+        await Said("The printer has 192.0.2.18 now.");
+        await Said("Release 2.4.1 breaks the import.");
+        await Said("Release 2.4.10 repairs it.");
+        for (var index = 0; index < 12; index++) await Said($"The server works again, attempt {index}: works, works, works, the server works.");
+        await Said("The server in the attic is called Heron.");
+
+        Assert.Equal(["I pinned the image in docker-compose.yml yesterday."], Snippets(await scene.SearchAsync("docker-compose.yml", embeddings: false)));
+        Assert.Equal(["The printer has 192.0.2.18 now."], Snippets(await scene.SearchAsync("192.0.2.18", embeddings: false)));
+        Assert.Equal(["Release 2.4.1 breaks the import."], Snippets(await scene.SearchAsync("2.4.1", embeddings: false)));
+        Assert.Contains("reverse-proxy.toml", Assert.Single(Snippets(await scene.SearchAsync("reverse-proxy.toml", embeddings: false))), StringComparison.Ordinal);
+        // One rare word is worth more than many uses of common ones, and other forms of a word match.
+        Assert.Equal("The server in the attic is called Heron.", Snippets(await scene.SearchAsync("Which server works in the attics?", embeddings: false))[0]);
+        // Nothing the query holds is query syntax.
+        Assert.Empty(Snippets(await scene.SearchAsync("zeppelin' | \\ :* & !( <-> 'x", embeddings: false)));
+        // The message is read by the id the search gave, though it has no index entry.
+        var hit = Hit(await scene.SearchAsync("attic", embeddings: false), "Heron");
+        Assert.Equal("The server in the attic is called Heron.",
+            (await scene.GetAsync(hit.GetProperty("id").GetString()!)).GetProperty("memory").GetProperty("content").GetString());
+    }
+
+    [PostgreSqlFact]
+    public async Task ASearchThroughMessagesThatTakesTooLongSaysSoAndKeepsTheRest()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await new MemoryWikiStore(scene.Cs).UpsertAsync(scene.Owner, scene.Agent, "home/lamp", "Lamp", "The harbour lamp stays green.");
+        await IndexPassagesAsync(scene.Services.Store);
+        await using var connection = new NpgsqlConnection(scene.Cs);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using (var block = new NpgsqlCommand("LOCK TABLE messages IN ACCESS EXCLUSIVE MODE", connection, transaction)) await block.ExecuteNonQueryAsync();
+        var result = await scene.SearchAsync("harbour lamp", embeddings: false);
+        Assert.Single(Snippets(result));
+        Assert.EndsWith("The search through earlier messages took too long; only saved memories were searched, so missing results are not proof of absence.",
+            result.GetProperty("note").GetString(), StringComparison.Ordinal);
+    }
+
+    [PostgreSqlFact]
+    public async Task AMessageIsReadWithThoseAroundIt()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var conversation = await scene.ConversationAsync("Trip");
+        var ids = new List<Guid>();
+        foreach (var (role, text) in new[] { ("user", "Too early."), ("user", "Where do we sleep?"), ("assistant", "In the lodge."), ("user", "Is it booked?"),
+            ("assistant", "Yes, until Sunday."), ("user", "Taken back."), ("user", new string('x', 700)), ("user", "Too late.") })
+            ids.Add(await scene.MessageAsync(text, conversation, role, at: $"2026-05-04T12:{ids.Count:00}:00Z"));
+        await scene.ExecuteAsync("UPDATE messages SET transcript_hidden_by=gen_random_uuid() WHERE id=@id", ("id", ids[5]));
+
+        var result = await scene.GetAsync(MemoryTools.StableId(ids[3]));
+        Assert.Equal(["found", "memory", "before", "after"], result.EnumerateObject().Select(property => property.Name));
+        Assert.Equal(["id", "when", "from", "conversation", "content"], result.GetProperty("memory").EnumerateObject().Select(property => property.Name));
+        string[] Side(string name) => [.. result.GetProperty(name).EnumerateArray().Select(item => $"{item.GetProperty("from").GetString()}: {item.GetProperty("snippet").GetString()}")];
+        Assert.Equal(["user: Where do we sleep?", "agent: In the lodge."], Side("before"));
+        // The one taken back by a rewind is not among them, and a long one is cut.
+        Assert.Equal(["agent: Yes, until Sunday.", "user: " + new string('x', 499) + "…"], Side("after"));
+    }
+
+    [PostgreSqlFact]
+    public async Task ACorrectionThatStillWaitsIsToldWithWhatItChanges()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var garage = await new MemoryWikiStore(scene.Cs).UpsertAsync(scene.Owner, scene.Agent, "home/garage", "Garage", "The garage door code is stored under Falcon.");
+        await IndexPassagesAsync(scene.Services.Store);
+        var queue = new MemoryEditQueue(scene.Cs);
+        async Task<Guid> Ask(MemoryEditAction action, string text, string status = "pending", Guid? agent = null)
+        {
+            var id = (await queue.EnqueueAsync(scene.Owner, agent ?? scene.Agent, action, text)).Id;
+            if (status is "curated" or "failed")
+                await scene.ExecuteAsync("UPDATE memory_write_candidates SET status=@status, last_error=CASE WHEN @status='failed' THEN 'curation_failed' END WHERE id=@id",
+                    ("id", id), ("status", status));
+            return id;
+        }
+        await Ask(MemoryEditAction.Revise, "The garage door code is under Heron now, not Falcon.");
+        await Ask(MemoryEditAction.Forget, "The name of the dentist.");
+        await Ask(MemoryEditAction.Revise, "The garage door code: refused by the curator.", "curated");
+        await Ask(MemoryEditAction.Revise, "The garage door code: failed.", "failed");
+        await Ask(MemoryEditAction.Forget, "The garage door code of another agent.", agent: await scene.AgentAsync(scene.Owner));
+
+        foreach (var embeddings in new[] { true, false })
+        {
+            var result = await scene.SearchAsync("garage door code", embeddings: embeddings);
+            var change = Assert.Single(result.GetProperty("requested_changes").EnumerateArray());
+            Assert.Equal("revise", change.GetProperty("action").GetString());
+            Assert.Equal("The garage door code is under Heron now, not Falcon.", change.GetProperty("request").GetString());
+            Assert.StartsWith(MemoryRecallTool.WaitingNote, result.GetProperty("note").GetString(), StringComparison.Ordinal);
+        }
+        // Not about the query: nothing is said. One that names a memory the search found is told, whatever its words.
+        Assert.False((await scene.SearchAsync("bicycle")).TryGetProperty("requested_changes", out _));
+        await Ask(MemoryEditAction.Forget, $"{MemoryTools.StableId(garage.Id)}: sold.");
+        Assert.Equal("forget", (await scene.SearchAsync("garage door code")).GetProperty("requested_changes")[0].GetProperty("action").GetString());
+        // memory_list has no query: the newest ones.
+        Assert.Equal(2, (await scene.Tool().WaitingAsync(null, [], CancellationToken.None))!.Count);
+    }
+}

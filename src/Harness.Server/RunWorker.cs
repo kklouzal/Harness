@@ -4560,163 +4560,15 @@ internal sealed class RunWorker(
             }
             else if (call.Search is not null)
             {
-                if (context.MemoryWikiStore is null)
-                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                // One query embedding serves the Wiki passages and the conversation messages. Saved memories are also
-                // matched lexically, so they are searched even when the embedding provider is unavailable.
-                MemoryStore.QueryEmbedding? queryEmbedding = null;
-                ConversationRecallUnavailableException? embeddingUnavailable = null;
-                if (context.MemoryStore is not null)
-                {
-                    try
-                    {
-                        queryEmbedding = await context.MemoryStore.EmbedQueryAsync(context.Claim.OwnerUserId, call.Search.Query,
-                            MemoryTools.SearchEmbeddingBudget, cancellationToken);
-                    }
-                    catch (ConversationRecallUnavailableException unavailable)
-                    {
-                        embeddingUnavailable = unavailable;
-                    }
-                }
-                var (searchWords, literalWords) = ActiveMemoryText.SearchWords(call.Search.Query);
-                var storedRecall = await context.MemoryWikiStore.Recall.SearchAsync(
-                    context.Claim.OwnerUserId,
-                    context.AgentId,
-                    searchWords,
-                    queryEmbedding,
-                    new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true, literalWords),
-                    MemoryRecallSearch.ListSize,
-                    cancellationToken);
-                var seenContent = new HashSet<string>(StringComparer.Ordinal);
-                var results = MemoryRecallSearch.ToolResults(storedRecall.Candidates, call.Search.Limit, seenContent);
-                void AddResult(Guid id, string memory)
-                {
-                    if (results.Count == call.Search.Limit) return;
-                    if (!seenContent.Add(MemoryRecallSearch.NormalizeBody(memory))) return;
-                    results.Add((id, MemoryTools.Snippet(memory)));
-                }
-
-                // Conversation history needs the embedding provider and a current index. Report any reduced coverage so
-                // an empty or short result is never presented as complete recall.
-                string? recallNote = null;
-                if (results.Count < call.Search.Limit && context.MemoryStore is not null)
-                {
-                    var conversationSearched = false;
-                    try
-                    {
-                        if (embeddingUnavailable is not null) throw embeddingUnavailable;
-                        var messageResults = await context.MemoryStore.SearchAsync(
-                            context.Claim.OwnerUserId,
-                            context.AgentId,
-                            call.Search.Query,
-                            call.Search.Limit,
-                            cancellationToken,
-                            queryEmbedding);
-                        conversationSearched = true;
-                        foreach (var result in messageResults)
-                            AddResult(result.Id, result.Content);
-                        var pending = await context.MemoryStore.CountPendingIndexMessagesAsync(
-                            context.Claim.OwnerUserId, context.AgentId, context.Claim.Id, cancellationToken);
-                        if (pending > 0)
-                            recallNote = (pending >= MemoryStore.MaxReportedPendingIndexMessages ? "At least " : "")
-                                + pending.ToString(CultureInfo.InvariantCulture)
-                                + (pending == 1
-                                    ? " conversation message is still being indexed and is not searchable yet; "
-                                    : " conversation messages are still being indexed and are not searchable yet; ")
-                                + "retry later if older conversation details may matter.";
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (ConversationRecallUnavailableException unavailable)
-                    {
-                        if (context.Logger?.IsEnabled(LogLevel.Information) == true) context.Logger.LogInformation(
-                            unavailable.InnerException,
-                            "Conversation-memory recall was unavailable for run {RunId}; returning {ResultCount} saved-memory results",
-                            context.Claim.Id,
-                            results.Count);
-                        recallNote = unavailable.Message
-                            + " Only saved memories were searched; missing results are not proof of absence.";
-                    }
-                    catch (Exception exception) when (results.Count > 0 || conversationSearched)
-                    {
-                        if (context.Logger?.IsEnabled(LogLevel.Warning) == true) context.Logger.LogWarning(
-                            exception,
-                            "Conversation-memory fallback failed for run {RunId}; returning {ResultCount} durable-memory results",
-                            context.Claim.Id,
-                            results.Count);
-                        // Only the informational pending-index count can fail after a
-                        // completed conversation search; recall itself was not reduced.
-                        if (!conversationSearched)
-                            recallNote = "Conversation-history recall failed; only saved memories were searched, "
-                                + "so missing results are not proof of absence.";
-                    }
-                }
-                else if (results.Count == 0 && context.MemoryStore is null)
-                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                content = ToolResultNote.Append(JsonSerializer.Serialize(new
-                {
-                    results = results.Select(result => new
-                    {
-                        id = MemoryTools.StableId(result.Id),
-                        snippet = result.Snippet
-                    })
-                }), recallNote);
+                var inContext = context.ContextTools?.Context is { } loaded
+                    ? new MessagesInContext(context.Claim.Id, loaded.DurableMessages, loaded.DurableTools) : null;
+                content = await MemoryRecall().SearchAsync(call.Search, context.Claim.Id, inContext, cancellationToken);
                 status = "succeeded";
                 error = null;
             }
             else if (call.Get is not null)
             {
-                if (call.Get.Source == "candidate" && context.MemoryEditQueue is null)
-                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                var stored = call.Get.Source is "memory" or "candidate"
-                             && context.MemoryEditQueue is not null
-                    ? await context.MemoryEditQueue.GetReceiptAsync(
-                        context.Claim.OwnerUserId,
-                        context.AgentId,
-                        call.Get.Id,
-                        cancellationToken)
-                    : null;
-                var page = stored is null
-                           && call.Get.Source is "memory" or "wiki"
-                           && context.MemoryWikiStore is not null
-                    ? await context.MemoryWikiStore.GetByIdAsync(
-                            context.Claim.OwnerUserId,
-                            context.AgentId,
-                            call.Get.Id,
-                            cancellationToken)
-                    : null;
-                if (stored is null && page is null
-                    && call.Get.Source is "memory" or "message"
-                    && context.MemoryStore is null)
-                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                var result = stored is null && page is null
-                             && call.Get.Source is "memory" or "message"
-                    ? await context.MemoryStore!.GetAsync(
-                            context.Claim.OwnerUserId,
-                            context.AgentId,
-                            call.Get.Id,
-                            cancellationToken)
-                    : null;
-                var rememberedId = page?.Id ?? result?.Id;
-                var rememberedContent = page?.Markdown ?? result?.Content;
-                content = stored is not null
-                    ? MemoryTools.RequestResult(stored)
-                    : JsonSerializer.Serialize(rememberedId is null
-                    ? new { found = false, memory = (object?)null }
-                    : new
-                    {
-                        found = true,
-                        memory = (object?)new
-                        {
-                            id = MemoryTools.StableId(rememberedId.Value),
-                            title = page?.Title,
-                            path = page?.Path,
-                            content = rememberedContent
-                        }
-                    }, ModelInputJson.EscapedWithoutNulls);
-                content = ToolResultNote.Append(content, call.Get.Note);
+                content = await MemoryRecall().GetAsync(call.Get, cancellationToken);
                 status = "succeeded";
                 error = null;
             }
@@ -4726,7 +4578,8 @@ internal sealed class RunWorker(
                     throw new InvalidOperationException("Memory storage is unavailable for this run.");
                 var recent = await context.MemoryEditQueue.ListRecentAsync(
                     context.Claim.OwnerUserId, context.AgentId, call.MemoryList.Limit, cancellationToken);
-                content = JsonSerializer.Serialize(new
+                var waiting = await MemoryRecall().WaitingAsync(null, [], cancellationToken);
+                content = ModelInputJson.SerializeStored(new
                 {
                     memories = recent.Select(item => new
                     {
@@ -4736,8 +4589,10 @@ internal sealed class RunWorker(
                         snippet = MemoryTools.Snippet(item.Content),
                         updated_at = item.UpdatedAt,
                         curation_status = item.CurationStatus
-                    })
-                }, ModelInputJson.EscapedWithoutNulls);
+                    }),
+                    requested_changes = waiting,
+                    note = waiting is null ? null : MemoryRecallTool.WaitingNote
+                });
                 status = "succeeded";
                 error = null;
             }
@@ -5001,6 +4856,9 @@ internal sealed class RunWorker(
         void NotifyChanged() =>
             context.DeltaBroadcaster?.NotifyDurableStateChanged(
                 context.Claim.OwnerUserId, context.Claim.ConversationId);
+
+        MemoryRecallTool MemoryRecall() => new(context.Claim.OwnerUserId, context.AgentId, context.Claim.ConversationId,
+            context.MemoryWikiStore, context.MemoryEditQueue, context.MemoryStore, context.Logger);
     }
 
     /// <summary>What a parsed call would run or touch, for dispatch policies.</summary>

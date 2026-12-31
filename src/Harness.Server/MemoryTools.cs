@@ -11,7 +11,8 @@ internal static class MemoryTools
     internal const string GetName = "memory_get";
     internal const string EditName = "memory_edit";
     internal const string ListName = "memory_list";
-    internal const int DefaultLimit = 4;
+    internal const int DefaultSearchLimit = 6;
+    internal const int DefaultListLimit = 4;
     internal const int MaxLimit = 12;
     internal const int MaxQueryLength = 2_000;
     internal const int MaxContentLength = 32_768;
@@ -30,7 +31,7 @@ internal static class MemoryTools
     {
         var action = edit.ToContractValue();
         var remember = edit == MemoryEditAction.Remember;
-        return JsonSerializer.Serialize(new
+        return ModelInputJson.SerializeStored(new
         {
             queued = true,
             action,
@@ -44,7 +45,7 @@ internal static class MemoryTools
                 : $"Nothing has changed yet: curation applies the {action} request. {CurationTiming} " + (canRead
                     ? "After that, memory_get with this id shows the result."
                     : "This conversation cannot read memory back, so it cannot be checked from here.")
-        }, ModelInputJson.EscapedWithoutNulls);
+        });
     }
 
     // A single page up to this size is returned whole with the request that changed it; a larger one is named by its ID.
@@ -52,9 +53,10 @@ internal static class MemoryTools
 
     /// <summary>
     /// What became of a memory_edit request: the submitted text while it waits or when it failed, the resulting page (or the
-    /// pages by ID, each with the text this request wrote there) once curated, and a note for what the fields leave open.
+    /// pages by ID, each with the text this request wrote there) once curated, and a note for what the fields leave open,
+    /// after <paramref name="inputNote"/>, the call's own.
     /// </summary>
-    internal static string RequestResult(MemoryEditQueue.MemoryWriteReceipt receipt)
+    internal static string RequestResult(MemoryEditQueue.MemoryWriteReceipt receipt, string? inputNote = null)
     {
         var remember = receipt.Action == MemoryEditAction.Remember.ToContractValue();
         var saved = remember && receipt.Content is not null;
@@ -71,7 +73,7 @@ internal static class MemoryTools
             _ when remember => (saved ? "Saved and searchable; not" : "Not") + $" merged into a page yet. {CurationTiming}",
             _ => $"Nothing has changed yet. {CurationTiming}"
         };
-        return JsonSerializer.Serialize(new
+        return ModelInputJson.SerializeStored(new
         {
             found = true,
             memory = whole is not null
@@ -97,8 +99,8 @@ internal static class MemoryTools
                 error = receipt.ErrorCategory,
                 recall_suppressed = receipt.RecallSuppressed
             },
-            note
-        }, ModelInputJson.EscapedWithoutNulls);
+            note = ToolResultNote.Join(inputNote, note)
+        });
     }
 
     /// <summary>memory_edit threw: the write may or may not have happened. The check it names exists in this conversation.</summary>
@@ -116,8 +118,8 @@ internal static class MemoryTools
         "Recall saved facts, preferences, past decisions and earlier conversation about people or things: " +
         "call it whenever someone asks what you remember or know about them or about something said before " +
         "(\"what do you remember about me?\", \"what is Neo's dog called?\"); do not answer from the visible " +
-        "conversation alone or guess. Procedures use skill_lookup. Ranked subset, not proof of absence. " +
-        "memory_get reads IDs.",
+        "conversation alone or guess. Finds this conversation's summarized messages too, not visible ones. " +
+        "Procedures use skill_lookup. Ranked subset, not proof of absence. memory_get reads IDs.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -135,7 +137,7 @@ internal static class MemoryTools
                     type = "integer",
                     minimum = 1,
                     maximum = MaxLimit,
-                    description = "Default 4."
+                    description = "Default 6."
                 }
             },
             required = new[] { "query" },
@@ -144,7 +146,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition GetToolDefinition = new(
         GetName,
-        "Read a memory's full content, or what became of a memory_edit request: its state and the resulting page, if any.",
+        "Read a memory's full content (a message with those around it), or what became of a memory_edit request: its state and the resulting page, if any.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -212,7 +214,7 @@ internal static class MemoryTools
         if (!TryParseObject(json, out var document, out error)) return false;
         using (document)
         {
-            var limit = DefaultLimit;
+            var limit = DefaultListLimit;
             var seenLimit = false;
             foreach (var property in document.RootElement.EnumerateObject())
             {
@@ -286,7 +288,7 @@ internal static class MemoryTools
                 return false;
             }
 
-            var limit = DefaultLimit;
+            var limit = DefaultSearchLimit;
             if (root.TryGetProperty("limit", out var limitValue)
                 && (limitValue.ValueKind != JsonValueKind.Number
                     || !limitValue.TryGetInt32(out limit)
@@ -560,9 +562,9 @@ internal static class MemoryEditActionExtensions
 }
 
 /// <summary>
-/// Semantic conversation-history recall could not embed the query because the owner's
-/// embedding provider is missing, unreachable or returned an unusable response. The
-/// message is model-facing: it names the degraded scope without provider internals.
+/// memory_search could not embed the query because the owner's embedding provider is
+/// missing, unreachable or returned an unusable response, so it goes by words. The
+/// message is model-facing: it names what is missing without provider internals.
 /// </summary>
 internal sealed class ConversationRecallUnavailableException : Exception
 {
@@ -571,20 +573,20 @@ internal sealed class ConversationRecallUnavailableException : Exception
     internal static ConversationRecallUnavailableException? TryCreate(Exception exception) => exception switch
     {
         EmbeddingConfigurationFailure or UnsupportedProviderCapabilityException => new(
-            "Conversation-history recall is unavailable: no usable embedding provider is configured " +
+            "Search by meaning is unavailable: no usable embedding provider is configured " +
             "(the owner can set one in Settings).", exception),
         EmbeddingProviderFailure { Transient: false } => new(
-            "Conversation-history recall is unavailable: the embedding service rejected the request " +
+            "Search by meaning is unavailable: the embedding service rejected the request " +
             "(the owner may need to check the embedding provider in Settings).", exception),
         EmbeddingDimensionMismatchException => new(
-            "Conversation-history recall is temporarily unavailable: the embedding model changed and " +
+            "Search by meaning is temporarily unavailable: the embedding model changed and " +
             "its index is being verified or rebuilt.", exception),
         ProviderProtocolException => new(
-            "Conversation-history recall is unavailable: the embedding service returned an unusable response.",
+            "Search by meaning is unavailable: the embedding service returned an unusable response.",
             exception),
         ProviderUnavailableException or HttpRequestException or IOException or TimeoutException
             or OperationCanceledException => new(
-            "Conversation-history recall is temporarily unavailable: the embedding service is unreachable or busy.",
+            "Search by meaning is temporarily unavailable: the embedding service is unreachable or busy.",
             exception),
         _ => null
     };
@@ -632,29 +634,18 @@ internal sealed partial class MemoryStore
             WHERE EXISTS (
                 SELECT 1
                 FROM messages m
-                JOIN conversations c
-                  ON c.id = m.conversation_id
-                 AND c.owner_user_id = @owner_user_id
-                 AND c.agent_id = @agent_id
                 WHERE m.id = n.source_message_id
-                  AND m.owner_user_id = @owner_user_id
                   AND m.conversation_id = n.conversation_id
-                  AND m.role IN ('user', 'assistant')
-                  AND {TranscriptVisibility.MessageSql("m")})
+                  AND {RecallableSql("m")}
+                  AND {NotInContextSql("m")})
               AND NOT EXISTS (
                   SELECT 1 FROM memory_index_jobs job
                   WHERE job.source_message_id = n.source_message_id)
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM agent_memory_recall_suppressions suppression
-                  WHERE suppression.owner_user_id = @owner_user_id
-                    AND suppression.agent_id = @agent_id
-                    AND suppression.memory_id IN (n.memory_id, n.source_message_id))
             ORDER BY n.semantic_score DESC, n.created_at DESC, n.memory_id
             LIMIT @candidate_limit
         ),
         candidates AS (
-            SELECT am.memory_id, m.conversation_id, m.role, am.content, m.created_at, am.source_message_id, listed.semantic_score
+            SELECT am.memory_id, m.conversation_id, m.role, {VisibleIndexedContentSql} AS content, m.created_at, am.source_message_id, listed.semantic_score
             FROM listed
             JOIN agent_memories am ON am.memory_id = listed.memory_id
             JOIN messages m ON m.id = am.source_message_id
@@ -804,7 +795,8 @@ internal sealed partial class MemoryStore
         string query,
         int limit,
         CancellationToken cancellationToken,
-        QueryEmbedding? embedding = null)
+        QueryEmbedding? embedding = null,
+        MessagesInContext? inContext = null)
     {
         embedding ??= await EmbedQueryAsync(ownerUserId, query, cancellationToken);
         var candidateLimit = Math.Max(40, limit * 8);
@@ -821,6 +813,7 @@ internal sealed partial class MemoryStore
         command.Parameters.AddWithValue("index_version", IndexVersion);
         command.Parameters.AddWithValue("embedding", ToVectorLiteral(embedding.Vector));
         command.Parameters.AddWithValue("candidate_limit", candidateLimit);
+        AddInContext(command, inContext);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var candidates = new List<MemorySearchResult>();
         while (await reader.ReadAsync(cancellationToken))
@@ -837,25 +830,10 @@ internal sealed partial class MemoryStore
                 reader.GetDouble(6),
                 reader.GetDouble(7),
                 reader.GetDouble(8),
-                reader.GetFieldValue<string[]>(9)));
+                reader.GetFieldValue<string[]>(9),
+                reader.GetGuid(10)));
         }
-
-        // Keep exact duplicate content and one long conversation from monopolizing
-        // a small result set. Ordering remains the deterministic SQL rank order.
-        var results = new List<MemorySearchResult>(limit);
-        var normalizedContents = new HashSet<string>(StringComparer.Ordinal);
-        var conversationCounts = new Dictionary<Guid, int>();
-        foreach (var candidate in candidates)
-        {
-            var normalized = NormalizeForDiversity(candidate.Content);
-            if (!normalizedContents.Add(normalized)) continue;
-            conversationCounts.TryGetValue(candidate.ConversationId, out var conversationCount);
-            if (conversationCount >= 2) continue;
-            conversationCounts[candidate.ConversationId] = conversationCount + 1;
-            results.Add(candidate);
-            if (results.Count == limit) break;
-        }
-        return results;
+        return Diverse(candidates, limit, inContext);
     }
 
     internal const int MaxReportedPendingIndexMessages = 1_000;
@@ -903,20 +881,19 @@ internal sealed partial class MemoryStore
         CancellationToken cancellationToken)
     {
         // The one message the id names, by the unique indexes: the outer joins alone would visit every message of the agent.
+        // A message found by its words is named by its own id: without embeddings it has no index entry.
         const string SourceMessageSql = """
             SELECT source_message_id FROM agent_memories WHERE memory_id = @memory_id
             UNION ALL
             SELECT source_message_id FROM memory_index_retirements WHERE memory_id = @memory_id
+            UNION ALL
+            SELECT @memory_id
             """;
         var sql = $"""
-            SELECT COALESCE(am.memory_id, retirement.memory_id), m.conversation_id,
-                   m.id, m.role, COALESCE(am.content, m.content), m.created_at,
-                   retirement.memory_id IS NOT NULL
+            SELECT COALESCE(am.memory_id, retirement.memory_id, m.id), m.conversation_id,
+                   m.id, m.role, CASE WHEN am.memory_id IS NULL THEN {DeliveredInput.VisibleContentSql} ELSE {VisibleIndexedContentSql} END, m.created_at,
+                   am.memory_id IS NULL OR retirement.memory_id IS NOT NULL
             FROM messages m
-            JOIN conversations c
-              ON c.id = m.conversation_id
-             AND c.owner_user_id = @owner_user_id
-             AND c.agent_id = @agent_id
             LEFT JOIN agent_memories am
               ON am.source_message_id = m.id
              AND am.owner_user_id = @owner_user_id
@@ -928,19 +905,11 @@ internal sealed partial class MemoryStore
              AND retirement.agent_id = @agent_id
              AND retirement.memory_id = @memory_id
             WHERE m.id IN ({SourceMessageSql})
-              AND m.owner_user_id = @owner_user_id
-              AND m.role IN ('user', 'assistant')
-              AND {TranscriptVisibility.MessageSql("m")}
-              AND (am.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
-              AND (retirement.memory_id IS NOT NULL OR NOT EXISTS (
+              AND {RecallableSql("m")}
+              AND (am.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL OR m.id = @memory_id)
+              AND (am.memory_id IS NULL OR retirement.memory_id IS NOT NULL OR NOT EXISTS (
                   SELECT 1 FROM memory_index_jobs job
-                  WHERE job.source_message_id = m.id))
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM agent_memory_recall_suppressions suppression
-                  WHERE suppression.owner_user_id = @owner_user_id
-                    AND suppression.agent_id = @agent_id
-                    AND suppression.memory_id IN (@memory_id, m.id));
+                  WHERE job.source_message_id = m.id));
 
             SELECT attachment.original_file_name, attachment.kind, attachment.media_type,
                    attachment.byte_length, encode(attachment.sha256, 'hex'),
@@ -973,7 +942,7 @@ internal sealed partial class MemoryStore
             WHERE message.id IN ({SourceMessageSql})
               AND message.owner_user_id=@owner_user_id
               AND {TranscriptVisibility.MessageSql("message")}
-              AND (memory.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
+              AND (memory.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL OR message.id=@memory_id)
             ORDER BY attachment.ordinal, attachment.id;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
@@ -992,8 +961,8 @@ internal sealed partial class MemoryStore
         var role = reader.GetString(3);
         var content = reader.GetString(4);
         var createdAt = reader.GetDateTime(5);
-        var retired = reader.GetBoolean(6);
-        if (!retired)
+        var fromMessage = reader.GetBoolean(6);
+        if (!fromMessage)
             return new MemoryRecord(id, conversationId, sourceMessageId, role, content, createdAt);
 
         await reader.NextResultAsync(cancellationToken);
@@ -1704,7 +1673,8 @@ internal sealed partial class MemoryStore
         double LexicalScore,
         double RecencyScore,
         double Score,
-        IReadOnlyList<string> MatchedTerms);
+        IReadOnlyList<string> MatchedTerms,
+        Guid SourceMessageId);
 
     internal sealed record MemoryRecord(
         Guid Id,
