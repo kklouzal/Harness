@@ -149,7 +149,10 @@ try {
   const font = await get(port, '/assets/font-fixture.woff2', { 'Accept-Encoding': 'gzip, deflate, br, zstd' });
   assert.equal(font.status, 200);
   assert.equal(font.headers['content-encoding'], undefined);
-  assert.equal((await get(port, '/assets/missing.js', { 'Accept-Encoding': 'br' })).status, 404);
+  const missing = await get(port, '/assets/missing.js', { 'Accept-Encoding': 'br' });
+  assert.equal(missing.status, 404);
+  // Asked for during a rollout, it exists a moment later: no browser may keep the refusal.
+  assert.equal(missing.headers['cache-control'], undefined);
   assert.equal((await get(port, '/assets/app-fixture.js', { 'Accept-Encoding': 'gzip, br;q=0' })).headers['content-encoding'], 'gzip');
 
   // Proxied API JSON is compressed on the fly and decodes to the exact upstream body.

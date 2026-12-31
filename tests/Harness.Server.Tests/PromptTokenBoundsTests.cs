@@ -96,7 +96,7 @@ public sealed class PromptTokenBoundsTests
         // Added is what the counted prompt did not have, however often it repeats what it had.
         foreach (var added in new[] { HarnessMessage.User("Three."), loaded[^1] })
             Assert.Equal(most + PromptTokenBounds.RenderedBytes(added), bounds.UpperBoundAsLoaded(Same, Tools, [.. loaded, added]));
-        Assert.True(bounds.UpperBoundAsLoaded(Same, Tools, 
+        Assert.True(bounds.UpperBoundAsLoaded(Same, Tools,
             [.. loaded[..2], HarnessMessage.Assistant(null, [new("a", "exec", "{}")], "Because. And more."), .. loaded[3..]]) > most);
 
         Assert.Null(bounds.UpperBoundAsLoaded(Same, Tools.Skip(1).ToArray(), loaded));

@@ -16,7 +16,7 @@ public sealed class BackgroundWorkWatchPostgreSqlTests
         INSERT INTO runs (id, owner_user_id, conversation_id, status, provider_id, provider_name, provider_type, provider_model,
                 provider_request_timeout_seconds, execution_scope_id, started_at, channel_origin_event_id, provider_wait_since,
                 provider_wait_state, provider_wait_resume_at)
-            VALUES (gen_random_uuid(), @owner, gen_random_uuid(), 
+            VALUES (gen_random_uuid(), @owner, gen_random_uuid(),
         """;
     private const string PushSql = """
         INSERT INTO web_push_deliveries (event_id, subscription_id, owner_user_id, next_attempt_at) VALUES (1, gen_random_uuid(), @owner, clock_timestamp())
