@@ -18,6 +18,10 @@ internal sealed class ToolPairCompactionMaintenance(
 {
     internal const int MaxSummaryAttemptsPerMaintenance = 4;
 
+    // What a pass brings the context down to. A provider reads a conversation again from the first result that changed, so a pass
+    // that only got below the trigger would cost that at nearly every message from then on.
+    internal static long TargetTokens(long triggerTokens) => triggerTokens - triggerTokens / 5;
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -226,11 +230,16 @@ internal sealed class ToolPairCompactionMaintenance(
                 .OrderByDescending(tool => pairWeights[tool.Id])
                 .ThenBy(tool => tool.CreatedAt)
                 .ThenBy(tool => tool.Id)
-                .Take(MaxSummaryAttemptsPerMaintenance);
+                .Take(MaxSummaryAttemptsPerMaintenance)
+                .ToArray();
+            // Where these results cannot make that much room, none is touched: the conversation's compaction, which follows,
+            // makes it in one cut.
+            var targetTokens = TargetTokens(triggerTokens);
+            if (currentTokens - candidates.Sum(tool => (long)pairWeights[tool.Id]) > targetTokens) candidates = [];
             foreach (var tool in candidates)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (currentTokens < triggerTokens) break;
+                if (currentTokens <= targetTokens) break;
                 var rawCost = pairWeights[tool.Id];
                 if (rawCost == 0) continue;
 

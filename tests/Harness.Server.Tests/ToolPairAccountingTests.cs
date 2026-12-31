@@ -7,21 +7,31 @@ namespace Harness.Server.Tests;
 
 public sealed class ToolPairAccountingTests
 {
+    // The results alone are below the trigger of 14,000. One summary would leave the context above a fifth below it.
     [PostgreSqlFact]
     public Task LinkedAssistantTextContributesToPressure() =>
-        CheckAsync(assistantBytes: 15_000, resultBytes: 2_000, expectedSummaries: 2);
+        CheckAsync(assistantBytes: 5_000, resultBytes: 5_000, expectedSummaries: 2);
 
     [PostgreSqlFact]
     public Task StrictUserTemplateAcceptsEveryToolPairMeasurementWindow() =>
-        CheckAsync(assistantBytes: 15_000, resultBytes: 2_000, expectedSummaries: 2);
+        CheckAsync(assistantBytes: 5_000, resultBytes: 5_000, expectedSummaries: 2);
 
     [PostgreSqlFact]
     public Task SharedAssistantTextIsCountedOnlyOnce() =>
         CheckAsync(assistantBytes: 5_000, resultBytes: 2_000, expectedSummaries: 0);
 
+    // Every summary makes the provider read the conversation again from there on, so none is made when all of them would
+    // not bring the context a fifth below the trigger: here to 11,200.
+    [PostgreSqlTheory]
+    [InlineData(20_000, 1)]
+    [InlineData(11_000, 2_500)]
+    public Task ResultsThatCannotMakeEnoughRoomAreLeftToTheConversationsCompaction(int assistantBytes, int resultBytes) =>
+        CheckAsync(assistantBytes, resultBytes, expectedSummaries: 0);
+
+    // One of the two makes the room, so the other stays as it is.
     [PostgreSqlFact]
-    public Task RetainedAssistantTextCannotMakeAnExpandingPairSummaryLookUseful() =>
-        CheckAsync(assistantBytes: 20_000, resultBytes: 1, expectedSummaries: 0);
+    public Task APassEndsWhenItHasMadeTheRoom() =>
+        CheckAsync(assistantBytes: 1, resultBytes: 7_000, expectedSummaries: 1);
 
     [PostgreSqlFact]
     public Task NativeMaintenanceCountsSummariesInsteadOfRetainedRawPayloads() =>
@@ -30,11 +40,10 @@ public sealed class ToolPairAccountingTests
     // Below the trigger the one window is the whole current context; above it the
     // per-pair call and pair windows follow that count.
     [PostgreSqlTheory]
-    [InlineData(70)]
-    [InlineData(1)]
-    public Task MalformedStoredArgumentsUseSafeCallAndPairedEvidenceInEveryMeasurementWindow(int triggerPercentage) =>
-        CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: triggerPercentage == 1 ? 1 : 0, malformed: true,
-            triggerPercentage: triggerPercentage);
+    [InlineData(100, 0)]
+    [InlineData(7_000, 1)]
+    public Task MalformedStoredArgumentsUseSafeCallAndPairedEvidenceInEveryMeasurementWindow(int resultBytes, int summaries) =>
+        CheckAsync(assistantBytes: 1, resultBytes, expectedSummaries: summaries, malformed: true);
 
     // The trigger is the exact count of the current context. Here it is below 70% of
     // 20,000 while the old per-window sum (which counts the anchor user turn twice) was
@@ -70,7 +79,7 @@ public sealed class ToolPairAccountingTests
                 VALUES (@run, @owner, @conversation, 'succeeded', now() - interval '5 minutes',
                         now() - interval '5 minutes', now() - interval '4 minutes');
                 INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at)
-                VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', repeat('u', 3000), now() - interval '5 minutes'),
+                VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', repeat('u', 2000), now() - interval '5 minutes'),
                        (@assistant, @owner, @conversation, @run, 1, 'assistant', 'a', now() - interval '4 minutes');
                 INSERT INTO tool_executions (
                     id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
@@ -78,14 +87,14 @@ public sealed class ToolPairAccountingTests
                     provider_arguments_json, provider_result_content,
                     command, status, stdout, stderr, exit_code, requested_at, started_at, completed_at)
                 SELECT gen_random_uuid(), @owner, @agent, @conversation, @run, n, n + 1,
-                       'call-' || n::text, @turn, @assistant, 'exec', '{}', repeat('r', 3000),
+                       'call-' || n::text, @turn, @assistant, 'exec', '{}', repeat('r', 4000),
                        'recorded command', 'succeeded', '', '', 0,
                        now() - interval '4 minutes', now() - interval '4 minutes', now() - interval '4 minutes'
                 FROM generate_series(1,2) n;
                 INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
                 VALUES (@active_run, @owner, @conversation, 'running', now());
                 INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-                VALUES (gen_random_uuid(), @owner, @conversation, @active_run, 0, 'user', repeat('v', 3000));
+                VALUES (gen_random_uuid(), @owner, @conversation, @active_run, 0, 'user', repeat('v', 2000));
                 """, connection))
             {
                 command.Parameters.AddWithValue("agent", Guid.NewGuid());
@@ -114,7 +123,7 @@ public sealed class ToolPairAccountingTests
 
             // The current turn grows by 3,000 tokens: the exact count passes 14,000.
             await using (var grow = new NpgsqlCommand(
-                "UPDATE messages SET content=repeat('v', 6000) WHERE run_id=@active_run", connection))
+                "UPDATE messages SET content=repeat('v', 5000) WHERE run_id=@active_run", connection))
             {
                 grow.Parameters.AddWithValue("active_run", activeRun);
                 await grow.ExecuteNonQueryAsync();
@@ -133,7 +142,7 @@ public sealed class ToolPairAccountingTests
 
     private static async Task CheckAsync(
         int assistantBytes, int resultBytes, int expectedSummaries,
-        bool native = false, bool malformed = false, int triggerPercentage = 70)
+        bool native = false, bool malformed = false)
     {
         var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -146,7 +155,7 @@ public sealed class ToolPairAccountingTests
                 await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
             var plugin = new CountingPlugin(provider.Type);
             var adapters = new ProviderAdapterCatalog([plugin, new NativePlugin()]);
-            var policy = new CompactionPolicySettings(triggerPercentage, 10, 16);
+            var policy = new CompactionPolicySettings(70, 10, 16);
             var service = new ProviderCompactionService(policy, registry, adapters);
             var maintenance = new ToolPairCompactionMaintenance(configuration, policy, adapters, service,
                 NullLogger<ToolPairCompactionMaintenance>.Instance);
@@ -214,14 +223,14 @@ public sealed class ToolPairAccountingTests
             count.Parameters.AddWithValue("conversation", conversation);
             count.Parameters.AddWithValue("owner", owner.Id);
             Assert.Equal((long)expectedSummaries, await count.ExecuteScalarAsync());
-            Assert.Equal(assistantBytes >= 15_000 || triggerPercentage == 1 ? 2 : 0, plugin.Completions);
+            Assert.Equal(native ? 0 : expectedSummaries, plugin.Completions);
             if (malformed)
             {
                 // The whole-context count carries the full pair; above the trigger the
                 // call window (no result) and the pair window follow (a summary's own window aside).
                 var windows = plugin.Counted.Where(messages => messages.SelectMany(m => m.ToolCalls).Any(c => c.CallId == "call-1"
                     && c.ArgumentsJson != HarnessTranscript.SummaryDerivedArguments())).ToArray();
-                int[] expected = triggerPercentage == 1 ? [resultBytes, 0, resultBytes] : [resultBytes];
+                int[] expected = expectedSummaries == 1 ? [resultBytes, 0, resultBytes] : [resultBytes];
                 Assert.Equal(expected, windows.Select(window =>
                 {
                     var call = Assert.Single(window.SelectMany(m => m.ToolCalls), c => c.CallId == "call-1");
