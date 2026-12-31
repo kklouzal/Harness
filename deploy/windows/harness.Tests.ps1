@@ -106,6 +106,7 @@ Describe 'the checks before anything changes' {
         $mine = Join-Path $TestDrive 'mine'; New-Item -ItemType Directory $mine | Out-Null; Set-Content (Join-Path $mine 'letter.txt') 'x'
         { Get-LinuxFolder $mine } | Should -Throw '*new or empty folder*'
         { Get-LinuxFolder '/' } | Should -Throw '*new or empty folder*'
+        { Get-LinuxFolder (Join-Path $TestDrive 'mine[1]') } | Should -Throw '*new or empty folder*'
         Get-LinuxFolder (Join-Path $TestDrive 'absent') | Should -Be (Join-Path $TestDrive 'absent')
     }
 }
@@ -269,6 +270,12 @@ Describe 'the commands' {
             $Pc.Trusted | Should -Be $First.Thumbprint
             [IO.File]::ReadAllText((Join-Path $Private 'known_hosts')) | Should -Be "harness ssh-ed25519 AAAAhost`n"
             $Pc.Asked | Should -BeNullOrEmpty; $Pc.Calls | Should -Not -Contain "open $($Pc.Link)"
+            [IO.File]::ReadAllText((Join-Path $Root 'harness.ps1')) | Should -BeExactly ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'harness.ps1')))
+        }
+        It 'uses no folder that someone put a file in before it was closed' {
+            Mock Protect-Folder { New-Item -ItemType Directory -Path $Path -Force | Out-Null; Set-Content (Join-Path $Path 'ubuntu.wsl') 'not checked' }
+            Invoke-Test 'install' @() @{ DiskFolder = (Join-Path $TestDrive 'other') } | Should -Be 1
+            $Said | Should -Match 'new or empty folder'; $Pc.Calls | Should -BeNullOrEmpty; Test-Path $SettingsFile | Should -BeFalse
         }
         It 'opens Harness at the sign-in link when that is wanted' {
             $script:Unattended = $false; $Pc.Typed = 'yes'

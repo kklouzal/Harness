@@ -55,6 +55,9 @@ $KeepBackups = 7
 $GuestBackups = '/var/lib/harness/backups'
 $Elsewhere = 10         # exit status: the command goes on in another window (Install-Harness.bat closes its own then)
 
+# This script as it is running. The file it came from may be another one by the time it is installed: other programs of the user
+# can write in their folder for temporary files, and a second double click downloads it anew.
+$Source = $MyInvocation.MyCommand.ScriptBlock.Ast.Extent.Text
 # Another folder only for the tests, which dot-source this script: what is in it decides what an Administrator's ssh starts.
 $Root = if ($env:HARNESS_ROOT -and $MyInvocation.InvocationName -eq '.') { $env:HARNESS_ROOT } else { Join-Path $env:ProgramFiles 'Harness' }
 $Private = Join-Path $Root 'private'
@@ -230,8 +233,9 @@ function Get-ComputerProblem($Fact) {
 # The folder is closed to everyone but Administrators and Harness's account, so it must not be a drive or hold anything else.
 function Get-LinuxFolder([string]$Wanted) {
     $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Wanted)
-    if ($folder -eq [IO.Path]::GetPathRoot($folder) -or @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction SilentlyContinue)) {
-        throw 'Choose a new or empty folder, for example: -DiskFolder D:\Harness'
+    # Brackets are wildcards to PowerShell: the uninstall could delete another folder.
+    if ($folder -eq [IO.Path]::GetPathRoot($folder) -or $folder -match '[\[\]]' -or @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction SilentlyContinue)) {
+        throw 'Choose a new or empty folder without [ or ] in its name, for example: -DiskFolder D:\Harness'
     }
     $folder.TrimEnd('\', '/')
 }
@@ -747,7 +751,7 @@ function Install-Command {
     $bin = Join-Path $Root 'bin'
     New-Item -ItemType Directory -Path $bin -Force | Out-Null
     $script = Join-Path $Root 'harness.ps1'
-    if ($PSCommandPath -ne $script) { Copy-Item -LiteralPath $PSCommandPath -Destination $script -Force }
+    if ($PSCommandPath -ne $script) { [IO.File]::WriteAllText($script, $Source) }
     [IO.File]::WriteAllText((Join-Path $bin 'harness.cmd'),
         # By its full path: a bare name would first be looked for in the folder the Administrator happens to be in.
         "@""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -File ""%~dp0..\harness.ps1"" %* & exit /b`r`n")
@@ -873,6 +877,9 @@ function Initialize-Setting($Option) {
     Confirm-Network
     Show-Info 'Browsers warn about Harness until a device trusts its certificate, which Harness makes itself.'
     $trust = Read-Choice 'Shall this computer trust it? (harness uninstall takes it back.)'
+    # Closed to others now, and still empty then: what lies in it later is used without another look.
+    Protect-Folder $folder
+    if ($Option.DiskFolder) { [void](Get-LinuxFolder $folder) }
     $script:Setting = [pscustomobject]@{ Name = $name; Admin = $admin; MemoryGB = $memory; Folder = $folder; Key = ''; Trust = $trust; Certificate = ''; Done = $false }
     Save-Setting
 }

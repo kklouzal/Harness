@@ -1,10 +1,11 @@
 @echo off
 rem Installs Harness on this Windows computer. Double-click it; it is safe to run again at any time.
-rem This file alone is enough: harness.ps1 does the work, and is downloaded when it is not beside this file.
+rem This file alone is enough: it downloads harness.ps1, which does the work. The one beside it counts only in a copy of the
+rem repository: in a folder for downloads it may be an old one, or one that a web page put there, and it runs as administrator.
 setlocal
 title Harness
 set "SCRIPT=%~dp0harness.ps1"
-if exist "%SCRIPT%" goto run
+if exist "%SCRIPT%" if exist "%~dp0..\k3s\harness" goto run
 set "SCRIPT=%TEMP%\harness.ps1"
 echo Downloading the Harness installer ...
 "%SystemRoot%\System32\curl.exe" --fail --silent --show-error --location --retry 3 --ssl-revoke-best-effort --output "%SCRIPT%" https://raw.githubusercontent.com/kklouzal/Harness/master/deploy/windows/harness.ps1
