@@ -1482,7 +1482,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     : new(call.CallId ?? Guid.NewGuid(), "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown, "no answer", true, false), true),
                 CompanionProtocol.Methods.CallInspect => FakeDeviceRouter.Ok(call, new CompanionCallInspectResult("unknown", null, null, null, null)),
                 CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, release.Task.IsCompleted
-                    ? new CompanionInspectResult("exited", 0, null, null, Stream("built"), Stream(""), "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")
+                    ? new CompanionInspectResult("exited", 0, null, null, ((CompanionInspectParams)call.Params!).StdoutOffset == 0 ? Stream("built") : Stream("", 5), Stream(""),
+                        "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")
                     : new CompanionInspectResult("running", null, null, null, Stream(""), Stream(""), "2026-11-02T18:00:00Z", null)),
                 _ => FakeDeviceRouter.Ok(call, new { })
             };
