@@ -98,7 +98,7 @@ Harness delivers the user's project instructions from the agent workspace to eve
 
 **Active memory notes.** A user message can carry an [active memory](memory.md#active-memory) note, recorded once before the first request that carries the message. Unlike the frames above it has no window: it renders before its message (or, for a steered message delivered during a run, before that message) whenever the message renders verbatim, across compaction windows and provider, model or effort switches, and always innermost, so the other frames wrap it identically on every rebuild. It is dropped with its message when compaction summarizes it, hidden with a rewound message, removed when the message's text is edited other than by an append, and never message content, so summarizers, memory indexing and Dreaming never see it. Context estimates and compaction measurement count it like the other retained frames.
 
-**Coding notices.** A coding conversation's mode notice, files-only rewind notes, notes of the user's own syncs and milestones and (on a fork's first turn) where the fork started are a third frame kind (`coding_frames`) at the same anchor and window, recorded after the instruction frame so it wraps it; reload folds the frames in recording order. Plan mode is therefore announced again in every new window (after each compaction). See [Coding projects](coding.md#plan-mode).
+**Coding notices.** A coding conversation's mode notice, files-only rewind notes, notes of the user's own syncs and milestones and, on the first turn, where a fork started or that a [branch](coding.md#branch-a-conversation) has a worktree of its own are a third frame kind (`coding_frames`) at the same anchor and window, recorded after the instruction frame so it wraps it; reload folds the frames in recording order. Plan mode is therefore announced again in every new window (after each compaction). See [Coding projects](coding.md#plan-mode).
 
 ## Automatic maintenance
 
@@ -201,7 +201,9 @@ In Chat, **Edit** appears on each visible turn-opening user message while the co
 
 **What stays behind.** Everything that runs or waits: turns, background commands, timers, goals, subagents, questions, queued messages, channel bindings and schedules. Deleting, rewinding, clearing or summarizing one of the two never changes the other.
 
-A branch of a branch works like any other. Subagent transcripts and coding conversations have no **Branch**: a coding conversation is forked at a checkpoint, with its files ([Coding projects](coding.md#checkpoints-turn-commits-and-rewinds)).
+**In a project.** A coding conversation has the same button. Its branch also gets the files of that point, in a worktree and on a git branch of its own, and its checkpoints up to there ([Branch a conversation](coding.md#branch-a-conversation)).
+
+A branch of a branch works like any other. Subagent transcripts have no **Branch**.
 
 ### Side questions
 
