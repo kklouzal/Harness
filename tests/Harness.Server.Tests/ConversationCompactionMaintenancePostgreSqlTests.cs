@@ -1297,7 +1297,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 var registry = new ProviderRegistryStore(configuration);
                 var provider = Assert.IsType<ProviderConfig>(
                     await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 400);
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 4_000, bytesPerToken: 1);
                 var adapters = new ProviderAdapterCatalog([plugin]);
                 var policy = new CompactionPolicySettings(70, 10, 16);
                 var compactionService = new ProviderCompactionService(
