@@ -126,6 +126,8 @@ At the start of a run, procedural guidance can precede the actual user input. Mi
 
 Each skill carries a sequence-based change stamp for publication/activation/retirement. The boundary fingerprint hashes the complete visible active identity/stamp set in the same read snapshot, not just its maximum sequence value: sequence allocation order is not commit order, so a later commit from another agent must still invalidate selection. Uncommitted or rolled-back rows are not exposed. Ordinary usage-clock renewal does not change a stamp and therefore does not cause another search. Freshness reads do not replace the prepared proposal’s comparison state, including on failure. The same fresh boundary, current user-task hash, execution scope/epoch and mode are checked before optional dispatch; publication/withdrawal and source changes do not authorize stale guidance. Existing source/privacy cancellation and original skill-lock/usage-receipt rules remain authoritative.
 
+None of this makes a step wait more than it must. The search for the next boundary begins with the step's accepted calls, beside the tools; the boundary uses its result only for the same question, the same library fingerprint and within a minute, and otherwise searches itself. The boundary's own reads run beside the look for new input and are made again when some arrives. When a request carries only guidance that its window already has, the check before it reads without locks and records nothing; as soon as something is new, or no longer there, the full check with its locks and receipts runs.
+
 ### Delivery timing
 
 The run's own tool calls decide when a skill arrives, at each completed tool group, with the same procedure matcher the [post-run pass](#outcomes-and-the-post-run-pass) uses:

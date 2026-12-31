@@ -13,13 +13,22 @@ internal sealed class ConversationContextService(
         CancellationToken cancellationToken,
         Guid? resumeRunId = null)
     {
+        // An open conversation asks after every tool result. While its run works, the prompt of that run's latest request is what
+        // the conversation holds, and asking the provider (or loading the conversation) would hold up the run.
+        if (promptBounds is not null && await WorkingRunAsync(conversationId, ownerUserId, resumeRunId, cancellationToken) is { } working
+            && promptBounds.LatestOf(working) is { } sent)
+        {
+            var draft = candidateUserMessage is null ? 0 : PromptTokenBounds.EstimateMessage(candidateUserMessage);
+            return new(sent.ContextMaximum, sent.Tokens + draft, sent.Tokens, draft, Math.Max(0, sent.ContextMaximum - sent.Tokens - draft),
+                sent.Estimated || candidateUserMessage is not null);
+        }
+
         var prepared = await PrepareAsync(conversationId, ownerUserId, cancellationToken, resumeRunId);
         if (prepared is null)
         {
             return null;
         }
 
-        // An open conversation asks after every tool result, mostly for the prompt its run has just counted.
         var current = await ProjectAsync(prepared, null, ownerUserId, conversationId, cancellationToken);
         var identity = PromptTokenBounds.Identity.From(prepared.Loaded.ScopeId, prepared.Loaded.Provider,
             prepared.Loaded.ReasoningEffort, prepared.Loaded.ReplayPolicy);
@@ -39,6 +48,19 @@ internal sealed class ConversationContextService(
             currentPromptTokens,
             promptTokens - currentPromptTokens,
             Math.Max(0, prepared.ContextMaximum - promptTokens));
+    }
+
+    private async Task<Guid?> WorkingRunAsync(Guid conversationId, Guid ownerUserId, Guid? resumeRunId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT id FROM runs WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id AND status='running'
+                AND (@resume_run IS NULL OR id=@resume_run) LIMIT 1;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("resume_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)resumeRunId ?? DBNull.Value);
+        return await command.ExecuteScalarAsync(cancellationToken) as Guid?;
     }
 
     /// <summary>
@@ -330,4 +352,6 @@ internal sealed record ConversationContextEstimate(
     int PromptTokens,
     int CurrentPromptTokens,
     int CandidateMessageTokens,
-    int AvailableTokens);
+    int AvailableTokens,
+    // While a run works: from its last count and the bytes added since, not from a count of this prompt.
+    bool Estimated = false);

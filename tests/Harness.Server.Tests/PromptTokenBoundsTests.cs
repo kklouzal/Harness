@@ -78,6 +78,33 @@ public sealed class PromptTokenBoundsTests
         Assert.InRange(bounds.Estimate(Same, Tools, longer)!.Value - 1_000, code.Length / 4, code.Length / 2);
     }
 
+    // A conversation is loaded without the skill guidance that its counted prompt had, and gets it back later.
+    [Fact]
+    public void AConversationAsItIsLoadedCountsWhatIsMissingAsStillThere()
+    {
+        var clock = new ManualClock();
+        var bounds = new PromptTokenBounds(clock);
+        List<HarnessMessage> loaded = [HarnessMessage.Instruction("System."), HarnessMessage.User("One."),
+            HarnessMessage.Assistant(null, [new("a", "exec", "{}")], "Because."), HarnessMessage.ToolResult("a", "Same."), HarnessMessage.User("Again.")];
+        Assert.Null(bounds.UpperBoundAsLoaded(Same, Tools, loaded));
+        bounds.Record(Same, Tools, [loaded[0], loaded[1], HarnessMessage.Guidance("A skill."), .. loaded[2..]], 100);
+        Assert.Null(bounds.UpperBound(Same, Tools, loaded));
+
+        var most = Assert.NotNull(bounds.UpperBoundAsLoaded(Same, Tools, loaded));
+        Assert.InRange(most, 100, 100 + PromptTokenBounds.PromptMargin);
+        Assert.Equal(most, bounds.UpperBoundAsLoaded(Same, Tools, [.. loaded.Select(message => message.WithoutReasoning())]));
+        // Added is what the counted prompt did not have, however often it repeats what it had.
+        foreach (var added in new[] { HarnessMessage.User("Three."), loaded[^1] })
+            Assert.Equal(most + PromptTokenBounds.RenderedBytes(added), bounds.UpperBoundAsLoaded(Same, Tools, [.. loaded, added]));
+        Assert.True(bounds.UpperBoundAsLoaded(Same, Tools, 
+            [.. loaded[..2], HarnessMessage.Assistant(null, [new("a", "exec", "{}")], "Because. And more."), .. loaded[3..]]) > most);
+
+        Assert.Null(bounds.UpperBoundAsLoaded(Same, Tools.Skip(1).ToArray(), loaded));
+        Assert.Null(bounds.UpperBoundAsLoaded(Identity(effort: "high"), Tools, loaded));
+        clock.Advance(TimeSpan.FromMinutes(61));
+        Assert.Null(bounds.UpperBoundAsLoaded(Same, Tools, loaded));
+    }
+
     [Fact]
     public void OnlyTheCountedPromptWithSomethingAddedHasABound()
     {
@@ -122,6 +149,67 @@ public sealed class PromptTokenBoundsTests
         Assert.Equal(104 + PromptTokenBounds.PromptMargin, bounds.UpperBound(Same, Tools, longer));
         clock.Advance(TimeSpan.FromHours(1));
         Assert.Null(bounds.UpperBound(Same, Tools, longer));
+    }
+
+    // The provider's report stands for a count only after it was the count, and only where the bound leaves the reply its allowance.
+    [Fact]
+    public void AReportStandsForACountOnceItWasTheSame()
+    {
+        var bounds = new PromptTokenBounds();
+        List<HarnessMessage> counted = [HarnessMessage.Instruction("System."), HarnessMessage.User("One.")];
+        List<HarnessMessage> longer = [.. counted, HarnessMessage.Assistant("Two."), HarnessMessage.User(new string('x', 4_000))];
+        Assert.Null(bounds.Reported(Same, Tools, counted, 100));
+        bounds.Record(Same, Tools, counted, 100);
+        Assert.Null(bounds.Uncounted(Same, Tools, longer, 100_000, 1_000));
+        Assert.Null(bounds.Reported(Same, Tools, counted, 100));
+
+        var (most, about) = Assert.NotNull(bounds.Uncounted(Same, Tools, longer, 100_000, 1_000));
+        Assert.Equal(bounds.UpperBound(Same, Tools, longer), most);
+        Assert.InRange(about, 1_300, 1_700);
+        // Another conversation, other settings, or a window in which the bound would take more than a tenth of the reply's room.
+        Assert.Null(bounds.Uncounted(Identity(scope: Guid.NewGuid()), Tools, longer, 100_000, 1_000));
+        Assert.Null(bounds.Uncounted(Identity(effort: "high"), Tools, longer, 100_000, 1_000));
+        Assert.Null(bounds.Uncounted(Same, Tools, longer, 1_100 + 10 * (most - 100) - 10, 1_000));
+        Assert.NotNull(bounds.Uncounted(Same, Tools, longer, 1_100 + 10 * (most - 100), 1_000));
+
+        Assert.Equal(1_100, bounds.Reported(Same, Tools, longer, 1_100));
+        Assert.Equal(1_100, bounds.Counted(Same, Tools, longer));
+        List<HarnessMessage> longest = [.. longer, HarnessMessage.User("Three.")];
+        Assert.NotNull(bounds.Uncounted(Same, Tools, longest, 100_000, 1_000));
+        // More than one token for every byte, or no report: from here only a count tells, and the last one still bounds.
+        Assert.Null(bounds.Reported(Same, Tools, longest, 5_000));
+        Assert.Null(bounds.Uncounted(Same, Tools, longest, 100_000, 1_000));
+        Assert.NotNull(bounds.UpperBound(Same, Tools, longest));
+        Assert.Null(bounds.Reported(Same, Tools, longest, 1_110));
+    }
+
+    // A server that cuts the prompt without a word, or reports only what it had not cached, reports less than was counted before.
+    [Fact]
+    public void AReportOfLessThanWasCountedBeforeIsNoCount()
+    {
+        List<HarnessMessage> counted = [HarnessMessage.Instruction("System."), HarnessMessage.User("One."),
+            HarnessMessage.Assistant("Two.", reasoningContent: new string('r', 3_000))];
+        List<HarnessMessage> longer = [.. counted, HarnessMessage.User("Three.")];
+        PromptTokenBounds Trusted()
+        {
+            var bounds = new PromptTokenBounds();
+            bounds.Record(Same, Tools, counted, 10_000);
+            Assert.Null(bounds.Reported(Same, Tools, counted, 10_000));
+            Assert.NotNull(bounds.Uncounted(Same, Tools, longer, 100_000, 1_000));
+            return bounds;
+        }
+        foreach (var report in new[] { 5, 4_096, 9_900 })
+        {
+            var bounds = Trusted();
+            Assert.Null(bounds.Reported(Same, Tools, longer, report));
+            Assert.Null(bounds.Uncounted(Same, Tools, longer, 100_000, 1_000));
+            Assert.InRange(bounds.UpperBound(Same, Tools, longer)!.Value, 10_000, 10_400);
+        }
+        Assert.Equal(10_004, Trusted().Reported(Same, Tools, longer, 10_004));
+        // Reasoning that left the prompt took its tokens with it.
+        List<HarnessMessage> without = [.. longer.Select(message => message.WithoutReasoning())];
+        Assert.Equal(9_100, Trusted().Reported(Same, Tools, without, 9_100));
+        Assert.Null(Trusted().Reported(Same, Tools, without, 6_500));
     }
 
     [Fact]

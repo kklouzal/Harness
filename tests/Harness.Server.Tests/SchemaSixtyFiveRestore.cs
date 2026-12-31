@@ -1,11 +1,11 @@
 namespace Harness.Server.Tests;
 
-// Restores the schema-65 catalog from schema 71: the checkpoints of project branches (71); the search by words (69); one unanswered question per conversation, whose newest stays, and the promotion
+// Restores the schema-65 catalog from schema 72: what came after the search by words (71 and 72), and that search (69); one unanswered question per conversation, whose newest stays, and the promotion
 // function and trigger with which an open question held the queued messages (66); jobs do not know that a turn waits for them,
 // and a member waits only for a running one (68). What branches added goes last (67).
 public static class SchemaSixtyFiveRestore
 {
-    internal const string Sql = BranchedCheckpointsSchemaRollback.Sql + MessageWordSearchSchemaRollback.Sql + """
+    internal const string Sql = MessageWordSearchSchemaRollback.Sql + """
         DO $restore67$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 68 THEN RETURN; END IF;
             ALTER TABLE exec_jobs DROP COLUMN yielded;

@@ -172,6 +172,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 // The binding was read in that transaction too: a voice binding, so the music tool is offered.
                 Assert.Contains(catalog.Tools, tool => tool.Name == CloakTools.MusicName);
                 Assert.Contains(catalog.Tools, tool => tool.Name == SshTool.Name);
+                // A step takes the read that was begun for it; whoever needs the state of this moment reads anew.
+                catalog.BeginRefresh(CancellationToken.None);
+                Assert.False(await catalog.RefreshAsync(CancellationToken.None, recent: true));
+                Assert.Equal(6, transactions.Count);
+                Assert.False(await catalog.RefreshAsync(CancellationToken.None));
+                Assert.Equal(9, transactions.Count);
                 Assert.Throws<ArgumentException>(() => new ConversationToolCatalog(false, service, owner.Id, conversation.Id, Probe(true)));
             }
             finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }

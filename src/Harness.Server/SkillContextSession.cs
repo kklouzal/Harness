@@ -170,6 +170,30 @@ internal sealed partial class SkillContextSession
         return session;
     }
 
+    /// <summary>
+    /// The session of a deferred provider's run at its start, whose scope is known. What its first <see cref="PrepareAsync"/> needs is
+    /// already being read, so that the run can prepare the rest of its first request meanwhile.
+    /// </summary>
+    internal static SkillContextSession Start(string connectionString, SkillStore store, RunWorker.RunClaim claim, ProviderConfig provider,
+        Guid agentId, Guid scopeId, Guid? compactionId, string taskQuery, CancellationToken token)
+    {
+        var session = new SkillContextSession(connectionString, store, claim, agentId, scopeId,
+            WindowKey(compactionId, provider, claim.ProviderReasoningEffort), SkillLookupTool.TaskQuery(taskQuery));
+        session.retainedAhead = LoadRetainedAsync(connectionString, claim.OwnerUserId, agentId, scopeId, session.windowKey, token);
+        session.BeginBoundary(token);
+        var boundary = session.boundaryAhead!;
+        var query = RetrievalQuery(session.taskQuery, null);
+        session.lookupAhead = new(query, session.clock.GetUtcNow(), SearchAsync());
+        return session;
+
+        async Task<(string Version, IReadOnlyList<StoredSkill> Skills)> SearchAsync()
+        {
+            var (current, _) = await boundary;
+            return (current.CatalogVersion, current.Mode != SkillMode.Active || query.Length == 0 ? []
+                : await store.LookupAsync(claim.OwnerUserId, agentId, query, token));
+        }
+    }
+
     internal async Task<List<HarnessMessage>> PrepareAsync(IReadOnlyList<HarnessMessage> messages,
         CancellationToken token, bool atBoundary = false, bool systemRole = false,
         bool nativeInputOnly = false)
@@ -182,10 +206,12 @@ internal sealed partial class SkillContextSession
         if (!loaded)
         {
             List<(SkillGuidanceReference Reference, StoredSkill Skill)> existing;
+            var ahead = retainedAhead;
+            retainedAhead = null;
             try
             {
-                existing = await LoadRetainedAsync(connectionString, claim.OwnerUserId, agentId,
-                    scopeId, windowKey, selectionDeadline.Token);
+                existing = await (ahead?.WaitAsync(selectionDeadline.Token) ?? LoadRetainedAsync(connectionString, claim.OwnerUserId, agentId,
+                    scopeId, windowKey, selectionDeadline.Token));
             }
             catch (Exception exception) when (exception is NpgsqlException or TimeoutException
                 || exception is OperationCanceledException && !token.IsCancellationRequested && selectionDeadline.IsCancellationRequested)
@@ -210,12 +236,13 @@ internal sealed partial class SkillContextSession
         try
         {
             ObserveKnownContext(messages);
-            var boundary = await ReadBoundaryAsync(selectionDeadline.Token);
-            selectionBoundary = boundary;
-            if (!boundary.Running) return RestoreInput(messages, nativeInputOnly);
+            var ahead = boundaryAhead;
+            boundaryAhead = null;
             // Skills the person attached to this run's message are delivered in every mode; automatic selection
             // only in Active. Both go through the same placement, budget and presence checks below.
-            attached = await store.AttachedForRunAsync(claim.OwnerUserId, claim.Id, selectionDeadline.Token);
+            (var boundary, attached) = await (ahead?.WaitAsync(selectionDeadline.Token) ?? ReadSelectionAsync(selectionDeadline.Token));
+            selectionBoundary = boundary;
+            if (!boundary.Running) return RestoreInput(messages, nativeInputOnly);
             attachedIds.Clear();
             attachedIds.UnionWith(attached.Select(skill => skill.Id));
             var query = RetrievalQuery(atBoundary ? boundary.Task ?? taskQuery : taskQuery, atBoundary ? boundary.Operation : null);
@@ -223,20 +250,20 @@ internal sealed partial class SkillContextSession
             var changed = query != lastQuery || boundary.CatalogVersion != lastCatalogVersion || boundary.Mode != lastMode
                 || boundary.TaskHash != lastTaskHash;
             if (changed) admissionBlocked.Clear();
-            var refresh = changed || clock.GetUtcNow() - lastSelectionAt >= TimeSpan.FromMinutes(1);
+            var refresh = changed || clock.GetUtcNow() - lastSelectionAt >= SelectionLifetime;
             if (refresh && active)
             {
-                var selection = await store.LookupAsync(claim.OwnerUserId, agentId, query, selectionDeadline.Token);
+                var selection = await LookupAsync(query, boundary.CatalogVersion, selectionDeadline.Token);
                 // The signatures the boundary triggers match: read again when the library changed, and each minute for newly derived
                 // ones, not for each step's own query.
-                if (catalogVersion != boundary.CatalogVersion || clock.GetUtcNow() - catalogReadAt >= TimeSpan.FromMinutes(1))
+                if (catalogVersion != boundary.CatalogVersion || clock.GetUtcNow() - catalogReadAt >= SelectionLifetime)
                 {
                     catalog = await store.SelectionCatalogAsync(claim.OwnerUserId, agentId, selectionDeadline.Token);
                     (catalogVersion, catalogReadAt) = (boundary.CatalogVersion, clock.GetUtcNow());
                 }
                 Nominate(selection);
                 lastQuery = query; lastCatalogVersion = boundary.CatalogVersion; lastMode = boundary.Mode;
-                lastTaskHash = boundary.TaskHash; lastSelectionAt = clock.GetUtcNow();
+                lastTaskHash = boundary.TaskHash;
             }
             else if (!active)
             {
@@ -513,18 +540,49 @@ internal sealed partial class SkillContextSession
         if (references.Distinct().Count() != references.Length)
             throw new InvalidOperationException("Outgoing skill guidance requires distinct references.");
         if (references.Length == 0) return messages;
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, token);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
-        await using (var mode = new NpgsqlCommand("SELECT mode FROM user_skill_settings WHERE owner_user_id=@owner FOR SHARE", connection, transaction))
-        {
-            mode.Parameters.AddWithValue("owner", claim.OwnerUserId);
-            await mode.ExecuteScalarAsync(token);
-        }
         // Recheck every outgoing reference, including previously retained bodies:
         // privacy/source withdrawal can occur after preparation. Ordinary retirement
         // and disabling new skill use must not silently rewrite an accepted prefix.
-        await using var command = new NpgsqlCommand("""
+        // Most requests only repeat what the window holds: then there is nothing to record or to protect, and nothing is written.
+        var allowed = proposedDispatch.Length == 0 && !references.Any(IsNewNeed) ? await RecheckAsync(references, record: false, token) : null;
+        if (allowed?.Count != references.Length) allowed = await RecheckAsync(references, record: true, token);
+        foreach (var reference in allowed) submitted.Add(reference.Key);
+        retained.RemoveAll(item => references.Contains(item.Reference) && !allowed.Contains(item.Reference));
+        outgoingDispatch = outgoing.Where(allowed.Contains).ToArray();
+        dispatched = native ? allowed.Where(reference => outgoing.Contains(reference)
+            || presentAutomatic.Contains(reference.Key) && currentNeed.Contains(reference)).ToArray()
+            : allowed.ToArray();
+        return messages.Where(message => message.Skill is null || allowed.Contains(message.Skill))
+            .Select(message => message.Skill is null ? message
+                : HarnessMessage.SkillGuidance(message.Content!, message.Skill, optional: false)).ToList();
+    }
+
+    private bool IsNewNeed(SkillGuidanceReference reference) => currentNeed.Contains(reference) && !usedThisRun.Contains(reference);
+
+    // The references that may be sent. record: this request sends some for the first time, or needs some that are now protected.
+    private async Task<HashSet<SkillGuidanceReference>> RecheckAsync(SkillGuidanceReference[] references, bool record, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
+        if (record)
+        {
+            await using var mode = new NpgsqlCommand("SELECT mode FROM user_skill_settings WHERE owner_user_id=@owner FOR SHARE", connection, transaction);
+            mode.Parameters.AddWithValue("owner", claim.OwnerUserId);
+            await mode.ExecuteScalarAsync(token);
+        }
+        var (locked, inserted, fromInserted) = !record ? ("", "", "") : ("ORDER BY s.id FOR SHARE OF s", """
+            , inserted AS (
+                INSERT INTO skill_context_deliveries(scope_id,window_key,skill_id,revision,anchor_message_id,run_id,status,delivery_order,
+                    boundary_tool_id,after_anchor,system_role,guidance_created_at,native_thread_id,form)
+                SELECT @scope,@window,skill_id,revision,anchor_message_id,@run,'submitted',
+                    delivery_order,boundary_tool_id,after_anchor,system_role,created_at,@thread,form FROM valid
+                WHERE NOT historical AND active_revision=revision
+                    AND (attached AND status IN ('active','shadow') OR status='active' AND mode='active' AND unexpired)
+                ON CONFLICT DO NOTHING RETURNING skill_id,revision,anchor_message_id,form
+            )
+            """, "UNION SELECT skill_id,revision,anchor_message_id,form FROM inserted");
+        await using var command = new NpgsqlCommand($"""
             WITH candidates AS (
                 SELECT skill_id,revision,anchor_message_id,boundary_tool_id,after_anchor,system_role,created_at,attached,form,(ordinality-1)::integer AS delivery_order
                 FROM unnest(@skills::uuid[],@revisions::integer[],@anchors::uuid[],@boundaries::uuid[],@after::boolean[],@roles::boolean[],@times::timestamptz[],@attached::boolean[],@forms::text[]) WITH ORDINALITY
@@ -555,18 +613,10 @@ internal sealed partial class SkillContextSession
                             AND boundary.owner_user_id=@owner AND boundary.conversation_id=@conversation AND boundary.completed_at IS NOT NULL)
                         OR EXISTS(SELECT 1 FROM skill_context_deliveries prior WHERE prior.scope_id=@scope
                             AND prior.window_key=@window AND prior.skill_id=s.id AND prior.revision=requested.revision AND prior.native_thread_id IS NOT NULL))
-                ORDER BY s.id FOR SHARE OF s
-            ), inserted AS (
-                INSERT INTO skill_context_deliveries(scope_id,window_key,skill_id,revision,anchor_message_id,run_id,status,delivery_order,
-                    boundary_tool_id,after_anchor,system_role,guidance_created_at,native_thread_id,form)
-                SELECT @scope,@window,skill_id,revision,anchor_message_id,@run,'submitted',
-                    delivery_order,boundary_tool_id,after_anchor,system_role,created_at,@thread,form FROM valid
-                WHERE NOT historical AND active_revision=revision
-                    AND (attached AND status IN ('active','shadow') OR status='active' AND mode='active' AND unexpired)
-                ON CONFLICT DO NOTHING RETURNING skill_id,revision,anchor_message_id,form
-            )
+                {locked}
+            ){inserted}
             SELECT skill_id,revision,anchor_message_id,form FROM valid WHERE historical
-            UNION SELECT skill_id,revision,anchor_message_id,form FROM inserted;
+            {fromInserted};
             """, connection, transaction);
         command.Parameters.AddWithValue("scope", scopeId); command.Parameters.AddWithValue("window", windowKey);
         command.Parameters.AddWithValue("owner", claim.OwnerUserId); command.Parameters.AddWithValue("agent", agentId);
@@ -590,6 +640,7 @@ internal sealed partial class SkillContextSession
                 var reference = references.FirstOrDefault(item => item.Key == key && item.AnchorMessageId == anchor);
                 if (reference is not null) allowed.Add(reference);
             }
+        if (!record) return allowed;
         // Protect only current need during actual dispatch. Streaming uses an
         // inactivity timeout, so a fixed wall-clock deadline cannot prove settlement.
         await using (var protect = new NpgsqlCommand("""
@@ -601,7 +652,7 @@ internal sealed partial class SkillContextSession
                 AND (skill_id,revision,form) IN (SELECT * FROM unnest(@skills::uuid[],@revisions::integer[],@forms::text[]))
             """, connection, transaction))
         {
-            var needed = allowed.Where(reference => currentNeed.Contains(reference) && !usedThisRun.Contains(reference)).ToArray();
+            var needed = allowed.Where(IsNewNeed).ToArray();
             protect.Parameters.AddWithValue("scope", scopeId); protect.Parameters.AddWithValue("window", windowKey);
             protect.Parameters.AddWithValue("run", claim.Id);
             protect.Parameters.AddWithValue("attached_skills", attachedIds.ToArray());
@@ -612,15 +663,7 @@ internal sealed partial class SkillContextSession
             await protect.ExecuteNonQueryAsync(token);
         }
         await transaction.CommitAsync(token);
-        foreach (var reference in allowed) submitted.Add(reference.Key);
-        retained.RemoveAll(item => references.Contains(item.Reference) && !allowed.Contains(item.Reference));
-        outgoingDispatch = outgoing.Where(allowed.Contains).ToArray();
-        dispatched = native ? allowed.Where(reference => outgoing.Contains(reference)
-            || presentAutomatic.Contains(reference.Key) && currentNeed.Contains(reference)).ToArray()
-            : allowed.ToArray();
-        return messages.Where(message => message.Skill is null || allowed.Contains(message.Skill))
-            .Select(message => message.Skill is null ? message
-                : HarnessMessage.SkillGuidance(message.Content!, message.Skill, optional: false)).ToList();
+        return allowed;
     }
 
     internal async Task ReleaseAsync(CancellationToken token)
@@ -646,7 +689,7 @@ internal sealed partial class SkillContextSession
     {
         // Presence is not a new need. Only exact current-query selections qualify;
         // the run-scoped receipt also makes retries and compaction rebuilds inert.
-        var uses = dispatched.Where(reference => currentNeed.Contains(reference) && !usedThisRun.Contains(reference)).ToArray();
+        var uses = dispatched.Where(IsNewNeed).ToArray();
         if (uses.Length == 0 && windowAccepted
             && dispatched.All(reference => confirmed.Contains(reference.Key))) return;
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, token);

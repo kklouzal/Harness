@@ -65,6 +65,8 @@ export type ContextEstimate = {
   currentPromptTokens: number
   candidateMessageTokens: number
   availableTokens: number
+  /** While a run works: a close estimate, not the provider's own count. */
+  estimated?: boolean
 }
 
 export function decodeContextEstimate(value: unknown): ContextEstimate {
@@ -79,9 +81,10 @@ export function decodeContextEstimate(value: unknown): ContextEstimate {
       || estimate.availableTokens !== Math.max(0, estimate.contextMaximum - estimate.promptTokens)
       || estimate.candidateMessageTokens !== estimate.promptTokens - estimate.currentPromptTokens)
     throw new Error('Context estimate is inconsistent.')
+  if (record.estimated !== undefined && typeof record.estimated !== 'boolean') throw new Error('Context estimate is invalid.')
   return { contextMaximum: estimate.contextMaximum, promptTokens: estimate.promptTokens,
     currentPromptTokens: estimate.currentPromptTokens, candidateMessageTokens: estimate.candidateMessageTokens,
-    availableTokens: estimate.availableTokens }
+    availableTokens: estimate.availableTokens, ...(estimate.estimated ? { estimated: true } : {}) }
 }
 
 export type ContextEstimateIdentity = {
@@ -142,7 +145,7 @@ export function formatContextPercentage(currentPromptTokens: number, contextMaxi
 }
 
 export function formatCurrentContextEstimate(estimate: ContextEstimate): string {
-  return `Context snapshot ${estimate.currentPromptTokens.toLocaleString()} / ${estimate.contextMaximum.toLocaleString()} tokens (${formatContextPercentage(estimate.currentPromptTokens, estimate.contextMaximum)})`
+  return `Context snapshot ${estimate.estimated ? 'about ' : ''}${estimate.currentPromptTokens.toLocaleString()} / ${estimate.contextMaximum.toLocaleString()} tokens (${formatContextPercentage(estimate.currentPromptTokens, estimate.contextMaximum)})`
 }
 
 type ContextEstimateStatus = 'pending' | 'loading' | 'unavailable'
@@ -180,5 +183,5 @@ export function candidateMessageLabel(
   label = 'New user message',
 ): string {
   if (!hasCandidate || !readyForCurrentDraft || !estimate) return label
-  return `${label} (${estimate.candidateMessageTokens.toLocaleString()} tokens)`
+  return `${label} (${estimate.estimated ? 'about ' : ''}${estimate.candidateMessageTokens.toLocaleString()} tokens)`
 }

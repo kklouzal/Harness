@@ -707,12 +707,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                 _ => new HttpResponseMessage(HttpStatusCode.NotFound)
             }))), ThinkingTestConfiguration.UnavailableMetadata());
 
-    private static TensorFoldProviderAdapter CreateTensorFoldTransportAdapter(IHttpClientFactory factory)
+    private static TensorFoldProviderAdapter CreateTensorFoldTransportAdapter(IHttpClientFactory factory, ProviderCallRecorder? recorder = null)
     {
         var discovery = ThinkingTestConfiguration.UnavailableMetadata();
         var context = new TensorFoldContextService(new OpenAiCompatibleContextService(factory, discovery), discovery);
         return new TensorFoldProviderAdapter(context, new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory, discovery));
+            new OpenAiChatTransport(factory, discovery), recorder);
     }
 
     private static async Task ExecuteClaimedRunAsync(
@@ -760,7 +760,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         ConversationCompactionMaintenance? conversationCompactionMaintenance = null,
         PromptTokenBounds? promptBounds = null,
         ForegroundCommands? foregroundCommands = null,
-        SkillStore? skillStore = null)
+        SkillStore? skillStore = null,
+        ContextStatusService? contextStatusService = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -805,7 +806,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             assistantAttachments: assistantAttachments, cloakTools: cloakTools,
             voiceOutboxWakeSignal: voiceOutboxWakeSignal, toolPolicy: toolPolicy, executionRoots: executionRoots,
             coding: coding, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses, activeMemory: activeMemory,
-            ownerRuntimes: ownerRuntimes, promptBounds: promptBounds, foregroundCommands: foregroundCommands, skillStore: skillStore);
+            ownerRuntimes: ownerRuntimes, promptBounds: promptBounds, foregroundCommands: foregroundCommands, skillStore: skillStore,
+            contextStatusService: contextStatusService);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime

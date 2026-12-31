@@ -379,10 +379,32 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     internal bool Coding { get; set; }
     internal bool OwnWorktree { get; set; }
 
-    internal async Task<bool> RefreshAsync(CancellationToken cancellationToken)
+    // What decides the tools, as the owner last set it: read for each step, beside its other reads (BeginRefresh).
+    private readonly record struct Availability(CloakToolScope Scope, bool Language, bool Nodes, bool Ssh, bool Audio, bool Ebay, long? NewMcpRevision);
+    private StepRead<Availability>? availability;
+
+    /// <summary>Begins to read what the next step's <see cref="RefreshAsync"/> applies.</summary>
+    internal void BeginRefresh(CancellationToken cancellationToken) => (availability ??= new(ReadAsync)).Begin(cancellationToken);
+
+    /// <param name="recent">What was read, or begun, a moment ago will do.</param>
+    internal async Task<bool> RefreshAsync(CancellationToken cancellationToken, bool recent = false)
+    {
+        if (!recent) BeginRefresh(cancellationToken);
+        var read = await (availability ??= new(ReadAsync)).GetAsync(cancellationToken);
+        NewMcpRevision = read.NewMcpRevision;
+        own = ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, read.Scope != CloakToolScope.None, Coding, read.Language,
+            read.Scope == CloakToolScope.Voice, read.Nodes, read.Ssh, read.Audio, delegates, OwnWorktree, read.Ebay), disabled);
+        var next = WithMcp(own, Mcp);
+        var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
+        if (changed) Tools = next;
+        return changed;
+    }
+
+    private async Task<Availability> ReadAsync(CancellationToken cancellationToken)
     {
         var scope = CloakToolScope.None;
         bool language = false, nodes = false, ssh = false, audio = false, ebay = false;
+        long? newMcpRevision = null;
         if (connectionString is null)
         {
             if (cloak is not null) scope = await cloak.ReadScopeAsync(ownerUserId, conversationId, cancellationToken);
@@ -400,14 +422,9 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
             ssh = sshTools is not null && await sshTools(connection, transaction, cancellationToken);
             audio = audioTools is not null && await audioTools(connection, transaction, cancellationToken);
             ebay = ebayTools is not null && await ebayTools(connection, transaction, cancellationToken);
-            NewMcpRevision = mcpSelection is null ? null : await mcpSelection.NewRevisionAsync(connection, transaction, cancellationToken);
+            newMcpRevision = mcpSelection is null ? null : await mcpSelection.NewRevisionAsync(connection, transaction, cancellationToken);
         }
-        own = ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
-            scope == CloakToolScope.Voice, nodes, ssh, audio, delegates, OwnWorktree, ebay), disabled);
-        var next = WithMcp(own, Mcp);
-        var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
-        if (changed) Tools = next;
-        return changed;
+        return new(scope, language, nodes, ssh, audio, ebay, newMcpRevision);
     }
 
     internal static IReadOnlyList<HarnessToolDefinition> WithMcp(IReadOnlyList<HarnessToolDefinition> tools, McpRunCatalog mcp) =>
