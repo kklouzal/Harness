@@ -699,10 +699,12 @@ use their requested supported on/off mode; an unknown explicit control fails rat
 sending an unverified best-effort `enable_thinking` field.
 
 Discovery retains its four-second probe budget and at most 256 cached provider/model/config
-entries. A run waits up to a minute instead when a provider that has not answered since Harness
-started takes longer: without the answer it would leave out [earlier reasoning](#reasoning-of-earlier-turns), and
-the server would read the conversation again, now and once more after the answer.
-Results with known controls are cached for ten minutes; unknown results, and a configured override the server gave no answer to, for one minute; an immutable provider snapshot pins its resolved profile for the operation. No
+entries. For a provider that has not answered since Harness started, a run waits up to a minute instead, once:
+without the answer it would leave out [earlier reasoning](#reasoning-of-earlier-turns), and the server would read
+the conversation again, now and once more after the answer. Runs that start meanwhile share that wait and its answer.
+A conversation of a voice satellite or voice channel keeps the four seconds, and so do the pages.
+Results with known controls are cached for ten minutes; unknown results, and a configured
+override the server gave no answer to, for one minute; an immutable provider snapshot pins its resolved profile for the operation. No
 model generation is used to discover capabilities. A metadata or template check establishes
 the request contract, not a guarantee that a generated response will follow a selected
 thinking level.
@@ -771,7 +773,7 @@ llama.cpp receives its native prefix-reuse preference. Harness discovers `total_
 
 ### What the server must keep
 
-Harness [keeps the start of each request the same](context.md#when-does-the-model-read-the-conversation-again); how long the provider keeps what it has read is its own setting.
+Harness [keeps the start of each request the same](context.md#when-does-the-model-read-the-conversation-again); how long the provider keeps what it has read is its own setting. This is what their documentation said in December 2026:
 
 - **llama.cpp.** A slot holds one conversation. When another request takes the slot (another chat, a subagent, memory or skill work between two messages), a current server moves the conversation to its prompt store in memory and fetches it back later: `--cache-ram`, 8192 MiB by default. A long conversation can need several GiB, so give it more where you can. With `--cache-ram 0`, or a version without the store, that request costs the whole conversation at your next message: run two slots (`--parallel 2`), of which Harness keeps one for conversations.
 - **vLLM.** `--enable-prefix-caching` makes sure that it keeps anything. It then keeps what it has read until the memory is needed, and drops the longest unused first; `--kv-offloading-size` adds a buffer in main memory.

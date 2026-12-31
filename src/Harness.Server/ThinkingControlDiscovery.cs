@@ -93,15 +93,15 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         internal ProviderThinkingProfile? Profile;
     }
     private readonly object cacheLock = new();
-    private readonly Dictionary<(Guid Id, string Type, Uri? Url, string Model, string Config, TimeSpan DiscoveryBudget), CacheEntry> cache = new();
+    private readonly Dictionary<(Guid Id, string Type, Uri? Url, string Model, string Config), CacheEntry> cache = new();
     private sealed class CacheEntry
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal bool Initialized;
         // The cached profile came from a provider answer, not a transport failure.
         internal bool Answered;
-        // There is no answer because the provider took too long.
-        internal bool TimedOut;
+        // The longest wait that brought no answer; without a limit when the provider refused or answered nonsense.
+        internal TimeSpan Waited;
         internal long Timestamp;
         internal TimeSpan Lifetime;
         internal ProviderThinkingProfile Profile = ProviderThinkingProfile.Unknown;
@@ -109,9 +109,9 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
     }
     private const int MaximumEntries = 256;
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(4);
-    // What a run waits when a busy provider has not answered once, as after a restart of Harness. Without the answer the run
-    // would leave out what the template keeps, above all earlier reasoning, and the provider would read the conversation again,
-    // for this run and once more when it has answered.
+    // What a run waits for a provider that has not answered once, as a busy one after a restart of Harness. Without the answer
+    // the run would leave out what the template keeps, above all earlier reasoning, and the provider would read the conversation
+    // again, for this run and once more when it has answered. A provider that says nothing in that time gets it only once.
     private static readonly TimeSpan RunProbeTimeout = TimeSpan.FromMinutes(1);
 
     internal static bool ValidateConfiguration(JsonElement configuration, out string? error)
@@ -215,13 +215,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         cancellationToken.ThrowIfCancellationRequested();
         var pinned = snapshots.GetValue(provider, static _ => new PinnedProfile());
         await pinned.Gate.WaitAsync(cancellationToken);
-        try
-        {
-            if (pinned.Profile is { } known) return known;
-            var (profile, timedOut) = await ResolveUnpinnedAsync(provider, ProbeTimeout, cancellationToken);
-            if (timedOut && forRun) (profile, _) = await ResolveUnpinnedAsync(provider, RunProbeTimeout, cancellationToken);
-            return pinned.Profile = profile;
-        }
+        try { return pinned.Profile ??= await ResolveUnpinnedAsync(provider, forRun, cancellationToken); }
         finally { pinned.Gate.Release(); }
     }
 
@@ -247,14 +241,20 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             configuration.RootElement.TryGetProperty("thinkingTopLevel", out var top) && top.GetBoolean(), "configured"), preparation);
     }
 
-    private async Task<(ProviderThinkingProfile Profile, bool TimedOut)> ResolveUnpinnedAsync(ProviderConfig provider,
-        TimeSpan probeTimeout, CancellationToken cancellationToken)
+    private async Task<ProviderThinkingProfile> ResolveUnpinnedAsync(ProviderConfig provider, bool forRun,
+        CancellationToken cancellationToken)
     {
         var (configured, preparation) = ReadConfiguration(provider);
         if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold))
-            return (configured is null ? ProviderThinkingProfile.Unknown : ProviderThinkingProfiles.Configured(configured), false);
-        var discoveryBudget = provider.RequestTimeout < probeTimeout ? provider.RequestTimeout : probeTimeout;
-        var key = (provider.Id, provider.Type, provider.BaseUrl, provider.Model, provider.ConfigurationJson, discoveryBudget);
+            return configured is null ? ProviderThinkingProfile.Unknown : ProviderThinkingProfiles.Configured(configured);
+        ProviderThinkingProfile WithConfiguration(ProviderThinkingProfile profile)
+        {
+            if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile,
+                keepOn: provider.Type == ProviderTypes.LlamaCpp);
+            return profile with { PromptPreparation = preparation };
+        }
+        TimeSpan Limit(TimeSpan most) => provider.RequestTimeout < most ? provider.RequestTimeout : most;
+        var key = (provider.Id, provider.Type, provider.BaseUrl, provider.Model, provider.ConfigurationJson);
         CacheEntry entry;
         lock (cacheLock)
         {
@@ -280,12 +280,19 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         }
         try
         {
-            await entry.Gate.WaitAsync(cancellationToken);
+            var limit = forRun && !entry.Answered && entry.Waited < Limit(RunProbeTimeout) ? Limit(RunProbeTimeout) : Limit(ProbeTimeout);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(limit);
+            // Someone who waits longer may be asking already: this caller has the same answer then, or leaves without one.
+            try { await entry.Gate.WaitAsync(timeout.Token); }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return entry.Answered ? entry.Profile : WithConfiguration(ProviderThinkingProfile.Unknown);
+            }
             try
             {
-                if (entry.Initialized && clock.GetElapsedTime(entry.Timestamp) < entry.Lifetime) return (entry.Profile, entry.TimedOut);
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeout.CancelAfter(discoveryBudget);
+                if (entry.Initialized && (entry.Answered || entry.Waited >= limit)
+                    && clock.GetElapsedTime(entry.Timestamp) < entry.Lifetime) return entry.Profile;
                 ProviderThinkingProfile? discovered;
                 Exception? down = null;
                 var timedOut = false;
@@ -311,20 +318,18 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                     if (logger?.IsEnabled(LogLevel.Warning) == true)
                         logger.LogWarning("Thinking profile refresh for provider {ProviderId}, model {Model} was unavailable; keeping the last answered profile",
                             provider.Id, provider.Model);
-                    return (entry.Profile, false);
+                    return entry.Profile;
                 }
                 // A provider that cannot be reached gave no answer at all. Caching "unknown" for it would leave work
                 // started right after it comes back (a run resuming from an outage pause) with a degraded profile and
                 // another prompt prefix; the caller sees the provider unavailable instead, and nothing is cached.
                 if (down is not null)
                     throw DiscoveryUnavailable(down)!;
-                var profile = discovered ?? ProviderThinkingProfile.Unknown;
-                if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile,
-                    keepOn: provider.Type == ProviderTypes.LlamaCpp);
-                profile = profile with { PromptPreparation = preparation };
+                var profile = WithConfiguration(discovered ?? ProviderThinkingProfile.Unknown);
                 entry.Profile = profile;
                 entry.Answered = discovered is not null;
-                entry.TimedOut = timedOut;
+                if (!timedOut) entry.Waited = TimeSpan.MaxValue;
+                else if (entry.Waited < limit) entry.Waited = limit;
                 entry.Timestamp = clock.GetTimestamp();
                 // A configured override keeps its choices while the server gives no answer (it timed out, say); what the
                 // server would have added (its levels, its media support) is asked for again as soon as any unknown result.
@@ -334,7 +339,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 if (logger?.IsEnabled(LogLevel.Information) == true)
                     logger.LogInformation("Thinking profile for provider {ProviderId}, model {Model}: {Source}, {Selections}",
                         provider.Id, provider.Model, profile.Source, string.Join(',', profile.SupportedSelections));
-                return (profile, timedOut);
+                return profile;
             }
             finally { entry.Gate.Release(); }
         }
