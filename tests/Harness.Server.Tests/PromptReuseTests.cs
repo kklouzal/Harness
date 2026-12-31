@@ -62,6 +62,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         private OpenAiCompatibleProviderAdapter adapter;
         private RunSteeringService steering;
         private ConversationTurnAdmissionService admission;
+        private ConversationTurnQueueService queue;
         private RuntimeContextStatusService status;
         private PromptTokenBounds bounds;
 
@@ -141,14 +142,16 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal void LastRequestHas(string text) => Assert.Contains(text, lastPrompt, StringComparison.Ordinal);
 
         /// <summary>Harness starts (again): everything it holds in memory is new.</summary>
-        [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(factory), nameof(adapter), nameof(steering), nameof(admission), nameof(status), nameof(bounds))]
+        [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(factory), nameof(adapter), nameof(steering), nameof(admission), nameof(queue), nameof(status), nameof(bounds))]
         internal void StartHarness()
         {
             factory = new StubHttpClientFactory(Server);
             adapter = Adapter(family, factory, new ThinkingControlDiscovery(factory));
             var plugins = new ProviderPluginDescriptorCatalog([adapter]);
-            steering = new RunSteeringService(Configuration, plugins, new RunSteeringCoordinator(), cancellation, broadcaster, notifications);
+            var coordinator = new RunSteeringCoordinator();
+            steering = new RunSteeringService(Configuration, plugins, coordinator, cancellation, broadcaster);
             admission = new ConversationTurnAdmissionService(Configuration, plugins, new RunWorkerWakeSignal(), broadcaster);
+            queue = new ConversationTurnQueueService(Configuration, admission, coordinator, broadcaster, notifications);
             status = new RuntimeContextStatusService(Clock);
             bounds = new PromptTokenBounds();
         }
@@ -250,12 +253,22 @@ public sealed partial class RunWorkerPostgreSqlTests
             await Team.ReconcileAsync(token);
         }
 
-        /// <summary>The user answers the open question with its controls.</summary>
+        private Task<Guid> OldestQuestionAsync() => ScalarAsync<Guid>(Fixture.ConnectionString,
+            "SELECT tool_execution_id FROM pending_user_questions WHERE conversation_id=@id ORDER BY created_at, tool_execution_id LIMIT 1", Fixture.ConversationId);
+
+        /// <summary>The user answers the oldest open question with its controls while the run works.</summary>
+        internal async Task AnswerDuringTheRunAsync(string text)
+        {
+            var question = await OldestQuestionAsync();
+            var outcome = await queue.AnswerAsync(Fixture.UserId, Fixture.ConversationId, text, $"answer-{question:N}", question, token);
+            Assert.Equal(TurnQueueStatus.Answered, outcome.Status);
+        }
+
+        /// <summary>The user answers the oldest open question with its controls.</summary>
         internal async Task AnswerAsync(string text)
         {
             step = $"the answer \"{text}\"";
-            var question = await ScalarAsync<Guid>(Fixture.ConnectionString,
-                "SELECT tool_execution_id FROM pending_user_questions WHERE conversation_id=@id", Fixture.ConversationId);
+            var question = await OldestQuestionAsync();
             var outcome = await admission.AdmitAsync(Fixture.UserId, Fixture.ConversationId, text, $"answer-{question:N}", null, token, question);
             Assert.Equal(ConversationTurnAdmissionStatus.Admitted, outcome.Status);
             await RunAsync();
@@ -749,6 +762,53 @@ public sealed partial class RunWorkerPostgreSqlTests
                 chat.Answers(Answer.Exec("one"), Answer.Call(AskUserTool.Name, new { prompt = "Which one?", choices = new[] { new { label = "The first" }, new { label = "The second" } } }));
                 await chat.RunAsync();
                 await chat.SayAsync("Neither, look at this.");
+                chat.LastRequestHas("Your ask_user questions still open: \"Which one?\"");
+                await chat.SayAsync("Thanks.");
+                await chat.AnswerAsync("The second");
+                await chat.SayAsync("Bye.");
+            }),
+            ["two calls with questions stay open, and one is answered while a command runs"] = new(async chat =>
+            {
+                chat.Answers(Answer.Call(AskUserTool.Name, new { questions = new[] { new { prompt = "Which one?" }, new { prompt = "Which color?" } } }));
+                await chat.RunAsync();
+                chat.Answers(Answer.Call(AskUserTool.Name, new { questions = new[] { new { prompt = "How many?" } } }));
+                await chat.SayAsync("I need a moment.");
+                chat.Answers(Answer.Exec("one"), Answer.Exec("two"));
+                chat.DuringTool = _ =>
+                {
+                    chat.DuringTool = null;
+                    return chat.AnswerDuringTheRunAsync("The second, in green.");
+                };
+                await chat.SayAsync("Look at this meanwhile.");
+                chat.LastRequestHas("The second, in green.");
+                await chat.AnswerAsync("Three.");
+                await chat.SayAsync("Thanks.");
+            }),
+            ["a background command ends the turn, and its result starts the next"] = new(async chat =>
+            {
+                chat.Answers(Answer.Exec("one"), Answer.Call(ExecTool.Name, new { command = "sleep 5", background = true, @yield = true }));
+                await chat.RunAsync();
+                await chat.TimerRunAsync("The background command finished.");
+                chat.LastRequestHas(BackgroundStart.TurnEnds);
+                await chat.SayAsync("Thanks.");
+            }),
+            ["a background command ends the turn, and a message comes before its result"] = new(async chat =>
+            {
+                chat.Answers(Answer.Call(ExecTool.Name, new { command = "sleep 5", background = true, @yield = true }), new("I look at it."));
+                await chat.RunAsync();
+                await chat.SayAsync("Meanwhile, look at this.");
+                await chat.TimerRunAsync("The background command finished.");
+                await chat.SayAsync("Thanks.");
+            }),
+            ["a background command that ends the turn, with a question beside it"] = new(async chat =>
+            {
+                chat.Answers(new Answer(null,
+                    (ExecTool.Name, JsonSerializer.Serialize(new { command = "sleep 5", background = true, @yield = true })),
+                    (AskUserTool.Name, JsonSerializer.Serialize(new { questions = new[] { new { prompt = "Which one?" } } }))));
+                await chat.RunAsync();
+                await chat.TimerRunAsync("The background command finished.");
+                chat.LastRequestHas("Your ask_user questions still open: \"Which one?\"");
+                await chat.AnswerAsync("The second");
                 await chat.SayAsync("Thanks.");
             }),
             ["Harness starts again while the model answers"] = new(async chat =>
