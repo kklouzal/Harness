@@ -69,6 +69,7 @@ internal readonly record struct BackgroundStart(bool Requested, bool Yields)
     private static (string One, string Many, string Ends) Kind(string tool) => tool switch
     {
         _ when ImageTools.Names.Contains(tool) => ("a picture", "pictures", "is ready"),
+        VideoGenerateTool.Name => ("a video", "videos", "is ready"),
         SshTool.Name => ("a command on SSH hosts", "commands on SSH hosts", "ends"),
         _ => ("a command", "commands", "ends")
     };

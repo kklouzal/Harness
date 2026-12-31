@@ -3388,7 +3388,7 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, AudioGeneration: arguments)
                 : Malformed(error);
         }
-        if (ImageTools.Names.Contains(call.Name))
+        if (ImageTools.Names.Contains(call.Name) || call.Name == VideoGenerateTool.Name)
         {
             return ImageTools.TryParse(call.Name, call.ArgumentsJson, out var arguments, out var error)
                 ? new ParsedToolCall(call, null, null, null, null, null, null, Image: arguments,
@@ -4571,10 +4571,16 @@ internal sealed class RunWorker(
             {
                 if (context.AssistantAttachments is null)
                     throw new InvalidOperationException("Image attachment storage is unavailable for this run.");
+                var video = call.Image as VideoGenerateArguments;
+                var broadcaster = context.DeltaBroadcaster;
                 var (made, movedReceipt) = await HoldAsync(context, call, ImageTools.JobCommand(call.Call.Name, call.Image),
-                    TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds), null, null, streams: false, (held, token) =>
-                        context.AssistantAttachments.GenerateImageAsync(context.Claim, context.AgentId, call.ExecutionId,
-                            context.Workspace, call.Image, token, held),
+                    video is null ? TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds) : ProviderVideoContract.MaxDuration,
+                    null, null, streams: false, (held, token) => video is null
+                        ? context.AssistantAttachments.GenerateImageAsync(context.Claim, context.AgentId, call.ExecutionId,
+                            context.Workspace, call.Image, token, held)
+                        : context.AssistantAttachments.GenerateVideoAsync(context.Claim, context.AgentId, call.ExecutionId, context.Workspace, video,
+                            broadcaster is null ? null : at => broadcaster.PublishToolProgress(context.Claim.OwnerUserId, context.Claim.ConversationId,
+                                context.Claim.Id, call.ExecutionId, new(at.Step, at.Steps > 0 ? at.Steps : null, at.Phase)), token, held),
                     result => JobResult(result, true, ""), cancellationToken, makesFile: true);
                 if (movedReceipt is not null) return InBackground(call, movedReceipt);
                 NotifyChanged();

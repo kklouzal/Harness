@@ -146,6 +146,7 @@ internal static class AttachmentEndpoints
         app.MapGet("/api/attachments/{attachmentId:guid}/content", DownloadAsync);
         app.MapGet("/api/attachments/{attachmentId:guid}/preview", PreviewAsync);
         app.MapGet("/api/tool-executions/{toolExecutionId:guid}/image", PreviewGeneratedImageAsync);
+        app.MapGet("/api/tool-executions/{toolExecutionId:guid}/video", PreviewGeneratedVideoAsync);
         app.MapGet("/api/tool-executions/{toolExecutionId:guid}/audio", PreviewGeneratedAudioAsync);
         app.MapToolMediaPreviews();
     }
@@ -381,6 +382,11 @@ internal static class AttachmentEndpoints
         Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken) =>
         ServePreviewAsync(toolExecutionId, (ImageTools.Names, "image"), response, configuration, identity, memory, cancellationToken);
+
+    internal static Task<IResult> PreviewGeneratedVideoAsync(
+        Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
+        CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken) =>
+        ServePreviewAsync(toolExecutionId, ([VideoGenerateTool.Name], "video"), response, configuration, identity, memory, cancellationToken);
 
     internal static Task<IResult> PreviewGeneratedAudioAsync(
         Guid toolExecutionId, HttpResponse response, IConfiguration configuration,

@@ -104,6 +104,7 @@ internal static class ChannelToolSwitches
             (ImageGenerateTool.Name, "Media", "Generate images"),
             (ImageEditTool.Name, "Media", "Edit images"),
             (ImageUpscaleTool.Name, "Media", "Enlarge images"),
+            (VideoGenerateTool.Name, "Media", "Generate videos"),
             (GenerateAudioTool.Name, "Media", "Generate music and sound effects"),
             (MediaViewTool.Name, "Media", "View images and video"),
             (MemoryTools.SearchName, "Memory", "Search memory"),

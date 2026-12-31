@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 
 internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transport) :
-    IProviderPlugin, IProviderImageGenerationCapability, IProviderModelCatalogCapability,
+    IProviderPlugin, IProviderImageGenerationCapability, IProviderVideoGenerationCapability, IProviderModelCatalogCapability,
     IProviderHealthCapability
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
@@ -27,6 +27,29 @@ internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transp
         GenerationProviderFailures.InvokeAsync(
             () => transport.UpscaleAsync(provider, request, cancellationToken), provider, FailureWording, cancellationToken);
 
+    public Task<ProviderVideoJob> StartVideoAsync(ProviderConfig provider, ProviderVideoRequest request, CancellationToken cancellationToken) =>
+        GenerationProviderFailures.InvokeAsync(
+            () => transport.StartVideoAsync(provider, request, cancellationToken), provider, VideoFailureWording, cancellationToken);
+
+    public Task FollowVideoAsync(ProviderConfig provider, ProviderVideoJob job, Action<ProviderVideoProgress>? progress, CancellationToken cancellationToken) =>
+        GenerationProviderFailures.InvokeAsync(async () =>
+        {
+            await transport.FollowVideoAsync(provider, job, progress, cancellationToken);
+            return true;
+        }, provider, VideoFailureWording, cancellationToken);
+
+    public Task<byte[]> ReadVideoAsync(ProviderConfig provider, ProviderVideoJob job, Func<long, Task> hold, CancellationToken cancellationToken) =>
+        GenerationProviderFailures.InvokeAsync(
+            () => transport.ReadVideoAsync(provider, job, hold, cancellationToken), provider, VideoReadFailureWording, cancellationToken);
+
+    private static readonly GenerationFailureWording VideoFailureWording = new("Video server", "no video was made",
+        static provider => $"The video server did not answer within {GenerationProviderFailures.Seconds(provider)} s. No video was made.",
+        "The connection to the video server broke. No video was made.");
+
+    private static readonly GenerationFailureWording VideoReadFailureWording = new("Video server", "no video was saved",
+        static _ => "The video was made, but its server stopped sending the file. No video was saved.",
+        "The video was made, but the connection broke while its file was sent. No video was saved.");
+
     private static readonly GenerationFailureWording FailureWording = new("Image provider", "no image was generated",
         static provider => $"Image generation exceeded the provider's {GenerationProviderFailures.Seconds(provider)} s request timeout; " +
             "the server may still finish it. Do not automatically retry.",
@@ -47,8 +70,9 @@ internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transp
 
 internal readonly record struct RunSeeds(long Seed, long Subseed);
 
-internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactory)
+internal sealed partial class Automatic1111Transport(IHttpClientFactory httpClientFactory, ILogger<Automatic1111Transport>? logger = null, TimeProvider? time = null)
 {
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
     internal const string HttpClientName = "automatic1111";
     // One image; A1111 may echo the request (including ControlNet assets) alongside it.
     internal const int MaxResponseBytes = MaxEncodedImageCharacters + MaxSnapshotBytes + 512 * 1024;

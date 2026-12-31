@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-/// <summary>The parsed arguments of one image tool call; pictures are still workspace paths.</summary>
+/// <summary>The parsed arguments of one picture or video call; pictures are still workspace paths.</summary>
 internal abstract record ImageToolArguments
 {
     internal BackgroundStart Start { get; init; }
@@ -18,7 +18,7 @@ internal sealed record ImageEditArguments(string SourceImage, string Prompt, str
 
 internal sealed record ImageUpscaleArguments(string SourceImage, int Scale, bool Drawing) : ImageToolArguments;
 
-/// <summary>What the image tools share: their names, prompts, source path and parsing.</summary>
+/// <summary>What the image tools and video_generate share: names, prompts, source path and parsing.</summary>
 internal static class ImageTools
 {
     /// <summary>The tools whose result is one attached picture, previewed at the call.</summary>
@@ -46,11 +46,12 @@ internal static class ImageTools
         {
             ImageGenerateTool.Name => ["prompt", "negative_prompt", "size"],
             ImageEditTool.Name => ["source_image", "prompt", "negative_prompt", "strength", "areas", "mask_image", "invert_mask"],
+            VideoGenerateTool.Name => VideoGenerateTool.Fields,
             _ => ["source_image", "scale", "kind"]
         };
         if (!AttachmentToolJson.TryParseObject(json, name, [.. allowed, .. BackgroundStart.Properties], out var document, out error))
         {
-            error += $" No image was generated. {Usage(name)} Correct the arguments before retrying.";
+            error += $" {(name == VideoGenerateTool.Name ? ProviderVideoContract.Nothing : "No image was generated.")} {Usage(name)} Correct the arguments before retrying.";
             return false;
         }
         using (document)
@@ -62,6 +63,7 @@ internal static class ImageTools
                 {
                     ImageGenerateTool.Name => ImageGenerateTool.Parse(document.RootElement),
                     ImageEditTool.Name => ImageEditTool.Parse(document.RootElement),
+                    VideoGenerateTool.Name => VideoGenerateTool.Parse(document.RootElement),
                     _ => ImageUpscaleTool.Parse(document.RootElement)
                 };
                 arguments = parsed with { Start = start };
@@ -80,6 +82,7 @@ internal static class ImageTools
         ImageGenerateTool.Name => "Use exactly prompt and negative_prompt (both required); optional fields: size, background, yield. "
             + "image_edit starts from an existing image.",
         ImageEditTool.Name => "Required: source_image, prompt, negative_prompt; optional: strength, areas or mask_image, invert_mask, background, yield.",
+        VideoGenerateTool.Name => "Required: start_image, prompt; optional: sound, end_image, duration_seconds, size, quality, model, background, yield.",
         _ => "Required: source_image; optional: scale, kind, background, yield."
     };
 
@@ -89,6 +92,7 @@ internal static class ImageTools
         ImageGenerateArguments generate => $"{tool}: {generate.Prompt}",
         ImageEditArguments edit => $"{tool} {edit.SourceImage}: {edit.Prompt}",
         ImageUpscaleArguments upscale => $"{tool} {upscale.SourceImage}",
+        VideoGenerateArguments video => $"{tool} {video.StartImage}: {video.Prompt}",
         _ => tool
     }, SshTool.MaximumCommandLength);
 

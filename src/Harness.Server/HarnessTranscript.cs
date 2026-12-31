@@ -184,6 +184,7 @@ internal static class HarnessToolCatalog
         ImageGenerateTool.ToolDefinition,
         ImageEditTool.ToolDefinition,
         ImageUpscaleTool.ToolDefinition,
+        VideoGenerateTool.ToolDefinition,
         MediaViewTool.ToolDefinition,
         SkillLookupTool.ToolDefinition,
         SkillSaveTool.ToolDefinition,

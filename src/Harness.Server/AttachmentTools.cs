@@ -127,7 +127,8 @@ internal sealed class AssistantAttachmentService(
     ProviderImageGenerationService? images = null,
     MediaMemoryGate? memory = null,
     ProviderAudioGenerationService? audio = null,
-    AudioSourceResolver? audioSources = null)
+    AudioSourceResolver? audioSources = null,
+    ProviderVideoGenerationService? videos = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -291,6 +292,40 @@ internal sealed class AssistantAttachmentService(
             held.Hold(await _memory.AcquireAsync(weight, MediaMemoryGate.ToolWait, cancellationToken)
                 ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(weight), retryable: true));
         }
+    }
+
+    /// <summary>
+    /// Pictures and memory are held only while the job is handed over and while the finished file is stored: the server works for
+    /// minutes in between.
+    /// </summary>
+    internal async Task<string> GenerateVideoAsync(RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string workspace,
+        VideoGenerateArguments arguments, Action<ProviderVideoProgress>? progress, CancellationToken cancellationToken, IHeldCall? call = null)
+    {
+        if (videos is null) throw new InvalidOperationException("Video generation is unavailable for this run.");
+        ProviderVideoGenerationService.Run run;
+        using (var sources = new MediaMemoryLeases())
+        {
+            var start = await ReadImageAsync(workspace, arguments.StartImage, "start_image", cancellationToken);
+            var end = arguments.EndImage is { } path ? await ReadImageAsync(workspace, path, "end_image", cancellationToken) : null;
+            // As for a picture: 10 bytes for each byte sent.
+            var weight = MediaMemoryGate.WeightOfCost(16L * 1024 * 1024 + 10L * (start.Content.Length + (end?.Content.Length ?? 0)));
+            sources.Hold(await _memory.AcquireAsync(weight, MediaMemoryGate.ToolWait, cancellationToken)
+                ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(weight), retryable: true));
+            run = await videos.StartAsync(claim.OwnerUserId, new(arguments.Prompt, arguments.Sound, start, end, arguments.Seconds,
+                arguments.Size, arguments.Quality, arguments.Model), cancellationToken);
+        }
+        await run.FollowAsync(progress, cancellationToken);
+        using var held = new MediaMemoryLeases();
+        // Minutes of work are done, so its file waits longer for room than a call that can simply be made again.
+        var bytes = await run.ReadAsync(async length => held.Hold(await _memory.AcquireAsync(length, MediaMemoryGate.BackgroundWait, cancellationToken)
+            ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(length), retryable: true)), cancellationToken);
+        var job = run.Job;
+        return await PersistAsync(claim, agentId, toolExecutionId, workspace, VideoGenerateTool.Name, "video.mp4", "video/mp4", bytes, cancellationToken,
+            extra: new()
+            {
+                ["generation"] = new { width = job.Width, height = job.Height, duration_seconds = job.Seconds, fps = job.Fps, model = job.Model, quality = job.Mode, seed = job.Seed },
+                ["inspection"] = "You have not seen it. To check it, call media_view with workspace_path as path (requires supported video input)."
+            }, call: call);
     }
 
     private static async Task<SourceImage> ReadImageAsync(string workspace, string path, string argument, CancellationToken cancellationToken) =>
