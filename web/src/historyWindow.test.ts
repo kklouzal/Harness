@@ -194,14 +194,8 @@ test('a view releases older windows only once it holds more than two windows, do
   assert.equal(releasedHistoryFloor(null, tools)?.runId, 'r22')
 })
 
-test('a release never passes the start of a run it must keep, and needs a window', () => {
-  assert.equal(releasedHistoryFloor(null, heldRuns(41, 10), new Set(['r10']))?.runId, 'r10')
-  assert.equal(releasedHistoryFloor(null, heldRuns(41, 10), new Set(['r30']))?.runId, 'r22')
-  assert.equal(releasedHistoryFloor(null, heldRuns(41, 10), new Set(['r1'])), undefined)
-  // Before any read has set the window there is none to release from.
+test('before any read has set the window there is none to release from', () => {
   assert.equal(releasedHistoryFloor(undefined, heldRuns(41, 10)), undefined)
-  // A kept run that is larger than a window is not cut either.
-  assert.equal(releasedHistoryFloor(null, heldRuns(1, 500), new Set(['r1'])), undefined)
 })
 
 test('one run larger than a window is cut at the provider turn where its newest window starts, and only ever forwards', () => {

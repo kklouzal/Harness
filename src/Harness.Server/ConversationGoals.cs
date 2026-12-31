@@ -175,7 +175,7 @@ internal static partial class ConversationGoals
     /// What follows a turn that ended with the agent's own final reply, in the transaction that completes it. With an active goal:
     /// the reply's last line ends it, or a limit pauses it, or one event sends the agent on, which also names the open parts of a
     /// coding conversation's task ledger. Nothing is recorded while something else continues the conversation (a waiting message
-    /// of the user, a subagent, a background command, a timer): the turn that starts ends here again. Without an active goal the
+    /// of the user, an open question, a subagent, a background command, a timer): the turn that starts ends here again. Without an active goal the
     /// ledger's own follow-up applies (<see cref="TaskLedgerStore.ContinueAsync"/>).
     /// </summary>
     internal static async Task FinishTurnAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim,

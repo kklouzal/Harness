@@ -15,6 +15,7 @@ import { isRewoundRow, renderTranscript, rewoundRunIds, type TranscriptElementCa
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
 import type { QuestionTool } from './askUser.ts'
+import { QuestionRecord } from './QuestionRecord.tsx'
 import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
@@ -24,8 +25,6 @@ import {
   ConversationCompactionBubble,
   LoadedContentStatus,
   ToolGroupBubble,
-  UserQuestionCard,
-  type QuestionAction,
   assistantInitial,
   attachmentKindLabel,
   useLoadedContent,
@@ -42,8 +41,8 @@ type ChatTranscriptProps = {
   rows: ChatTranscriptRow[]
   runs: Run[]
   questionByTerminalMessageId: ReadonlyMap<string, QuestionTool>
-  activeQuestionId: string | null
-  queuedQuestionIds: ReadonlySet<string>
+  /** The calls that still wait for an answer, given below the transcript (QuestionPicker.tsx). */
+  openQuestionIds: ReadonlySet<string>
   deferredQuestionIds: ReadonlySet<string>
   presentedQuestionIds: ReadonlySet<string>
   expandReasoningBlocks: boolean
@@ -56,10 +55,6 @@ type ChatTranscriptProps = {
   toolOutput: ContentLoader<ToolOutput> | null
   /** Reads a summary's text when its divider opens; stable for the conversation's lifetime. */
   compactionText: ContentLoader<CompactionText> | null
-  answerQuestion: (executionId: string, content: string) => boolean
-  dismissQuestion: ((executionId: string) => Promise<void>) | undefined
-  /** A one-step answer for one question (a coding conversation's Switch to Build); memoized by the owner. */
-  questionAction: QuestionAction | null
   /** The conversation's agent, which labels assistant messages; null shows the role. */
   assistantName: string | null
   /** Edit and resend a turn's user message; null while editing is not possible (active work). */
@@ -77,12 +72,12 @@ type ChatTranscriptProps = {
 
 /**
  * The durable transcript window. Its props change only with durable history,
- * question state or the reasoning toggle, so streaming deltas, live activity and
+ * the open questions or the reasoning toggle, so streaming deltas, live activity and
  * composer edits in the chat owner skip this subtree entirely.
  */
 export const ChatTranscript = memo(function ChatTranscript({
-  rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-  presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, answerQuestion, dismissQuestion, questionAction, assistantName,
+  rows, runs, questionByTerminalMessageId, openQuestionIds, deferredQuestionIds,
+  presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, assistantName,
   editTurn, subagentLinks, mcpResourceLinks, injections = null, chatter = null, olderRowsHidden = false,
 }: ChatTranscriptProps) {
   const chatterView = useChannelChatter(chatter)
@@ -101,8 +96,8 @@ export const ChatTranscript = memo(function ChatTranscript({
   const placement = useMemo(() => injections ? placeInjections(rows, injections.injections, injections.inputSpans) : null, [injections, rows])
   const elements = useMemo((): TranscriptElementCache => new Map(), [
     placement,
-    runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-    presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, answerQuestion, dismissQuestion, questionAction, assistantName,
+    runsById, questionByTerminalMessageId, openQuestionIds, deferredQuestionIds,
+    presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, assistantName,
     editTurn, subagentLinks, mcpResourceLinks, inlineClips,
   ])
   const rewoundRuns = useMemo(() => rewoundRunIds(rows), [rows])
@@ -113,15 +108,11 @@ export const ChatTranscript = memo(function ChatTranscript({
       const usage = messageUsageLabel(message, runsById)
       const questionTool = questionByTerminalMessageId.get(message.id)
       return questionTool ? (
-        <UserQuestionCard
+        <QuestionRecord
           key={questionTool.id}
-          action={questionAction}
+          agentName={assistantName}
           contextLabel={usage}
-          interaction={questionTool.id === activeQuestionId
-            ? 'active'
-            : queuedQuestionIds.has(questionTool.id) ? 'queued' : 'closed'}
-          onAnswer={answerQuestion}
-          onDismiss={dismissQuestion}
+          open={openQuestionIds.has(questionTool.id)}
           timestamp={message.createdAt}
           tool={questionTool}
         />
@@ -131,15 +122,13 @@ export const ChatTranscript = memo(function ChatTranscript({
     },
     (tools) => (
       <ToolGroupBubble
-        activeQuestionId={activeQuestionId}
+        assistantName={assistantName}
         deferredQuestionIds={deferredQuestionIds}
         expandTools={expandTools}
         mcpResourceLinks={mcpResourceLinks}
-        onQuestionAnswer={answerQuestion}
+        openQuestionIds={openQuestionIds}
         outputLoader={toolOutput}
-        questionAction={questionAction}
         presentedQuestionIds={presentedQuestionIds}
-        queuedQuestionIds={queuedQuestionIds}
         subagentLinks={subagentLinks}
         tools={tools}
       />

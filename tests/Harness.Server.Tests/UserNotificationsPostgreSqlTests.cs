@@ -194,7 +194,7 @@ public sealed class UserNotificationsPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task PostingStandaloneUserMessageAlsoClearsPendingQuestion()
+    public async Task AStandaloneUserMessageLeavesAnOpenQuestion()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -210,14 +210,10 @@ public sealed class UserNotificationsPostgreSqlTests
 
             using var response = await client.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/messages",
-                new { content = "Record this answer without starting a run." },
+                new { content = "Record this without starting a run." },
                 TestContext.Current.CancellationToken);
             Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-            Assert.Null(await ReadPendingId(connectionString, conversation.Id));
-            Assert.False(await ExistsAsync(connectionString, """
-                SELECT EXISTS (SELECT 1 FROM user_notification_events
-                               WHERE question_execution_id=@id);
-                """, executionId));
+            Assert.Equal(executionId, await ReadPendingId(connectionString, conversation.Id));
         }
         finally
         {
@@ -478,7 +474,7 @@ public sealed class UserNotificationsPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task AdmittingUserTurnClearsPendingQuestionAndItsQueuedNotifications()
+    public async Task OnlyTheAnswerEndsAnOpenQuestionAndItsQueuedNotifications()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -526,27 +522,46 @@ public sealed class UserNotificationsPostgreSqlTests
                 await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
             }
 
-            using var response = await client.PostAsJsonAsync(
-                $"/api/conversations/{conversation.Id}/turns",
-                new { content = "Yes", requestId = $"answer-{Guid.NewGuid():N}" },
-                TestContext.Current.CancellationToken);
-            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            // The same words as an ordinary turn are not the answer.
+            var turns = $"/api/conversations/{conversation.Id}/turns";
+            Guid ordinary;
+            using (var response = await client.PostAsJsonAsync(turns, new { content = "Yes", requestId = "message-1" }, TestContext.Current.CancellationToken))
+            {
+                Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+                ordinary = (await response.Content.ReadFromJsonAsync<TurnResponse>(TestContext.Current.CancellationToken))!.Run.Id;
+            }
+            Assert.Equal((true, true), await OpenAsync());
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var end = new NpgsqlCommand("UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", connection);
+                end.Parameters.AddWithValue("run", ordinary);
+                await end.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
+            Assert.Equal((true, true), await OpenAsync());
 
-            await using var verify = new NpgsqlConnection(connectionString);
-            await verify.OpenAsync(TestContext.Current.CancellationToken);
-            await using var command = new NpgsqlCommand("""
-                SELECT
-                  EXISTS (SELECT 1 FROM pending_user_questions
-                          WHERE tool_execution_id=@execution),
-                  EXISTS (SELECT 1 FROM user_notification_events
-                          WHERE question_execution_id=@execution);
-                """, verify);
-            command.Parameters.AddWithValue("execution", executionId);
-            await using var reader = await command.ExecuteReaderAsync(
-                TestContext.Current.CancellationToken);
-            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
-            Assert.False(reader.GetBoolean(0));
-            Assert.False(reader.GetBoolean(1));
+            using (var response = await client.PostAsJsonAsync(turns,
+                       new { content = "Yes", requestId = "answer-1", answerToQuestionId = executionId }, TestContext.Current.CancellationToken))
+                Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            Assert.Equal((false, false), await OpenAsync());
+
+            async Task<(bool Question, bool Notification)> OpenAsync()
+            {
+                await using var verify = new NpgsqlConnection(connectionString);
+                await verify.OpenAsync(TestContext.Current.CancellationToken);
+                await using var command = new NpgsqlCommand("""
+                    SELECT
+                      EXISTS (SELECT 1 FROM pending_user_questions
+                              WHERE tool_execution_id=@execution),
+                      EXISTS (SELECT 1 FROM user_notification_events
+                              WHERE question_execution_id=@execution);
+                    """, verify);
+                command.Parameters.AddWithValue("execution", executionId);
+                await using var reader = await command.ExecuteReaderAsync(
+                    TestContext.Current.CancellationToken);
+                Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+                return (reader.GetBoolean(0), reader.GetBoolean(1));
+            }
         }
         finally
         {
@@ -764,14 +779,13 @@ public sealed class UserNotificationsPostgreSqlTests
                 $"/api/notifications/state/v2?conversationId={selected.Id}", token);
             var point = scoped.RootElement.GetProperty("selected");
             Assert.Equal(selected.Id, point.GetProperty("conversationId").GetGuid());
-            Assert.Equal(selected.Id, point.GetProperty("pendingQuestion").GetProperty("conversationId").GetGuid());
+            Assert.Equal(selected.Id, Assert.Single(point.GetProperty("pendingQuestions").EnumerateArray()).GetProperty("conversationId").GetGuid());
 
             // Another owner's identifiers read as absence and are never disclosed.
             using var foreignPoint = await GetJsonAsync(ownerClient,
                 $"/api/notifications/state/v2?conversationId={foreign.Id}", token);
             Assert.DoesNotContain(foreign.Id, PendingConversations(foreignPoint.RootElement));
-            Assert.Equal(JsonValueKind.Null,
-                foreignPoint.RootElement.GetProperty("selected").GetProperty("pendingQuestion").ValueKind);
+            Assert.Empty(foreignPoint.RootElement.GetProperty("selected").GetProperty("pendingQuestions").EnumerateArray());
             using var otherPage = await GetJsonAsync(otherClient, "/api/notifications/state/v2", token);
             Assert.Equal(1, otherPage.RootElement.GetProperty("totalCount").GetInt64());
             Assert.Equal(foreign.Id, Assert.Single(otherPage.RootElement.GetProperty("pendingQuestions").EnumerateArray())
@@ -856,10 +870,10 @@ public sealed class UserNotificationsPostgreSqlTests
         }
     }
 
-    // The selected question's exact receipt (C-ATT-1): the chat reads it when the question's run is
-    // outside its loaded history, so it can still show and answer the card.
+    // The open questions' exact receipts (C-ATT-1), oldest first: the chat reads them when a question's run is
+    // outside its loaded history, so it can still show and answer it.
     [PostgreSqlFact]
-    public async Task PendingQuestionReceiptIsTheExactOwnedQuestionRow()
+    public async Task PendingQuestionReceiptsAreTheExactOwnedQuestionRows()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -878,13 +892,30 @@ public sealed class UserNotificationsPostgreSqlTests
             var execution = await InsertPendingQuestionAsync(connectionString, owner.Id, asked);
 
             using var receipt = await GetJsonAsync(ownerClient, $"/api/conversations/{asked.Id}/pending-question", token);
-            var question = receipt.RootElement.GetProperty("question");
+            var question = Assert.Single(receipt.RootElement.GetProperty("questions").EnumerateArray());
             Assert.Equal(execution, question.GetProperty("id").GetGuid());
             Assert.Equal(asked.Id, question.GetProperty("conversationId").GetGuid());
             Assert.Equal("succeeded", question.GetProperty("status").GetString());
-            Assert.Equal("Continue?", question.GetProperty("question").GetProperty("prompt").GetString());
+            Assert.Equal("Continue?", Assert.Single(question.GetProperty("questions").EnumerateArray()).GetProperty("prompt").GetString());
             using (var none = await GetJsonAsync(ownerClient, $"/api/conversations/{quiet.Id}/pending-question", token))
-                Assert.Equal(JsonValueKind.Null, none.RootElement.GetProperty("question").ValueKind);
+                Assert.Empty(none.RootElement.GetProperty("questions").EnumerateArray());
+
+            // The agent asked again: both are open, oldest first, and count as two questions of one conversation.
+            var again = await InsertPendingQuestionAsync(connectionString, owner.Id, asked);
+            using (var both = await GetJsonAsync(ownerClient, $"/api/conversations/{asked.Id}/pending-question", token))
+                Assert.Equal([execution, again], both.RootElement.GetProperty("questions").EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
+            using (var page = await GetJsonAsync(ownerClient, $"/api/notifications/state/v2?conversationId={asked.Id}", token))
+            {
+                Assert.Equal(2, page.RootElement.GetProperty("totalCount").GetInt64());
+                Assert.Equal([asked.Id], page.RootElement.GetProperty("pendingConversationIds").EnumerateArray().Select(id => id.GetGuid()));
+                Guid[] Executions(JsonElement questions) => questions.EnumerateArray().Select(item => item.GetProperty("executionId").GetGuid()).ToArray();
+                Assert.Equal([execution, again], Executions(page.RootElement.GetProperty("selected").GetProperty("pendingQuestions")));
+                Assert.Equal([execution, again], Executions(page.RootElement.GetProperty("pendingQuestions")));
+            }
+            // Each is dismissed on its own.
+            using (var dismissed = await ownerClient.DeleteAsync($"/api/conversations/{asked.Id}/pending-question/{again}", token))
+                Assert.Equal(HttpStatusCode.NoContent, dismissed.StatusCode);
+            Assert.Equal(execution, await ReadPendingId(connectionString, asked.Id));
             using (var foreign = await otherClient.GetAsync($"/api/conversations/{asked.Id}/pending-question", token))
                 Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
             using (var response = await ownerClient.GetAsync($"/api/conversations/{asked.Id}/pending-question", token))
@@ -901,7 +932,7 @@ public sealed class UserNotificationsPostgreSqlTests
                 Assert.Equal(1, await hide.ExecuteNonQueryAsync(token));
             }
             using (var hidden = await GetJsonAsync(ownerClient, $"/api/conversations/{asked.Id}/pending-question", token))
-                Assert.Equal(JsonValueKind.Null, hidden.RootElement.GetProperty("question").ValueKind);
+                Assert.Empty(hidden.RootElement.GetProperty("questions").EnumerateArray());
         }
         finally
         {

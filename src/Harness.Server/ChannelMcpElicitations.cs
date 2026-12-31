@@ -170,6 +170,20 @@ internal static partial class ChannelMcpElicitations
           AND request.status='pending' AND request.expires_at > clock_timestamp()
         """;
 
+    /// <summary>Whether a request presented where an inbound message came from still waits for its answer.</summary>
+    internal static async Task<bool> PendingHereAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, ChannelInboundReceipt receipt,
+        CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT EXISTS (SELECT 1 FROM channel_inbound_events current
+                CROSS JOIN LATERAL (SELECT 1 FROM channel_outbox asked {PendingQuestionAtAddressSql}) presented
+                WHERE current.id=@id AND current.owner_user_id=@owner);
+            """, connection, transaction);
+        command.Parameters.AddWithValue("id", receipt.Id);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        return (bool)(await command.ExecuteScalarAsync(token))!;
+    }
+
     internal enum AnswerOutcome { NotAnAnswer, Requeue, Reply, Finished }
 
     /// <summary>
@@ -186,7 +200,7 @@ internal static partial class ChannelMcpElicitations
     /// <summary>
     /// Resolves an inbound text message of an authorized route (its conversation) that answers a
     /// request presented in this channel: a control of the request's question, or a typed number
-    /// or label while exactly one presented question is pending at the address. A device
+    /// or label while exactly one question is pending at the address, or in a reply to the request's message. A device
     /// confirmation is answered by <see cref="ChannelDeviceConfirmations.AnswerAsync"/>. An MCP
     /// answer is sent through <paramref name="service"/> in one transaction with the event's
     /// finish and its confirming reply (<see cref="AnswerOutcome.Finished"/>), after
@@ -246,11 +260,12 @@ internal static partial class ChannelMcpElicitations
             else
             {
                 var presentedIds = new HashSet<Guid>();
+                Guid? named = null;
                 var earlierWaiting = false;
                 await using (var presented = new NpgsqlCommand($"""
-                    SELECT presented.id, {ChannelInboxStore.EarlierMessageWaitingSql}
+                    SELECT presented.id, {ChannelInboxStore.EarlierMessageWaitingSql}, presented.external_message_id
                     FROM channel_inbound_events current
-                    CROSS JOIN LATERAL (SELECT request.id FROM channel_outbox asked {PendingQuestionAtAddressSql}) presented
+                    CROSS JOIN LATERAL (SELECT request.id, asked.external_message_id FROM channel_outbox asked {PendingQuestionAtAddressSql}) presented
                     WHERE current.id=@id AND current.owner_user_id=@owner;
                     """, connection))
                 {
@@ -261,9 +276,15 @@ internal static partial class ChannelMcpElicitations
                     {
                         presentedIds.Add(reader.GetGuid(0));
                         earlierWaiting = reader.GetBoolean(1);
+                        if (receipt.RepliedTo is { } reply && !reader.IsDBNull(2)
+                            && ChannelAddressedTurns.SameNativeId(reader.GetString(2), reply.NativeMessageId)) named = reader.GetGuid(0);
                     }
                 }
                 if (presentedIds.Count == 0) return Answer.None;
+                // A reply to a request's message names it. Otherwise nothing here is an answer while a question of the agent
+                // (ask_user) is open at the address too: a "1" meant for that one must not approve a call.
+                if (named is { } request) presentedIds.IntersectWith([request]);
+                else if (await ChannelQuestions.OpenHereAsync(connection, ownerDb.Transaction, receipt, conversationId, token)) presentedIds.Clear();
                 var questions = service is null ? []
                     : (await McpElicitationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId, conversationId, token))
                         .Where(view => presentedIds.Contains(view.Id))
@@ -464,7 +485,8 @@ internal sealed class ChannelMcpElicitationCardWakeSignal : CoalescingWakeSignal
 
 /// <summary>
 /// Retires the question card of each presented MCP request or device confirmation that is no longer pending (answered
-/// here or in the web UI, declined, cancelled, expired, or closed at startup): the channel's
+/// here or in the web UI, declined, cancelled, expired, or closed at startup), and of each ask_user question that is no
+/// longer the one its call waits for (<see cref="ChannelQuestions"/>): the channel's
 /// <see cref="IChannelQuestionRetirementCapability"/> removes its controls and shows the outcome,
 /// as Cloak does by itself when a control is used. Driven by the durable rows, so it is idempotent
 /// and resumes after a restart; resolutions wake it and it also polls (a request can expire with
@@ -503,7 +525,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
                 catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
                 {
                     if (logger.IsEnabled(LogLevel.Warning))
-                        logger.LogWarning(exception, "MCP question card retirement storage failed; retrying");
+                        logger.LogWarning(exception, "Question card retirement storage failed; retrying");
                 }
                 await wakeSignal.WaitAsync(RefreshInterval, stoppingToken);
             }
@@ -560,7 +582,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
                 var attempts = await FailAsync(card, exception.Message, token);
                 _retryAt[card.Id] = (timeProvider.GetTimestamp(), TimeSpan.FromSeconds(Math.Min(300, 5 << Math.Min(attempts - 1, 6))), null);
                 if (logger.IsEnabled(LogLevel.Warning))
-                    logger.LogWarning("Retiring the MCP question card of outbox message {OutboxId} failed (attempt {Attempt} of {MaxAttempts}, {ErrorType})",
+                    logger.LogWarning("Retiring the question card of outbox message {OutboxId} failed (attempt {Attempt} of {MaxAttempts}, {ErrorType})",
                         card.Id, attempts, MaxAttempts, exception.GetType().Name);
             }
         }
@@ -587,6 +609,20 @@ internal sealed class ChannelMcpElicitationCardWorker(
 
     private async Task<IReadOnlyList<Card>> ReadAsync(Guid[] waiting, CancellationToken token)
     {
+        // The cards of ask_user questions: normally only the ones still open are unretired, so the index holds few.
+        const string askedSql = """
+            SELECT o.id, a.id, a.state_namespace, a.type, a.configuration::text,
+                   o.conversation_kind, o.native_scope_id, o.native_conversation_id, o.native_thread_id,
+                   o.native_target_user_id, o.native_group_id, o.external_message_id, o.presentation->'question'->>'id', o.dispatched_at
+            FROM channel_outbox o
+            INNER JOIN channel_accounts a ON a.id=o.account_id
+            WHERE o.owner_user_id=@owner
+              AND o.source_elicitation_id IS NULL AND o.elicitation_retired_at IS NULL AND o.status='sent'
+              AND o.presentation->>'kind'='question'
+              AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
+              AND NOT (o.id = ANY(@waiting))
+            ORDER BY o.created_at, o.id;
+            """;
         // A pending request past its expiry can no longer be answered (an answer requires
         // expires_at in the future), so its card is retired as expired. The card names an MCP
         // request or a device confirmation; neither row means it is gone.
@@ -618,20 +654,35 @@ internal sealed class ChannelMcpElicitationCardWorker(
             command.Parameters.AddWithValue("owner", owner);
             command.Parameters.AddWithValue("limit", BatchSize);
             command.Parameters.AddWithValue("waiting", waiting);
-            await using var reader = await command.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token))
+            await using (var reader = await command.ExecuteReaderAsync(token))
+                while (await reader.ReadAsync(token))
+                    cards.Add(ReadCard(reader, owner, reader.GetGuid(12).ToString("D"), 15,
+                        Outcome(reader.GetString(13), reader.IsDBNull(14) ? null : reader.GetString(14), reader.GetBoolean(16))));
+            var asked = new List<Card>();
+            await using (var read = new NpgsqlCommand(askedSql, ownerDb.Connection))
             {
-                string? Text(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
-                var account = new ChannelAccountContext(reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
-                    ChannelConfiguration.Parse(reader.GetString(4)));
-                cards.Add(new(reader.GetGuid(0), owner, account, Text(11) is { } messageId
-                    ? new(reader.GetString(5), new(Text(6), reader.GetString(7), Text(8)), Text(9), Text(10), messageId,
-                        reader.IsDBNull(15) ? null : reader.GetDateTime(15), reader.GetGuid(12).ToString("D"),
-                        Outcome(reader.GetString(13), Text(14), reader.GetBoolean(16)))
-                    : null));
+                read.Parameters.AddWithValue("owner", owner);
+                read.Parameters.AddWithValue("waiting", waiting);
+                await using var reader = await read.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token))
+                    asked.Add(ReadCard(reader, owner, reader.GetString(12), 13, ChannelQuestions.Closed));
             }
+            if (asked.Count == 0) continue;
+            // Read after the cards: a question that is open when its card is read and closes meanwhile may go either way.
+            var open = await ChannelQuestions.OpenQuestionIdsAsync(ownerDb.Connection, owner, token);
+            cards.AddRange(asked.Where(card => card.Retirement is null || !open.Contains(card.Retirement.QuestionId)).Take(BatchSize));
         }
         return cards;
+    }
+
+    private static Card ReadCard(NpgsqlDataReader reader, Guid owner, string questionId, int sentAt, string outcome)
+    {
+        string? Text(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+        var account = new ChannelAccountContext(reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3), ChannelConfiguration.Parse(reader.GetString(4)));
+        return new(reader.GetGuid(0), owner, account, Text(11) is { } messageId
+            ? new(reader.GetString(5), new(Text(6), reader.GetString(7), Text(8)), Text(9), Text(10), messageId,
+                reader.IsDBNull(sentAt) ? null : reader.GetDateTime(sentAt), questionId, outcome)
+            : null);
     }
 
     private async Task SettleAsync(Card card, string? error, CancellationToken token)

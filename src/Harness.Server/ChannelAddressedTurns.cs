@@ -84,7 +84,6 @@ internal static class ChannelAddressedTurns
             return (false, null);
         await using var command = new NpgsqlCommand("""
             SELECT agent.name, rt.bot_id,
-                   EXISTS (SELECT 1 FROM pending_user_questions q WHERE q.owner_user_id=b.owner_user_id AND q.conversation_id=@conversation),
                    b.sidechat_enabled AND b.multi_user, agent.gender
             FROM channel_bindings b
             JOIN agents agent ON agent.id=b.agent_id AND agent.owner_user_id=b.owner_user_id
@@ -108,9 +107,9 @@ internal static class ChannelAddressedTurns
         {
             if (!await reader.ReadAsync(cancellationToken)) return (false, null);
             var agentName = reader.GetString(0);
-            var agentGender = reader.IsDBNull(4) ? null : reader.GetString(4);
-            var modelStillApplies = ChannelReplyAdmission.CanScore(receipt, reader.GetBoolean(3));
-            skip = !reader.GetBoolean(2) && !Addresses(receipt, agentName, reader.IsDBNull(1) ? null : reader.GetString(1))
+            var agentGender = reader.IsDBNull(3) ? null : reader.GetString(3);
+            var modelStillApplies = ChannelReplyAdmission.CanScore(receipt, reader.GetBoolean(2));
+            skip = !Addresses(receipt, agentName, reader.IsDBNull(1) ? null : reader.GetString(1))
                 && (!modelStillApplies || modelVerdict is { Admits: false } && modelVerdict.ConversationId == conversationId
                     && modelVerdict.AgentName == agentName && modelVerdict.AgentGender == agentGender);
             if (skip) detail = UnaddressedDetail(receipt.Content, agentName) ?? "none";
@@ -123,7 +122,7 @@ internal static class ChannelAddressedTurns
         return (skip, detail);
     }
 
-    private static bool SameNativeId(string left, string right) =>
+    internal static bool SameNativeId(string left, string right) =>
         string.Equals(left.Replace("-", "", StringComparison.Ordinal), right.Replace("-", "", StringComparison.Ordinal),
             StringComparison.OrdinalIgnoreCase);
 

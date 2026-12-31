@@ -88,7 +88,7 @@ const reasoning = {
 const absentReasoning = new Set([uuid(602)])
 const toolRow = (n, s, fields) => ({ id: uuid(n), ownerUserId: 'fixture-user', agentId: agentA, conversationId: alpha, runId: uuid(301),
   sequence: n - 699, runSequence: n - 690, providerCallId: `call-${n}`, providerTurnId: `turn-${n}`, providerToolName: 'exec', command: 'ls',
-  stderr: '', error: null, requestedAt: stamp(s), startedAt: stamp(s), completedAt: stamp(s), question: null, ...fields })
+  stderr: '', error: null, requestedAt: stamp(s), startedAt: stamp(s), completedAt: stamp(s), ...fields })
 const tools = {
   [alpha]: [toolRow(700, 7, { status: 'succeeded', exitCode: 0, stdout: 'README.md\n' + 'wide output '.repeat(40) }),
     toolRow(701, 8, { status: 'failed', exitCode: 2, stdout: '', stderr: 'ls: cannot access missing: No such file' })],
@@ -149,7 +149,7 @@ function queueFixture(conversationId, activeRun) {
     await fixture.publish()
     return next
   }
-  // The working run ends and the queue is held (`hold`: 'question' or 'stopped'), or (null) a new turn works.
+  // The working run ends and the queue is held (`hold`: 'stopped'), or (null) a new turn works.
   fixture.setHold = async (hold) => {
     fixture.hold = hold
     fixture.runs = hold
@@ -4554,35 +4554,22 @@ try {
       assert.deepEqual([...first.state.errors, ...second.state.errors], [])
     })
 
-    await check('a queue held for the agent\'s question says it waits for the answer, and one left behind a stopped run says what sends it', async () => {
+    await check('a queue left behind a stopped run says what sends it', async () => {
       await server.publish()
       await first.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 0)
-      await first.page.locator('#message').fill('Written before the question')
+      await first.page.locator('#message').fill('Written before the stop')
       await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
-      await rows(second).filter({ hasText: '1. Written before the question' }).waitFor()
-      const turns = first.requested(/\/turns$/).length + second.requested(/\/turns$/).length
-      // The run ends with a question: the server keeps the queue, and both tabs say why nothing is sent.
-      await server.setHold('question')
-      for (const tab of [first, second]) {
-        await tab.page.locator('.queue-explanation').filter({ hasText: 'Queued messages wait for your answer' }).waitFor()
-        assert.match(await tab.page.locator('.queue-explanation').textContent(), /Answer or dismiss the question, and they are sent in order, each as its own turn\.$/)
-        assert.deepEqual(await rowTexts(tab), ['1. Written before the question'])
-        // Nothing is working, so there is nothing to steer; the entry can still be edited or deleted.
-        assert.equal(await tab.page.locator('.queue-steer').count(), 0)
-        assert.equal(await tab.page.getByRole('button', { name: 'Edit queued turn 1' }).count(), 1)
-        assert.equal(await tab.page.getByRole('button', { name: 'Delete queued turn 1' }).count(), 1)
-      }
-      // A message typed now joins the held queue (the button still says Queue): it is not a turn that would remove the question.
-      await first.page.locator('#message').fill('Also before the answer')
-      await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
-      await rows(second).filter({ hasText: '2. Also before the answer' }).waitFor()
-      assert.equal(first.requested(/\/turns$/).length + second.requested(/\/turns$/).length, turns)
+      await rows(second).filter({ hasText: '1. Written before the stop' }).waitFor()
       // Held behind a run that was stopped (a refused deletion): the next message is sent, and the queue follows it.
       await server.setHold('stopped')
       for (const tab of [first, second]) {
         await tab.page.locator('.queue-explanation').filter({ hasText: 'the work before them was stopped' }).waitFor()
         assert.match(await tab.page.locator('.queue-explanation').textContent(), /sent in order after the next message you send/)
         await tab.page.getByRole('button', { name: 'Send', exact: true }).waitFor()
+        // Nothing is working, so there is nothing to steer; the entry can still be edited or deleted.
+        assert.equal(await tab.page.locator('.queue-steer').count(), 0)
+        assert.equal(await tab.page.getByRole('button', { name: 'Edit queued turn 1' }).count(), 1)
+        assert.equal(await tab.page.getByRole('button', { name: 'Delete queued turn 1' }).count(), 1)
       }
       server.entries = []
       await server.setHold(null)
@@ -5430,35 +5417,48 @@ try {
     })
     await context.close()
   })
+  // An open question (ask_user), asked in the loaded history or (`earlier`) before it, where only its receipt has it.
   for (const earlier of [false, true]) sections.add(async () => {
     const { context, page, state, gate } = await open({ channels: channelFixture(),
       providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
-    const question = toolRow(702, 8, {
-      status: 'succeeded', providerToolName: 'ask_user', command: null, stdout: '', exitCode: null,
-      question: { id: uuid(702).replaceAll('-', ''), prompt: 'Choose a route', allowCustomResponse: true, allowMultiple: false,
-        choices: [{ id: 'a', label: 'Route A', description: null }, { id: 'b', label: 'Route B', description: null }] },
-    })
+    const choices = [{ id: '1', label: 'Route A', description: null }, { id: '2', label: 'Route B', description: null }]
+    const asked = [{ id: uuid(702).replaceAll('-', ''), prompt: 'Choose a route', allowCustomResponse: true, allowMultiple: false, choices }]
+    const question = toolRow(702, 8, { status: 'succeeded', providerToolName: 'ask_user', command: null, stdout: '', exitCode: null, questions: asked })
+    const lines = [...messages[alpha]], turns = [...runs[alpha]], bodies = []
+    let waiting = true
     await page.route(url => url.pathname === '/api/notifications/state/v2', route => route.fulfill({
-      json: attentionPage(new URL(route.request().url()), [{ conversationId: alpha, agentId: agentA, runId: question.runId,
-        executionId: question.id, conversationTitle: 'Alpha conversation', agentName: 'Alpha agent', createdAt: stamp(8), reminderDueAt: stamp(28) }]),
+      json: attentionPage(new URL(route.request().url()), waiting ? [{ conversationId: alpha, agentId: agentA, runId: question.runId,
+        executionId: question.id, conversationTitle: 'Alpha conversation', agentName: 'Alpha agent', createdAt: stamp(8), reminderDueAt: stamp(28) }] : []),
     }))
-    await page.route(url => url.pathname === `/api/conversations/${alpha}/pending-question`, route => route.fulfill({ json: { question } }))
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/pending-question`, route => route.fulfill({ json: { questions: waiting ? [question] : [] } }))
     if (!earlier) {
-      await page.route(url => url.pathname === `/api/conversations/${alpha}/tool-executions`,
-        route => route.fulfill({ json: [listedTool(question)] }))
-      await page.route(url => url.pathname === `/api/conversations/${alpha}/messages`, route => route.fulfill({
-        json: [...messages[alpha], { ...messages[alpha].at(-1), id: uuid(107), runId: question.runId,
-          runSequence: question.runSequence + 1, createdAt: stamp(9), content: question.question.prompt }],
-      }))
+      lines.push({ ...messages[alpha].at(-1), id: uuid(107), runId: question.runId,
+        runSequence: question.runSequence + 1, createdAt: stamp(9), content: asked[0].prompt })
+      await page.route(url => url.pathname === `/api/conversations/${alpha}/tool-executions`, route => route.fulfill({ json: [listedTool(question)] }))
     }
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/messages`, route => route.fulfill({ json: lines }))
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/runs`, route => route.fulfill({ json: turns }))
+    // The server's turns: an ordinary message leaves the question open, its answer closes it.
+    await page.route(url => /\/(turns|queue)$/.test(url.pathname), async route => {
+      const path = new URL(route.request().url()).pathname, body = route.request().postDataJSON()
+      bodies.push([path.split('/').at(-1), body])
+      if (body.answerToQuestionId) waiting = false
+      if (path.endsWith('/queue')) return route.fulfill({ status: 202, json: { disposition: 'answered' } })
+      const next = run(uuid(980 + bodies.length), alpha, 'running', 40 + bodies.length)
+      const line = { id: uuid(985 + bodies.length), conversationId: alpha, runId: next.id, runSequence: 0, role: 'user', content: body.content, createdAt: stamp(40 + bodies.length) }
+      turns.push(next); lines.push(line)
+      return route.fulfill({ status: 202, json: { message: line, run: next } })
+    })
     await page.goto(origin)
-    await check(`a held model selection blocks the ${earlier ? 'earlier' : 'transcript'} question without losing its draft`, async () => {
-      const card = page.getByRole('article', { name: 'Question from Alpha agent' })
-      const typed = card.getByRole('textbox', { name: 'Or enter a custom response' })
-      const submit = card.getByRole('button', { name: 'Submit response' })
+    const card = page.getByRole('region', { name: 'Question from Alpha agent' })
+    const typed = card.getByRole('textbox', { name: 'My own answer' })
+    await check(`a held model selection blocks the ${earlier ? 'earlier' : 'loaded'} question without losing its draft`, async () => {
+      const submit = card.getByRole('button', { name: 'Send answer' })
       const dismiss = card.getByRole('button', { name: 'Dismiss', exact: true })
       await typed.fill('Keep these directions')
-      assert.equal(await card.evaluate(el => Boolean(el.closest('.earlier-question'))), earlier)
+      const record = page.getByRole('article', { name: 'Question from Alpha agent' })
+      assert.equal(await record.count(), earlier ? 0 : 1)
+      if (!earlier) await record.getByText('Waiting for your answer below').waitFor()
       const release = gate(/\/provider-selection$/)
       try {
         await chooseModel(page, 'secondary-model')
@@ -5467,11 +5467,51 @@ try {
           assert.equal(await control.isDisabled(), true)
         await card.locator('form').evaluate(form => form.requestSubmit())
       } finally { release() }
-      await card.getByText('Awaiting your response').waitFor()
+      await card.getByText('Waiting for your answer').waitFor()
       assert.equal(await typed.inputValue(), 'Keep these directions')
       for (const control of [typed, submit, dismiss]) assert.equal(await control.isEnabled(), true)
-      assert.deepEqual(state.requests.filter(item => item.method === 'DELETE' ||
-        item.method === 'POST' && /\/(turns|queue)$/.test(item.path)), [])
+      assert.deepEqual(bodies, [])
+    })
+    await check('Clear context says that it closes the open question', async () => {
+      await page.getByRole('button', { name: 'Clear context', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'The agent’s open questions close unanswered.' }).waitFor()
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+      assert.deepEqual(bodies, [])
+    })
+    await check(`an ordinary message leaves the ${earlier ? 'earlier' : 'loaded'} question open with what was entered`, async () => {
+      await page.locator('#message').fill('First tell me how far each one is')
+      await page.getByRole('button', { name: 'Send', exact: true }).click()
+      await page.locator('.messages').getByText('First tell me how far each one is').waitFor()
+      assert.deepEqual(bodies.map(([path, body]) => [path, body.content, 'answerToQuestionId' in body]), [['turns', 'First tell me how far each one is', false]])
+      await page.evaluate((alpha) => window.__emit('/notifications', 'attention-invalidated', { protocol: 'attention-pages-v1' }), alpha)
+      await page.getByRole('button', { name: 'Queue', exact: true }).waitFor()
+      assert.equal(await typed.inputValue(), 'Keep these directions')
+      assert.equal(await card.getByRole('button', { name: 'Send answer' }).isEnabled(), true)
+      if (process.env.HARNESS_TEST_SCREENSHOT_DIR && !earlier) {
+        await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'question-desktop.png') })
+        await page.setViewportSize({ width: 390, height: 844 })
+        await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'question-phone.png') })
+        await page.setViewportSize({ width: 1400, height: 1000 })
+      }
+    })
+    await check(`the ${earlier ? 'earlier' : 'loaded'} question survives another conversation and a reload`, async () => {
+      await openChat(page, 'Empty conversation')
+      await card.waitFor({ state: 'detached' })
+      await openChat(page, 'Alpha conversation')
+      await card.waitFor()
+      assert.equal(await typed.inputValue(), 'Keep these directions')
+      await page.reload()
+      await card.waitFor()
+      assert.equal(await typed.inputValue(), 'Keep these directions')
+    })
+    await check(`an answer to the ${earlier ? 'earlier' : 'loaded'} question goes to the agent while it works, and closes the question`, async () => {
+      await page.getByRole('button', { name: 'Queue', exact: true }).waitFor()
+      await card.getByText(/^The agent is working/).waitFor()
+      await card.getByRole('button', { name: 'Send answer' }).click()
+      await card.waitFor({ state: 'detached' })
+      assert.deepEqual(bodies.slice(1).map(([path, body]) => [path, body.content, body.answerToQuestionId]),
+        [['queue', 'Q: Choose a route\nA: Keep these directions', question.id]])
+      assert.equal(await page.evaluate(() => Object.values(sessionStorage).some((value) => value.includes('Keep these directions'))), false)
       assert.deepEqual(state.errors, [])
     })
     await context.close()

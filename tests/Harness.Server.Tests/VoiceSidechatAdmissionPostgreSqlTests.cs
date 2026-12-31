@@ -331,7 +331,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var seen = new ConcurrentQueue<VoiceSidechatRequest>();
                 var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 using var release = new ManualResetEventSlim();
-                const string questionAnswer = "The blue one.";
+                const string besideQuestion = "The blue one.";
                 var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
                 {
                     ["ConnectionStrings:Postgres"] = connectionString,
@@ -343,7 +343,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     {
                         seen.Enqueue(request);
                         if (!started.TrySetResult())
-                            return request.Utterance == questionAnswer ? 0.0 : VoiceSidechatPolicy.Threshold;
+                            return request.Utterance == besideQuestion ? 0.0 : VoiceSidechatPolicy.Threshold;
                         if (!release.Wait(TimeSpan.FromSeconds(5), token)) throw new IOException("Synthetic scorer was not released.");
                         return VoiceSidechatPolicy.Threshold;
                     })), firstContact: null);
@@ -403,24 +403,22 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await ExecuteAsync(connectionString, """
                     INSERT INTO pending_user_questions (conversation_id, owner_user_id, run_id, tool_execution_id)
                     SELECT conversation_id, owner_user_id, run_id, id FROM tool_executions WHERE run_id=@id AND provider_tool_name='ask_user';
-                    UPDATE runs SET status='running' WHERE id=@id;
-                    """, active);
-                await inbox.ReceiveAsync(account, Envelope("text-pending-answer", "allowed", questionAnswer) with
-                { OccurredAt = at.AddSeconds(2) }, token);
-                var waitingAnswer = Require(await inbox.ClaimAsync(token));
-                await worker.ProcessAsync(waitingAnswer, token);
-                Assert.Equal("received/always", await Status(connectionString, waitingAnswer.Id));
-
-                await ExecuteAsync(connectionString, """
-                    DELETE FROM pending_user_questions WHERE run_id=@id;
                     UPDATE runs SET status='succeeded' WHERE id=@id;
                     """, active);
-                await ExecuteAsync(connectionString, "UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id", waitingAnswer.Id);
-                var answerRetry = Require(await inbox.ClaimAsync(token));
-                Assert.Equal(waitingAnswer.Id, answerRetry.Id);
-                Assert.False(answerRetry.RecordedModelWake);
-                await worker.ProcessAsync(answerRetry, token);
-                Assert.Equal("ignored/none", await Status(connectionString, answerRetry.Id));
+                // An open question lets no message pass that does not address the agent; its answer does.
+                await inbox.ReceiveAsync(account, Envelope("text-beside-question", "allowed", besideQuestion) with
+                { OccurredAt = at.AddSeconds(2) }, token);
+                var beside = Require(await inbox.ClaimAsync(token));
+                await worker.ProcessAsync(beside, token);
+                Assert.Equal("ignored/none", await Status(connectionString, beside.Id));
+                Assert.True(AskUserTool.TryParseArguments(await ScalarAsync<string>(connectionString,
+                    "SELECT provider_arguments_json FROM tool_executions WHERE run_id=@id AND provider_tool_name='ask_user'", active), out var asked, out _));
+                await PostToChannelAsync(connectionString, target.Id, ChannelQuestions.Present(await ScalarAsync<Guid>(connectionString,
+                    "SELECT tool_execution_id FROM pending_user_questions WHERE run_id=@id", active), asked!, 0));
+                await inbox.ReceiveAsync(account, Envelope("text-answer", "allowed", "2") with { OccurredAt = at.AddSeconds(3) }, token);
+                var answer = Require(await inbox.ClaimAsync(token));
+                await worker.ProcessAsync(answer, token);
+                Assert.Equal("admitted/native", await Status(connectionString, answer.Id));
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }

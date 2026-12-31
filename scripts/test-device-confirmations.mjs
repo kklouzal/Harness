@@ -53,7 +53,7 @@ const run = { id: runBusy, ownerUserId: fixtureUserId, conversationId: chat, sta
   cacheWritePromptTokens: null, providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }
 const toolExecution = { id: toolRunning, ownerUserId: fixtureUserId, agentId: agentA, conversationId: chat, runId: runBusy, sequence: 1, runSequence: 1,
   providerCallId: 'call-rm', providerTurnId: null, providerToolName: 'exec', command: 'rm /home/me/projects/site/build/old.log', status: 'running',
-  stdout: '', stderr: '', error: null, exitCode: null, requestedAt: stamp(3), startedAt: stamp(3), completedAt: null, question: null }
+  stdout: '', stderr: '', error: null, exitCode: null, requestedAt: stamp(3), startedAt: stamp(3), completedAt: null }
 const snapshot = (confirmations) => ({ conversationId: chat, agentId: agentA,
   messages: [{ id: uuid(800), conversationId: chat, runId: null, runSequence: null, role: 'user', content: 'Clean the old build logs.', createdAt: stamp(2) }],
   runs: [run], reasoningMessages: [], toolExecutions: [toolExecution], execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null,

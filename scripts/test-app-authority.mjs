@@ -72,7 +72,7 @@ try {
   let messages = [{ id: 'message-a', conversationId, runId: null, runSequence: null, role: 'user', content: 'Original durable text', createdAt: stamp }]
   const tool = { id: 'tool-a', ownerUserId: owner, agentId, conversationId, runId: 'run-a', sequence: 0, runSequence: 0,
     providerCallId: 'call-a', providerTurnId: 'turn-a', providerToolName: 'exec', command: 'fixture', status: 'succeeded', stdout: 'Original output', stderr: '', error: null,
-    exitCode: 0, requestedAt: stamp, startedAt: stamp, completedAt: stamp, question: null }
+    exitCode: 0, requestedAt: stamp, startedAt: stamp, completedAt: stamp }
   let tools = [tool]
   const run = (id = currentRunId, status = runStatus) => ({ id, ownerUserId: owner, conversationId, status, createdAt: id === 'run-a' ? stamp : '2026-10-06T00:00:02Z', startedAt: id === 'run-a' ? stamp : '2026-10-06T00:00:02Z',
     completedAt: status === 'running' ? null : id === 'run-a' ? stamp : '2026-10-06T00:00:03Z', error: null, promptTokens: null, completionTokens: null,

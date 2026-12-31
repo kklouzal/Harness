@@ -59,8 +59,8 @@ export type MemoryRequestAttention = {
  * One bounded attention read (`GET /api/notifications/state/v2`, docs/api.md): at most
  * `attentionPageSize` questions, the exact owner total, keyset cursors, the conversations of every agent with a
  * pending question (`pendingConversationIds`: the newest questions' first, bounded by the server) and the selected
- * conversation's question. A `null` selected means that none was requested; a non-null selected with a null question
- * is authoritative absence.
+ * conversation's questions, oldest first. One question is one ask_user call, and a conversation can have several open.
+ * A `null` selected means that none was requested; a non-null selected without questions is authoritative absence.
  * `deviceConfirmations` is the exact total of pending device confirmations and the conversations
  * holding them, oldest first, at most `attentionPageSize`. `memoryRequests` is the exact total of failed explicit memory
  * requests across the owner's agents and the newest of them, at most `attentionPageSize`.
@@ -71,7 +71,7 @@ export type AttentionPage = {
   previousCursor: string | null
   nextCursor: string | null
   pendingConversationIds: string[]
-  selected: { conversationId: string, pendingQuestion: PendingUserQuestion | null } | null
+  selected: { conversationId: string, pendingQuestions: PendingUserQuestion[] } | null
   deviceConfirmations: { totalCount: number, conversations: DeviceConfirmationAttention[] }
   memoryRequests: { totalCount: number, requests: MemoryRequestAttention[] }
 }
@@ -132,6 +132,20 @@ function isPendingQuestion(question: unknown): question is PendingUserQuestion {
     isTimestamp(question.reminderDueAt)
 }
 
+const distinctQuestions = (questions: readonly PendingUserQuestion[]): boolean =>
+  new Set(questions.map((question) => question.executionId)).size === questions.length
+
+/** The questions' conversations in their order, each once, with how many of the questions are its own. */
+export function questionConversations(questions: readonly PendingUserQuestion[]): { question: PendingUserQuestion, count: number }[] {
+  const rows = new Map<string, { question: PendingUserQuestion, count: number }>()
+  for (const question of questions) {
+    const row = rows.get(question.conversationId)
+    if (row) row.count += 1
+    else rows.set(question.conversationId, { question, count: 1 })
+  }
+  return [...rows.values()]
+}
+
 /** The server's bound on pending device confirmations per conversation. */
 const maxConfirmationsPerConversation = 8
 const isCount = (value: unknown, minimum: number, maximum = Number.MAX_SAFE_INTEGER): value is number =>
@@ -188,33 +202,32 @@ export function decodeAttentionPage(value: unknown, request: AttentionRequest): 
   if (typeof totalCount !== 'number' || !Number.isSafeInteger(totalCount) || totalCount < 0) return null
   if (!Array.isArray(pendingQuestions) || pendingQuestions.length > attentionPageSize ||
       pendingQuestions.length > totalCount || !pendingQuestions.every(isPendingQuestion)) return null
-  if (new Set(pendingQuestions.map((question) => question.executionId)).size !== pendingQuestions.length ||
-      new Set(pendingQuestions.map((question) => question.conversationId)).size !== pendingQuestions.length) return null
+  if (!distinctQuestions(pendingQuestions)) return null
   if (!isCursor(previousCursor) || !isCursor(nextCursor)) return null
   if (!Array.isArray(pendingConversationIds) || pendingConversationIds.length > maxPendingConversations ||
       !pendingConversationIds.every(isId)) return null
   let decodedSelected: AttentionPage['selected'] = null
   if (request.conversationId === null ? selected !== null : !isRecord(selected) ||
       selected.conversationId !== request.conversationId ||
-      (selected.pendingQuestion !== null && (!isPendingQuestion(selected.pendingQuestion) ||
-        selected.pendingQuestion.conversationId !== request.conversationId))) return null
+      !Array.isArray(selected.pendingQuestions) || !selected.pendingQuestions.every(isPendingQuestion) ||
+      !distinctQuestions(selected.pendingQuestions) ||
+      selected.pendingQuestions.some((question) => question.conversationId !== request.conversationId)) return null
   if (isRecord(selected))
-    decodedSelected = { conversationId: request.conversationId!, pendingQuestion: selected.pendingQuestion as PendingUserQuestion | null }
+    decodedSelected = { conversationId: request.conversationId!, pendingQuestions: selected.pendingQuestions as PendingUserQuestion[] }
   return { totalCount, pendingQuestions, previousCursor, nextCursor, pendingConversationIds, selected: decodedSelected, deviceConfirmations,
     memoryRequests }
 }
 
 /**
- * What needs the owner across Harness (the badge and the tab title): the conversations whose question waits for an
- * answer, the device calls that wait for an approval and the failed memory requests, counted together, and a label
- * naming each.
+ * What needs the owner across Harness (the badge and the tab title): the questions that wait for an answer, the device
+ * calls that wait for an approval and the failed memory requests, counted together, and a label naming each.
  */
 export function attentionSummary(page: Pick<AttentionPage, 'totalCount' | 'deviceConfirmations' | 'memoryRequests'> | null): { count: number, label: string } {
   const questions = page?.totalCount ?? 0
   const approvals = page?.deviceConfirmations.totalCount ?? 0
   const memory = page?.memoryRequests.totalCount ?? 0
   const parts = [
-    ...questions > 0 ? [`${questions} ${questions === 1 ? 'conversation needs' : 'conversations need'} input`] : [],
+    ...questions > 0 ? [`${questions} ${questions === 1 ? 'question needs' : 'questions need'} an answer`] : [],
     ...approvals > 0 ? [`${approvals} device ${approvals === 1 ? 'action needs' : 'actions need'} approval`] : [],
     ...memory > 0 ? [`${memory} memory ${memory === 1 ? 'request' : 'requests'} failed`] : [],
   ]

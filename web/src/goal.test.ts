@@ -21,10 +21,11 @@ test('a snapshot has no goal field or a whole goal', () => {
 })
 
 test('a goal says where it stands', () => {
-  assert.equal(goalStatusText(goal(), false), 'Active')
-  assert.equal(goalStatusText(goal({ waiting: true }), true), 'Active')
-  assert.equal(goalStatusText(goal({ waiting: true }), false), 'Waiting for background work')
-  assert.equal(goalStatusText(goal({ status: 'blocked' }), false), 'Needs you')
+  assert.equal(goalStatusText(goal(), false, false), 'Active')
+  assert.equal(goalStatusText(goal({ waiting: true }), true, true), 'Active')
+  assert.equal(goalStatusText(goal({ waiting: true }), false, false), 'Waiting for background work')
+  assert.equal(goalStatusText(goal({ waiting: true }), false, true), 'Waiting for your answer')
+  assert.equal(goalStatusText(goal({ status: 'blocked' }), false, true), 'Needs you')
   assert.equal(goalFollowUpText(goal()), null)
   assert.equal(goalFollowUpText(goal({ followUps: 3 })), 'sent on 3 of 50 times')
   assert.equal(goalFollowUpText(goal({ status: 'met', followUps: 3 })), null)

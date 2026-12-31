@@ -138,8 +138,8 @@ public sealed class ToolSchemaParityTests
         ],
         ["ask_user"] =
         [
-            """{"prompt":"Which scope?","choices":[{"label":"Test","description":"Only tests"},{"label":"None"}],"allow_multiple":true,"allow_custom_response":true}""",
-            """{"prompt":"The plan is ready. Switch to Build mode?","choices":[{"label":"Switch to Build"},{"label":"Keep planning"}],"intent":"request_build_mode"}"""
+            """{"questions":[{"prompt":"Which scope?","choices":[{"label":"Test","description":"Only tests"},{"label":"None"}],"allow_multiple":true},{"prompt":"What is its name?"}]}""",
+            """{"questions":[{"prompt":"The plan is ready. Switch to Build mode?","choices":[{"label":"Switch to Build"},{"label":"Keep planning"}]}],"intent":"request_build_mode"}"""
         ],
         ["subagent"] =
         [

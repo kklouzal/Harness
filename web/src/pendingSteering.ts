@@ -1,8 +1,8 @@
 import type { PendingSteering, SkillChip } from './appTypes.ts'
 
 // Messages for the working agent that it has not got yet: steering that Harness accepted (POST /api/runs/{id}/steer
-// answered `pending`) and channel messages that wait behind the run. They reach the agent after its current step, or become
-// the next turn when the run ends first, and are messages of the transcript from then on. The conversation's live state
+// answered `pending`), an answer to an open question, and channel messages that wait behind the run. They reach the agent
+// after its current step, or become the next turn when the run ends first, and are messages of the transcript from then on. The conversation's live state
 // lists them (`pendingSteering`), so they survive a reload and show in every tab; the tab that sent one also remembers it
 // locally, only until the next live state arrives.
 
@@ -45,7 +45,9 @@ export function withoutWaiting(pending: PendingSteering, entryId: string): Pendi
     : requests.length === 0 ? null : { ...pending, count: pending.count - 1, requests }
 }
 
-/** When the agent gets what waits. */
-export const waitingText = (paused: boolean): string => paused
+/** When the agent gets what waits. `stepwise`: Harness runs the provider's tools and hands messages over between them;
+ * a provider that runs its own gets them as the next turn. */
+export const waitingText = (paused: boolean, stepwise: boolean): string => paused
   ? 'Waiting. The agent gets this once its provider answers again.'
-  : 'Waiting. The agent gets this after its current step. If it finishes first, this starts the next turn.'
+  : stepwise ? 'Waiting. The agent gets this after its current step. If it finishes first, this starts the next turn.'
+    : 'Waiting. The agent gets this as its next turn when it finishes.'

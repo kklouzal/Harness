@@ -305,7 +305,6 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
                 using var broadcaster = new AssistantDeltaBroadcaster();
-                using var notifications = new UserNotificationBroadcaster();
                 using var cancellation = new RunCancellationCoordinator();
                 using var wakeSignal = new ConversationWakeSignal();
                 var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wakeSignal);
@@ -374,7 +373,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var discovery = new ThinkingControlDiscovery(factory);
                 var adapter = Adapter(providerType, factory, discovery);
                 steering = new RunSteeringService(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-                    new ProviderPluginDescriptorCatalog([adapter]), new RunSteeringCoordinator(), cancellation, broadcaster, notifications);
+                    new ProviderPluginDescriptorCatalog([adapter]), new RunSteeringCoordinator(), cancellation, broadcaster);
                 var metrics = new StaticRunProviderAdapter(providerType,
                     new OpenAiChatStreamParser.ProviderTurn("unused", null, [], HarnessFinishReason.Completed, null));
                 Task ExecuteRunAsync(RunWorker.RunClaim claim, CancellationToken cancelled) => ExecuteClaimedRunAsync(fixture.ConnectionString, null,

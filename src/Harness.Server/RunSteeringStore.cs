@@ -233,18 +233,14 @@ internal static class RunSteeringStore
     // run and message (its staged files bound to that message, those removed meanwhile left out), and every later
     // queued row moves to that run and waits for its end, so each entry is one turn, in acceptance order.
     //
-    // The queue is held while the conversation waits for the person:
-    // - An open question (pending_user_questions). A queued message was written before the question existed, so it
-    //   neither answers nor removes it: nothing is promoted while the conversation has one. The rows stay pending on
-    //   the ended run. The question's removal (answered, dismissed, or superseded by a turn) fires the same function
-    //   through pending_user_questions_release_turn_queue, in that commit: with a turn now active (the answer) the
-    //   rows move to it and follow its end; with none the first row becomes the next turn.
-    // - harness.hold_turn_queue = 'on' in the ending transaction (ConversationTurnQueueService.StopAndHoldAsync, for
-    //   a deletion that must stop the run first): the rows stay for the deletion to discard, or, if it is refused,
-    //   for the person.
-    // So the function serves the conversation, not one run: at every run end and question removal it takes each ended
-    // run that still has pending rows, oldest waiting row first. Rows held with no question open are sent by the
-    // next such event, which in practice is the end of the next turn.
+    // harness.hold_turn_queue = 'on' in the ending transaction (ConversationTurnQueueService.StopAndHoldAsync, for a
+    // deletion that must stop the run first) holds the queue: the rows stay for the deletion to discard, or, if it is
+    // refused, for the person. So the function serves the conversation, not one run: at every run end it takes each ended
+    // run that still has pending rows, oldest waiting row first, and held rows are sent by the end of the next turn.
+    //
+    // An open question holds nothing: no message ends it (PendingUserQuestionStore), so a queued message is an ordinary
+    // turn, whose input says that the question is still open. The answer to a question given while a run works is a
+    // 'boundary' row (ConversationTurnQueueService.AnswerAsync), so it always goes before the queued messages.
     internal const string HoldSetting = "harness.hold_turn_queue";
 
     internal const string QueueSchemaSql = """
@@ -279,15 +275,10 @@ internal static class RunSteeringStore
         BEGIN
             -- A deletion that stops the run first keeps what waits behind it unsent.
             IF current_setting('harness.hold_turn_queue', true) = 'on' THEN RETURN NULL; END IF;
-            IF TG_TABLE_NAME = 'runs' THEN
-                -- Deferred to commit: re-read the final row, which may since have been
-                -- deleted with its conversation (cascading these requests too).
-                SELECT conversation_id INTO target_conversation
-                FROM runs WHERE id=NEW.id AND status NOT IN ('queued','running');
-            ELSE
-                -- A question was removed (pending_user_questions_release_turn_queue).
-                target_conversation := OLD.conversation_id;
-            END IF;
+            -- Deferred to commit: re-read the final row, which may since have been
+            -- deleted with its conversation (cascading these requests too).
+            SELECT conversation_id INTO target_conversation
+            FROM runs WHERE id=NEW.id AND status NOT IN ('queued','running');
             IF target_conversation IS NULL THEN RETURN NULL; END IF;
             -- The run that just ended, and any ended run whose queue was held. Each run's row lock orders this with
             -- a message that joins a held queue (ConversationTurnQueueService).
@@ -306,9 +297,8 @@ internal static class RunSteeringStore
                 next_message := NULL;
                 -- The ended run held the conversation's single active slot, and other
                 -- writers saw it active until this commit, so normally none exists.
-                -- A run that is active anyway (the answer to a question whose removal
-                -- released a held queue; defensively, any other) takes the requests at
-                -- its own boundary or end instead of failing this transaction. A queued
+                -- Defensively, a run that is active anyway takes the requests at its
+                -- own boundary or end instead of failing this transaction. A queued
                 -- message joins only a run an ordinary turn can follow, as at acceptance;
                 -- behind any other it stays where it is until that run has ended.
                 SELECT active.id, COALESCE(scope.kind='ordinary', FALSE)
@@ -340,12 +330,6 @@ internal static class RunSteeringStore
                         CONTINUE;
                     END IF;
                     IF owner_run IS NULL AND next_run IS NULL THEN
-                        -- Held: the conversation waits for the person's answer. Only queued rows are left here
-                        -- (steering is ordered first and, like any turn, supersedes the question).
-                        IF pending.disposition='queued' AND EXISTS (SELECT 1 FROM pending_user_questions question
-                                WHERE question.conversation_id=ended.conversation_id) THEN
-                            EXIT;
-                        END IF;
                         next_run := gen_random_uuid();
                         next_message := gen_random_uuid();
                         -- Acceptance admits only ordinary-scope, non-scheduled runs.
@@ -370,18 +354,6 @@ internal static class RunSteeringStore
                                 AND staged.source_tool_execution_id IS NULL
                                 AND staged.source_channel_event_id IS NULL) kept
                         WHERE attachment.id=kept.id AND attachment.message_id IS NULL;
-                        -- Like any admitted turn, steering that forms the next turn supersedes an open question.
-                        WITH cleared AS (
-                            DELETE FROM pending_user_questions question
-                            WHERE question.owner_user_id=ended.owner_user_id
-                              AND question.conversation_id=ended.conversation_id
-                              AND EXISTS (SELECT 1 FROM runs asking WHERE asking.id=question.run_id
-                                  AND asking.execution_scope_id=ended.execution_scope_id)
-                            RETURNING tool_execution_id
-                        )
-                        DELETE FROM user_notification_events event USING cleared
-                        WHERE event.owner_user_id=ended.owner_user_id
-                          AND event.question_execution_id=cleared.tool_execution_id;
                         owner_run := next_run;
                     ELSIF owner_run IS NULL AND pending.disposition='queued' THEN
                         -- One turn per queued message: it waits for the end of the turn just formed.
@@ -404,10 +376,8 @@ internal static class RunSteeringStore
         END
         $function$ LANGUAGE plpgsql;
 
+        -- Up to schema 65 an open question held the queue, and its removal sent it on.
         DROP TRIGGER IF EXISTS pending_user_questions_release_turn_queue ON pending_user_questions;
-        CREATE CONSTRAINT TRIGGER pending_user_questions_release_turn_queue
-            AFTER DELETE ON pending_user_questions DEFERRABLE INITIALLY DEFERRED
-            FOR EACH ROW EXECUTE FUNCTION promote_pending_run_steering();
         """;
 
     // Schema 21's down step for the queue: messages still queued are deleted (schema 20 has nowhere to keep them), then
@@ -426,7 +396,7 @@ internal static class RunSteeringStore
     // FirstReceipt names the first append (conversation_input_appends.receipt), where an active memory note goes. Joins: these
     // follow-ups come right after others, with no work in between, so a rebuilt prompt has all of them in one message
     // (DeliveredInput.Read) and the live one must too.
-    internal sealed record BoundaryDelivery(string Content, bool ClearedPendingQuestion, string FirstReceipt = "",
+    internal sealed record BoundaryDelivery(string Content, string FirstReceipt = "",
         IReadOnlyList<ChannelChatterChange>? Chatter = null, bool Joins = false);
 
     // Called at a tool-group boundary of the active run. Requests that no longer
@@ -439,17 +409,15 @@ internal static class RunSteeringStore
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        Guid scopeId;
         // NO KEY, as RunWorker's output fences: it excludes the steering API and every writer of the run row, not a
         // foreign-key check of a row referencing the run.
         await using (var run = new NpgsqlCommand("""
-            SELECT execution_scope_id FROM runs WHERE id=@run AND owner_user_id=@owner
+            SELECT 1 FROM runs WHERE id=@run AND owner_user_id=@owner
                 AND conversation_id=@conversation AND status='running' FOR NO KEY UPDATE;
             """, connection, transaction))
         {
             AddRun(run, claim);
-            if (await run.ExecuteScalarAsync(cancellationToken) is not Guid scope) return null;
-            scopeId = scope;
+            if (await run.ExecuteScalarAsync(cancellationToken) is null) return null;
         }
         var pending = new List<(Guid Id, DateTime CreatedAt, string RequestId, string Content)>();
         await using (var select = new NpgsqlCommand("""
@@ -627,12 +595,8 @@ internal static class RunSteeringStore
             before.Parameters.AddWithValue("count", delivered.Count);
             joins = await before.ExecuteScalarAsync(cancellationToken) is true;
         }
-        // Delivered user input supersedes an open question of this run's scope, as
-        // for native steering and admitted turns.
-        var cleared = await PendingUserQuestionStore.ClearAsync(connection, transaction,
-            claim.OwnerUserId, claim.ConversationId, null, cancellationToken, scopeId);
         await transaction.CommitAsync(cancellationToken);
-        return new(string.Join("\n\n", delivered.Select(content => Addition.TrimStart('\n') + content)), cleared, firstReceipt!,
+        return new(string.Join("\n\n", delivered.Select(content => Addition.TrimStart('\n') + content)), firstReceipt!,
             chatterChanges, joins);
     }
 

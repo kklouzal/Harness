@@ -144,8 +144,7 @@ public sealed class ModelFacingContractTests
         const string json = "{\"prompt\":\"Which result?\",\"choices\":[{\"label\":\"Keep\"},{\"label\":\"Revise\"}]}";
         Assert.True(AskUserTool.TryParseArguments(json, out var question, out var error));
         Assert.Null(error);
-        Assert.False(question!.AllowMultiple);
-        Assert.False(question.AllowCustomResponse);
+        Assert.False(Assert.Single(question!.Questions).AllowMultiple);
         Assert.Contains("Final tool", AskUserTool.ToolDefinition.Description);
         Assert.Contains("Final tool", ContextTools.CompactToolDefinition.Description);
     }

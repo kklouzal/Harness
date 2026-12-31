@@ -142,7 +142,7 @@ function sourceInput(): Parameters<typeof captureContextEstimateSource>[0] {
     tools: [{ id: 'tool', ownerUserId: 'owner', agentId: 'agent', conversationId: 'conversation-a', runId: 'run', sequence: 0,
       runSequence: 0, providerCallId: 'call', providerTurnId: 'turn', providerToolName: 'exec', command: 'echo fixture', status: 'succeeded',
       stdout: 'original output', stderr: '', error: null, exitCode: 0, requestedAt: '2026-10-06T12:00:00Z', startedAt: null,
-      completedAt: '2026-10-06T12:00:01Z', question: null }],
+      completedAt: '2026-10-06T12:00:01Z' }],
     runs: [], compactions: [],
   }
 }
