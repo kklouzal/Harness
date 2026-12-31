@@ -733,6 +733,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           pausedRun={pausedRun}
           pendingCompaction={pendingCompaction}
           providerActivity={providerActivity}
+          sending={null}
           serverClockOffset={serverClockOffset}
           takeBackSteering={null}
           toolCallStarts={visibleToolCallStarts}

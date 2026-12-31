@@ -314,7 +314,8 @@ try {
     const reads = historyReads(app.state, conversationId)
     assert.deepEqual(reads.filter((read) => read.tail === 'history-window'), [{ tail: 'history-window', from: null, before: null, limit: String(ITEMS) }])
     for (const list of lists) assert.deepEqual(reads.filter((read) => read.tail === list).map(({ from, before }) => [from, before]), [[floor, null]], list)
-    assert.equal(await shown('Reply 21').count(), 1)
+    // The newest rows show first, the others some frames later.
+    await shown('Reply 21').waitFor({ state: 'attached' })
     assert.equal(await shown('Reply 20').count(), 0)
     assert.equal(await page.getByRole('button', { name: 'Load older history', exact: true }).count(), 1)
     // Not a multi-user channel conversation: no chatter toggle, no chatter read.
@@ -370,7 +371,7 @@ try {
 
   await check('after a failed first read, a complete live snapshot is the held window: a later repair removes none of its rows', async () => {
     const small = history('33333333-3333-4333-8333-333333333333', 'ddddddd', 25)
-    const view = await openApp(small, 'Short conversation', { failWindowStarts: 1 })
+    const view = await openApp(small, 'Short conversation', { failWindowStarts: 2 })
     const shownHere = (text) => view.page.locator('.messages').getByText(text, { exact: true })
     await view.page.goto(view.origin)
     await view.page.getByText(/Full conversation history could not be loaded/).waitFor()
@@ -581,7 +582,7 @@ try {
     const floor = String(stepSequence(168))
     const opened = sequenceReads(view.state, long.conversationId)
     for (const list of lists) assert.deepEqual(windowOf(opened, list), [[floor, null]], list)
-    assert.equal(await shownHere('Step 168').count(), 1)
+    await shownHere('Step 168').waitFor({ state: 'attached' })
     assert.equal(await shownHere('Step 167').count(), 0)
     // A repair reads the same window, and removes a row deleted inside it.
     let start = view.state.reads.length
@@ -1010,7 +1011,7 @@ try {
 
     await check('chatter: a long conversation reads the newest page after its held window\'s first row', async () => {
       assert.deepEqual(reads, [{ after: floorTime, before: null, limit: 200 }])
-      assert.equal(await shownText('Chatter 27.4').count(), 1)
+      await shownText('Chatter 27.4').waitFor({ state: 'attached' })
       assert.equal(await shownText('Chatter 27.3').count(), 0)
       const keys = await historyKeys(page)
       assert.ok(keys.indexOf('chatter:earlier') === keys.indexOf(`chatter:${id('fffffff1', 274)}`) - 1, 'Load earlier sits before the oldest bubble')

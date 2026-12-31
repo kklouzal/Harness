@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  conversationIdsPath, conversationPagePath, createConversationDirectory, decodeConversationDirectoryChange, stampConversationActivity,
+  createConversationDirectory, decodeConversationDirectoryChange, stampConversationActivity,
   type ConversationDirectoryView,
 } from './conversationDirectory.ts'
+import { conversationIdsPath, conversationPagePath } from './conversationPaths.ts'
 import { listedChats } from './chatSelection.ts'
 
 type Row = { id: string; title: string; projectId: string | null; parentConversationId?: string | null; cronJobId?: string | null; lastActivityAt?: string | null }

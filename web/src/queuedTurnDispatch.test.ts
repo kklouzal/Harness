@@ -46,6 +46,22 @@ test('an answer to a question that is no longer pending lets go of the question,
   assert.deepEqual(other.queue(), [{ ...answer, phase: 'failed', error: 'The selected provider is disabled.' }])
 })
 
+test('a turn on its way as the next turn is named to the page; one that goes to the queue is not', async () => {
+  const sending: (string | null)[] = []
+  const turn: QueuedTurn = { id: 'queued-9', content: 'next', phase: 'pending' }
+  const idle = environment([turn], async () => ({}), { onSending: (turnId) => sending.push(turnId) })
+  dispatchQueuedHead(idle.value)
+  assert.deepEqual(sending, ['queued-9'], 'at once, before the server answers')
+  assert.equal(idle.queue()[0]?.phase, 'dispatching')
+  await settled()
+
+  sending.length = 0
+  const working = environment([turn], async () => ({ disposition: 'answered' }), { onSending: (turnId) => sending.push(turnId), activeRun, latestRun: activeRun, runs: [activeRun] })
+  dispatchQueuedHead(working.value)
+  await settled()
+  assert.deepEqual(sending, [null])
+})
+
 const entry = (id: string, requestId: string, content: string) =>
   ({ id, requestId, queueVersion: 'a'.repeat(64), runId: 'run-active', content, attachments: [], createdAt: '2026-11-11T10:00:00.000Z' })
 const activeRun = { id: 'run-active', status: 'running' } as NonNullable<QueuedTurnDispatchEnvironment['activeRun']>

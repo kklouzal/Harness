@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  compareRunOrder, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyListPath, historyPath, historyRelease,
-  historyWindowCut, readHistory, releasedHistoryFloor, withinHistoryWindow, HISTORY_RELEASE_ITEMS, HISTORY_WINDOW_ITEMS,
+  compareRunOrder, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyRelease,
+  historyWindowCut, readHistory, releasedHistoryFloor, withinHistoryWindow, HISTORY_RELEASE_ITEMS,
   type HistoryCutRow,
 } from './historyWindow.ts'
+import { HISTORY_WINDOW_ITEMS, historyListPath, historyPath } from './conversationPaths.ts'
 
 const run = (id: string, createdAt: string, status = 'succeeded') => ({ id, createdAt, status })
 

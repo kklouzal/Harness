@@ -9,6 +9,7 @@ import { channelConversationBadge, type ChannelConversation } from './channelCon
 import type { ConversationDirectoryView } from './conversationDirectory.ts'
 import { ProjectSection, type ProjectSectionProps } from './ProjectSection.tsx'
 import { ConfirmButton, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { onMousePress } from './earlyReads.ts'
 import { useFocusAfter } from './focusRestore.ts'
 import { Icon } from './icons.tsx'
 import { chatSetupCopy, type ChatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
@@ -49,6 +50,8 @@ type ConversationRailProps = {
   newConversation: () => void
   newProject: () => void
   openConversation: (conversationId: string) => void
+  /** The mouse went down on a conversation's row: what it shows can be read before the click opens it. */
+  pressConversation: (conversationId: string) => void
   /** Opens Memory Wiki → Memory status for an agent whose memory request failed. */
   openMemoryStatus: (agentId: string) => void
   /** Opens a message-search hit's conversation at that message. */
@@ -73,7 +76,7 @@ function activityLabel(conversation: Conversation): string {
  */
 export const ConversationRail = memo(function ConversationRail({
   agents, chats, directory, showOlder, projects, channelConversations, attention, selectedConversationId, agentsLoadFailed, loadingConversations,
-  setup, administrator, openSetup, creating, newConversation, newProject, openConversation, openMemoryStatus, openMessageHit, notice, manageControls,
+  setup, administrator, openSetup, creating, newConversation, newProject, openConversation, pressConversation, openMemoryStatus, openMessageHit, notice, manageControls,
 }: ConversationRailProps) {
   const page = attention.page
   const agentNames = useMemo(() => new Map(agents.map((agent) => [agent.id, agent.name])), [agents])
@@ -217,6 +220,7 @@ export const ConversationRail = memo(function ConversationRail({
                 ? ' conversation-needs-input' : ''}`}
               key={conversation.id}
               onClick={() => openConversation(conversation.id)}
+              onPointerDown={onMousePress(() => pressConversation(conversation.id))}
               type="button"
             >
               <Icon name="chat" />

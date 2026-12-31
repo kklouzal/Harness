@@ -3,6 +3,7 @@ import {
   decodeConversationMessages, decodeConversationReasoning, decodeConversationRuns, decodeConversationToolExecutions, decodeRunsProviderMetrics,
 } from './appState.ts'
 import type { Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
+import { HISTORY_WINDOW_ITEMS, historyPath, type HistoryCursor, type HistoryRange } from './conversationPaths.ts'
 import { isRecord } from './jsonValues.ts'
 import { compareText, compareTimestamps } from './timestampOrder.ts'
 
@@ -14,12 +15,6 @@ import { compareText, compareTimestamps } from './timestampOrder.ts'
 // that follows the newest history lets go of older windows again once it holds two windows' worth, so that the window it
 // reconciles stays bounded while the conversation, or one run, grows.
 
-/** Messages and tool rows in one window: the newest on open, then one more per scroll past the top. */
-export const HISTORY_WINDOW_ITEMS = 200
-
-/** A history position: a run, and the run sequence inside it where the window starts (null: the run's start). */
-export type HistoryCursor = { runId: string; runSequence: number | null }
-
 /** The first position of the loaded history when older history exists; null when the whole history is loaded. */
 export type HistoryFloor = (HistoryCursor & { createdAt: string }) | null
 
@@ -29,27 +24,7 @@ type RunKey = { id: string; createdAt: string }
 export const compareRunOrder = (left: RunKey, right: RunKey) =>
   compareTimestamps(left.createdAt, right.createdAt) || compareText(left.id, right.id)
 
-const conversationPath = (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}`
-
 const isRunSequence = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
-
-/** What one history read covers: the newest window of HISTORY_WINDOW_ITEMS, or with `from` everything from that position
- * on (null: from the first run); either up to `before` when it is given. */
-export type HistoryRange = { from?: HistoryCursor | null; before?: HistoryCursor }
-
-const addCursor = (query: URLSearchParams, name: 'from' | 'before', cursor: HistoryCursor | null | undefined) => {
-  if (!cursor) return
-  query.set(`${name}RunId`, cursor.runId)
-  if (cursor.runSequence !== null) query.set(`${name}RunSequence`, String(cursor.runSequence))
-}
-const withQuery = (path: string, query: URLSearchParams) => query.size > 0 ? `${path}?${query}` : path
-
-export function historyPath(conversationId: string, { from, before }: HistoryRange): string {
-  const query = new URLSearchParams(from === undefined ? { limit: String(HISTORY_WINDOW_ITEMS) } : undefined)
-  addCursor(query, 'from', from)
-  addCursor(query, 'before', before)
-  return withQuery(`${conversationPath(conversationId)}/history`, query)
-}
 
 /** One window of the history: its first position (null when it reaches the first run) and its rows. Reasoning and older
  * tool rows carry sizes; their text is read when a row opens. */
@@ -79,13 +54,6 @@ function decodeHistory(value: unknown, conversationId: string): HistoryWindow {
     runs: decodeConversationRuns(decodeRunsProviderMetrics(value.runs), conversationId),
     toolExecutions: decodeConversationToolExecutions(value.toolExecutions, conversationId),
   }
-}
-
-/** One list from the position `from` on; whole when it is null. */
-export function historyListPath(conversationId: string, list: 'messages' | 'runs', from: HistoryCursor | null): string {
-  const query = new URLSearchParams()
-  addCursor(query, 'from', from)
-  return withQuery(`${conversationPath(conversationId)}/${list}`, query)
 }
 
 /** The floor after a read of the window that starts at `from`; its run is among `runs`: the read runs (a run sits at its

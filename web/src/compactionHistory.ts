@@ -1,6 +1,7 @@
 import { api } from './appApi.ts'
 import { isConversationCompaction } from './appState.ts'
 import type { ConversationCompaction } from './appTypes.ts'
+import { olderCompactionsPath, recentCompactionsPath } from './conversationPaths.ts'
 import { compareTimestamps } from './timestampOrder.ts'
 
 /** The most rows one compaction list returns. */
@@ -86,11 +87,9 @@ export function createCompactionReader(conversationId: string) {
   // The oldest row read so far; undefined before the first read, null once nothing older exists.
   let covered: ConversationCompaction | null | undefined
   const older = new Map<string, ConversationCompaction>()
-  const page = async (succeededOnly: boolean, signal: AbortSignal): Promise<ConversationCompaction[]> => {
+  const page = async (succeededOnly: boolean, signal: AbortSignal, request: typeof api = api): Promise<ConversationCompaction[]> => {
     const before = covered ?? null
-    const query = new URLSearchParams(succeededOnly ? { succeededOnly: 'true' } : { history: 'true' })
-    if (before) query.set('beforeId', before.id)
-    const items = await api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/compactions?${query}`, { signal })
+    const items = await request<unknown>(succeededOnly ? olderCompactionsPath(conversationId, before?.id ?? null) : recentCompactionsPath(conversationId), { signal })
     signal.throwIfAborted()
     if (!Array.isArray(items) || items.length > COMPACTION_PAGE) throw new Error('Invalid compaction history page.')
     const read: ConversationCompaction[] = []
@@ -105,7 +104,7 @@ export function createCompactionReader(conversationId: string) {
     return read
   }
   return {
-    recent: (signal: AbortSignal) => { covered = undefined; return page(false, signal) },
+    recent: (signal: AbortSignal, request?: typeof api) => { covered = undefined; return page(false, signal, request) },
     async cover(from: string | null, signal: AbortSignal): Promise<ConversationCompaction[]> {
       while (covered !== null && (covered === undefined || from === null || compareTimestamps(covered.createdAt, from) >= 0))
         for (const item of await page(true, signal)) older.set(item.id, item)

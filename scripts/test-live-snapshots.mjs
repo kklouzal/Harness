@@ -576,6 +576,8 @@ try {
     createdAt: '2026-10-06T00:03:00.500Z', completedAt: '2026-10-06T00:03:00.600Z', active: true }
   const fallbackRun = { ...fixtureRuns[0], id: 'fallback-run', status: 'succeeded', completedAt: '2026-10-06T00:04:00Z' }
   fixtureCompactions = [fallbackSummary]; fixtureRuns = [fallbackRun]; fixtureSessions = []; fail = true
+  // A page that has not shown this conversation yet: one it has keeps its rows (knownConversations.ts).
+  await page.reload()
   await page.getByRole('button', { name: /^Live fixture/ }).click()
   await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
   await idle()
@@ -695,6 +697,8 @@ try {
   const beforeBootstrapReads = reads, beforeCompactionResponses = compactionResponses.length
   hold = true
   await page.reload()
+  // The page asks for these before the application has loaded and opened the conversation's event stream.
+  await page.waitForFunction(() => window.__liveFixture?.urls().some(url => url.includes('/conversations/')))
   await eventually(() => held !== null && compactionResponses.length > beforeCompactionResponses)
   assert.ok(compactionResponses.slice(beforeCompactionResponses).every(response => response.ids.length === 0))
   const newBootstrapSummary = { ...newerSummary, id: 'new-bootstrap-summary', parentCompactionId: null,

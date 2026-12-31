@@ -59,9 +59,11 @@ import { conversationSearchPath, decodeConversationSearch, orderConversationsByA
 import { healthPollDelay, liveHealth, readyHealth } from './shellStatus.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { conversationKind, listedChats, subagentNavigation } from './chatSelection.ts'
+import { conversationIdsPath, conversationPagePath } from './conversationPaths.ts'
 import { decodeAgents, decodeConversationPage } from './workspaceContracts.ts'
+import { earlyReads } from './earlyReads.ts'
 import {
-  conversationIdsPath, conversationPagePath, createConversationDirectory, decodeConversationDirectoryChange, emptyConversationDirectory,
+  createConversationDirectory, decodeConversationDirectoryChange, emptyConversationDirectory,
   type ConversationDirectoryView,
 } from './conversationDirectory.ts'
 import type {
@@ -317,8 +319,8 @@ export function App({ session }: { session: AccountSession }) {
   const neededConversations = useStableCallback(() => [startupRef.current?.linked, startupRef.current?.restored,
     selectedConversationIdRef.current, pendingAttachmentWork?.conversationId, ...composerWorkIds(composerSessionRef.current)].filter((id) => typeof id === 'string'))
   const [directory] = useState(() => createConversationDirectory<Conversation>({
-    readPage: async (before, limit, signal) => decodeConversationPage(await api<unknown>(conversationPagePath({ before, limit }), { signal })),
-    readIds: async (ids, signal) => decodeConversationPage(await api<unknown>(conversationIdsPath(ids), { signal })).conversations,
+    readPage: async (before, limit, signal) => decodeConversationPage(await earlyReads.read<unknown>(conversationPagePath({ before, limit }), { signal })),
+    readIds: async (ids, signal) => decodeConversationPage(await earlyReads.read<unknown>(conversationIdsPath(ids), { signal })).conversations,
     needed: neededConversations,
     inProject: (conversationId) => chatRef.current?.listedCodingConversation(conversationId) ?? null,
     publish: setDirectoryView,
@@ -552,7 +554,7 @@ export function App({ session }: { session: AccountSession }) {
     selectableProviders: (catalog) => catalog.providers, setProvidersLoading: setSharedProvidersLoading, setProviderError,
     setProvidersReadFailed: setSharedProvidersReadFailed, setSelectedSettingsProviderId, api,
   })
-  const loadProviders = async (signal?: AbortSignal, plugins?: ProviderPluginDescriptor[]): Promise<boolean> => {
+  const loadProviders = async (signal?: AbortSignal, plugins?: ProviderPluginDescriptor[] | Promise<ProviderPluginDescriptor[]>): Promise<boolean> => {
     const [visible, shared] = await Promise.all([
       loadVisibleProviders(signal, plugins),
       administrator ? loadSharedProviders(signal, plugins) : Promise.resolve(true),
@@ -621,8 +623,8 @@ export function App({ session }: { session: AccountSession }) {
 
     refreshProviderStatus()
 
-    void loadProviderPlugins(controller.signal)
-      .then((plugins) => loadProviders(controller.signal, plugins))
+    const plugins = loadProviderPlugins(controller.signal)
+    void Promise.all([plugins, loadProviders(controller.signal, plugins)])
       .catch((error) => {
         if (!controller.signal.aborted) {
           setProviderError(error instanceof Error ? error.message : 'Provider plugins could not be loaded.')
@@ -642,7 +644,7 @@ export function App({ session }: { session: AccountSession }) {
   }, [setChannelError])
   useEffect(() => {
     const controller = new AbortController()
-    api<unknown>('/api/agents', { signal: controller.signal })
+    earlyReads.read<unknown>('/api/agents', { signal: controller.signal })
       .then((value) => {
         if (controller.signal.aborted) return
         const items = decodeAgents(value)
@@ -1260,6 +1262,7 @@ export function App({ session }: { session: AccountSession }) {
         attention={attention}
         providerPlugins={providerPlugins}
         providers={providers}
+        providersLoaded={providersLoaded}
         queuedTurnsByConversation={queuedTurnsByConversation}
         ref={chatRef}
         contextSettings={contextSettings}
