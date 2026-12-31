@@ -285,8 +285,10 @@ internal static partial class ChannelMcpElicitations
                 if (presentedIds.Count == 0) return Answer.None;
                 // A reply to a request's message names it. Otherwise nothing here is an answer while a question of the agent
                 // (ask_user) is open at the address too: a "1" meant for that one must not approve a call.
+                // A reply to any other message is about that one.
                 if (named is { } request) presentedIds.IntersectWith([request]);
-                else if (await ChannelQuestions.OpenHereAsync(connection, ownerDb.Transaction, receipt, conversationId, token)) presentedIds.Clear();
+                else if (receipt.RepliedTo is not null || presentedIds.Count > 1
+                         || await ChannelQuestions.OpenHereAsync(connection, ownerDb.Transaction, receipt, conversationId, token)) presentedIds.Clear();
                 var questions = service is null ? []
                     : (await McpElicitationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId, conversationId, token))
                         .Where(view => presentedIds.Contains(view.Id))

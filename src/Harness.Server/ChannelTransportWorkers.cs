@@ -477,7 +477,8 @@ internal sealed class ChannelInboxStore(
 
     // steering: the active run that may take this waiting message at a tool-group
     // boundary (RunSteeringStore); recomputed, or cleared, at every attempt. dispositionDetail: why a message
-    // that waits to be answered addresses the agent. An accepted model wake survives unrelated retries.
+    // that waits to be answered addresses the agent. An accepted model wake survives unrelated retries, and what a message
+    // waits for survives a retry after a storage failure: it was read before (ChannelQuestions.FollowsCardAsync).
     internal async Task RequeueAsync(
         ChannelInboundReceipt receipt,
         TimeSpan delay,
@@ -492,7 +493,8 @@ internal sealed class ChannelInboxStore(
             SET status = 'received',
                 disposition = CASE WHEN disposition='attachment_cleanup_pending' THEN disposition
                     WHEN turn_revision=@revision AND source_mutation_revision=@source_revision
-                    THEN CASE WHEN @keep_model_wake THEN disposition ELSE @disposition END ELSE 'source_changed' END,
+                    THEN CASE WHEN @keep_model_wake OR @disposition='storage_retry' AND disposition IS NOT NULL
+                        THEN disposition ELSE @disposition END ELSE 'source_changed' END,
                 available_at = clock_timestamp() + CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @delay ELSE interval '0' END,
                 steering_run_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_run END,
                 steering_binding_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_binding END,

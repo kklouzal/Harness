@@ -320,7 +320,11 @@ internal static partial class ChannelQuestions
     /// Whether a card is what a message directly follows: that of the question of a call, or of a request for input or approval
     /// (<see cref="ChannelMcpElicitations"/>), by its id. The card was there before it, and nobody, the agent included, wrote
     /// anything at that address in between. Otherwise a "2" or "Yes" can be about something else: it was written before the
-    /// question and waited for the run that asked it, or it answers another person, or the agent's later words.
+    /// question and waited for the run that asked it, or it answers another person, or the agent's later words. What cannot be
+    /// known counts as something in between, because an answer can run a command: a card whose sending was not confirmed; a
+    /// message of the agent that is being sent; words that came while the card was being sent; and a connection made after the
+    /// card, whose missed messages may still be on their way. For a request a message is judged once, when it is first read: it
+    /// waits as an ordinary one afterwards and must not approve a call because another request ended meanwhile, or by an edit.
     /// </summary>
     internal static async Task<bool> FollowsCardAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         ChannelInboundReceipt receipt, Guid asked, CancellationToken token)
@@ -331,17 +335,27 @@ internal static partial class ChannelQuestions
                 AND {alias}.native_conversation_id=current.native_conversation_id
                 AND {alias}.native_thread_id IS NOT DISTINCT FROM current.native_thread_id
             """;
+        // People can see a message from some moment between here and dispatched_at, when the channel confirmed it.
+        static string SendingBegan(string alias) => $"""
+            COALESCE((SELECT max(attempt.started_at) FROM channel_delivery_attempts attempt WHERE attempt.outbox_id={alias}.id), {alias}.dispatched_at)
+            """;
         await using var command = new NpgsqlCommand($"""
             SELECT EXISTS (SELECT 1 FROM channel_inbound_events current
                 JOIN channel_outbox card ON {SameAddress("card")} AND card.presentation->>'kind'='question'
                     AND (card.source_elicitation_id=@asked
                         OR card.source_elicitation_id IS NULL AND card.presentation->'question'->>'id'=replace(@asked::text, '-', ''))
-                    AND card.dispatched_at < current.created_at
+                    AND card.status='sent' AND card.dispatched_at < LEAST(current.created_at, current.occurred_at)
                 WHERE current.id=@id AND current.owner_user_id=@owner
+                  AND (card.source_elicitation_id IS NULL OR current.disposition IS NULL
+                      OR current.disposition IN ('native_visibility_pending', 'storage_retry'))
+                  AND NOT EXISTS (SELECT 1 FROM channel_account_runtime link WHERE link.account_id=current.account_id
+                      AND link.connected_at > card.dispatched_at AND link.connected_at <= current.created_at)
                   AND NOT EXISTS (SELECT 1 FROM channel_outbox later WHERE {SameAddress("later")} AND later.id<>card.id
-                      AND later.dispatched_at >= card.dispatched_at AND later.dispatched_at < current.created_at)
+                      AND later.status IN ('sending', 'sent', 'indeterminate') AND later.updated_at >= card.dispatched_at
+                      AND {SendingBegan("later")} >= card.dispatched_at AND {SendingBegan("later")} < current.created_at)
                   AND NOT EXISTS (SELECT 1 FROM channel_inbound_events said WHERE {SameAddress("said")} AND said.id<>current.id
-                      AND said.kind='message' AND said.created_at >= card.dispatched_at AND said.created_at <= current.created_at));
+                      AND said.kind IN ('message', 'command') AND said.created_at >= {SendingBegan("card")}
+                      AND said.created_at <= current.created_at));
             """, connection, transaction);
         command.Parameters.AddWithValue("asked", asked);
         command.Parameters.AddWithValue("id", receipt.Id);
