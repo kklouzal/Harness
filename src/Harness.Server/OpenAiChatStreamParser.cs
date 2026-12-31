@@ -489,7 +489,7 @@ internal static class OpenAiChatStreamParser
 
     /// <summary>
     /// A non-streaming reply's cache counts and native timings: the same usage details and per-dialect blocks a stream's
-    /// final frame carries (TensorFold's <c>tensorfold</c>, llama.cpp's <c>timings</c>, vLLM's <c>metrics</c>), read by the
+    /// final frame carries (TensorFold's <c>providerone</c> or <c>tensorfold</c>, llama.cpp's <c>timings</c>, vLLM's <c>metrics</c>), read by the
     /// same parsers and refused on the same terms. Prompt and completion counts stay with the reply's own envelope reader.
     /// </summary>
     internal static (long? CachedPromptTokens, long? CacheWritePromptTokens, HarnessProviderMetrics? Metrics) ReadCompletionTelemetry(
@@ -537,7 +537,8 @@ internal static class OpenAiChatStreamParser
                 when TryGetUniqueProperty(root, "metrics", providerLabel, out var reported) =>
                 ParseVllmMetrics(reported, providerLabel),
             OpenAiChatTelemetryDialect.TensorFold
-                when TryGetUniqueProperty(root, "tensorfold", providerLabel, out var tensorFold) =>
+                when TryGetUniqueProperty(root, "providerone", providerLabel, out var tensorFold)
+                    || TryGetUniqueProperty(root, "tensorfold", providerLabel, out tensorFold) =>
                 ParseTensorFoldMetrics(tensorFold, providerLabel),
             _ => null
         };

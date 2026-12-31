@@ -27,10 +27,12 @@ public sealed class TensorFoldServerStatsTests
          "future_field":{"nested":[1,2,3]}}
         """;
 
-    [Fact]
-    public void SchemaV1SnapshotIsReadAndUnknownFieldsAreIgnored()
+    [Theory]
+    [InlineData("tensorfold.stats")]
+    [InlineData("providerone.stats")]
+    public void SchemaV1SnapshotIsReadAndUnknownFieldsAreIgnored(string schema)
     {
-        using var document = JsonDocument.Parse(StatsV1);
+        using var document = JsonDocument.Parse(StatsV1.Replace("tensorfold.stats", schema, StringComparison.Ordinal));
         var (availability, stats, diagnostic) = TensorFoldServerStatsReader.Parse(document.RootElement);
 
         Assert.Equal(TensorFoldStatsAvailability.Available, availability);

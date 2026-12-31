@@ -23,8 +23,9 @@ limit, a refused reply or function submission, a native turn's last reported usa
 with unknown tokens, never as zero.
 
 - **Harness-run providers** (llama.cpp, vLLM, TensorFold): one row per HTTP call, streaming or not. Rates come from the
-  provider's own report where it gives one (llama.cpp `timings`, TensorFold's `tensorfold` block, vLLM `metrics`), else
-  from the same call's phase durations. Prefill counts only uncached input, so a fully cached prompt has no prefill rate.
+  provider's own report where it gives one (llama.cpp `timings`, TensorFold's `tensorfold` or `providerone` block, vLLM
+  `metrics`), else from the same call's phase durations. Prefill counts only uncached input, so a fully cached prompt has no
+  prefill rate.
 - **Codex and Claude Code**: one row per native turn with the turn's total usage (a turn can make several model
   requests inside the CLI). They report no timings, so they have no rates.
 - **Not counted yet**: embeddings, reranking, speech, image and audio generation.

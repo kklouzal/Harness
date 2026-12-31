@@ -28,6 +28,18 @@ public sealed class TensorFoldTelemetryTests
         Assert.Null(metrics.ClientTimeToFirstTokenMilliseconds);
     }
 
+    [Fact]
+    public async Task TheBlockIsReadUnderTheServersNewName()
+    {
+        var turn = await Parse((Frame("{\"content\":\"answer\"}")
+            + Terminal(100, 10, 40, "{\"prefill_s\":0.05,\"decode_s\":0.02,\"decode_tps\":123}") + Done)
+            .Replace("\"tensorfold\"", "\"providerone\"", StringComparison.Ordinal));
+
+        Assert.Equal(50, turn.ProviderMetrics!.InputProcessingMilliseconds);
+        Assert.Equal(20, turn.ProviderMetrics.GenerationMilliseconds);
+        Assert.Equal(123, turn.ProviderMetrics.OutputTokensPerSecond);
+    }
+
     [Theory]
     [InlineData(null, null, false, false)]
     [InlineData(0d, 0d, false, false)]
