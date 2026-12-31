@@ -122,6 +122,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal bool CompactsConversations { get; set; } = true;
         internal RunWorker.RunClaim? Claim { get; private set; }
 
+        /// <summary>No provider writes summaries until <see cref="UseForSummariesAsync"/>: that choice is for everyone and outlives a case's own user.</summary>
         internal static async Task<CountingRun> CreateAsync(Fixture fixture, CountingServer server)
         {
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -129,6 +130,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await using var command = new NpgsqlCommand("""
                 UPDATE providers SET type='tensorfold', configuration=@configuration::jsonb WHERE id=(SELECT provider_id FROM runs WHERE id=@run);
                 UPDATE runs SET provider_type='tensorfold', provider_configuration=@configuration::jsonb WHERE id=@run;
+                UPDATE provider_defaults SET default_compaction_provider_id=NULL WHERE owner_user_id IS NULL;
                 """, connection);
             command.Parameters.AddWithValue("configuration", ThinkingTestConfiguration.Boolean);
             command.Parameters.AddWithValue("run", fixture.RunId);
@@ -272,13 +274,14 @@ public sealed partial class RunWorkerPostgreSqlTests
         public async Task NearTheTriggerTheExactCountsDecide()
         {
             const string Large = "printf 'a%.0s' $(seq 12000)";
-            async Task<List<(string Chat, (string Kind, string? Body)[] Before)>> RunAsync(int window)
+            async Task<List<(string Chat, (string Kind, string? Body)[] Before)>> RunAsync(int window, bool summaries = false, Func<int, long?>? reports = null)
             {
                 var fixture = await CreateFixture();
                 try
                 {
-                    var server = new CountingServer(chat => chat switch { 1 => Command(1), 2 or 3 => Command(chat, Large), _ => TextStream("Done.") }) { Window = window };
+                    var server = new CountingServer(chat => chat switch { 1 => Command(1), 2 or 3 => Command(chat, Large), _ => TextStream("Done.") }) { Window = window, Reports = reports };
                     var run = await CountingRun.CreateAsync(fixture, server);
+                    if (summaries) await run.UseForSummariesAsync();
                     run.Runtime.Pressure = new(3_600_000_000, 4_294_967_296, 1, 65, 1);
                     await run.ExecuteAsync();
                     return Steps(server.Take());
@@ -305,6 +308,17 @@ public sealed partial class RunWorkerPostgreSqlTests
             AssertCountsOnlyWhatItSends(near[2]);
             // Compaction measures what it could take out of the fourth.
             Assert.True(Counts(near[3]).Length > 1);
+
+            // Where a provider writes summaries, the fourth request waits for one, and none before it does: also when the chat provider's
+            // reports are known to be its counts.
+            foreach (var reports in new Func<int, long?>?[] { null, tokens => tokens })
+            {
+                var summarized = await RunAsync(window, summaries: true, reports);
+                Assert.Equal([true, true, true, false, true], summarized.Select(step => step.Chat.Contains("\"stream\":true", StringComparison.Ordinal)));
+                Assert.All(near.Take(3).Zip(summarized), pair => Assert.InRange(CountingServer.Tokens(pair.First.Chat) - CountingServer.Tokens(pair.Second.Chat), -8, 8));
+                Assert.Contains("The user asked for work and reports arrived.", summarized[4].Chat, StringComparison.Ordinal);
+                Assert.True(CountingServer.Tokens(summarized[4].Chat) < window * 7 / 10);
+            }
         }
 
         [PostgreSqlFact]
@@ -688,9 +702,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await Sql.ExecuteAsync(fixture.ConnectionString,
                     "UPDATE tool_executions SET provider_result_content=repeat('word ', 8000) WHERE conversation_id=@id", ("id", fixture.ConversationId));
                 var trigger = 9 * 8000 * 5 / 4;
-                await run.UseForSummariesAsync();
                 server.Window = trigger * 10 / 7;
                 run = await CountingRun.CreateAsync(fixture, server);
+                await run.UseForSummariesAsync();
                 await run.QueueAsync("And now?");
                 await run.ExecuteAsync();
                 requests = Chats();
