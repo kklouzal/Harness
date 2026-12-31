@@ -90,9 +90,11 @@ A Hyper-V virtual machine came first and was replaced before anyone used it: it 
 
 **Shared mounts.** WSL leaves `/` mounted private, and containers with bidirectional mounts then do not start. The Linux installer adds `harness-shared-mounts.service` wherever `/` is not shared, so it also works in a WSL someone set up by hand.
 
-**WSL's version.** A WSL at least as new as the pinned one is used as it is. An older one is updated after a question, and a missing one is installed, both from Microsoft's package with a pinned SHA-256 (`msiexec`; no Store, no `wsl --install`, which behaves differently from version to version and wants a console). Only the optional feature *Virtual Machine Platform* is turned on; it is what needs the restart. A task that runs once at the next sign-in goes on with the install.
+**WSL's version.** A WSL at least as new as the pinned one is used as it is. An older one is updated after a question, and a missing one is installed, both from Microsoft's package with a pinned SHA-256 (`msiexec`; no Store, no `wsl --install`, which behaves differently from version to version and wants a console). Only the optional feature *Virtual Machine Platform* is turned on; it is what needs the restart. Windows calls it enabled before that restart, so a registry key that Windows itself forgets at a restart remembers that one is due. A task that runs once at the next sign-in goes on with the install.
 
 **First start.** The Ubuntu image is Canonical's own for WSL, also pinned. `ubuntu.wsl` is deleted when the first start is complete and before Harness is installed; while it is there, the next start makes the distribution anew, so an interruption at any point is continued by running `install` again, and a distribution with data in it is never replaced.
+
+**Uninstall.** Everything goes at once except the profile folder of `HarnessLinux`: Windows keeps the profile of an account that worked in the background open until it restarts, with none of its programs left. A task that runs once as SYSTEM at the next start deletes it.
 
 To move to a newer WSL or Ubuntu, change the URL and checksum at the top of `harness.ps1` and repeat a real installation.
 

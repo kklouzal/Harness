@@ -178,7 +178,7 @@ function Invoke-Elevated([string]$Name, [string[]]$With, $Option) {
     }
     Show-Info 'Windows now asks whether PowerShell may change this computer. Answer Yes; it goes on in a new window.'
     try { Start-Process -FilePath $WindowsPowerShell -ArgumentList (Join-Argument ($line + '-Window')) -Verb RunAs }
-    catch { throw 'Harness can only be set up with an administrator''s permission. Run this again and answer Yes.' }
+    catch { throw 'This needs an administrator''s permission. Run it again and answer Yes.' }
 }
 
 # --- checks before anything changes ---------------------------------------------------------------------------------

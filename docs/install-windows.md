@@ -2,19 +2,19 @@
 
 On a Windows 11 computer, one double click installs Harness. You need no other computer and no experience with Linux or servers. Afterwards you open Harness in a browser, on this computer and on every phone, tablet and computer in your home network.
 
-> **How far this is tested.** The way Harness runs here was tried step by step on Windows 11 Enterprise in a virtual machine: an account of its own, a restart with nobody signed in, and opening it from another device. This installer as a whole has not run on a real computer yet, and nobody has tried Windows Home, Wi-Fi or sleep. If something goes wrong, please [open an issue](https://github.com/kklouzal/Harness/issues) with what the window said.
+> **How far this is tested.** The installer ran from the double click to the uninstall on Windows 11 Enterprise, in English, in a virtual machine: as an administrator and as an ordinary user, with the restart, the first sign-in, opening Harness from another device, a start with nobody signed in, stop and start, backup and restore, and a changed network address. It has not run on a real computer yet. Nobody has tried Windows Home or Pro, Windows in another language, Wi-Fi, a real phone, waking up from sleep, another drive, or an upgrade to a newer release. If something goes wrong, please [open an issue](https://github.com/kklouzal/Harness/issues) with what the window said.
 
 ## What you need
 
 - **Windows 11**, Home or Pro, on a computer with an Intel or AMD processor. (Windows 10 22H2 is let through, but nobody has tried it. Windows on Arm does not work.)
 - **A computer with 16 GB of memory** or more. Harness uses up to half of it.
 - **60 GB of free space**.
-- About half an hour, most of it without you.
+- An **internet connection** for about 5 GB of downloads, and half an hour to an hour, most of it without you.
 
 ## Install
 
 1. Open [Install-Harness.bat](https://github.com/kklouzal/Harness/blob/master/deploy/windows/Install-Harness.bat) and click the **Download raw file** button (an arrow pointing down, at the top right of the file). If the browser warns about the file, choose *Keep*.
-2. Double-click the downloaded file. Windows asks up to two questions: whether to open a file from the internet (**Run**, or *More info* → *Run anyway*), and whether it may change your computer (**Yes**).
+2. Double-click the downloaded file. Windows asks up to two questions: whether to open a file from the internet (**Run**, or *More info* → *Run anyway*), and whether it may change your computer (**Yes**). If your account is not an administrator's, it also wants an administrator's password, and once more after the restart.
 3. A window opens that checks your computer and says what it will do. If something is missing, it says what, and changes nothing. Answer its few questions; pressing Enter takes the suggestion.
 4. Most computers have to **restart** once. Save your work, type `yes` when it asks, and sign in as usual afterwards: the window comes back and goes on by itself.
 5. Wait until the window says **Harness is ready**, then let it open Harness. Choose a password there, and [connect a model](install.md#models).
@@ -76,7 +76,7 @@ Messages from Harness's Linux say `sudo harness ...`; type them here without `su
 
 ## Uninstall
 
-`harness uninstall` stops Harness, saves a last backup and says where it is. Then it asks you to type `delete`; only after that does it remove everything it added to Windows. Your backups stay, and so does the Windows Subsystem for Linux with any other Linux you have there.
+`harness uninstall` stops Harness, saves a last backup and says where it is. Then it asks you to type `delete`; only after that does it remove everything it added to Windows. (One folder, `C:\Users\HarnessLinux`, goes when Windows restarts the next time.) Your backups stay, and so does the Windows Subsystem for Linux with any other Linux you have there.
 
 ## When something is wrong
 
