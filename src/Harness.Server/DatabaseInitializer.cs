@@ -3462,7 +3462,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 65;
+    internal const int SchemaVersion = 68;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3914,6 +3914,9 @@ internal sealed class DatabaseInitializer(
             await wordingCause.ExecuteNonQueryAsync(cancellationToken);
         if (installedVersion is > 0 and < 65)
             await MemoryWikiWording.CleanStoredPagesAsync(connection, transaction, cancellationToken);
+        // Schema 68: jobs that a turn ended to wait for (ForegroundCommands.YieldSchemaSql), after schema 63's exec_jobs.moved.
+        await using (var yieldedJobs = new NpgsqlCommand(ForegroundCommands.YieldSchemaSql, connection, transaction))
+            await yieldedJobs.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

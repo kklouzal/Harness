@@ -88,7 +88,8 @@ internal sealed class CronDelivery(
             SELECT cr.run_id, j.id, j.prompt, r.status, r.error, origin.id, origin_event.id,
                 (SELECT content FROM messages m WHERE m.run_id=r.id AND m.role='assistant' ORDER BY m.run_sequence DESC, m.id DESC LIMIT 1),
                 EXISTS (SELECT 1 FROM tool_executions t WHERE t.run_id=r.id AND t.provider_tool_name='ask_user' AND t.status='succeeded'),
-                EXISTS (SELECT 1 FROM tool_executions t WHERE t.run_id=r.id AND t.provider_tool_name='yield_until' AND t.status='succeeded'),
+                EXISTS (SELECT 1 FROM tool_executions t WHERE t.run_id=r.id AND t.provider_tool_name='yield_until' AND t.status='succeeded')
+                    OR EXISTS (SELECT 1 FROM exec_jobs awaited WHERE awaited.conversation_id=r.conversation_id AND awaited.originating_run_id=r.id AND awaited.yielded),
                 -- A timed-out run counts as a failure here: its result was lost the same way.
                 COALESCE((SELECT previous_run.status='failed' OR previous.timed_out_at IS NOT NULL FROM cron_job_runs previous
                     JOIN runs previous_run ON previous_run.id=previous.run_id

@@ -185,27 +185,29 @@ internal sealed partial class NodeRunSession
         var (start, failure, cwd, _, _) = await BuildStartAsync(target, arguments, request.Command!, seconds * 1000L, null, null, book, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
         var (jobId, _, refused) = await StartRecordedAsync(target, request, start!, request.Command!, request.TimeoutSeconds is null ? "default" : "override", seconds,
-            request.SteerOnComplete, null, "exec", book, cancellationToken);
+            request.SteerOnComplete, request.Yields, null, "exec", book, cancellationToken);
         if (refused is not null) return NodeToolOutcome.Failed(refused);
         if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
-        return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(new
+        var payload = new Dictionary<string, object?>
         {
-            status = "running",
-            background = true,
-            job_id = jobId,
-            node = target.Label,
-            steer_on_complete = request.SteerOnComplete
-        }));
+            ["status"] = "running",
+            ["background"] = true,
+            ["job_id"] = jobId,
+            ["node"] = target.Label,
+            ["steer_on_complete"] = request.SteerOnComplete
+        };
+        if (request.Yields) payload["message"] = BackgroundStart.TurnEnds;
+        return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(payload));
     }
 
     // The durable row before anything reaches the device, so a job or session can never run unrecorded. It says
     // running until something settles it, and only an attached one is followed, so every way out of here settles it.
     private async Task<(Guid Row, CompanionStartResult? Job, NodeReceipt? Failure)> StartRecordedAsync(NodeTarget target, NodeToolRequest request, CompanionStartParams start,
-        string command, string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, (int Rows, int Columns)? terminal, string tool, NodeBook book, CancellationToken cancellationToken)
+        string command, string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, bool yields, (int Rows, int Columns)? terminal, string tool, NodeBook book, CancellationToken cancellationToken)
     {
         var supervisor = Service.Jobs ?? throw new InvalidOperationException("Device jobs are unavailable.");
         var row = await supervisor.ReserveAsync(Claim, request.AgentId, request.ExecutionId, command, target.DeviceId!.Value,
-            timeoutPolicy, timeoutSeconds, steerOnComplete, terminal, cancellationToken);
+            timeoutPolicy, timeoutSeconds, steerOnComplete, yields, terminal, cancellationToken);
         CompanionCallOutcome started;
         CompanionStartResult? job;
         try
@@ -310,7 +312,7 @@ internal sealed partial class NodeRunSession
             var columns = interactive.Columns ?? ExecInteractiveTool.DefaultColumns;
             var (start, failure, cwd, shell, presence) = await BuildStartAsync(target, arguments, interactive.Command!, CompanionProtocol.JobRuntimeMaxMs, rows, columns, book, cancellationToken);
             if (failure is not null) return NodeToolOutcome.Failed(failure);
-            var (row, job, refused) = await StartRecordedAsync(target, request, start!, interactive.Command!, "override", (int)MaxDeviceJobSeconds, false, (rows, columns),
+            var (row, job, refused) = await StartRecordedAsync(target, request, start!, interactive.Command!, "override", (int)MaxDeviceJobSeconds, false, false, (rows, columns),
                 "exec_interactive", book, cancellationToken);
             if (refused is not null) return NodeToolOutcome.Failed(refused);
             if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);

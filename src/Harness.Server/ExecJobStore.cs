@@ -50,21 +50,23 @@ internal sealed class ExecJobStore(
 
     internal async Task<Guid> EnqueueAsync(
         RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string command,
-        string timeoutPolicy, int timeoutSeconds, bool steerOnComplete,
+        string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, bool yields,
         NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
     {
         await ExecJobSchedulingPolicy.LockAsync(connection, transaction, token);
         var capacity = await _scheduling.ReadCapacityAsync(connection, transaction, claim.OwnerUserId, token);
         if (_scheduling.AdmissionFailure(capacity, timeoutSeconds) is { } reason)
             throw new ExecJobAdmissionException(reason, capacity);
-        var id = Guid.NewGuid();
+        // One that the turn ends to wait for stands as one that moved while the turn waited for it (exec_jobs.moved): its notice
+        // carries the result and always wakes the conversation, and the call shows how its job stands.
+        var id = yields ? toolExecutionId : Guid.NewGuid();
         await using var insert = new NpgsqlCommand("""
             INSERT INTO exec_jobs (
                 id, owner_user_id, agent_id, conversation_id, originating_run_id,
                 tool_execution_id, command, timeout_policy, timeout_seconds,
-                steer_on_complete, status)
+                steer_on_complete, moved, yielded, status)
             VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command,
-                    @timeout_policy, @timeout, @steer_on_complete, 'queued');
+                    @timeout_policy, @timeout, @steer_on_complete, @yields, @yields, 'queued');
             """, connection, transaction);
         insert.Parameters.AddWithValue("id", id);
         insert.Parameters.AddWithValue("owner", claim.OwnerUserId);
@@ -76,6 +78,7 @@ internal sealed class ExecJobStore(
         insert.Parameters.AddWithValue("timeout_policy", timeoutPolicy);
         insert.Parameters.AddWithValue("timeout", timeoutSeconds);
         insert.Parameters.AddWithValue("steer_on_complete", steerOnComplete);
+        insert.Parameters.AddWithValue("yields", yields);
         await insert.ExecuteNonQueryAsync(token);
         return id;
     }
@@ -177,18 +180,20 @@ internal sealed class ExecJobStore(
     }
 
     internal async Task<object> QueuedProviderPayloadAsync(
-        Guid ownerId, Guid jobId, int timeoutSeconds, bool steerOnComplete,
+        Guid ownerId, Guid jobId, int timeoutSeconds, bool steerOnComplete, bool yields,
         NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
     {
         var capacity = await _scheduling.ReadCapacityAsync(connection, transaction, ownerId, token);
-        return new
+        var payload = new Dictionary<string, object?>
         {
-            status = "queued",
-            background = true,
-            job_id = jobId,
-            steer_on_complete = steerOnComplete,
-            scheduling = ExecJobSchedulingPolicy.Describe("queued", false, timeoutSeconds, capacity).ProviderPayload()
+            ["status"] = "queued",
+            ["background"] = true,
+            ["job_id"] = jobId,
+            ["steer_on_complete"] = steerOnComplete,
+            ["scheduling"] = ExecJobSchedulingPolicy.Describe("queued", false, timeoutSeconds, capacity).ProviderPayload()
         };
+        if (yields) payload["message"] = BackgroundStart.TurnEnds;
+        return payload;
     }
 
     internal async Task<object> GetProviderPayloadAsync(

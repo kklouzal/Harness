@@ -43,15 +43,15 @@ internal sealed class DeviceJobSupervisor(
 
     /// <summary>The durable row, committed before anything reaches the device, so a job can never run unrecorded.</summary>
     internal async Task<Guid> ReserveAsync(RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string command, Guid deviceId,
-        string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, (int Rows, int Columns)? terminal, CancellationToken token)
+        string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, bool yields, (int Rows, int Columns)? terminal, CancellationToken token)
     {
-        var id = Guid.NewGuid();
+        var id = yields ? toolExecutionId : Guid.NewGuid(); // As ExecJobStore.EnqueueAsync.
         await using var scope = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, token);
         var connection = scope.Connection;
         await using var insert = new NpgsqlCommand("""
             INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command,
-                timeout_policy, timeout_seconds, steer_on_complete, status, started_at, process_settled_at, device_id, stdout_path, stderr_path, pty_rows, pty_columns)
-            VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command, @policy, @timeout, @steer, 'running',
+                timeout_policy, timeout_seconds, steer_on_complete, moved, yielded, status, started_at, process_settled_at, device_id, stdout_path, stderr_path, pty_rows, pty_columns)
+            VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command, @policy, @timeout, @steer, @yields, @yields, 'running',
                 clock_timestamp(), clock_timestamp(), @device, @stdout, @stderr, @rows, @columns);
             """, connection);
         insert.Parameters.AddWithValue("id", id);
@@ -64,6 +64,7 @@ internal sealed class DeviceJobSupervisor(
         insert.Parameters.AddWithValue("policy", timeoutPolicy);
         insert.Parameters.AddWithValue("timeout", timeoutSeconds);
         insert.Parameters.AddWithValue("steer", steerOnComplete);
+        insert.Parameters.AddWithValue("yields", yields);
         insert.Parameters.AddWithValue("device", deviceId);
         insert.Parameters.AddWithValue("stdout", ExecJobStore.JobOutputPath(claim.ConversationId, id, "stdout.log"));
         insert.Parameters.AddWithValue("stderr", ExecJobStore.JobOutputPath(claim.ConversationId, id, "stderr.log"));
@@ -339,7 +340,7 @@ internal sealed class DeviceJobSupervisor(
         {
             try
             {
-                await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
+                await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None, workspace);
                 return;
             }
             catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
@@ -416,7 +417,7 @@ internal sealed class DeviceJobSupervisor(
 
     // The same terminal transition and wake as an execution-container job, so a cancelled job stays cancelled.
     private async Task CompleteAsync(Guid jobId, Guid ownerId, Guid conversationId, string commandText, string status, int? exitCode, string? error,
-        long stdoutBytes, long stderrBytes, CancellationToken token)
+        long stdoutBytes, long stderrBytes, CancellationToken token, string? workspace = null)
     {
         await using var work = await OwnerDb.BeginAsync(_connectionString, ownerId, token);
         var (connection, transaction) = (work.Connection, work.Transaction);
@@ -453,7 +454,10 @@ internal sealed class DeviceJobSupervisor(
                 finalError = reader.IsDBNull(3) ? null : reader.GetString(3);
                 finalCommand = reader.GetString(4);
                 interactive = reader.GetBoolean(5);
-                if (reader.GetBoolean(6)) moved = new();
+                if (reader.GetBoolean(6))
+                    moved = workspace is null ? new() : new(
+                        ExecJobStore.ReadTail(workspace, conversationId, jobId, ExecJobStore.JobOutputPath(conversationId, jobId, "stdout.log"), "stdout.log"),
+                        ExecJobStore.ReadTail(workspace, conversationId, jobId, ExecJobStore.JobOutputPath(conversationId, jobId, "stderr.log"), "stderr.log"));
             }
         }
         // ExecJobStore.CancelAsync already enqueued the wake for a cancelled job, and the unique key keeps a repeat harmless.
