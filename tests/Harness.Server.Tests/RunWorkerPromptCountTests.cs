@@ -107,6 +107,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal RecordingExecRuntime Runtime { get; } = new(Workspace(fixture));
         internal ConversationWakeStore? Wakes { get; set; }
         internal RunProviderPauses? Pauses { get; set; }
+        internal SkillStore? Skills { get; set; }
         internal RunWorker.RunClaim? Claim { get; private set; }
 
         internal static async Task<CountingRun> CreateAsync(Fixture fixture, CountingServer server)
@@ -132,6 +133,16 @@ public sealed partial class RunWorkerPostgreSqlTests
             UPDATE provider_defaults SET default_compaction_provider_id=@id WHERE owner_user_id IS NULL;
             """, ("id", Guid.NewGuid()), ("run", fixture.RunId));
 
+        /// <summary>A skill that fits the run's message, delivered with it.</summary>
+        internal async Task UseSkillAsync()
+        {
+            Skills = new(fixture.ConnectionString);
+            await Skills.SetModeAsync(fixture.UserId, SkillMode.Active, TestContext.Current.CancellationToken);
+            await Skills.CreateUserSkillAsync(fixture.UserId, SkillContractTests.Example, TestContext.Current.CancellationToken);
+            await Sql.ExecuteAsync(fixture.ConnectionString, "UPDATE messages SET content='Inspect the zebra archive before extraction' WHERE run_id=@run",
+                ("run", fixture.RunId));
+        }
+
         internal async Task ExecuteAsync(CompactionPolicySettings? policy = null)
         {
             policy ??= new();
@@ -148,7 +159,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 toolPairCompactionMaintenance: new(configuration, policy, adapters, summaries, NullLogger<ToolPairCompactionMaintenance>.Instance, broadcaster, Bounds),
                 conversationCompactionMaintenance: new(configuration, policy, new StaticRuntimeSettingsAccessor(64), adapters, summaries, broadcaster,
                     NullLogger<ConversationCompactionMaintenance>.Instance, Bounds),
-                promptBounds: Bounds, pauses: Pauses);
+                promptBounds: Bounds, pauses: Pauses, skillStore: Skills);
         }
 
         internal Task<ConversationContextEstimate?> EstimateAsync(string? draft = null)
@@ -418,6 +429,62 @@ public sealed partial class RunWorkerPostgreSqlTests
                 run.Clock.Advance(TimeSpan.FromMinutes(61));
                 await run.QueueAsync("And now?");
                 Assert.Equal((1, 1), await ExecuteAsync(run));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // A step whose guidance the model already has searches the library once and writes nothing for it.
+        [PostgreSqlFact]
+        public async Task AStepWithKnownGuidanceReadsOnceWhatItNeedsAndLocksNothing()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                using var usage = new NpgsqlUsage();
+                var before = new List<int>();
+                var server = new CountingServer(chat => chat > 6 ? TextStream("Done.") : Command(chat, $"printf {chat}"))
+                {
+                    Reports = tokens => tokens,
+                    OnChat = _ => { before.Add(usage.Operations.Count); return Task.CompletedTask; }
+                };
+                var run = await CountingRun.CreateAsync(fixture, server);
+                await run.UseSkillAsync();
+                await run.ExecuteAsync();
+
+                Assert.Equal(7, before.Count);
+                Assert.Equal(1L, await Sql.ScalarAsync<long>(fixture.ConnectionString,
+                    "SELECT count(*) FROM skill_context_deliveries WHERE run_id=@run AND status='accepted'", ("run", fixture.RunId)));
+                // From the second request on: the first reply is what accepts the guidance.
+                for (var step = 1; step < 6; step++)
+                {
+                    var statements = usage.Operations.Skip(before[step]).Take(before[step + 1] - before[step]).ToArray();
+                    int Count(string text) => statements.Count(statement => statement.Contains(text, StringComparison.Ordinal));
+                    Assert.Equal((1, 1, 1), (Count("WITH terms AS MATERIALIZED"), Count("SELECT settings.mode,"), Count("WITH candidates AS (")));
+                    Assert.Equal((0, 0), (Count("FOR SHARE"), Count("INSERT INTO skill_context_deliveries")));
+                }
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // The guidance of earlier runs is put back after the run has looked whether there is room for its conversation.
+        [PostgreSqlFact]
+        public async Task ARunAfterOneWithGuidanceStartsWithoutACount()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var server = new CountingServer(chat => chat is 3 or 5 ? TextStream("Done.") : Command(chat)) { Reports = tokens => tokens };
+                var run = await CountingRun.CreateAsync(fixture, server);
+                await run.UseSkillAsync();
+                await run.ExecuteAsync();
+                Assert.Contains("[Harness procedural guidance:", server.Take()[^1].Body, StringComparison.Ordinal);
+
+                await run.QueueAsync("And then?");
+                await run.ExecuteAsync();
+                var steps = Steps(server.Take());
+                Assert.Equal(2, steps.Count);
+                Assert.All(steps, step => Assert.Empty(step.Before));
+                Assert.All(steps, step => Assert.Contains("[Harness procedural guidance:", step.Chat, StringComparison.Ordinal));
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }

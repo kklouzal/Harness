@@ -1099,6 +1099,11 @@ internal sealed class RunWorker(
         }
         // A resumed run already did its start-of-run maintenance; boundary maintenance still applies.
         var maintains = resume is null && (toolPairCompactionMaintenance is not null || conversationCompactionMaintenance is not null);
+        // What admission needs besides the prompt, begun beside the load: the settings, read once per step, and the provider's window.
+        var stepSettings = runtimeSettingsAccessor is null ? null : new StepSettings(runtimeSettingsAccessor);
+        stepSettings?.Begin(cancellationToken);
+        var servedWindow = !maintains || conversationCompactionMaintenance is null || usesNativeContinuation || providerPromptMetrics is null ? null
+            : ReadContextMaximumAsync(providerPromptMetrics, provider, cancellationToken);
         var compactedAtStart = false;
         if (maintains && toolPairCompactionMaintenance is not null)
             await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(connectionString, claim.OwnerUserId, claim.ConversationId,
@@ -1149,7 +1154,7 @@ internal sealed class RunWorker(
         {
             toolCatalog.Coding = true;
             toolCatalog.OwnWorktree = codingSession.Worktree.ConversationId == claim.ConversationId;
-            await toolCatalog.RefreshAsync(cancellationToken);
+            await toolCatalog.RefreshAsync(cancellationToken, recent: true);
             contextTools.Coding = codingSession;
         }
         var bounds = new RunPromptBounds(promptBounds ?? new(),
@@ -1165,22 +1170,28 @@ internal sealed class RunWorker(
         // no counts, is left to maintenance and to the request's admission.
         async Task<bool> HasRoomAtStartAsync()
         {
-            if (context.MaintenanceFailed || conversationCompactionMaintenance is null || usesNativeContinuation
-                || providerPromptMetrics is null || runtimeSettingsAccessor is null) return false;
+            if (context.MaintenanceFailed || servedWindow is null || stepSettings is null) return false;
             try
             {
-                var maximum = await ReadContextMaximumAsync(providerPromptMetrics, provider, cancellationToken);
-                var reserved = (await runtimeSettingsAccessor.GetAsync(cancellationToken)).ReservedCompletionTokens;
-                if (bounds.HasRoom(context.Messages, maximum, reserved)) return true;
+                var maximum = await servedWindow;
+                var reserved = (await stepSettings.GetAsync(cancellationToken)).ReservedCompletionTokens;
+                if (bounds.HasRoom(context.Messages, maximum, reserved) || bounds.HasRoomAsLoaded(context.Messages, maximum, reserved)) return true;
                 var counted = context.Messages.ToList();
                 await PrepareReasoningAsync(counted, cancellationToken);
-                var tokens = ProviderResultContract.ValidatePromptTokenCount(await providerPromptMetrics.CountPromptTokensAsync(provider, counted,
+                var tokens = ProviderResultContract.ValidatePromptTokenCount(await providerPromptMetrics!.CountPromptTokensAsync(provider, counted,
                     HarnessToolChoice.Auto, toolCatalog.Tools, new HarnessPromptMeasurementOptions(claim.ProviderReasoningEffort), cancellationToken));
                 bounds.Record(counted, tokens);
-                return !conversationCompactionMaintenance.IsUnderPressure(tokens, maximum, reserved);
+                return !conversationCompactionMaintenance!.IsUnderPressure(tokens, maximum, reserved);
             }
             catch (Exception error) when (IsProviderReadFailure(error, cancellationToken)) { return false; }
         }
+        // Skills are selected last, from what is read beside the rest of the preparation. Events that wait for room can still compact
+        // the history, and with it the window that holds the skills.
+        SkillContextSession? skillSession = null;
+        if (skillStore is not null && !usesInlineTools && longEvents.Count == 0) skillSession = StartSkills();
+        SkillContextSession StartSkills() => SkillContextSession.Start(connectionString, skillStore, claim, provider, context.AgentId, context.ScopeId,
+            context.Compaction?.Id, context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
+            cancellationToken);
         // Active memory first: its note is the innermost frame of the run's input, so the other frames wrap it.
         if (activeMemory is not null && resume is null)
             context = await DeliverActiveMemoryAsync(activeMemory, claim, context, cancellationToken);
@@ -1236,12 +1247,7 @@ internal sealed class RunWorker(
                 omitCompactedPayloads: claim.OmitCompactedPayloads || compactedAtStart, replayPolicy: replayPolicy), cancellationToken);
         }
         contextTools.Context = context;
-        SkillContextSession? skillSession = null;
-        if (skillStore is not null && (providerCapabilities & ProviderCapabilities.InlineToolExecution) == 0)
-            skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim,
-                provider, context.AgentId, context.Compaction?.Id,
-                context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
-                cancellationToken);
+        if (skillStore is not null && !usesInlineTools) skillSession ??= StartSkills();
         var messages = context.Messages;
         using var mediaLeases = new MediaMemoryLeases();
         if (usesInlineTools)
@@ -1349,7 +1355,7 @@ internal sealed class RunWorker(
             messages,
             HarnessToolChoice.Auto,
             promptMetrics,
-            runtimeSettingsAccessor,
+            stepSettings,
             runtimeContextStatusService,
             providerRuntimeSystemMessage,
             cancellationToken,
@@ -1400,7 +1406,7 @@ internal sealed class RunWorker(
                 context = context with { Messages = await PrepareSkillsAsync(skillSession, context.Messages, logger, claim.Id, cancellationToken) };
             }
             var refreshed = await PreparePromptAsync(provider, context.Messages, HarnessToolChoice.Auto,
-                promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
+                promptMetrics, stepSettings, runtimeContextStatusService,
                 providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
                 contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
                 statusSink: context.StatusSink(connectionString, claim, modelSupport.DatesPrompt), bounds: bounds);
@@ -1453,7 +1459,7 @@ internal sealed class RunWorker(
             await PrepareReasoningAsync(candidate, cancellationToken);
             var tokens = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(provider, candidate,
                 HarnessToolChoice.Auto, toolCatalog.Tools, new HarnessPromptMeasurementOptions(claim.ProviderReasoningEffort), cancellationToken));
-            var reserved = (await runtimeSettingsAccessor!.GetAsync(cancellationToken)).ReservedCompletionTokens;
+            var reserved = (await stepSettings!.GetAsync(cancellationToken)).ReservedCompletionTokens;
             return ConversationCompactionMaintenance.HasResponseHeadroom(tokens,
                 await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken), reserved) ? tokens : null;
         }
@@ -1491,7 +1497,7 @@ internal sealed class RunWorker(
             async Task<NotedToolResult?> TryAddAsync(ToolResultNoteKind kind, string text, Func<bool>? isCurrent = null)
             {
                 if (await TryProjectToolNoteAsync(messages, receipt, kind, text, provider, promptMetrics, toolCatalog.Tools,
-                        runtimeSettingsAccessor, claim.ProviderReasoningEffort, replayPolicy, counted, cancellationToken)
+                        stepSettings, claim.ProviderReasoningEffort, replayPolicy, counted, cancellationToken)
                         is not { } noted
                     || isCurrent?.Invoke() == false
                     || !await ToolResultNotes.RecordAsync(connectionString, claim, context.ScopeId, context.StatusWindow, receipt,
@@ -1511,7 +1517,7 @@ internal sealed class RunWorker(
         var steeringRead = 0L;
         while (true)
         {
-            if (await toolCatalog.RefreshAsync(cancellationToken)) preparedMaxCompletionTokens = null;
+            if (await toolCatalog.RefreshAsync(cancellationToken, recent: true)) preparedMaxCompletionTokens = null;
             // The last allowed step keeps the same tools and tool choice (a stable,
             // cache-reusable prefix) and only appends the step-limit notice.
             // A cron run near its maximum duration ends the same way (ScheduledRunTimeLimit), with its own texts.
@@ -1543,7 +1549,7 @@ internal sealed class RunWorker(
             {
                 // With plenty of room the note joins its result first, so the step's one count includes it.
                 if (noteReceipt is { } early && !stepLimitNoticeSent
-                    && await HasRoomForNoteAsync(messages, bounds, promptMetrics, provider, runtimeSettingsAccessor, cancellationToken))
+                    && await HasRoomForNoteAsync(messages, bounds, promptMetrics, provider, stepSettings, cancellationToken))
                 {
                     noteReceipt = null;
                     await AddToolResultNoteAsync(early, null);
@@ -1555,7 +1561,7 @@ internal sealed class RunWorker(
                     // stable-prefix reuse on every delivery. Exact whole-input
                     // admission still counts that retained snapshot and new guidance.
                     var refreshed = await OrPauseAsync(PreparePromptAsync(provider, messages, toolChoice,
-                        promptMetrics, runtimeSettingsAccessor, null,
+                        promptMetrics, stepSettings, null,
                         null, cancellationToken, claim.ProviderReasoningEffort,
                         contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy, PrepareReasoningAsync, bounds: bounds));
                     messages = refreshed.Messages;
@@ -1565,7 +1571,7 @@ internal sealed class RunWorker(
                 {
                     maxCompletionTokens = await OrPauseAsync(CalculateCompletionAdmissionAsync(
                         provider, messages, toolChoice, promptMetrics,
-                        runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
+                        stepSettings, cancellationToken, claim.ProviderReasoningEffort,
                         contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
                         bounds: bounds));
                 }
@@ -1599,7 +1605,7 @@ internal sealed class RunWorker(
                 // The continuation's prompt holds the partial reply: admit its own remaining allowance.
                 maxCompletionTokens = await OrPauseAsync(CalculateCompletionAdmissionAsync(
                     provider, [.. messages, continuationMessage], toolChoice, promptMetrics,
-                    runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
+                    stepSettings, cancellationToken, claim.ProviderReasoningEffort,
                     contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync));
             }
             var resumedStream = resumePartial is null ? null
@@ -1635,9 +1641,15 @@ internal sealed class RunWorker(
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
-                if (skillSession is not null)
-                    messages = await skillSession.SubmitAsync(messages, cancellationToken);
-                await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
+                // Two independent looks at the database, side by side: neither writes for the other, and a request goes out after both.
+                var eligible = EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
+                try
+                {
+                    if (skillSession is not null)
+                        messages = await skillSession.SubmitAsync(messages, cancellationToken);
+                }
+                finally { await eligible.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+                await eligible;
                 if (noteReceipt is { } receipt && !stepLimitNoticeSent)
                 {
                     noteReceipt = null;
@@ -2074,6 +2086,7 @@ internal sealed class RunWorker(
                 assistantSequence, turn.AssistantContent,
                 firstToolSequence, firstToolRunSequence, acceptedCalls,
                 cancellationToken, reasoningId: acceptedReasoning?.Id, usage: turnUsage);
+            skillSession?.CallsAccepted(acceptedCalls.Select(call => (call.Call.Name, RecordedCommand(call))), cancellationToken);
             NotifySubagentParent(deltaBroadcaster, claim);
             toolSequence += acceptedCalls.Length;
             foreach (var acceptedCall in acceptedCalls) leadReminder?.Observe(acceptedCall.Call.Name, toolSequence);
@@ -2206,6 +2219,10 @@ internal sealed class RunWorker(
                 return;
             }
 
+            // What the next request needs from the database is read beside the look for new input, which mostly finds none.
+            toolCatalog.BeginRefresh(cancellationToken);
+            stepSettings?.Begin(cancellationToken);
+            skillSession?.BeginBoundary(cancellationToken);
             // Native steering owns wake delivery for steering-capable providers. Keeping
             // boundary delivery on the non-steering lane avoids racing an accepted offer
             // with the durable boundary claim.
@@ -2225,6 +2242,7 @@ internal sealed class RunWorker(
                 {
                     if (delivered is not { Count: > 0 }) return;
                     messages.Add(HarnessMessage.User(delivered.Content));
+                    skillSession?.BeginBoundary(cancellationToken);
                     preparedMaxCompletionTokens = null;
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
@@ -2247,6 +2265,7 @@ internal sealed class RunWorker(
                 if (steered.Joins && messages.FindLastIndex(message => message.Kind == HarnessMessageKind.User) is >= 0 and var earlier)
                     messages[earlier] = HarnessMessage.User(messages[earlier].Content + "\n\n" + followUp);
                 else messages.Add(HarnessMessage.User(followUp));
+                skillSession?.BeginBoundary(cancellationToken);
                 preparedMaxCompletionTokens = null;
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                 if (notificationBroadcaster is not null && steered.Chatter is { } chatter)
@@ -2268,7 +2287,7 @@ internal sealed class RunWorker(
                     context = context with { Messages = await PrepareSkillsAsync(skillSession, context.Messages, logger, claim.Id, cancellationToken) };
                 }
                 var refreshed = await OrPauseAsync(PreparePromptAsync(provider, context.Messages,
-                    HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
+                    HarnessToolChoice.Auto, promptMetrics, stepSettings,
                     runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
                     claim.ProviderReasoningEffort, contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy, PrepareReasoningAsync,
                     context.StatusSink(connectionString, claim, modelSupport.DatesPrompt), bounds));
@@ -6660,6 +6679,10 @@ internal sealed class RunWorker(
         }
     }
 
+    // The command column of an accepted call: what the call does, in its own words. A call whose arguments cannot be read has none.
+    private static string? RecordedCommand(ParsedToolCall call) => call.ArgumentError is not null ? null
+        : call.Command ?? call.Interactive?.Command ?? (call.Playwright is null ? call.Call.Name : $"playwright {call.Playwright.Action}");
+
     private static async Task PersistAcceptedProviderTurnAsync(
         string connectionString,
         RunClaim claim,
@@ -6776,14 +6799,7 @@ internal sealed class RunWorker(
                 (object?)parsedCall.Correction?.Note ?? DBNull.Value;
             insert.Parameters.AddWithValue(
                 "assistant_message_id", (object?)assistantMessageId ?? DBNull.Value);
-            insert.Parameters.AddWithValue(
-                "command", (object?)(parsedCall.ArgumentError is null
-                    ? parsedCall.Command
-                      ?? parsedCall.Interactive?.Command
-                      ?? (parsedCall.Playwright is null
-                          ? parsedCall.Call.Name
-                          : $"playwright {parsedCall.Playwright.Action}")
-                    : null) ?? DBNull.Value);
+            insert.Parameters.AddWithValue("command", (object?)RecordedCommand(parsedCall) ?? DBNull.Value);
             insert.Parameters.AddWithValue(
                 "status", parsedCall.ArgumentError is null ? "pending" : "malformed_arguments");
             insert.Parameters.AddWithValue(
@@ -7844,6 +7860,16 @@ internal sealed class RunWorker(
                 cacheWriteUsageKnown ? cacheWritePromptTokens : null);
             return true;
         }
+    }
+
+    /// <summary>The instance's settings as a run's own preparation reads them: once per step (StepRead).</summary>
+    private sealed class StepSettings(IRuntimeSettingsAccessor settings) : IRuntimeSettingsAccessor
+    {
+        private readonly StepRead<RuntimeSettings> read = new(settings.GetAsync);
+
+        internal void Begin(CancellationToken cancellationToken) => read.Begin(cancellationToken);
+
+        public Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default) => read.GetAsync(cancellationToken);
     }
 
     /// <summary>

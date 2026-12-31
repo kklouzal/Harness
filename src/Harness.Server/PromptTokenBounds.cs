@@ -134,6 +134,37 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
     internal long? UpperBound(Identity identity, IReadOnlyList<HarnessToolDefinition> tools, IReadOnlyList<HarnessMessage> messages) =>
         Compare(identity, tools, messages, Lifetime) is { } added ? added.Tokens + PromptMargin + added.Bytes : null;
 
+    /// <summary>
+    /// The most tokens of a conversation as it is loaded, before its skill guidance is put back into it: what the counted prompt had
+    /// besides these messages counts as still there. Null when only a count can tell.
+    /// </summary>
+    internal long? UpperBoundAsLoaded(Identity identity, IReadOnlyList<HarnessToolDefinition> tools, IReadOnlyList<HarnessMessage> messages)
+    {
+        Entry? last;
+        lock (_gate) last = _entries.GetValueOrDefault((identity.ScopeId, false));
+        if (last is null || !Comparable(last, identity, tools, messages, Lifetime)) return null;
+        var counted = new Dictionary<UInt128, (int Messages, long ReasoningBytes)>();
+        foreach (var message in last.Messages)
+        {
+            ref var same = ref CollectionsMarshal.GetValueRefOrAddDefault(counted, message.Digest, out _);
+            same = (same.Messages + 1, same.ReasoningBytes + message.ReasoningBytes);
+        }
+        var bytes = 0L;
+        var current = Describe(identity, messages);
+        for (var index = 0; index < current.Length; index++)
+        {
+            ref var same = ref CollectionsMarshal.GetValueRefOrAddDefault(counted, current[index].Digest, out _);
+            same = (same.Messages - 1, same.ReasoningBytes - current[index].ReasoningBytes);
+            if (same.Messages < 0) bytes += RenderedBytes(messages[index]);
+        }
+        foreach (var (_, more) in counted.Values) bytes += 6L * Math.Max(0, -more);
+        return last.Tokens + PromptMargin + bytes;
+    }
+
+    private bool Comparable(Entry last, Identity identity, IReadOnlyList<HarnessToolDefinition> tools, IReadOnlyList<HarnessMessage> messages,
+        TimeSpan lifetime) => last.Identity == identity && _clock.GetElapsedTime(last.CountedAt) < lifetime
+        && !messages.Any(message => message.HasMediaInput) && HarnessToolCatalog.StructurallyEqual(last.Tools, tools);
+
     /// <summary>About how many tokens this prompt has: the last count and a third of the bytes added since.</summary>
     internal long? Estimate(Identity identity, IReadOnlyList<HarnessToolDefinition> tools, IReadOnlyList<HarnessMessage> messages) =>
         Compare(identity, tools, messages, Lifetime) is { } added ? added.Tokens + added.Bytes / 3 : null;
@@ -152,9 +183,7 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
         (int Tokens, bool Same, long Bytes)? least = null;
         foreach (var last in counted)
         {
-            if (last is null || last.Identity != identity || messages.Count < last.Messages.Length
-                || _clock.GetElapsedTime(last.CountedAt) >= lifetime || messages.Any(message => message.HasMediaInput)
-                || !HarnessToolCatalog.StructurallyEqual(last.Tools, tools)) continue;
+            if (last is null || messages.Count < last.Messages.Length || !Comparable(last, identity, tools, messages, lifetime)) continue;
             current ??= Describe(identity, messages);
             if (Added(last.Messages, current, messages) is { } bytes && (least is null || bytes < least.Value.Bytes))
                 least = (last.Tokens, last.Messages.AsSpan().SequenceEqual(current), bytes);
@@ -310,6 +339,10 @@ internal sealed class RunPromptBounds(PromptTokenBounds bounds, PromptTokenBound
     /// </summary>
     internal bool HasRoom(IReadOnlyList<HarnessMessage> messages, int contextMaximum, int reservedTokens, int added = 0) =>
         bounds.UpperBound(identity, tools(), messages) + added is { } most && HasRoom(most, contextMaximum, reservedTokens);
+
+    /// <summary>The same of a conversation as it is loaded, before its skill guidance is put back into it.</summary>
+    internal bool HasRoomAsLoaded(IReadOnlyList<HarnessMessage> messages, int contextMaximum, int reservedTokens) =>
+        bounds.UpperBoundAsLoaded(identity, tools(), messages) is { } most && HasRoom(most, contextMaximum, reservedTokens);
 
     private bool HasRoom(long most, int contextMaximum, int reservedTokens) =>
         ConversationCompactionMaintenance.HasResponseHeadroom(most, contextMaximum, reservedTokens)

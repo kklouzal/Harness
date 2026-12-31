@@ -78,6 +78,33 @@ public sealed class PromptTokenBoundsTests
         Assert.InRange(bounds.Estimate(Same, Tools, longer)!.Value - 1_000, code.Length / 4, code.Length / 2);
     }
 
+    // A conversation is loaded without the skill guidance that its counted prompt had, and gets it back later.
+    [Fact]
+    public void AConversationAsItIsLoadedCountsWhatIsMissingAsStillThere()
+    {
+        var clock = new ManualClock();
+        var bounds = new PromptTokenBounds(clock);
+        List<HarnessMessage> loaded = [HarnessMessage.Instruction("System."), HarnessMessage.User("One."),
+            HarnessMessage.Assistant(null, [new("a", "exec", "{}")], "Because."), HarnessMessage.ToolResult("a", "Same."), HarnessMessage.User("Again.")];
+        Assert.Null(bounds.UpperBoundAsLoaded(Same, Tools, loaded));
+        bounds.Record(Same, Tools, [loaded[0], loaded[1], HarnessMessage.Guidance("A skill."), .. loaded[2..]], 100);
+        Assert.Null(bounds.UpperBound(Same, Tools, loaded));
+
+        var most = Assert.NotNull(bounds.UpperBoundAsLoaded(Same, Tools, loaded));
+        Assert.InRange(most, 100, 100 + PromptTokenBounds.PromptMargin);
+        Assert.Equal(most, bounds.UpperBoundAsLoaded(Same, Tools, [.. loaded.Select(message => message.WithoutReasoning())]));
+        // Added is what the counted prompt did not have, however often it repeats what it had.
+        foreach (var added in new[] { HarnessMessage.User("Three."), loaded[^1] })
+            Assert.Equal(most + PromptTokenBounds.RenderedBytes(added), bounds.UpperBoundAsLoaded(Same, Tools, [.. loaded, added]));
+        Assert.True(bounds.UpperBoundAsLoaded(Same, Tools, 
+            [.. loaded[..2], HarnessMessage.Assistant(null, [new("a", "exec", "{}")], "Because. And more."), .. loaded[3..]]) > most);
+
+        Assert.Null(bounds.UpperBoundAsLoaded(Same, Tools.Skip(1).ToArray(), loaded));
+        Assert.Null(bounds.UpperBoundAsLoaded(Identity(effort: "high"), Tools, loaded));
+        clock.Advance(TimeSpan.FromMinutes(61));
+        Assert.Null(bounds.UpperBoundAsLoaded(Same, Tools, loaded));
+    }
+
     [Fact]
     public void OnlyTheCountedPromptWithSomethingAddedHasABound()
     {

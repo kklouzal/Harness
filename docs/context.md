@@ -46,7 +46,7 @@ Counting a prompt exactly means sending all of it to the provider's tokenizer. A
 Everything before the request only asks whether there is plenty of room, and uses a bound (`PromptTokenBounds`): the conversation's last exact count, plus the bytes added since. A token never stands for less than one byte of the text a tokenizer is given, so the bound is never too low:
 
 - Bytes are those of the largest form a template can give the text: written as it is, composed (NFC, which can turn one 3-byte character into 6 bytes) or escaped in JSON (`\n`, `\"`, `\u00e9`). A fixed margin covers the template's own text around the prompt's end, each message, tool call and argument.
-- The bound holds only for the counted prompt with messages added: the same conversation scope, provider, settings, model, reasoning effort and tools, every counted message still there unchanged, no media, and a count less than an hour old.
+- The bound holds only for the counted prompt with messages added: the same conversation scope, provider, settings, model, reasoning effort and tools, every counted message still there unchanged, no media, and a count less than an hour old. The look at a run's start comes before skill guidance is put back into the conversation, so there a counted message that is missing counts as still there.
 - The model's reply counts by its text, like any addition. The reported length of a reply is not used: the next prompt has the reply as Harness read it, which can be more or fewer tokens.
 
 | Check | With room by the bound | Otherwise |

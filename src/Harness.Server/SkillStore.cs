@@ -733,9 +733,9 @@ internal sealed class SkillStore
 
     // The current revisions of the skills attached to a run's user message, in their order. A skill retired or
     // withdrawn since it was attached is left out.
-    internal async Task<IReadOnlyList<StoredSkill>> AttachedForRunAsync(Guid owner, Guid run, CancellationToken cancellationToken = default)
+    internal static async Task<IReadOnlyList<StoredSkill>> AttachedForRunAsync(NpgsqlConnection connection, Guid owner, Guid run,
+        CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT r.skill_id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason
             FROM messages m JOIN message_skill_attachments a ON a.message_id=m.id
@@ -743,7 +743,7 @@ internal sealed class SkillStore
             JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision AND r.body IS NOT NULL
             WHERE m.run_id=@run AND m.owner_user_id=@owner AND m.role='user'
             ORDER BY m.run_sequence,a.ordinal;
-            """, ownerDb.Connection);
+            """, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("run", run);
         return await ReadManyAsync(command, cancellationToken);
     }
