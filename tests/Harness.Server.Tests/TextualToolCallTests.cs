@@ -51,6 +51,15 @@ public sealed class TextualToolCallTests
         // Several envelopes; values may contain markup-like text, newlines and JSON.
         { "<tool_call>\n<function=file_create>\n<parameter=path>\nx.html\n</parameter>\n<parameter=content>\n<p>a > b</p>\n{\"k\": 1}\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<tool_call>\n<function=exec>\n<parameter=command>\ncat x.html\n</parameter>\n</function>\n</tool_call>",
             2, [FileTools.CreateName, ExecTool.Name], [TextualToolCall.RepeatedOpener] },
+        // After prose, also when that prose names a tag or shows an example.
+        { "I'll run this next:\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
+            1, [ExecTool.Name], [] },
+        { "Let me look. <tool_call>{\"name\":\"file_read\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>\n<tool_call>{\"name\":\"exec\",\"arguments\":{}}</tool_call>",
+            2, [FileTools.ReadName, ExecTool.Name], [] },
+        { "It opens with `<tool_call>`:\n```\n<tool_call>{\"name\":\"nope\",\"arguments\":{}}</tool_call>\n```\nMine:\n<tool_call>\n<function=exec>\n</function>",
+            1, [ExecTool.Name], [TextualToolCall.MissingCloser] },
+        { "Writing the notes.\n<tool_call>\n<function=file_create>\n<parameter=content>\nA call opens with <tool_call> and ends.\n</parameter>\n</function>\n</tool_call>",
+            1, [FileTools.CreateName], [] },
         // A parameterless call, and a unique near-miss name reported canonically.
         { "<tool_call><function=context_status></function></tool_call>", 1, [ContextTools.StatusName], [] },
         { "<tool_call>\n<function=Exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
@@ -59,7 +68,7 @@ public sealed class TextualToolCallTests
 
     [Theory]
     [MemberData(nameof(Positives))]
-    public void DetectsRepliesThatAreEntirelyAdvertisedToolCallEnvelopes(
+    public void DetectsRepliesThatEndWithToolCallEnvelopes(
         string content, int envelopes, string[] names, string[] defects)
     {
         var detection = Assert.IsType<TextualToolCall.Detection>(Detect(content));
@@ -73,8 +82,11 @@ public sealed class TextualToolCallTests
         "",
         "   \n",
         "Done. The build passed.",
-        // Prose around an envelope or an example of the syntax is an answer.
-        "I'll run this next:\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
+        // An example of the syntax, or a sentence that names it, is an answer.
+        "I'll run this next:\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\nIs that right?",
+        "A call stands between <tool_call> and </tool_call>",
+        "The tags are <tool_call></tool_call>",
+        "```\n<tool_call>{\"name\":\"exec\",\"arguments\":{}}</tool_call>\n```\nIt always ends with </tool_call>",
         "<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\nThat is how a call looks.",
         "Use `<tool_call>` tags with `<function=exec>` to run a command.",
         "```xml\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\n```",
@@ -110,6 +122,7 @@ public sealed class TextualToolCallTests
         // Without its opener, which Qwen's coder models can leave out.
         "<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
         "<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>",
+        "I'll run this next:\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</tool_call>",
         // Cut off in the middle.
         "<tool_call>\n<function=exec>\n<parameter=command>\nls",
         "<tool_call>\n{\"name\":\"exec\",\"argum",

@@ -232,7 +232,9 @@ public sealed class McpUnitTests
 
         var detection = TextualToolCall.Detect("""<tool_call>{"name":"srv__search","arguments":{"query":"x"}}</tool_call>""", advertised);
         Assert.Equal(["srv__search"], detection!.ToolNames);
-        Assert.Null(TextualToolCall.Detect("""<tool_call>{"name":"srv__search","arguments":{}}</tool_call>""", HarnessToolCatalog.All));
+        detection = TextualToolCall.Detect("""<tool_call>{"name":"srv__search","arguments":{}}</tool_call>""", HarnessToolCatalog.All)!;
+        Assert.Equal((0, "srv__search"), (detection.ToolNames.Count, detection.UnknownTool));
+        Assert.Contains("the server was turned off or deselected", TextualToolCall.Correction(detection, HarnessToolCatalog.All), StringComparison.Ordinal);
     }
 
     [Fact]

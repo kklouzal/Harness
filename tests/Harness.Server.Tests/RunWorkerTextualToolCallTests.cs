@@ -436,7 +436,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             string[] answers =
             [
-                "The provider expects:\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
+                "The provider expects:\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\nIt then runs the command.",
                 "```xml\n<tool_call>\n<function=exec>\n</function>\n</tool_call>\n```",
                 "A call looks so:\n```\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"exec\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n```",
                 "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"exec\">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\nThat is how a call looks."

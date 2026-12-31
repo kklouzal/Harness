@@ -7,13 +7,13 @@ using System.Text.Json;
 // content, no structured call and finish_reason stop. Persisting that text as the
 // run's successful answer silently stops the agent mid-task.
 //
-// Detection is structural: after trimming, the whole reply consists of native envelopes
-// inside <tool_call> tags — Qwen XML (<function=NAME> followed only by
+// Detection is structural: after trimming, the reply ends with native envelopes inside
+// <tool_call> tags — Qwen XML (<function=NAME> followed only by
 // <parameter=...>...</parameter> blocks) or the JSON {"name":...,"arguments":...}
-// object. DeepSeek's DSML block (DsmlToolCallBlock) counts after prose too, because an
-// unclosed quote, backtick or code fence in that prose is a known reason for a server to
-// leave a real call as text. Markup that anything follows, such as a closing code fence,
-// is an example in an answer.
+// object — or with DeepSeek's DSML block (DsmlToolCallBlock). Prose may come before it: a
+// model says what it is about to do, and an unclosed quote, backtick or code fence there
+// is a known reason for a server to leave a real call as text. Markup that anything
+// follows, such as a closing code fence, is an example in an answer.
 //
 // What the markup says does not decide whether it is a call: a tool that does not exist
 // (the reason many servers leave a call as text) and markup too broken to read are no
@@ -64,11 +64,34 @@ internal static class TextualToolCall
 
     private static Detection? DetectEnvelopes(ReadOnlySpan<char> text, IReadOnlyList<HarnessToolDefinition> advertised)
     {
-        if (!text.StartsWith(Opener, StringComparison.Ordinal) && !text.StartsWith(FunctionOpener, StringComparison.Ordinal)) return null;
         var names = new List<string>();
         var defects = new List<string>();
-        if (ReadEnvelopes(text, names, defects)) return Named(names, defects, advertised, dsml: false);
-        return IsBrokenEnvelope(text) ? new(1, [], [BrokenMarkup]) : null;
+        if (text.StartsWith(Opener, StringComparison.Ordinal) || text.StartsWith(FunctionOpener, StringComparison.Ordinal))
+        {
+            if (ReadEnvelopes(text, names, defects)) return Named(names, defects, advertised, dsml: false);
+            return IsBrokenEnvelope(text) ? new(1, [], [BrokenMarkup]) : null;
+        }
+        // After prose: from the first opener, or from the last when the prose names or shows one before the call.
+        var last = text.LastIndexOf(Opener, StringComparison.Ordinal);
+        if (last < 0) return null;
+        foreach (var start in (ReadOnlySpan<int>)[text.IndexOf(Opener, StringComparison.Ordinal), last])
+        {
+            names.Clear();
+            defects.Clear();
+            if (ReadEnvelopes(text[start..], names, defects)) return Named(names, defects, advertised, dsml: false);
+        }
+        return IsBrokenLastEnvelope(text[last..]) ? new(1, [], [BrokenMarkup]) : null;
+    }
+
+    // Its first closer ends the reply, and markup or JSON follows its opener: "between <tool_call> and </tool_call>" is a sentence.
+    private static bool IsBrokenLastEnvelope(ReadOnlySpan<char> envelope)
+    {
+        var position = Opener.Length;
+        SkipWhitespace(envelope, ref position);
+        var closer = envelope.IndexOf(Closer, StringComparison.Ordinal);
+        if (closer <= position || envelope[position] is not ('<' or '{')) return false;
+        SkipRepeated(envelope, ref closer, Closer);
+        return closer == envelope.Length;
     }
 
     private static Detection Named(IReadOnlyList<string> written, IReadOnlyList<string> defects,
