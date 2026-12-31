@@ -7,6 +7,7 @@ internal static class CodexAppServerProtocol
     internal const string InitializedMethod = "initialized";
     internal const string ThreadStartMethod = "thread/start";
     internal const string ThreadResumeMethod = "thread/resume";
+    internal const string ThreadForkMethod = "thread/fork";
     internal const string ThreadInjectItemsMethod = "thread/inject_items";
     internal const string TurnStartMethod = "turn/start";
     internal const string TurnSteerMethod = "turn/steer";
@@ -188,6 +189,16 @@ internal static class CodexAppServerProtocol
 
     internal sealed record ThreadResumeParams(
         [property: JsonPropertyName("threadId")] string ThreadId,
+        [property: JsonPropertyName("cwd"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cwd = null,
+        [property: JsonPropertyName("model"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
+        [property: JsonPropertyName("modelProvider"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ModelProvider = null,
+        [property: JsonPropertyName("config"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, JsonElement>? Config = null,
+        [property: JsonPropertyName("excludeTurns"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ExcludeTurns = false);
+
+    /// <summary>A new thread with the source's turns up to <paramref name="LastTurnId"/>, which it includes. Answered like a resume.</summary>
+    internal sealed record ThreadForkParams(
+        [property: JsonPropertyName("threadId")] string ThreadId,
+        [property: JsonPropertyName("lastTurnId")] string LastTurnId,
         [property: JsonPropertyName("cwd"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cwd = null,
         [property: JsonPropertyName("model"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
         [property: JsonPropertyName("modelProvider"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ModelProvider = null,

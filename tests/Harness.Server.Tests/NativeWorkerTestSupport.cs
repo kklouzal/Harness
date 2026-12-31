@@ -374,12 +374,13 @@ def finish_turn(tid,turn):
     send({'method':'item/completed','params':{'threadId':tid,'turnId':turn,'item':{'id':'answer','type':'agentMessage','phase':'final_answer','text':'Done.'}}})
     send({'method':'turn/completed','params':{'threadId':tid,'turn':{'id':turn,'status':'completed','items':[]}}})
 calls=[]
+thread='fixture-thread'
 def next_call():
     index=len(calls)
     planned=json.loads((home/'tool-calls.json').read_text()) if (home/'tool-calls.json').exists() else [{'tool':'exec','arguments':{}}]
     if index>=len(planned): return False
     calls.append(index)
-    send({'id':'tool-%d'%index,'method':'item/tool/call','params':{'threadId':'fixture-thread','turnId':'fixture-turn','callId':'call-%d'%(index+1),'tool':planned[index]['tool'],'arguments':planned[index]['arguments']}})
+    send({'id':'tool-%d'%index,'method':'item/tool/call','params':{'threadId':thread,'turnId':'fixture-turn','callId':'call-%d'%(index+1),'tool':planned[index]['tool'],'arguments':planned[index]['arguments']}})
     return True
 pending={}
 wait_steer=False
@@ -399,12 +400,20 @@ for line in sys.stdin:
     elif m=='account/login/cancel':
         (home/'cancel-login').write_text('');reply(i,{'status':'canceled'})
     elif m=='config/read': reply(i,{'config':{'model_reasoning_effort':'high'}})
-    elif m=='thread/start': reply(i,{'thread':{'id':'fixture-thread'},'model':'fixture-model','cwd':x['params']['cwd']})
+    elif m=='thread/start':
+        thread='fixture-thread'
+        reply(i,{'thread':{'id':'fixture-thread'},'model':'fixture-model','cwd':x['params']['cwd']})
     elif m=='thread/resume':
         thread=x['params']['threadId']
         if thread=='019b0000-0000-7000-8000-000000000000':
             send({'id':i,'error':{'code':-32600,'message':f'no rollout found for thread id {thread}'}})
         else: reply(i,{'thread':{'id':thread},'model':'fixture-model','cwd':x['params']['cwd']})
+    elif m=='thread/fork':
+        if x['params']['threadId']=='019b0000-0000-7000-8000-000000000000':
+            send({'id':i,'error':{'code':-32600,'message':'turn not found: '+x['params']['lastTurnId']}})
+        else:
+            thread='forked-thread'
+            reply(i,{'thread':{'id':thread},'model':'fixture-model','cwd':x['params']['cwd']})
     elif m=='thread/inject_items': reply(i,{})
     elif m=='turn/start':
         reply(i,{'turn':{'id':'fixture-turn','status':'inProgress','items':[]}})
@@ -413,14 +422,14 @@ for line in sys.stdin:
             wait_steer=True
         elif (home/'thread-has-tools').exists():
             (home/'thread-has-tools').unlink()
-            next_call()
+            if not next_call(): finish_turn(thread,'fixture-turn')
         else:
-            finish_turn('fixture-thread','fixture-turn')
+            finish_turn(thread,'fixture-turn')
     elif m=='turn/steer':
         reply(i,{'turnId':'fixture-turn'})
-        finish_turn('fixture-thread','fixture-turn')
+        finish_turn(thread,'fixture-turn')
     elif str(i).startswith('tool-') and m is None:
-        if not next_call(): finish_turn('fixture-thread','fixture-turn')
+        if not next_call(): finish_turn(thread,'fixture-turn')
     if m=='thread/start' and x['params'].get('dynamicTools'):
         (home/'thread-has-tools').write_text('')
 """;
