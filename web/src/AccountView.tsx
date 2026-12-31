@@ -26,7 +26,8 @@ import { keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focus
 import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { formatDateTime } from './dateTime.ts'
 import { sessionTransport } from './sessionTransport.ts'
-import { ThemeContext, type ThemeChoice, type ThemeController } from './theme.ts'
+import type { ThemeChoice, ThemeController } from './theme.ts'
+import { ThemeContext } from './themeContext.ts'
 
 /** `onProvidersChanged`: a change in Providers (a default, a configuration, a sign-in) that the rest of the app shows (the
  * provider pickers, the system status), so the shell reads them again. */

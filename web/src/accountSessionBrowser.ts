@@ -1,4 +1,3 @@
-import { flushSync } from 'react-dom'
 import { AccountSessionController, createActivityReporter, isSessionChange, type SessionChange } from './accountSession.ts'
 import { api } from './appApi.ts'
 import { retireUnscopedStorage, scopedStorage, type StorageScope } from './accountStorage.ts'
@@ -6,6 +5,7 @@ import { captureCapabilityFragment, type CapabilityLink } from './capabilityFrag
 import { CLIENT_BOOTSTRAP_PATH } from './clientBootstrap.ts'
 import { closeOutstandingNotifications, retirePushDelivery } from './notifications.ts'
 import { sessionTransport } from './sessionTransport.ts'
+import { beginStartupReads } from './startupReads.ts'
 
 // The controller's bindings to this browser: its channel, storage, service worker and page lifecycle.
 
@@ -37,12 +37,13 @@ const withinBound = (work: Promise<void>): Promise<void> => Promise.race([
   new Promise<void>((resolve) => { setTimeout(resolve, CLEANUP_BOUND_MILLISECONDS) }),
 ])
 
-export function createBrowserSessionController(capability: CapabilityLink | null): AccountSessionController {
+export function createBrowserSessionController(capability: CapabilityLink | null, commitNow: (update: () => void) => void): AccountSessionController {
   const channel = new BroadcastChannel(SESSION_CHANNEL)
   const controller = new AccountSessionController({
     transport: sessionTransport,
     readState: () => api<unknown>('/api/auth/state', { cache: 'no-store' }),
     readBootstrap: () => api<unknown>(CLIENT_BOOTSTRAP_PATH),
+    sessionBound: (userId) => beginStartupReads(userId, window),
     postLogout: (binding) => api<void>('/api/auth/logout', { method: 'POST' }, undefined, binding),
     channel: {
       post: (change: SessionChange) => channel.postMessage(change),
@@ -52,7 +53,7 @@ export function createBrowserSessionController(capability: CapabilityLink | null
     },
     privateStorage: () => window.sessionStorage,
     clearApplicationRoute: () => window.history.replaceState(null, '', window.location.pathname),
-    commitNow: (update) => flushSync(update),
+    commitNow,
     retirePushDelivery: (scope: StorageScope) => withinBound(retirePushDelivery(scopedStorage(() => window.localStorage, scope))),
     closeNotifications: () => withinBound(closeOutstandingNotifications()),
   }, capability)

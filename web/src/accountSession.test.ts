@@ -26,6 +26,7 @@ function browserStorage() {
 function fixture(initial: unknown = signedOut(), overrides: Partial<SessionControllerEnvironment> = {}) {
   const log: string[] = []
   const posted: SessionChange[] = []
+  const bound: string[] = []
   let receive: (change: SessionChange) => void = () => undefined
   const state = { current: initial as unknown }
   const transport = new SessionTransport(() => (async () => Response.json({})) as typeof fetch)
@@ -34,6 +35,7 @@ function fixture(initial: unknown = signedOut(), overrides: Partial<SessionContr
     transport,
     readState: async () => { log.push('state'); if (state.current instanceof Error) throw state.current; return state.current },
     readBootstrap: async () => { log.push(`bootstrap:${transport.current()?.sessionContext}`); return bootstrap },
+    sessionBound: (userId) => { bound.push(`${userId}:${transport.current()?.sessionContext}`) },
     postLogout: async () => { log.push('logout') },
     channel: { post: (change) => posted.push(change), subscribe: (listener) => { receive = listener } },
     privateStorage: () => storage,
@@ -43,7 +45,7 @@ function fixture(initial: unknown = signedOut(), overrides: Partial<SessionContr
     closeNotifications: async () => { log.push('close-notifications') },
     ...overrides,
   }, null)
-  return { controller, transport, state, log, posted, storage, otherTab: (change: SessionChange) => receive(change) }
+  return { controller, transport, state, log, posted, bound, storage, otherTab: (change: SessionChange) => receive(change) }
 }
 
 const view = (controller: AccountSessionController) => controller.getSnapshot().view
@@ -61,6 +63,23 @@ test('nothing private exists until the server names a session, and the state rea
   await controller.start()
   assert.deepEqual(log, ['state', 'bootstrap:c1'])
   assert.equal(contextOf(controller), 'c1')
+})
+
+test('what the application reads first may be asked for beside the bootstrap, once the session is bound', async () => {
+  let readBootstrap: (value: unknown) => void = () => undefined
+  const { controller, bound } = fixture(signedIn('alice', 'c1'), { readBootstrap: () => new Promise((resolve) => { readBootstrap = resolve }) })
+  assert.deepEqual(bound, [])
+  const started = controller.start()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(bound, ['alice-id:c1'])
+  assert.equal(view(controller).phase, 'loading')
+  readBootstrap(bootstrap)
+  await started
+  assert.equal(contextOf(controller), 'c1')
+
+  const away = fixture(signedOut(true))
+  await away.controller.start()
+  assert.deepEqual(away.bound, [], 'nobody is signed in')
 })
 
 test('signed out, the page offers login and carries a token, without binding a session', async () => {
