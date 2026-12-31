@@ -177,7 +177,6 @@ Harness adds these settings to `ConnectionStrings:Postgres` ([`DatabaseConnectio
 | Setting | Why |
 | --- | --- |
 | `Options=-c jit=off -c random_page_cost=1.1` | PostgreSQL's defaults suit long reports on rotating disks. Harness's statements are short: compiling one took 18 ms where running it took 1.5. Options of your own are added after these, so `-c jit=on` turns it back on |
-| `Max Auto Prepare=128`, `Auto Prepare Min Usages=3` | a statement a connection runs for the third time is prepared there, and soon planned only once. A connection that has run everything takes about 25 MB of the database's memory, as it did before with `jit` on. With a pooler in transaction mode in between (PgBouncer before 1.21), set `Max Auto Prepare=0` |
 | `Maximum Pool Size=90` | stays below PostgreSQL's default of 100 connections, three of them reserved: a request at the limit waits for a free one (as long as `Timeout` allows: 15 s, in Compose 3 s) instead of being refused |
 
 The database server itself needs no settings beyond PostgreSQL's defaults, but its container needs more shared memory than Docker's 64 MB when many connections are busy: Compose and the k3s installation give it 256 MB. A larger `shared_buffers` (512 MB instead of 128) saved about 2 % of the database's time on production-like data that fits into the machine's memory, and takes that memory from everything else on a small machine.
