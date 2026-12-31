@@ -1650,6 +1650,7 @@ internal sealed class RunWorker(
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
+                await statistics.WrittenAsync();
                 // Two independent looks at the database, side by side: neither writes for the other, and a request goes out after both.
                 var eligible = EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
                 try
@@ -1667,7 +1668,6 @@ internal sealed class RunWorker(
                 }
                 // Before the provider's timeout and foreground activity start, which describe its call alone.
                 contextInjections.CaptureRequest(messages, toolCatalog.Tools);
-                await statistics.WrittenAsync();
                 providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
@@ -2097,12 +2097,20 @@ internal sealed class RunWorker(
             var firstToolRunSequence = runSequence;
             var acceptedReasoning = reasoningSequence.HasValue
                 ? new HarnessReasoningReference(Guid.NewGuid(), Encoding.UTF8.GetByteCount(turn.ReasoningContent!)) : null;
-            await PersistAcceptedProviderTurnAsync(
-                connectionString, claim, context.AgentId,
-                reasoningSequence, turn.ReasoningContent,
-                assistantSequence, turn.AssistantContent,
-                firstToolSequence, firstToolRunSequence, acceptedCalls,
-                cancellationToken, reasoningId: acceptedReasoning?.Id, usage: turnUsage);
+            try
+            {
+                await PersistAcceptedProviderTurnAsync(
+                    connectionString, claim, context.AgentId,
+                    reasoningSequence, turn.ReasoningContent,
+                    assistantSequence, turn.AssistantContent,
+                    firstToolSequence, firstToolRunSequence, acceptedCalls,
+                    cancellationToken, reasoningId: acceptedReasoning?.Id, usage: turnUsage);
+            }
+            catch
+            {
+                await SaveUsageAloneAsync(connectionString, claim, turnUsage, logger);
+                throw;
+            }
             skillSession?.CallsAccepted(acceptedCalls.Select(call => (call.Call.Name, RecordedCommand(call))), cancellationToken);
             NotifySubagentParent(deltaBroadcaster, claim);
             toolSequence += acceptedCalls.Length;
@@ -2208,6 +2216,7 @@ internal sealed class RunWorker(
                 {
                     if (contextTools.Coding is { } terminalCoding && acceptedCalls.Any(MayChangeFiles))
                         await terminalCoding.CompleteGroupAsync(runSequence - 1, cancellationToken);
+                    await statistics.WrittenAsync();
                     await PersistSuccessAsync(
                         connectionString, claim, runSequence,
                         result.TerminalContent,
@@ -2231,15 +2240,21 @@ internal sealed class RunWorker(
 
             if (awaited.Count > 0)
             {
+                await statistics.WrittenAsync();
                 await PersistSuccessAsync(connectionString, claim, runSequence, BackgroundStart.AssistantContent(awaited), null,
                     cancellationToken, voiceOutboxWakeSignal);
                 return;
             }
 
-            // What the next request needs from the database is read beside the look for new input, which mostly finds none.
-            toolCatalog.BeginRefresh(cancellationToken);
-            stepSettings?.Begin(cancellationToken);
-            skillSession?.BeginBoundary(cancellationToken);
+            // What the next request needs from the database is read beside the look for new input, which mostly finds none. What the
+            // person switched before they sent such input counts for the request that has it, so then it is read again.
+            BeginStepReads();
+            void BeginStepReads()
+            {
+                toolCatalog.BeginRefresh(cancellationToken);
+                stepSettings?.Begin(cancellationToken);
+                skillSession?.BeginBoundary(cancellationToken);
+            }
             // Native steering owns wake delivery for steering-capable providers. Keeping
             // boundary delivery on the non-steering lane avoids racing an accepted offer
             // with the durable boundary claim.
@@ -2259,7 +2274,7 @@ internal sealed class RunWorker(
                 {
                     if (delivered is not { Count: > 0 }) return;
                     messages.Add(HarnessMessage.User(delivered.Content));
-                    skillSession?.BeginBoundary(cancellationToken);
+                    BeginStepReads();
                     preparedMaxCompletionTokens = null;
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
@@ -2282,7 +2297,7 @@ internal sealed class RunWorker(
                 if (steered.Joins && messages.FindLastIndex(message => message.Kind == HarnessMessageKind.User) is >= 0 and var earlier)
                     messages[earlier] = HarnessMessage.User(messages[earlier].Content + "\n\n" + followUp);
                 else messages.Add(HarnessMessage.User(followUp));
-                skillSession?.BeginBoundary(cancellationToken);
+                BeginStepReads();
                 preparedMaxCompletionTokens = null;
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                 if (notificationBroadcaster is not null && steered.Chatter is { } chatter)
@@ -7431,6 +7446,23 @@ internal sealed class RunWorker(
         if (!await SaveUsageAsync(ownerDb.Connection, claim, update, cancellationToken))
             throw new InvalidOperationException(
                 "Run was no longer active while saving provider usage and metrics.");
+    }
+
+    // The calls of a turn could not be saved, and that ends the run. What the turn used is still the run's, unless the run was
+    // stopped meanwhile. In a time of its own, for the run's token may be cancelled; the first failure stays the run's outcome.
+    private static async Task SaveUsageAloneAsync(string connectionString, RunClaim claim, UsageUpdate usage, ILogger<RunWorker>? logger)
+    {
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, bound.Token);
+            await SaveUsageAsync(ownerDb.Connection, claim, usage, bound.Token);
+        }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
+        {
+            if (logger?.IsEnabled(LogLevel.Warning) == true)
+                logger.LogWarning(exception, "Run {RunId}: the usage of a reply whose calls were not saved could not be saved either", claim.Id);
+        }
     }
 
     // False when the run is no longer running. The row stays locked, as by FOR NO KEY UPDATE, until the transaction ends.
