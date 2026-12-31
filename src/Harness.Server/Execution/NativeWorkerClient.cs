@@ -316,7 +316,7 @@ internal sealed class NativeTurnPump
                 Usage: _request.UsageUpdatedCallback is not null,
                 Steering: _request.Steering is not null,
                 Guidance: _request.Guidance is not null),
-            _request.SamplingSeed);
+            _request.SamplingSeed, _request.ContinuationForkTurnId);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(start, NativeBridgeJson.Options);
         if (bytes.Length > NativeBridgeLimits.MaxTurnRequestBytes)
             throw new ProviderUnavailableException("This request is larger than the native provider bridge accepts.");

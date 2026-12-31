@@ -2,11 +2,11 @@ namespace Harness.Server.Tests;
 
 // Restores the schema-65 catalog from schema 68: one unanswered question per conversation, whose newest stays, and the promotion
 // function and trigger with which an open question held the queued messages (66); jobs do not know that a turn waits for them,
-// and a member waits only for a running one (68).
+// and a member waits only for a running one (68). What branches added goes last (67).
 public static class SchemaSixtyFiveRestore
 {
     internal const string Sql = """
-        DO $restore65$ BEGIN
+        DO $restore67$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 68 THEN RETURN; END IF;
             ALTER TABLE exec_jobs DROP COLUMN yielded;
             EXECUTE replace(pg_get_functiondef('harness_member_waits_for_children()'::regprocedure),
@@ -177,8 +177,8 @@ public static class SchemaSixtyFiveRestore
             CREATE CONSTRAINT TRIGGER pending_user_questions_release_turn_queue
                 AFTER DELETE ON pending_user_questions DEFERRABLE INITIALLY DEFERRED
                 FOR EACH ROW EXECUTE FUNCTION promote_pending_run_steering();
-            UPDATE harness_schema_version SET version=65;
-        END $restore65$;
+            UPDATE harness_schema_version SET version=67;
+        END $restore67$;
 
-        """;
+        """ + ConversationBranchSchemaRollback.Sql;
 }

@@ -725,6 +725,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           ? 'No messages yet. This subagent has not received its task or produced output.' : `No messages yet. This ${noun} has not run.`}</p>}
         <ChatTranscript
           assistantName={assistantName}
+          branchFrom={null}
           deferredQuestionIds={deferredQuestionIds}
           editTurn={null}
           expandReasoningBlocks={expandReasoningBlocks}

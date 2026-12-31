@@ -759,7 +759,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         IOwnerRuntimes? ownerRuntimes = null,
         ConversationCompactionMaintenance? conversationCompactionMaintenance = null,
         PromptTokenBounds? promptBounds = null,
-        ForegroundCommands? foregroundCommands = null)
+        ForegroundCommands? foregroundCommands = null,
+        SkillStore? skillStore = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -804,7 +805,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             assistantAttachments: assistantAttachments, cloakTools: cloakTools,
             voiceOutboxWakeSignal: voiceOutboxWakeSignal, toolPolicy: toolPolicy, executionRoots: executionRoots,
             coding: coding, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses, activeMemory: activeMemory,
-            ownerRuntimes: ownerRuntimes, promptBounds: promptBounds, foregroundCommands: foregroundCommands);
+            ownerRuntimes: ownerRuntimes, promptBounds: promptBounds, foregroundCommands: foregroundCommands, skillStore: skillStore);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
@@ -1251,6 +1252,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages,
             HarnessToolChoice toolChoice,
+            CancellationToken cancellationToken) => Task.FromResult(3);
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice toolChoice, IReadOnlyList<HarnessToolDefinition> tools, HarnessPromptMeasurementOptions options,
             CancellationToken cancellationToken) => Task.FromResult(3);
         public Task<int> CountPlainPromptTokensAsync(
             ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken cancellationToken) =>

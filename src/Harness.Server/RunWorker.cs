@@ -2313,6 +2313,9 @@ internal sealed class RunWorker(
                 connectionString, claim, continuationId, cancellationToken);
             continuationId = null;
         }
+        // The turn a branch's first one goes on from, in the thread of the conversation it was branched from.
+        string? ForkTurnId() => continuationId is not null && continuationId == context.ProviderContinuationId
+            ? context.ProviderContinuationForkTurnId : null;
         var unseen = continuationId is null ? null
             : await NativeThreads.UnseenAsync(connectionString, claim, context, continuationId, cancellationToken);
         if (continuationId is not null && unseen is null)
@@ -2322,12 +2325,13 @@ internal sealed class RunWorker(
         }
         var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
         using var mediaLeases = new MediaMemoryLeases();
-        // Such an agent gets no runtime status, so what was switched among its MCP tools since its last turn, and which of its
-        // questions are still open, go with its input. That input is new: this changes nothing that was sent.
+        // Such an agent gets no runtime status, so what was switched among its MCP tools since its last turn, which of its questions
+        // are still open, and a branch's note go with its input. That input is new: this changes nothing that was sent.
         List<HarnessMessage> WithTurnNotices(List<HarnessMessage> input)
         {
             var notices = string.Join("\n\n", new[]
             {
+                context.FirstOfBranch ? ConversationBranchNote.InputBlock : null,
                 context.McpChange is { } change ? McpToolNotice.InputBlock(change) : null,
                 context.OpenQuestions is { } open ? PendingUserQuestionStore.InputBlock(open) : null
             }.OfType<string>());
@@ -2789,7 +2793,7 @@ internal sealed class RunWorker(
                         messages = await skillSession.SubmitAsync(messages, cancellationToken);
                     await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
                     if (supportsNativeContinuation)
-                        nativeTurn = await NativeThreads.BeginAsync(connectionString, claim, continuationId, cancellationToken);
+                        nativeTurn = await NativeThreads.BeginAsync(connectionString, claim, ForkTurnId() is null ? continuationId : null, cancellationToken);
                     contextInjections.CaptureRequest(messages, toolCatalog.Tools, mediaEvidenceLabels: false,
                         wireTexts: NativeWireTexts(provider.Type, resumeContextCheckpoint, continuationId, messages));
                     using var foregroundActivity = skillActivity?.BeginForeground(provider);
@@ -2826,6 +2830,7 @@ internal sealed class RunWorker(
                             ThinkingTokenBudget: -1,
                             RunId: claim.Id,
                             Attribution: claim.UsageAttribution,
+                            ContinuationForkTurnId: ForkTurnId(),
                             ToolCallStartedCallback: call =>
                             {
                                 ProviderResultContract.ValidateToolCallStart(call);
@@ -2945,7 +2950,7 @@ internal sealed class RunWorker(
                                 failure.PartialTurn, cancellationToken);
                     }
                     if (failure.PartialTurn.Kept is { } kept && nativeTurn is not null && kept.AnsweredCalls == returnedCalls
-                        && (continuationId is null || continuationId == kept.ContinuationId)
+                        && (continuationId is null || ForkTurnId() is not null || continuationId == kept.ContinuationId)
                         && await NativeThreads.KeepAsync(connectionString, claim, kept, nativeTurn, continuationFingerprint!, openCalls,
                             unseen?.Runs ?? [], logger)
                         && kept.NativeTurnId is not null && skillSession is not null)
@@ -4383,7 +4388,7 @@ internal sealed class RunWorker(
                 content = ModelInputJson.Serialize(read.Payload);
                 // An unknown job is a failed lookup, like every other tool's not-found result.
                 status = read.Status is null ? "execution_failed" : "succeeded";
-                error = read.Status is null ? ExecJobStore.JobNotFoundError : null;
+                error = read.NotFound;
             }
             else if (call.ExecHistory is not null)
             {
@@ -4410,6 +4415,8 @@ internal sealed class RunWorker(
                     cancelJobId,
                     cancellationToken);
                 if (cancellation.Found) observedExecJobId = cancelJobId;
+                error = cancellation.Found ? null
+                    : await context.ExecJobStore.JobNotFoundAsync(context.Claim.OwnerUserId, context.Claim.ConversationId, cancellationToken);
                 // Cancelling a job that already ended is not an error: the result says how it ended.
                 content = cancellation.Cancelled
                     ? JsonSerializer.Serialize(new { job_id = cancelJobId, status = cancellation.Status })
@@ -4420,9 +4427,8 @@ internal sealed class RunWorker(
                             status = cancellation.Status,
                             note = $"Nothing was cancelled: the job had already ended ({cancellation.Status})."
                         })
-                        : JsonSerializer.Serialize(new { job_id = cancelJobId, status = cancellation.Status, error = ExecJobStore.JobNotFoundError });
+                        : JsonSerializer.Serialize(new { job_id = cancelJobId, status = cancellation.Status, error });
                 status = cancellation.Found ? "succeeded" : "execution_failed";
-                error = cancellation.Found ? null : ExecJobStore.JobNotFoundError;
             }
             else if (call.FileList is not null)
             {
@@ -5539,7 +5545,7 @@ internal sealed class RunWorker(
             // its insert checks the conversation and then the run, while this locks the run and then the conversation,
             // so the two deadlocked and the finished run failed with 40P01.
             await using var command = new NpgsqlCommand("""
-            SELECT scope.provider_continuation_id, a.system_prompt
+            SELECT CASE WHEN scope.provider_continuation_fork_turn_id IS NULL THEN scope.provider_continuation_id END, a.system_prompt
             FROM runs r
             INNER JOIN conversations c
               ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -5580,7 +5586,7 @@ internal sealed class RunWorker(
               AND r.conversation_id = @conversation_id AND r.status = 'running'
               AND c.id = r.execution_scope_id AND c.owner_user_id = r.owner_user_id
               AND (c.provider_continuation_id IS NULL
-                   OR c.provider_continuation_id = @thread_id);
+                   OR c.provider_continuation_id = @thread_id OR c.provider_continuation_fork_turn_id IS NOT NULL);
 
             -- The runs whose messages this turn brought into the thread (NativeThreads.UnseenAsync).
             WITH brought AS (
@@ -5905,6 +5911,7 @@ internal sealed class RunWorker(
             if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
             if (statusSink.McpLine is { } mcpChange) status = RuntimeContextStatusService.WithTeam(status, mcpChange);
             if (statusSink.QuestionLine is { } openQuestions) status = RuntimeContextStatusService.WithTeam(status, openQuestions);
+            if (statusSink.BranchLine is { } branched) status = RuntimeContextStatusService.WithTeam(status, branched);
             if (!RuntimeStatusFrames.TryProject(
                     messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
             var projectedTokens = counted is null ? (int?)null : await CountPromptAsync(projected);
@@ -6309,7 +6316,8 @@ internal sealed class RunWorker(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit, cc.completed_at, scope.id, {CompactedHistoryPayload.OmitSql("scope.id")}
+                   cc.context_usage_unit, cc.completed_at, scope.id, {CompactedHistoryPayload.OmitSql("scope.id")},
+                   scope.provider_continuation_fork_turn_id
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -6399,6 +6407,7 @@ internal sealed class RunWorker(
         // A subagent asks its parent, never the user.
         var openQuestions = claim.IsSubagent ? null
             : await PendingUserQuestionStore.NoticeAsync(connection, ownerDb.Transaction, claim, cancellationToken);
+        var firstOfBranch = await ConversationBranchNote.IsDueAsync(connection, ownerDb.Transaction, claim, cancellationToken);
         var subagents = await SubagentNumber.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
             cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, ownerDb.Transaction);
@@ -6426,6 +6435,7 @@ internal sealed class RunWorker(
         var compaction = ActiveConversationCompaction.Read(reader, 4);
         var scopeId = reader.GetGuid(15);
         var omitNext = reader.GetBoolean(16);
+        var providerContinuationForkTurnId = reader.IsDBNull(17) ? null : reader.GetString(17);
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -6482,11 +6492,12 @@ internal sealed class RunWorker(
                 .ToList(),
             providerContinuationId,
             providerContinuationFingerprint,
+            providerContinuationForkTurnId,
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
             agentSystemPrompt, SystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true },
-            mcpChange, subagents, openQuestions);
+            mcpChange, firstOfBranch, subagents, openQuestions);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -7931,6 +7942,7 @@ internal sealed class RunWorker(
         List<HarnessMessage> CurrentRunMessages,
         string? ProviderContinuationId,
         string? ProviderContinuationFingerprint,
+        string? ProviderContinuationForkTurnId,
         ActiveConversationCompaction? Compaction,
         IReadOnlyList<HarnessDurableMessage> DurableMessages,
         IReadOnlyList<HarnessDurableToolExecution> DurableTools,
@@ -7951,6 +7963,8 @@ internal sealed class RunWorker(
         bool Ledger = false,
         // What the user switched among the MCP tools since the last run (McpRunSelection.SinceLastRunAsync).
         string? McpChange = null,
+        // The first turn that a branch runs itself (ConversationBranchNote).
+        bool FirstOfBranch = false,
         // The user's number of subagents (SubagentNumber); null for a subagent and without the subagent tool.
         SubagentNumber.State? Subagents = null,
         // Which of its questions the user has not answered (PendingUserQuestionStore.NoticeAsync).
@@ -7966,7 +7980,8 @@ internal sealed class RunWorker(
                 token => SubagentStore.TeamStatusAsync(connectionString, claim, MainAgent, Ledger, token, SubagentLimit),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
-                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange, datesPrompt, OpenQuestions);
+                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange, datesPrompt, OpenQuestions,
+                FirstOfBranch ? ConversationBranchNote.Text : null);
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,

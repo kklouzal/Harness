@@ -55,19 +55,37 @@ public sealed class AttachmentSqlTests
         var token = TestContext.Current.CancellationToken;
         await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
         await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        var bytes = Encoding.UTF8.GetBytes("αβγ");
+        // The first file has the bytes; the second, a branch's copy of it, names the first.
+        await using (var setup = new NpgsqlCommand("""
+            CREATE TEMP TABLE message_attachments(id uuid, content bytea, content_of uuid) ON COMMIT DROP;
+            """, connection, transaction))
+            await setup.ExecuteNonQueryAsync(token);
+        var (own, shared) = (Guid.NewGuid(), Guid.NewGuid());
+        await using (var insert = new NpgsqlCommand("INSERT INTO message_attachments VALUES (@own,@content,NULL),(@shared,NULL,@own)", connection, transaction))
+        {
+            insert.Parameters.AddWithValue("own", own);
+            insert.Parameters.AddWithValue("shared", shared);
+            insert.Parameters.AddWithValue("content", bytes);
+            await insert.ExecuteNonQueryAsync(token);
+        }
         await using var command = new NpgsqlCommand($"""
             SELECT {AttachmentSql.TextPrefix}
-            FROM (VALUES (@media::text,@content::bytea)) AS attachment(media_type,content);
-            """, connection);
+            FROM (SELECT @media::text AS media_type, * FROM message_attachments WHERE id=@id) a;
+            """, connection, transaction);
         command.Parameters.Add("media", NpgsqlDbType.Text);
-        var bytes = Encoding.UTF8.GetBytes("αβγ");
-        command.Parameters.AddWithValue("content", bytes);
+        command.Parameters.AddWithValue("id", own);
         command.Parameters.AddWithValue("text_prefix_bytes", 3);
         foreach (var media in new[] { "text/plain", "text/plain; charset=UTF-8", "application/activity+json; charset=utf-8",
             "application/xml", " APPLICATION/JSON ", "application/vnd.example+json", "application/soap+xml", "application/x-yaml" })
         {
             command.Parameters["media"].Value = media;
-            Assert.Equal(bytes[..3], Assert.IsType<byte[]>(await command.ExecuteScalarAsync(token)));
+            foreach (var id in new[] { own, shared })
+            {
+                command.Parameters["id"].Value = id;
+                Assert.Equal(bytes[..3], Assert.IsType<byte[]>(await command.ExecuteScalarAsync(token)));
+            }
         }
         foreach (var media in new string?[] { null, "", "application/pdf", "image/png", "image/example+json" })
         {

@@ -1671,7 +1671,10 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 /* A channel's conversation keeps its note on a line of its own. */
 [data-view="chat"] .workspace-content > .workspace-header > .workspace-heading-copy:has(> .workspace-header-meta) { flex-wrap: wrap; }
 [data-view="chat"] .workspace-content > .workspace-header > .workspace-heading-copy:has(> .workspace-header-meta) > .eyebrow { max-width: 40%; }
-[data-view="chat"] .workspace-content > .workspace-header .workspace-header-meta { flex: 1 0 100%; margin: 0; }
+[data-view="chat"] .workspace-content > .workspace-header .workspace-header-meta { flex: 1 0 100%; min-width: 0; margin: 0; }
+/* One line, however long the original's title is. */
+.branch-origin { display: flex; gap: 0.35em; white-space: nowrap; }
+.branch-origin > .link-button { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar { flex: 0 1 auto; flex-wrap: nowrap; }
 .workspace-toolbar > .run-button { flex: none; }
 /* Put away: one row with the agent, the title, the timer, Stop while a run works, and the MCP control while a server needs
@@ -2491,7 +2494,9 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .slash-command-notice .side-answer-label { color: var(--color-role-label); font-size: var(--text-xs); font-weight: 600; }
 .slash-command-notice .side-answer-body .side-answer-question { margin-block: var(--space-1) var(--space-2); color: var(--color-muted-strong); white-space: pre-wrap; }
 .messages article .message-header .message-actions { display: inline-flex; align-items: center; gap: var(--space-1); margin-left: auto; }
-.messages article .message-header .message-edit, .messages article .message-header .message-copy { min-height: 1.5rem; padding: 0 var(--space-2); font-size: var(--text-2xs); }
+.messages article .message-header .message-edit, .messages article .message-header .message-branch, .messages article .message-header .message-copy { min-height: 1.5rem; padding: 0 var(--space-2); font-size: var(--text-2xs); }
+/* On every message, so as quiet as Copy; Edit, on a few, stands out. */
+.messages article .message-header .message-branch:not(:hover, :focus-visible) { color: var(--color-muted-strong); }
 /* Copy stays out of the way until its message is pointed at or it has focus; touch screens have no hover, so it shows dimmed. */
 .copy-button { user-select: none; }
 .copy-button span { color: inherit; }

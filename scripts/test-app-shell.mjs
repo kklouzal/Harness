@@ -443,6 +443,7 @@ try {
         if (queueRoute) return state.queue ? state.queue(route, request, queueRoute[1] ?? null) : json({ error: 'Queue fixture rejects' }, 503)
         if (/^attachments\/[^/]+$/.test(tail) && request.method() === 'DELETE' && state.queue) return route.fulfill({ status: 204 })
         if (tail === 'context-reset') return json({ status: 'reset' })
+        if (tail === 'branch' && state.branch) return state.branch(id, request.postDataJSON(), json)
         if (tail === 'pending-wake') return json({ wake: state.pendingWake ?? null })
         if (tail === `pending-wake/${state.pendingWake?.id}` && request.method() === 'DELETE') {
           if (state.rejectWakeCancellation) return json({ error: 'Timer cancellation fixture rejected' }, 409)
@@ -1139,6 +1140,71 @@ try {
       assert.equal(state.cancelledWake, uuid(952))
       assert.equal(requested(/\/pending-wake\//).length, 2)
     })
+    await context.close()
+  })
+
+  // Branch (docs/context.md "Branch"): a new chat from any settled message, with a person's text as its draft.
+  sections.add(async () => {
+    const { context, page, state, gate } = await open()
+    const requests = [], working = run(uuid(302), alpha, 'running', 50)
+    state.branch = (id, body, json) => {
+      requests.push({ id, ...body })
+      if (requests.length === 1) return json({ error: 'Branch fixture rejects' }, 503)
+      const at = messages[id].findIndex((message) => message.id === body.messageId), message = messages[id][at], reply = message.role === 'assistant'
+      const branch = { ...conversation(uuid(40 + requests.length), agentA, reply ? 'Alpha conversation (branch 2)' : 'Alpha conversation (branch)'),
+        lastActivityAt: stamp(60 + requests.length), branchedFrom: { id, title: 'Alpha conversation' } }
+      state.created.push(branch)
+      messages[branch.id] = messages[id].slice(0, reply ? at + 1 : at).map((item, index) => ({ ...item, id: uuid(500 + requests.length * 10 + index), conversationId: branch.id }))
+      runs[branch.id] = []
+      return json({ conversation: branch, draft: reply ? null : { content: message.content, skillIds: [] } }, 201)
+    }
+    const title = (name) => page.getByRole('heading', { name: conversationTitle(name) }).waitFor()
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    await check('Branch at a person\'s message opens a chat with what came before it and its text as the draft; a retry asks for the same branch', async () => {
+      const button = page.getByRole('button', { name: 'Branch from this message', exact: true })
+      assert.equal(await button.count(), 3)
+      await button.nth(1).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('alert').filter({ hasText: 'Branch fixture rejects' }).waitFor()
+      assert.equal(await button.nth(1).evaluate((element) => element === document.activeElement), true)
+      const hold = gate(/\/branch$/)
+      try {
+        await page.keyboard.press('Enter')
+        // One at a time: neither this button nor another asks again while the branch is made.
+        const busy = page.getByRole('button', { name: 'Branching…', exact: true })
+        await busy.waitFor()
+        await page.keyboard.press('Enter')
+        await button.first().click()
+      } finally { hold() }
+      await title('Alpha conversation \\(branch\\)')
+      assert.deepEqual(requests.map((request) => [request.id, request.messageId]), [[alpha, uuid(102)], [alpha, uuid(102)]])
+      assert.equal(requests[0].requestId, requests[1].requestId)
+      assert.equal(await page.getByLabel('New user message').inputValue(), 'Question 2')
+      await page.waitForFunction(() => document.querySelectorAll('[data-transcript-key]').length === 2)
+    })
+    await check('the branch links to its original, where every message still is', async () => {
+      await page.getByText('Branched from').getByRole('button', { name: 'Alpha conversation', exact: true }).click()
+      await title('Alpha conversation')
+      await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+      assert.equal(await page.getByLabel('New user message').inputValue(), '')
+      assert.equal(await page.getByText('Branched from').count(), 0)
+    })
+    await check('Branch at a reply keeps it and starts with an empty composer; a working turn offers none', async () => {
+      const reply = page.getByRole('button', { name: 'Branch from this reply', exact: true })
+      await page.evaluate(({ id, data }) => window.__emit(id, 'conversation-state', data), { id: alpha, data: snapshot(alpha, {
+        runs: [...runs[alpha], working], messages: [...messages[alpha],
+          { id: uuid(106), conversationId: alpha, runId: working.id, runSequence: 0, role: 'user', content: 'Working on it', createdAt: stamp(50) }] }) })
+      await page.getByText('Working on it', { exact: true }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Branch from this message', exact: true }).count(), 3)
+      await reply.nth(1).click()
+      await title('Alpha conversation \\(branch 2\\)')
+      assert.equal(requests[2].messageId, uuid(103))
+      assert.equal(await page.getByLabel('New user message').inputValue(), '')
+      assert.equal(await page.getByLabel('New user message').evaluate((element) => element === document.activeElement), true)
+      await page.waitForFunction(() => document.querySelectorAll('[data-transcript-key]').length === 4)
+    })
+    await check('no page errors in the branch session', async () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 
@@ -5304,7 +5370,7 @@ try {
       await harness.waitFor()
       assert.equal(await harness.getAttribute('data-origin'), 'harness')
       assert.match(await harness.locator('.message-label strong').textContent(), /Harness · Timer elapsed/)
-      assert.equal(await harness.locator('.message-edit').count(), 0)
+      assert.equal(await harness.locator('.message-edit, .message-branch').count(), 0)
       assert.equal(await person.getAttribute('data-origin'), null)
       assert.match(await person.locator('.message-label strong').textContent(), /^user$/i)
       assert.equal(await person.locator('.message-edit').count(), 1)

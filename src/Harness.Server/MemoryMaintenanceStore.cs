@@ -56,10 +56,10 @@ internal sealed partial class MemoryMaintenanceStore
         """;
     // A user turn ends when its run does; an assistant reply counts only from a
     // succeeded run. A run-less message is complete when written. No message is complete
-    // before it exists, so a frozen run never admits one written after its cutoff.
+    // before it exists, so a frozen run never admits one written after its cutoff. A branch's copy is its original's evidence.
     // 'infinity' selects every completed turn (backlog counts). An agent's heartbeat is never evidence.
     internal static string DreamMessageEligibleSql(string message, string run, string eligibleBefore) => $"""
-        ({message}.created_at <= {eligibleBefore} AND NOT {AgentHeartbeat.ConversationSql($"{message}.conversation_id")}
+        ({message}.created_at <= {eligibleBefore} AND {message}.copied_from_id IS NULL AND NOT {AgentHeartbeat.ConversationSql($"{message}.conversation_id")}
           AND ({message}.run_id IS NULL
             OR ({run}.completed_at <= {eligibleBefore} AND (
                 ({message}.role='user' AND {run}.status IN ('succeeded','failed','cancelled'))
@@ -2358,8 +2358,8 @@ internal sealed partial class MemoryMaintenanceStore
             SELECT message_id, original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'),
                    {AttachmentSql.TextPrefix},
-                   octet_length(content) > @text_prefix_bytes
-            FROM message_attachments
+                   byte_length > @text_prefix_bytes
+            FROM message_attachments a
             WHERE message_id=ANY(@message_ids)
             ORDER BY message_id, ordinal, id
             FOR SHARE;
@@ -2449,8 +2449,8 @@ internal sealed partial class MemoryMaintenanceStore
             SELECT message_id, original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'),
                    {AttachmentSql.TextPrefix},
-                   octet_length(content) > @text_prefix_bytes
-            FROM message_attachments
+                   byte_length > @text_prefix_bytes
+            FROM message_attachments a
             WHERE message_id = ANY(@message_ids)
             ORDER BY message_id, ordinal, id;
             """, connection);

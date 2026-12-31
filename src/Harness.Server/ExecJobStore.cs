@@ -18,6 +18,14 @@ internal sealed class ExecJobStore(
     internal const int TailBytes = 32_768;
     internal const string JobNotFoundError =
         "Background exec job was not found in this conversation. exec_history lists its job IDs; do not guess one.";
+    /// <summary><see cref="JobNotFoundError"/>, and in a branch why a job of its history is not found.</summary>
+    internal async Task<string> JobNotFoundAsync(Guid ownerId, Guid conversationId, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerId, token);
+        return await ConversationBranchNote.IsBranchAsync(ownerDb.Connection, ownerDb.Transaction, ownerId, conversationId, token)
+            ? $"{JobNotFoundError} {ConversationBranchNote.Unknown}" : JobNotFoundError;
+    }
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
     private readonly ExecJobSchedulingPolicy _scheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
@@ -263,7 +271,10 @@ internal sealed class ExecJobStore(
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(token);
         if (!await reader.ReadAsync(token))
-            return new(new { error = JobNotFoundError }, null);
+        {
+            var error = await JobNotFoundAsync(ownerId, conversationId, token);
+            return new(new { error }, null, error);
+        }
         var stdoutPath = VisibleOutputPath(
             conversationId, jobId, reader.IsDBNull(10) ? null : reader.GetString(10), "stdout.log");
         var stderrPath = VisibleOutputPath(
@@ -519,7 +530,7 @@ internal sealed class ExecJobStore(
 
     internal static string JobOutputDirectory(Guid conversationId, Guid jobId) => $".harness/exec-jobs/{conversationId:D}/{jobId:D}";
 
-    internal sealed record ProviderPayloadRead(object Payload, string? Status)
+    internal sealed record ProviderPayloadRead(object Payload, string? Status, string? NotFound = null)
     {
         internal bool ObservedTerminal => Status is not null && !IsActive(Status);
     }

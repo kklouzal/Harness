@@ -2642,9 +2642,9 @@ internal sealed class ChannelOutboxStore(
         return result.AsReadOnly();
     }
 
-    private const string AttachmentContentSql = """
-        SELECT content FROM message_attachments
-        WHERE id=@id AND owner_user_id=@owner AND message_id=@message;
+    private const string AttachmentContentSql = $"""
+        SELECT {AttachmentSql.Content} FROM message_attachments a
+        WHERE a.id=@id AND a.owner_user_id=@owner AND a.message_id=@message;
         """;
 
     private const string GeneratedFileSql = """

@@ -136,6 +136,7 @@ internal sealed class AccountPurge(
         await LockDeletingAccountAsync(ownerDb, owner, cancellationToken);
         await using var delete = new NpgsqlCommand("DELETE FROM conversations WHERE owner_user_id=@owner AND id=ANY(@batch)",
             ownerDb.Connection, ownerDb.Transaction);
+        delete.CommandTimeout = ConversationBranchSchema.DeleteTimeoutSeconds;
         delete.Parameters.AddWithValue("owner", owner);
         delete.Parameters.AddWithValue("batch", batch.ToArray());
         await delete.ExecuteNonQueryAsync(cancellationToken);

@@ -3115,6 +3115,7 @@ internal sealed class DatabaseInitializer(
             WHERE conrelid='message_attachments'::regclass AND contype='c'
                 AND conkey && size_columns
                 AND conname<>'message_attachments_byte_length_check'
+                AND conname<>'message_attachments_content_holder_check' -- Which row holds the bytes (ConversationBranchSchema), not how many.
                 AND pg_get_expr(conbin,conrelid) <> content_expression
             ORDER BY conname LIMIT 1;
             IF independent_constraint IS NOT NULL THEN
@@ -3920,6 +3921,9 @@ internal sealed class DatabaseInitializer(
         // Schema 66: a conversation can have several unanswered questions (PendingUserQuestionStore.SchemaSql).
         await using (var openQuestions = new NpgsqlCommand(PendingUserQuestionStore.SchemaSql, connection, transaction))
             await openQuestions.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 67: branches of conversations (ConversationBranchSchema), after the tables they copy and the triggers it narrows.
+        await using (var branches = new NpgsqlCommand(ConversationBranchSchema.Sql, connection, transaction))
+            await branches.ExecuteNonQueryAsync(cancellationToken);
         // Schema 68: jobs that a turn ended to wait for (ForegroundCommands.YieldSchemaSql), after schema 63's exec_jobs.moved.
         await using (var yieldedJobs = new NpgsqlCommand(ForegroundCommands.YieldSchemaSql, connection, transaction))
             await yieldedJobs.ExecuteNonQueryAsync(cancellationToken);

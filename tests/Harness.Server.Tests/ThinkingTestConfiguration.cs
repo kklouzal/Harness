@@ -41,7 +41,7 @@ internal static class ThinkingTestConfiguration
     internal static string WithBooleanControl(string configuration)
     {
         var values = JsonNode.Parse(configuration)!.AsObject();
-        // As it is stored, for a run's context window is known by its settings.
+        // As it is stored: a conversation's context windows are named by this text (SkillContextSession.WindowKey).
         if (values.ContainsKey("thinkingKeyword")) return configuration;
         values["thinkingKeyword"] = "enable_thinking";
         values["thinkingOnValue"] = "true";

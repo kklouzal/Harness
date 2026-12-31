@@ -12,6 +12,10 @@ internal static class ToolMediaPreviews
         app.MapGet("/api/tool-executions/{toolExecutionId:guid}/media/content", ContentAsync);
     }
 
+    // A branch's preview shares the bytes of its original's (content_of).
+    private const string Bytes =
+        "COALESCE(preview.content, (SELECT holder.content FROM tool_media_previews holder WHERE holder.tool_execution_id=preview.content_of))";
+
     private const string OwnedPreview = """
         FROM tool_media_previews preview
         INNER JOIN tool_executions tool ON tool.id=preview.tool_execution_id
@@ -26,7 +30,7 @@ internal static class ToolMediaPreviews
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "SELECT preview.media_type, octet_length(preview.content) " + OwnedPreview, connection);
+            $"SELECT preview.media_type, octet_length({Bytes}) " + OwnedPreview, connection);
         command.Parameters.AddWithValue("id", toolExecutionId);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         response.Headers.CacheControl = "private, no-store";
@@ -45,7 +49,7 @@ internal static class ToolMediaPreviews
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "SELECT preview.content, preview.media_type, encode(preview.sha256, 'hex') " + OwnedPreview, connection);
+            $"SELECT {Bytes}, preview.media_type, encode(preview.sha256, 'hex') " + OwnedPreview, connection);
         command.Parameters.AddWithValue("id", toolExecutionId);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         response.Headers.CacheControl = "private, no-store";

@@ -521,7 +521,8 @@ internal sealed class NativeTurnSession : IAsyncDisposable
             Guidance: callbacks.Guidance ? BridgedGuidance() : null,
             RequestLane: start.RequestLane,
             ContinuationScope: start.ContinuationScope,
-            SamplingSeed: start.SamplingSeed);
+            SamplingSeed: start.SamplingSeed,
+            ContinuationForkTurnId: start.ContinuationForkTurnId);
     }
 
     private async Task<HarnessToolResult> OnToolAsync(HarnessToolInvocation invocation, CancellationToken token)

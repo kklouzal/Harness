@@ -367,7 +367,8 @@ internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, 
     Func<bool, string, CancellationToken, Task<bool>> record,
     Func<CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
     Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null, bool multiUserChannel = false,
-    string? scheduleLine = null, string? mcpLine = null, bool datesPrompt = false, string? questionLine = null)
+    string? scheduleLine = null, string? mcpLine = null, bool datesPrompt = false, string? questionLine = null,
+    string? branchLine = null)
 {
     /// <summary>The provider's template writes the day the context began at the start of the prompt (ProviderThinkingProfile.Date).</summary>
     internal bool DatesPrompt { get; } = datesPrompt;
@@ -380,6 +381,9 @@ internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, 
 
     /// <summary>Which of the agent's questions the user has not answered (PendingUserQuestionStore.NoticeAsync), for its new status.</summary>
     internal string? QuestionLine { get; } = questionLine;
+
+    /// <summary>For the first turn of a branch (<see cref="ConversationBranchNote"/>).</summary>
+    internal string? BranchLine { get; } = branchLine;
 
     /// <summary>The run's multi-user channel decision: its new status carries MultiUserChannel.FrameRule.</summary>
     internal bool MultiUserChannel { get; } = multiUserChannel;

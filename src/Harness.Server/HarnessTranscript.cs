@@ -395,7 +395,10 @@ internal sealed record HarnessTurnRequest(
     // SupportsAssistantContinuation.
     bool ContinueFinalMessage = false,
     // Whose usage statistics this call counts toward and why (docs/usage.md).
-    ProviderCallAttribution? Attribution = null);
+    ProviderCallAttribution? Attribution = null,
+    // ContinuationId is the thread of the conversation this one was branched from: the turn goes into a new thread that has
+    // that one's turns up to this one (NativeThreads).
+    string? ContinuationForkTurnId = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,

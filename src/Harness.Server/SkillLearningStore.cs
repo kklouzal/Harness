@@ -414,11 +414,11 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     }
 
     // What makes a row of a scope learning evidence, shared by the descriptor query, the active-work eligibility
-    // count and the dormant-scope test of the selection, so the three cannot drift apart.
+    // count and the dormant-scope test of the selection, so the three cannot drift apart. A branch's copies are not.
     private static string MessageSourceSql(string m) =>
-        $"{m}.role IN ('user','assistant') AND {TranscriptVisibility.MessageSql(m)}";
+        $"{m}.role IN ('user','assistant') AND {m}.copied_from_id IS NULL AND {TranscriptVisibility.MessageSql(m)}";
     private static string ToolSourceSql(string t) =>
-        $"{t}.completed_at IS NOT NULL AND {t}.raw_payload_retired_at IS NULL AND {TranscriptVisibility.ToolSql(t)} "
+        $"{t}.completed_at IS NOT NULL AND {t}.raw_payload_retired_at IS NULL AND {t}.copied_from_id IS NULL AND {TranscriptVisibility.ToolSql(t)} "
         + $"AND COALESCE({t}.provider_tool_name,'exec') NOT IN ('skill_lookup','skill_save','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','ledger','subagent','team','subagent_create','subagent_status','subagent_cancel','subagent_wait')";
     private static string JobSourceSql(string j) =>
         $"{j}.learning_evidence IS NOT NULL AND {j}.learning_evidence_at IS NOT NULL AND {TranscriptVisibility.ExecJobSql(j)}";
@@ -614,7 +614,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         {
             await using var setup = new NpgsqlCommand($"""
                 SELECT id,COALESCE(goal_ledger_changed_at,created_at) FROM messages
-                WHERE execution_scope_id=@scope AND role='user' AND {TranscriptVisibility.MessageSql("messages")}
+                WHERE execution_scope_id=@scope AND role='user' AND copied_from_id IS NULL AND {TranscriptVisibility.MessageSql("messages")}
                   AND NOT EXISTS(SELECT 1 FROM messages included WHERE included.id=ANY(@included) AND included.role='user')
                   AND COALESCE(goal_ledger_changed_at,created_at)<@first
                 ORDER BY COALESCE(goal_ledger_changed_at,created_at) DESC,id DESC LIMIT 1;

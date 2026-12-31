@@ -195,7 +195,8 @@ internal sealed record NativeTurnStart(
     bool ContextCheckpointResume,
     HarnessProviderRequestLane RequestLane,
     NativeTurnCallbacks Callbacks,
-    int? SamplingSeed = null);
+    int? SamplingSeed = null,
+    string? ContinuationForkTurnId = null);
 
 internal static class NativeFrameTypes
 {

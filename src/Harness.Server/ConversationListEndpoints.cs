@@ -56,13 +56,14 @@ internal static class ConversationListEndpoints
     // to their own IDs instead made PostgreSQL scan the owner's conversations once per listed row (row-level security
     // hides how few match): 81 ms instead of 34 for 100 of 5,000.
     private const string ConversationColumns =
-        "c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, c.selected_model, c.reasoning_effort, c.created_at";
+        "c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, c.selected_model, c.reasoning_effort, c.created_at, c.branched_from_conversation_id";
 
     // The ten columns of ReadConversationResponse, then the list's own.
     private static string ListSql(string conversations) => $"""
         SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
                c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id,
-               c.last_activity_at, c.created_at, {ChannelChatterEndpoints.ChatterConversationSql}, c.cron_job_id
+               c.last_activity_at, c.created_at, {ChannelChatterEndpoints.ChatterConversationSql}, c.cron_job_id,
+               {ConversationOrigin.ColumnsSql("c")}
         FROM ({conversations}) c
         INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
         LEFT JOIN coding_conversations cc ON cc.conversation_id=c.id
@@ -150,7 +151,7 @@ internal static class ConversationListEndpoints
         LIMIT @limit
         """);
 
-    private static async Task<List<FeatureEndpoints.ConversationResponse>> ReadAsync(string connectionString, Guid owner, Guid[] ids,
+    internal static async Task<List<FeatureEndpoints.ConversationResponse>> ReadAsync(string connectionString, Guid owner, Guid[] ids,
         CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
@@ -175,6 +176,7 @@ internal static class ConversationListEndpoints
                 CreatedAt = reader.IsDBNull(11) ? null : reader.GetDateTime(11),
                 ChannelChatter = reader.GetBoolean(12),
                 CronJobId = reader.IsDBNull(13) ? null : reader.GetGuid(13),
+                BranchedFrom = ConversationOrigin.Read(reader, 14),
             });
         return conversations;
     }

@@ -367,6 +367,7 @@ internal sealed class CodexProviderAdapter(
         var execution = new CodexAppServerExecution(
                 UserText: input.UserText,
                 ThreadId: request.ContinuationId,
+                ForkAfterTurnId: request.ContinuationForkTurnId,
                 Cwd: request.WorkingDirectory,
                 Model: request.SelectedModel,
                 DynamicTools: tools,

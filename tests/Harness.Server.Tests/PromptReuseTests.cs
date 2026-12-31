@@ -274,6 +274,19 @@ public sealed partial class RunWorkerPostgreSqlTests
             await RunAsync();
         }
 
+        /// <summary>The user branches the conversation at its last reply and sends a message there. The server has read the original.</summary>
+        internal async Task SayInABranchAsync(string text)
+        {
+            step = $"the branch's message \"{text}\"";
+            var reply = await ScalarAsync<Guid>(Fixture.ConnectionString,
+                "SELECT id FROM messages WHERE conversation_id=@id AND role='assistant' ORDER BY created_at DESC, id DESC LIMIT 1", Fixture.ConversationId);
+            var branch = (await new ConversationBranchService(Configuration).BranchAsync(Fixture.UserId, Fixture.ConversationId, reply, null, token)).ConversationId!.Value;
+            foreach (var ((conversation, model), read) in before.ToArray())
+                if (conversation == Fixture.ConversationId) before[(branch, model)] = read;
+            await BranchRig.QueueAsync(Fixture, branch, text);
+            await RunAsync();
+        }
+
         /// <summary>The user changes the message of an earlier run, which goes on from there.</summary>
         internal async Task EditAsync(Guid run, string text)
         {
@@ -782,6 +795,17 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await chat.SayAsync("Look at this meanwhile.");
                 chat.LastRequestHas("The second, in green.");
                 await chat.AnswerAsync("Three.");
+                await chat.SayAsync("Thanks.");
+            }),
+            ["a branch, and more messages in the original with its open question"] = new(async chat =>
+            {
+                chat.Answers(Answer.Exec("one"), Answer.Call(AskUserTool.Name, new { questions = new[] { new { prompt = "Which one?" } } }));
+                await chat.RunAsync();
+                chat.Answers(Answer.Exec("two"), new("I looked at it."));
+                await chat.SayAsync("Look at this first.");
+                chat.Answers(Answer.Exec("three"), new("Here it goes another way."));
+                await chat.SayInABranchAsync("Do it another way here.");
+                await chat.AnswerAsync("The second");
                 await chat.SayAsync("Thanks.");
             }),
             ["a background command ends the turn, and its result starts the next"] = new(async chat =>

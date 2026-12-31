@@ -297,6 +297,8 @@ export type Conversation = {
   projectId: string | null
   /** The delegating conversation of a subagent child, which is shown only inside it (SubagentViews.tsx); null otherwise. */
   parentConversationId: string | null
+  /** The conversation it was branched from (conversationBranch.ts), while that one exists. */
+  branchedFrom?: { id: string; title: string } | null
   /** When it was last active (its newest turn's start, else its creation), from the conversation list and
    * the create response; absent on other reads, and for a conversation without a turn that predates creation times. */
   lastActivityAt?: string | null
