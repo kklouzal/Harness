@@ -39,7 +39,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var result = ResultOf(RequestMessages(rig.Requests[^1])[^1].GetProperty("content").GetString()!);
             Assert.Equal(("video", "video/mp4", (long)server.Video.Length), ((string?)result["kind"], (string?)result["media_type"], (long)result["byte_length"]!));
             var made = result["generation"]!;
-            Assert.Equal(("quick-two", "standard", 5.04, (long)server.Bodies[0]["seed"]!), ((string?)made["model"], (string?)made["quality"], (double)made["duration_seconds"]!, (long)made["seed"]!));
+            Assert.Equal(("ltx-2.5", "standard", 5.04, (long)server.Bodies[0]["seed"]!), ((string?)made["model"], (string?)made["quality"], (double)made["duration_seconds"]!, (long)made["seed"]!));
             Assert.Equal(VideoStandIn.Mp4(stored: true), await File.ReadAllBytesAsync(rig.Moves.PathOf((string)result["workspace_path"]!)));
             Assert.Equal([(run, 1)], await rig.AttachedAsync());
 

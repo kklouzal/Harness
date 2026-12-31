@@ -71,22 +71,30 @@ public sealed class Automatic1111VideoTests
         Assert.Equal((1, 1, 6), (rig.Count(Models), rig.Count(Ask), rig.Count(List)));
         var body = Assert.Single(rig.Server.Bodies);
         Assert.Equal(["model", "mode", "prompt", "width", "height", "seconds", "seed", "start_image"], body.Select(field => field.Key));
-        Assert.Equal(("quick-two", "standard", 5.0), ((string?)body["model"], (string?)body["mode"], (double)body["seconds"]!));
+        Assert.Equal(("ltx-2.5", "standard", 5.0), ((string?)body["model"], (string?)body["mode"], (double)body["seconds"]!));
         Assert.Equal(Wide.Content, Convert.FromBase64String((string)body["start_image"]!));
         Assert.InRange((long)body["seed"]!, 0, uint.MaxValue);
     }
 
+    // Without a named model, fast prefers the quick one and best the slower one; what is installed decides otherwise. Mode and size
+    // are always the chosen model's own: the slower one's default size is its largest, which is not what medium means.
     [Theory]
-    [InlineData("Small", "Fast", 1600, 900, "fast", 832, 480)]
-    [InlineData("Medium", "Best", 1600, 900, "best", 1088, 608)]
-    [InlineData("Large", "Fast", 900, 1600, "fast", 768, 1376)]
-    [InlineData("Large", "Fast", 1024, 1024, "fast", 1024, 1024)]
-    public async Task SizeAndQualityBecomeWhatTheServerOffers(string size, string quality, int width, int height, string mode, int across, int down)
+    [InlineData(true, true, null, "Medium", "Fast", 1600, 900, "ltx-2.5", "standard", 1344, 768)]
+    [InlineData(true, true, null, "Medium", "Best", 1600, 900, "minimax-h3", "best", 1088, 608)]
+    [InlineData(false, true, null, "Medium", "Best", 1600, 900, "ltx-2.5", "standard", 1344, 768)]
+    [InlineData(true, false, null, "Medium", "Fast", 1600, 900, "minimax-h3", "fast", 1088, 608)]
+    [InlineData(true, true, "minimax-h3", "Large", "Fast", 900, 1600, "minimax-h3", "fast", 768, 1376)]
+    [InlineData(true, true, "LTX-2.5 · fastest", "Large", "Best", 900, 1600, "ltx-2.5", "standard", 960, 1728)]
+    [InlineData(true, true, null, "Small", "Fast", 1600, 900, "ltx-2.5", "standard", 832, 448)]
+    [InlineData(true, true, null, "Small", "Best", 1600, 900, "minimax-h3", "best", 832, 480)]
+    [InlineData(true, true, null, "Large", "Best", 1024, 1024, "minimax-h3", "best", 1024, 1024)]
+    public async Task ModelSizeAndModeFitTheWantedQuality(bool slow, bool quick, string? named, string size, string quality, int width, int height,
+        string model, string mode, int across, int down)
     {
-        await using var rig = await StartAsync(models: VideoStandIn.Catalog(firstAvailable: true));
-        var job = await rig.StartAsync(Wanted with { Size = Enum.Parse<VideoSize>(size), Quality = Enum.Parse<VideoQuality>(quality), Start = Wide with { Width = width, Height = height }, End = Wide, Sound = "Gulls", Seconds = 7.5 });
+        await using var rig = await StartAsync(models: VideoStandIn.Catalog(slow, quick));
+        var job = await rig.StartAsync(Wanted with { Model = named, Size = Enum.Parse<VideoSize>(size), Quality = Enum.Parse<VideoQuality>(quality), Start = Wide with { Width = width, Height = height }, End = Wide, Sound = "Gulls", Seconds = 7.5 });
 
-        Assert.Equal(new ProviderVideoJob(job.Id, "slow-one", mode, across, down, 7.54, 24, job.Seed), job);
+        Assert.Equal(new ProviderVideoJob(job.Id, model, mode, across, down, 7.54, 24, job.Seed), job);
         var body = Assert.Single(rig.Server.Bodies);
         Assert.Equal(("Gulls", 7.5, job.Seed), ((string?)body["sound"], (double)body["seconds"]!, (long)body["seed"]!));
         Assert.Equal(Wide.Content, Convert.FromBase64String((string)body["end_image"]!));
@@ -121,8 +129,8 @@ public sealed class Automatic1111VideoTests
     }
 
     [Theory]
-    [InlineData("duration", null, "duration_seconds: quick-two makes videos of 2 to 20 seconds.")]
-    [InlineData("model", "slow-one", "model: the video server has not installed 'slow-one'. It lists: slow-one (Slow One · best motion; 4 to 15 seconds; not installed); quick-two (Quick Two · fast; 2 to 20 seconds).")]
+    [InlineData("duration", null, "duration_seconds: ltx-2.5 makes videos of 2 to 20 seconds.")]
+    [InlineData("model", "minimax-h3", "model: the video server has not installed 'minimax-h3'. It lists: minimax-h3 (MiniMax-H3 · best quality; 4 to 15 seconds; not installed); ltx-2.5 (LTX-2.5 · fastest; 2 to 20 seconds).")]
     [InlineData("model", "other", "model: the video server does not have 'other'.")]
     public async Task AWishTheServerCannotMeetIsRefusedWithItsLimits(string wrong, string? model, string expected)
     {
@@ -164,15 +172,23 @@ public sealed class Automatic1111VideoTests
     }
 
     // The server has the job, but its answer never came. Asking again would make the video twice; leaving it would keep the GPU busy.
-    [Fact]
-    public async Task AJobWhoseAnswerWasLostIsCancelledAndNotAskedForAgain()
+    // It lists the job only once it has read the pictures, which can be after the first look.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task AJobWhoseAnswerWasLostIsCancelledAndNotAskedForAgain(int listedAtLook)
     {
         await using var rig = await StartAsync();
         rig.Server.Next = _ => { };
+        var looks = 0;
+        VideoStandIn.Job? made = null;
         rig.Server.Intercept = async context =>
         {
-            if (context.Request.Method != "POST" || rig.Server.Jobs.Count > 0) return false;
+            if (context.Request.Method == "GET" && made is not null && ++looks == listedAtLook) rig.Server.Jobs.Add(made);
+            if (context.Request.Method != "POST" || made is not null) return false;
             await rig.Server.AcceptAsync(context.Request);
+            made = rig.Server.Jobs[0];
+            rig.Server.Jobs.Clear();
             context.Abort();
             return true;
         };
@@ -180,7 +196,26 @@ public sealed class Automatic1111VideoTests
 
         Assert.Contains("No video was made.", error.Message, StringComparison.Ordinal);
         Assert.Equal("cancelled", Assert.Single(rig.Server.Jobs).State);
-        Assert.Equal(1, rig.Count(Ask));
+        Assert.Equal((1, listedAtLook), (rig.Count(Ask), rig.Count(List)));
+    }
+
+    // Stop while the server still reads the pictures: it makes the job whether or not anybody is there to hear of it.
+    [Fact]
+    public async Task ACallerThatLeavesBeforeTheAnswerLeavesNoJobBehind()
+    {
+        await using var rig = await StartAsync();
+        using var stop = new CancellationTokenSource();
+        rig.Server.Intercept = async context =>
+        {
+            if (context.Request.Method != "POST" || rig.Server.Jobs.Count > 0) return false;
+            stop.Cancel();
+            await Task.Delay(TimeSpan.FromMilliseconds(100));
+            return false;
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => rig.Adapter.StartVideoAsync(rig.Provider, Wanted, stop.Token));
+
+        Assert.Equal("cancelled", Assert.Single(rig.Server.Jobs).State);
+        Assert.Equal((1, 0), (rig.Count(Ask), rig.Count(List)));
     }
 
     [Theory]
@@ -222,6 +257,17 @@ public sealed class Automatic1111VideoTests
             Assert.StartsWith("The video server has not answered for 5 minutes.", error.Message, StringComparison.Ordinal);
             Assert.InRange(rig.Time.Elapsed, Automatic1111Transport.VideoUnreachable, Automatic1111Transport.VideoUnreachable + TimeSpan.FromMinutes(1));
         }
+    }
+
+    [Fact]
+    public async Task AJobListThatMakesNoSenseEndsTheCallAndItsJob()
+    {
+        await using var rig = await StartAsync();
+        rig.Server.Next = jobs => jobs[0].To("running", "Making the video", -1, 8);
+        var error = await Assert.ThrowsAsync<ProviderProtocolException>(() => rig.FollowAsync());
+
+        Assert.Equal("The video server returned an invalid job list. No video was made.", error.Message);
+        Assert.True(Assert.Single(rig.Server.Jobs).CancelRequested);
     }
 
     [Fact]

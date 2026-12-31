@@ -96,12 +96,12 @@ internal sealed class VideoStandIn : IHttpClientFactory, IAsyncDisposable
         return server = new(app) { BaseAddress = new(address + "/"), HasVideoRoutes = hasVideoRoutes, Models = models ?? Catalog() };
     }
 
-    /// <summary>Two models as the service lists them, the first one slower and not installed.</summary>
-    internal static JsonNode Catalog(bool firstAvailable = false) => new JsonObject
+    /// <summary>The service's two models as it lists them, the slower one first.</summary>
+    internal static JsonNode Catalog(bool slow = false, bool quick = true) => new JsonObject
     {
         ["models"] = new JsonArray(
-            Model("slow-one", "Slow One · best motion", firstAvailable, ["fast", "fastest", "best"], [("Draft", 0.4), ("Medium", 0.65), ("Full", 1.05)], 32, 1.7, 4, 15),
-            Model("quick-two", "Quick Two · fast", true, ["standard"], [("Draft", 0.4), ("Medium", 0.65), ("Full", 1.05), ("Large", 1.64)], 64, 2.1, 2, 20)),
+            Model("minimax-h3", "MiniMax-H3 · best quality", slow, ["fast", "fastest", "best"], [("Draft", 0.4), ("Medium", 0.65), ("Full", 1.05)], 32, 1.7, 4, 15),
+            Model("ltx-2.5", "LTX-2.5 · fastest", quick, ["standard"], [("Draft", 0.4), ("Medium", 0.65), ("Full", 1.05), ("Large", 1.64)], 64, 2.1, 2, 20)),
         ["max_seed"] = uint.MaxValue
     };
 
@@ -112,7 +112,7 @@ internal sealed class VideoStandIn : IHttpClientFactory, IAsyncDisposable
         ["missing"] = available ? new JsonArray() : new JsonArray("weights.safetensors"), ["notice"] = null,
         ["modes"] = new JsonArray([.. modes.Select(mode => new JsonObject { ["id"] = mode, ["label"] = mode, ["steps"] = 8 })]),
         ["sizes"] = new JsonArray([.. sizes.Select(size => new JsonObject { ["label"] = size.Label, ["megapixels"] = size.Megapixels })]),
-        ["default_size"] = 1, ["size_step"] = step, ["max_megapixels"] = most,
+        ["default_size"] = 2, ["size_step"] = step, ["max_megapixels"] = most,
         ["seconds"] = new JsonObject { ["min"] = shortest, ["max"] = longest, ["default"] = 5 }, ["fps"] = new JsonArray(24)
     };
 

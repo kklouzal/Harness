@@ -15,6 +15,14 @@ internal sealed partial class Automatic1111Transport
     private const int MaxVideoSide = 4096, MinVideoSide = 256;
     private const long MaxVideoSeed = uint.MaxValue;
 
+    // The model of a call that names none. On the server this was measured on, the same clip took about 45 seconds with the first
+    // and almost 5 minutes with the second, which keeps closer to the picture and the prompt.
+    private static readonly Dictionary<VideoQuality, string> PreferredVideoModels = new()
+    {
+        [VideoQuality.Fast] = "ltx-2.5",
+        [VideoQuality.Best] = "minimax-h3"
+    };
+
     internal static readonly TimeSpan VideoPollInterval = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan VideoPollTimeout = TimeSpan.FromSeconds(30);
     /// <summary>
@@ -26,11 +34,26 @@ internal sealed partial class Automatic1111Transport
     internal static readonly TimeSpan VideoUnreachable = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan VideoReadStall = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan VideoCancelBudget = TimeSpan.FromSeconds(10);
+    // Looks for a job whose answer was lost, a poll interval apart: they fit the budget.
+    private const int VideoCancelLooks = 4;
     private const int VideoReadAttempts = 3;
 
     private sealed record VideoModel(string Id, string Label, string Summary, bool Available, IReadOnlyList<string> Modes,
         IReadOnlyList<double> Megapixels, int DefaultSize, int SizeStep, double MaxMegapixels, double MinSeconds, double MaxSeconds, double DefaultSeconds)
     {
+        /// <summary>The server's default may be its largest size or its smallest; then the one in the middle is the medium one.</summary>
+        internal double Area(VideoSize size)
+        {
+            var sizes = Megapixels.Order().ToArray();
+            return size switch
+            {
+                VideoSize.Small => sizes[0],
+                VideoSize.Large => sizes[^1],
+                _ when Megapixels[DefaultSize] is var usual && usual > sizes[0] && usual < sizes[^1] => usual,
+                _ => sizes[(sizes.Length - 1) / 2]
+            };
+        }
+
         internal string Described => $"{Id} ({Label}; {Number(MinSeconds)} to {Number(MaxSeconds)} seconds{(Available ? "" : "; not installed")})";
     }
 
@@ -42,16 +65,11 @@ internal sealed partial class Automatic1111Transport
     internal async Task<ProviderVideoJob> StartVideoAsync(ProviderConfig provider, ProviderVideoRequest input, CancellationToken cancellationToken)
     {
         // Asking for the models also has the server start its video engine, so it is asked once and only for a video.
-        var model = SelectVideoModel(await VideoModelsAsync(provider, cancellationToken), input.Model);
+        var model = SelectVideoModel(await VideoModelsAsync(provider, cancellationToken), input.Model, input.Quality);
         var seconds = input.Seconds ?? model.DefaultSeconds;
         if (seconds < model.MinSeconds || seconds > model.MaxSeconds)
             throw new ArgumentException($"duration_seconds: {model.Id} makes videos of {Number(model.MinSeconds)} to {Number(model.MaxSeconds)} seconds. {ProviderVideoContract.Nothing}");
-        var (width, height) = VideoCanvas(input.Start.Width, input.Start.Height, model.Megapixels[input.Size switch
-        {
-            VideoSize.Small => IndexOf(model.Megapixels, model.Megapixels.Min()),
-            VideoSize.Large => IndexOf(model.Megapixels, model.Megapixels.Max()),
-            _ => model.DefaultSize
-        }], model.MaxMegapixels, model.SizeStep);
+        var (width, height) = VideoCanvas(input.Start.Width, input.Start.Height, model.Area(input.Size), model.MaxMegapixels, model.SizeStep);
         // Drawn here, so that a job whose answer was lost can be found again.
         var seed = Random.Shared.NextInt64(MaxVideoSeed + 1);
         var body = new JsonObject
@@ -72,17 +90,34 @@ internal sealed partial class Automatic1111Transport
             // The default encoder escapes base64's '+' (see GenerateAsync).
             Content = JsonContent.Create(body, options: ModelInputJson.Options)
         };
-        try
+        // The server reads the pictures before it lists the job, whether or not the caller is still there. So a caller that leaves
+        // now waits a moment longer for the answer, which names the job to cancel.
+        cancellationToken.ThrowIfCancellationRequested();
+        using var patience = new CancellationTokenSource(Timeout.InfiniteTimeSpan, _time);
+        ProviderVideoJob job;
+        await using (cancellationToken.UnsafeRegister(static state => ((CancellationTokenSource)state!).CancelAfter(VideoCancelBudget), patience))
+            try
+            {
+                using var accepted = await SendVideoAsync(provider, request, MaxVideoJobsBytes, provider.RequestTimeout, patience.Token);
+                job = ParseAcceptedVideo(accepted.RootElement);
+            }
+            catch (VideoRefusedException) // The server's own no: there is no job.
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw;
+            }
+            catch
+            {
+                await CancelVideoAsync(provider, seed);
+                cancellationToken.ThrowIfCancellationRequested();
+                throw;
+            }
+        if (cancellationToken.IsCancellationRequested)
         {
-            using var accepted = await SendVideoAsync(provider, request, MaxVideoJobsBytes, provider.RequestTimeout, cancellationToken);
-            return ParseAcceptedVideo(accepted.RootElement);
+            await CancelVideoAsync(provider, job);
+            cancellationToken.ThrowIfCancellationRequested();
         }
-        catch (VideoRefusedException) { throw; } // The server's own no: there is no job.
-        catch
-        {
-            await CancelVideoAsync(provider, state => state.Seed == seed);
-            throw;
-        }
+        return job;
     }
 
     internal async Task FollowVideoAsync(ProviderConfig provider, ProviderVideoJob job, Action<ProviderVideoProgress>? progress, CancellationToken cancellationToken)
@@ -133,7 +168,7 @@ internal sealed partial class Automatic1111Transport
         catch (VideoEndedException ended) { throw new ProviderUnavailableException(ended.Message, ended); }
         catch
         {
-            await CancelVideoAsync(provider, state => state.Id == job.Id);
+            await CancelVideoAsync(provider, job);
             throw;
         }
     }
@@ -207,17 +242,28 @@ internal sealed partial class Automatic1111Transport
         return ParseVideoJobs(document.RootElement);
     }
 
+    private Task CancelVideoAsync(ProviderConfig provider, ProviderVideoJob job) => CancelVideoAsync(provider, _ => Task.FromResult<string?>(job.Id));
+
+    // A job whose answer was lost: the server may still be reading its pictures and list it only then.
+    private Task CancelVideoAsync(ProviderConfig provider, long seed) => CancelVideoAsync(provider, async budget =>
+    {
+        for (var look = 1; ; look++)
+        {
+            if ((await VideoJobsAsync(provider, budget)).FirstOrDefault(state => state.Seed == seed) is { } found) return found.Id;
+            if (look == VideoCancelLooks) return null;
+            await Task.Delay(VideoPollInterval, _time, budget);
+        }
+    });
+
     // The caller has gone or gives up, and the server would go on for minutes. Its own failure must not replace the reason for leaving.
-    private async Task CancelVideoAsync(ProviderConfig provider, Func<VideoState, bool> mine)
+    private async Task CancelVideoAsync(ProviderConfig provider, Func<CancellationToken, Task<string?>> find)
     {
         using var budget = new CancellationTokenSource(VideoCancelBudget, _time);
         try
         {
-            foreach (var state in (await VideoJobsAsync(provider, budget.Token)).Where(state => state.Active && mine(state)))
-            {
-                using var request = new HttpRequestMessage(HttpMethod.Post, VideoUri(provider, $"jobs/{state.Id}/cancel"));
-                using var _ = await SendVideoAsync(provider, request, MaxVideoJobsBytes, VideoCancelBudget, budget.Token);
-            }
+            if (await find(budget.Token) is not { } id) return;
+            using var request = new HttpRequestMessage(HttpMethod.Post, VideoUri(provider, $"jobs/{id}/cancel"));
+            using var _ = await SendVideoAsync(provider, request, MaxVideoJobsBytes, VideoCancelBudget, budget.Token);
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException or TimeoutException or OperationCanceledException
             or ProviderUnavailableException or ProviderProtocolException or ProviderCredentialUnavailableException)
@@ -271,10 +317,10 @@ internal sealed partial class Automatic1111Transport
     /// <summary>The job itself is over, so nothing is left to cancel.</summary>
     private sealed class VideoEndedException(string message) : Exception(message);
 
-    private static VideoModel SelectVideoModel(IReadOnlyList<VideoModel> models, string? wanted)
+    private static VideoModel SelectVideoModel(IReadOnlyList<VideoModel> models, string? wanted, VideoQuality quality)
     {
         if (wanted is null)
-            return models.FirstOrDefault(model => model.Available) ?? throw new ProviderUnavailableException(
+            return models.FirstOrDefault(model => model.Available && model.Id == PreferredVideoModels[quality]) ?? models.FirstOrDefault(model => model.Available) ?? throw new ProviderUnavailableException(
                 $"The video server has no video model installed. {ProviderVideoContract.Nothing} Tell the user; do not try again.");
         var chosen = models.FirstOrDefault(model => model.Id.Equals(wanted, StringComparison.OrdinalIgnoreCase) || model.Label.Equals(wanted, StringComparison.OrdinalIgnoreCase));
         return chosen is { Available: true } ? chosen
@@ -294,12 +340,6 @@ internal sealed partial class Automatic1111Transport
         return (across, down);
 
         int Side(double side) => Math.Clamp((int)Math.Round(side / step), (MinVideoSide + step - 1) / step, MaxVideoSide / step) * step;
-    }
-
-    private static int IndexOf(IReadOnlyList<double> values, double value)
-    {
-        for (var index = 0; index < values.Count; index++) if (values[index] == value) return index;
-        throw new InvalidOperationException("The value is not in the list.");
     }
 
     private static string Number(double value) => value.ToString("0.##", CultureInfo.InvariantCulture);
@@ -325,10 +365,14 @@ internal sealed partial class Automatic1111Transport
     private static IReadOnlyList<VideoState> ParseVideoJobs(JsonElement root) => Reading("job list", () =>
         (IReadOnlyList<VideoState>)Items(root, "jobs", 1_000).Select(ParseVideoState).ToArray());
 
-    private static VideoState ParseVideoState(JsonElement job) => new(Name(job, "id"), Name(job, "state"), Line(job, "phase"),
-        job.GetProperty("step").GetInt32(), job.GetProperty("steps").GetInt32(),
-        job.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String ? TextBounds.BoundDiagnostic(error.GetString()!, 500) : null,
-        Member(job, "settings", JsonValueKind.Object).GetProperty("seed").GetInt64());
+    private static VideoState ParseVideoState(JsonElement job)
+    {
+        var state = new VideoState(Name(job, "id"), Name(job, "state"), Line(job, "phase"), job.GetProperty("step").GetInt32(), job.GetProperty("steps").GetInt32(),
+            job.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String ? TextBounds.BoundDiagnostic(error.GetString()!, 500) : null,
+            Member(job, "settings", JsonValueKind.Object).GetProperty("seed").GetInt64());
+        Require(state is { Step: >= 0, Steps: >= 0 });
+        return state;
+    }
 
     private static ProviderVideoJob ParseAcceptedVideo(JsonElement root) => Reading("job", () =>
     {

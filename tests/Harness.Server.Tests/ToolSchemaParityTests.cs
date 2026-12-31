@@ -110,7 +110,7 @@ public sealed class ToolSchemaParityTests
         ["video_generate"] =
         [
             """{"start_image":"in.png","prompt":"The cup steams"}""",
-            """{"start_image":"in.png","prompt":"The cup steams","sound":"A quiet kitchen","end_image":"end.png","duration_seconds":7.5,"size":"large","quality":"best","model":"quick-two","background":true,"yield":true}"""
+            """{"start_image":"in.png","prompt":"The cup steams","sound":"A quiet kitchen","end_image":"end.png","duration_seconds":7.5,"size":"large","quality":"best","model":"ltx-2.5","background":true,"yield":true}"""
         ],
         ["media_view"] = ["""{"path":"a.png"}"""],
         ["skill_lookup"] = ["""{"query":"PostgreSQL migration"}""", """{"id":"5b7c1f7e-6b0f-4a51-9d52-0c5f3a1c7e11","part":2}"""],
