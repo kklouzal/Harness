@@ -509,8 +509,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 ChannelInboundEnvelope Command(string id, string name, string? argument = null) =>
                     Envelope(id, "allowed", argument) with { Kind = "command", CommandName = name };
 
-                var stop = await ProcessAsync(Command("stop", "stop"));
-                Assert.Equal("command_no_active_run", await Disposition(stop.Id));
+                using (var page = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>().Subscribe(owner.Id, conversation.Id)!)
+                {
+                    var stop = await ProcessAsync(Command("stop", "stop"));
+                    Assert.Equal("command_no_active_run", await Disposition(stop.Id));
+                    Assert.True(page.DurableStateChanges.TryRead(out _)); // It pauses an active goal, which an open page shows.
+                }
                 var help = await ProcessAsync(Command("help", "help"));
                 var helpText = await Response(help.Id);
                 Assert.StartsWith("""

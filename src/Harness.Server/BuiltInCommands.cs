@@ -231,6 +231,7 @@ internal sealed class BuiltInCommands(
             revoke.Parameters.AddWithValue("conversation", route.ConversationId);
             await revoke.ExecuteNonQueryAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            broadcaster.NotifyDurableStateChanged(route.OwnerUserId, route.ConversationId); // An active goal is paused now.
             return CommandResult.Completed("command_no_active_run",
                 "No Harness response is currently active. Pending autonomous follow-ups were stopped.");
         }
