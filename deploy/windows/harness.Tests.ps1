@@ -39,6 +39,8 @@ BeforeAll {
     function Enable-ScheduledTask { param([string]$TaskName) $Pc.Tasks[$TaskName] = 'Ready' }
     function Disable-ScheduledTask { param([string]$TaskName) Add-Call "disable $TaskName"; $Pc.Tasks[$TaskName] = 'Disabled' }
     function Stop-ScheduledTask { param([string]$TaskName) }
+    function Get-Process { [CmdletBinding()] param([string]$Name, [switch]$IncludeUserName) 'PC\friend', 'PC\HarnessLinux' | ForEach-Object { [pscustomobject]@{ Name = $Name; UserName = if ($IncludeUserName) { $_ } } } }
+    function Stop-Process { param([Parameter(ValueFromPipeline)]$InputObject, [switch]$Force) process { Add-Call "end $($InputObject.Name) of $($InputObject.UserName) force=$Force" } }
     function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param([string[]]$TaskName) if ($Pc.Tasks.ContainsKey($TaskName[0])) { Add-Call "unregister $TaskName"; $Pc.Tasks.Remove($TaskName[0]) } }
     function New-ScheduledTaskAction { param([string]$Execute, [string]$Argument) "$Execute $Argument" }
     function New-ScheduledTaskTrigger { param([switch]$AtLogOn, [string]$User) "$User" }
@@ -415,6 +417,13 @@ Describe 'the commands' {
             Invoke-Test 'start' | Should -Be 0; $Pc.Tasks[$LinuxTask] | Should -Be 'Running'; $Said | Should -Match 'Harness is running'
             $Pc.Refuse = 'answer'
             Invoke-Test 'start' | Should -Be 1; $Said | Should -Match 'harness doctor'
+        }
+        It 'turns off a Linux that does not answer, and nobody else''s' {
+            Mock Get-Date { $script:Clock = $Clock.AddMinutes(5); $Clock }; $script:Clock = [datetime]'2026-01-01'
+            Remove-Item (Join-Path $Linux 'address')
+            Invoke-Test 'stop' | Should -Be 0
+            $Pc.Guest | Should -Not -Contain 'systemctl poweroff'; $Pc.Tasks[$LinuxTask] | Should -Be 'Disabled'
+            $Pc.Calls -like 'end *' | Should -Be 'end wsl of PC\HarnessLinux force=True'
         }
         It 'finds what is wrong on the side of Windows, and repairs it with --fix' {
             Invoke-Test 'doctor' | Should -Be 0

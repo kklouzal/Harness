@@ -576,7 +576,10 @@ function Invoke-LinuxStop {
         [void](Invoke-Guest 'systemctl poweroff')
         for ($second = 0; $second -lt 180 -and (Test-Path (Join-Path $script:Setting.Folder 'address')); $second += 2) { Start-Sleep -Seconds 2 }
     }
-    if ($running) { Stop-ScheduledTask -TaskName $LinuxTask }
+    if (-not $running) { return }
+    Stop-ScheduledTask -TaskName $LinuxTask
+    # That ends the task's own program only. Without this one, WSL turns Linux off by itself after a minute.
+    Get-Process -Name wsl -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -eq "$env:COMPUTERNAME\$Account" } | Stop-Process -Force
 }
 
 # Waits until Linux has said where it is, and answers there.
