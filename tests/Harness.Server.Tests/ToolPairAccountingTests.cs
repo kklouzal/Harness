@@ -33,6 +33,10 @@ public sealed class ToolPairAccountingTests
     public Task ResultsAreSummarizedAnywayWhenTheConversationsCompactionFailed() =>
         CheckAsync(assistantBytes: 11_000, resultBytes: 2_500, expectedSummaries: 2, compactionFailed: true);
 
+    [PostgreSqlFact]
+    public Task RetainedAssistantTextCannotMakeAnExpandingPairSummaryLookUseful() =>
+        CheckAsync(assistantBytes: 20_000, resultBytes: 1, expectedSummaries: 0, compactionFailed: true);
+
     // One of the two makes the room, so the other stays as it is.
     [PostgreSqlFact]
     public Task APassEndsWhenItHasMadeTheRoom() =>

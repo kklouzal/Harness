@@ -32,6 +32,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     /// <summary>A conversation, the server it talks to, and what each request made that server read again.</summary>
     private sealed class PromptReuse : IAsyncDisposable
     {
+        internal const int LargeWindow = 1_000_000; // Nothing is summarized in it.
         private const string Opening = "<|assistant|><think>"; // Ends a prompt, unless the model goes on with a message; the reply takes its place.
         private readonly CancellationToken token = TestContext.Current.CancellationToken;
         private readonly string family;
@@ -87,7 +88,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             StartHarness();
         }
 
-        internal static async Task<PromptReuse> CreateAsync(string family, EarlierReasoning template, int context = 1_000_000)
+        internal static async Task<PromptReuse> CreateAsync(string family, EarlierReasoning template, int context)
         {
             var fixture = await CreateFixture();
             await using (var connection = new Npgsql.NpgsqlConnection(fixture.ConnectionString))
@@ -361,6 +362,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             // A request that is not the conversation's: a summary, for example.
             if (!request.RootElement.TryGetProperty("tools", out var _))
             {
+                if (Server.Context == LargeWindow) problems.Add($"{step}: a request without the tools, but nothing is summarized in this case.");
                 var (read, written) = (Server.Tokens(Server.Render(body)), SummaryCharacters / 4);
                 return new(HttpStatusCode.OK)
                 {
@@ -897,7 +899,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         public async Task ANewRequestStartsWithWhatTheProviderHasRead(string name, string provider, EarlierReasoning template)
         {
             var scenario = Scenarios[name];
-            await using var chat = await PromptReuse.CreateAsync(provider, template, scenario.Context ?? 1_000_000);
+            await using var chat = await PromptReuse.CreateAsync(provider, template, scenario.Context ?? PromptReuse.LargeWindow);
             await scenario.Play(chat);
             chat.AssertNothingElseIsReadAgain();
         }
