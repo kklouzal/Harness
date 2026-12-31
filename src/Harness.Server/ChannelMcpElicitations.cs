@@ -68,17 +68,19 @@ internal static partial class ChannelMcpElicitations
 
     /// <summary>
     /// The choice a reply names. A typed reply is its number in the list or a label (ignoring
-    /// case); a selected control's content is its label, or its id when Cloak could not recover
+    /// case), and neither when it is the label of one choice and the number of another ("1" of 0, 1, 2);
+    /// a selected control's content is its label, or its id when Cloak could not recover
     /// the card's labels.
     /// </summary>
     internal static Choice? Match(Question question, string? content, bool selected)
     {
         var text = content?.Trim();
         if (string.IsNullOrEmpty(text)) return null;
-        if (!selected && int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var number))
-            return number >= 1 && number <= question.Choices.Count ? question.Choices[number - 1] : null;
-        return question.Choices.FirstOrDefault(choice => string.Equals(choice.Label, text, StringComparison.OrdinalIgnoreCase))
-            ?? (selected ? question.Choices.FirstOrDefault(choice => choice.Id == text) : null);
+        var labelled = question.Choices.FirstOrDefault(choice => string.Equals(choice.Label, text, StringComparison.OrdinalIgnoreCase));
+        if (selected) return labelled ?? question.Choices.FirstOrDefault(choice => choice.Id == text);
+        var numbered = int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && number >= 1
+            && number <= question.Choices.Count ? question.Choices[number - 1] : null;
+        return labelled is null || numbered is null || labelled == numbered ? labelled ?? numbered : null;
     }
 
     /// <summary>The outbound message presenting a new request (canonical text and presentation).</summary>
