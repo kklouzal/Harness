@@ -39,6 +39,14 @@ public sealed partial class RunWorkerPostgreSqlTests
         /// <summary>The template's argument for another day.</summary>
         internal PromptDate? Date { get; init; }
 
+        internal int Context { get; init; } = 1_000_000;
+
+        /// <summary>How many tokens the server counts in a prompt.</summary>
+        internal Func<string, int> Tokens { get; init; } = _ => 17;
+
+        /// <summary>Awaited before every answer that is no completion: a server that is slow or down.</summary>
+        internal Func<CancellationToken, Task>? BeforeMetadata { get; set; }
+
         internal string Render(string body)
         {
             using var request = JsonDocument.Parse(body);
@@ -81,7 +89,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                         prompt.Append("<call>").Append(call.GetProperty("function").GetProperty("name").GetString()).Append(' ')
                             .Append(call.GetProperty("function").GetProperty("arguments").GetString());
             }
-            return prompt.Append("<|assistant|><think>").ToString();
+            // vLLM goes on writing the last message instead of opening one.
+            return (request.TryGetProperty("continue_final_message", out var goOn) && goOn.GetBoolean() ? prompt : prompt.Append("<|assistant|><think>")).ToString();
         }
 
         private Dictionary<string, object> Declared() => template switch
@@ -101,33 +110,48 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Bodies.Add(body);
                 return await reply(Bodies.Count, cancellationToken);
             }
+            if (BeforeMetadata is { } wait) await wait(cancellationToken);
+            int Count()
+            {
+                using var counted = JsonDocument.Parse(body);
+                return Tokens(counted.RootElement.TryGetProperty("messages", out _) ? Render(counted.RootElement)
+                    : counted.RootElement.GetProperty(providerType == ProviderTypes.LlamaCpp ? "content" : "prompt").GetString()!);
+            }
             object answer = path.Split('/')[^1] switch
             {
                 "props" => new
                 {
+                    default_generation_settings = new { n_ctx = Context },
                     chat_template = Date is null ? "" : "{{ " + Date.Argument + " }}",
                     chat_template_caps = new
                     {
                         supports_tools = true,
+                        supports_tool_calls = true,
+                        supports_system_role = true,
                         supports_parallel_tool_calls = true,
                         supports_preserve_reasoning = template != EarlierReasoning.Dropped
                     }
                 },
                 "apply-template" => new { prompt = Render(body) },
                 "tokenizer_info" => new { chat_template = "template" },
-                "models" => new { data = new[] { new { id = "test-model", max_model_len = 1_000_000 } } },
-                "health" => new { ok = true, backend = "tensorfold", context_length = 1_000_000 },
+                "models" => new
+                {
+                    data = new[] { new { id = "test-model", max_model_len = Context }, new { id = "other-model", max_model_len = Context } },
+                    models = new[] { new { model = "test-model", capabilities = new[] { "completion" } }, new { model = "other-model", capabilities = new[] { "completion" } } }
+                },
+                "health" => new { ok = true, backend = "tensorfold", context_length = Context },
                 "tokenize" when providerType == ProviderTypes.TensorFold => new
                 {
-                    count = 17,
+                    count = Count(),
                     model = JsonDocument.Parse(body).RootElement.GetProperty("model").GetString(),
-                    context_length = 1_000_000,
+                    context_length = Context,
                     harness_tokenizer_version = 1,
                     tokens = new[] { 1 },
                     prompt = Render(body),
                     capabilities = Declared()
                 },
-                "tokenize" => new { count = 17, max_model_len = 1_000_000, tokens = new[] { 1 }, token_strs = new[] { Render(body) } },
+                "tokenize" when providerType == ProviderTypes.LlamaCpp => new { tokens = Enumerable.Repeat(1, Count()) },
+                "tokenize" => new { count = Count(), max_model_len = Context, tokens = new[] { 1 }, token_strs = new[] { Render(body) } },
                 _ => throw new InvalidOperationException($"Unexpected request to {path}.")
             };
             return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(answer), Encoding.UTF8, "application/json") };

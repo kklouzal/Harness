@@ -18,6 +18,13 @@ internal sealed class ToolPairCompactionMaintenance(
 {
     internal const int MaxSummaryAttemptsPerMaintenance = 4;
 
+    // About what a summary of a result takes (its prompt asks for six sentences).
+    private const int SummaryTokens = 250;
+
+    // What a pass brings the context down to. A provider reads a conversation again from the first result that changed, so a pass
+    // that only got below the trigger would cost that at nearly every message from then on.
+    internal static long TargetTokens(long triggerTokens) => triggerTokens - triggerTokens / 5;
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -221,18 +228,29 @@ internal sealed class ToolPairCompactionMaintenance(
                 .SelectCompletedToolPairsForMaintenance(units, cut)
                 .ToHashSet();
 
+            var summaryTokens = measurement is null ? 4 * SummaryTokens : SummaryTokens; // Bytes, for a native provider.
             var candidates = loaded.Tools
-                .Where(tool => eligible.Contains(tool.Id) && tool.PairSummary is null)
+                .Where(tool => eligible.Contains(tool.Id) && tool.PairSummary is null && pairWeights[tool.Id] > summaryTokens)
                 .OrderByDescending(tool => pairWeights[tool.Id])
                 .ThenBy(tool => tool.CreatedAt)
                 .ThenBy(tool => tool.Id)
-                .Take(MaxSummaryAttemptsPerMaintenance);
+                .Take(MaxSummaryAttemptsPerMaintenance)
+                .ToArray();
+            // Where these results cannot make that much room, none is touched: the conversation's compaction, which follows,
+            // makes it in one cut. Unless that failed the last time: then a pass gets below the trigger as far as it can, for
+            // otherwise the context would only grow until no request fits.
+            var targetTokens = TargetTokens(triggerTokens);
+            if (currentTokens - candidates.Sum(tool => (long)pairWeights[tool.Id] - summaryTokens) > targetTokens)
+            {
+                if (await ConversationMaintenanceFailures.ReadVersionAsync(_connectionString, ownerUserId, conversationId,
+                        loaded.ScopeId, "conversation", cancellationToken) is null) candidates = [];
+                targetTokens = triggerTokens - 1;
+            }
             foreach (var tool in candidates)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (currentTokens < triggerTokens) break;
+                if (currentTokens <= targetTokens) break;
                 var rawCost = pairWeights[tool.Id];
-                if (rawCost == 0) continue;
 
                 string summary;
                 try

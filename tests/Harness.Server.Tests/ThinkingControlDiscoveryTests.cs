@@ -866,6 +866,61 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.Equal(6, requests);
     }
 
+    // A page waits seconds and a run up to a minute, for one and the same answer.
+    [Fact]
+    public async Task APageLeavesWithoutTheAnswerThatRunsWaitForAndAllHaveItAfterwards()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var metadataRequests = 0;
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, token) =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            if (body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs))
+                return Response(Envelope(kwargs.GetProperty("enable_thinking").GetBoolean() ? 1 : 0));
+            if (!body.RootElement.TryGetProperty("return_tokens", out _)) return Response(Envelope(0));
+            Interlocked.Increment(ref metadataRequests);
+            entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return Response(Envelope(0));
+        }));
+        var provider = Provider(ProviderTypes.TensorFold);
+        var first = discovery.ResolveProfileAsync(provider, CancellationToken.None, forRun: true);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = discovery.ResolveProfileAsync(provider with { }, CancellationToken.None, forRun: true);
+        using var stop = new CancellationTokenSource();
+        var stopped = discovery.ResolveProfileAsync(provider with { }, stop.Token, forRun: true);
+        var page = provider with { RequestTimeout = TimeSpan.FromMilliseconds(50) };
+        Assert.Empty((await discovery.ResolveProfileAsync(page, CancellationToken.None)).SupportedSelections);
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stopped);
+        Assert.False(first.IsCompleted || second.IsCompleted);
+        release.TrySetResult();
+        Assert.All(await Task.WhenAll(first, second, discovery.ResolveProfileAsync(page with { }, CancellationToken.None)),
+            profile => Assert.Equal(["off", "on"], profile.SupportedSelections));
+        Assert.Equal(1, Volatile.Read(ref metadataRequests));
+    }
+
+    [Fact]
+    public async Task ARunDoesNotWaitLongerForAProviderWhoseLastAnswerIsKnown()
+    {
+        var time = new Clock();
+        var hangs = false;
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, token) =>
+        {
+            if (hangs) await Task.Delay(Timeout.Infinite, token);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            return Response(Envelope(body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
+                && kwargs.GetProperty("enable_thinking").GetBoolean() ? 1 : 0));
+        }), timeProvider: time);
+        var provider = Provider(ProviderTypes.TensorFold) with { RequestTimeout = TimeSpan.FromMinutes(5) };
+        Assert.Equal(["off", "on"], (await discovery.ResolveProfileAsync(provider, CancellationToken.None, forRun: true)).SupportedSelections);
+        hangs = true;
+        time.Elapsed += TimeSpan.FromMinutes(11);
+        Assert.Equal(["off", "on"], (await discovery.ResolveProfileAsync(provider with { }, CancellationToken.None, forRun: true)
+            .WaitAsync(TimeSpan.FromSeconds(30))).SupportedSelections);
+    }
+
     [Fact]
     public async Task SaturatedCacheFailsExplicitlyAndRecoversAfterCancellation()
     {

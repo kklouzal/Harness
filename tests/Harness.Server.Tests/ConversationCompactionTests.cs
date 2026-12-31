@@ -495,6 +495,14 @@ public sealed class ConversationCompactionPlannerTests
             configured, contextMaximum));
     }
 
+    [Theory]
+    [InlineData(131_072, 14_000, 32_768)] // A quarter, as without the parts that stay.
+    [InlineData(32_768, 14_000, 4_469)] // Half of what they leave below the trigger of 22,938.
+    [InlineData(32_768, 22_000, 2_048)] // Never less than a sixteenth,
+    [InlineData(32_768, 40_000, 2_048)] // also when they alone are over it.
+    public void TheHistoryThatACompactionKeepsLeavesRoomForTheNextMessages(int contextMaximum, long fixedTokens, int expected) =>
+        Assert.Equal(expected, ConversationCompactionPlanner.ProtectedSuffixCap(contextMaximum, 70, fixedTokens));
+
     private static ContextSourceMessage Message(
         Guid? runId,
         int? runSequence,

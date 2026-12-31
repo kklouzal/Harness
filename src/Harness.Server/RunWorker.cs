@@ -1016,9 +1016,14 @@ internal sealed class RunWorker(
         var mcpSelection = mcpTools is null || claim.IsSubagent || (providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0
             ? null : new McpRunSelection(connectionString, claim);
         McpRunCatalog mcpCatalog;
-        await using (var mcpScope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
-            mcpCatalog = await McpRunCatalog.LoadAsync(mcpScope.Connection, mcpScope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
+        bool heard;
+        await using (var scope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
+        {
+            mcpCatalog = await McpRunCatalog.LoadAsync(scope.Connection, scope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
                 cancellationToken);
+            heard = await VoiceChannel.LoadAsync(scope.Connection, scope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.IsSubagent,
+                cancellationToken);
+        }
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId,
             languageTools is null ? null : (connection, transaction, token) =>
                 LanguagePackStore.AnyInstalledAsync(connectionString, token, connection, transaction), mcpCatalog,
@@ -1057,8 +1062,11 @@ internal sealed class RunWorker(
         HarnessProviderModelSupport modelSupport;
         try
         {
-            modelSupport = HarnessProviderModelSupport.Validate(
-                await providerTurnExecutor.GetModelSupportAsync(provider, cancellationToken));
+            // A run waits up to a minute for a provider that is slow to say what its template does (ThinkingControlDiscovery).
+            // Someone who listens would hear a minute of silence: there it asks as the pages do, for a few seconds.
+            modelSupport = HarnessProviderModelSupport.Validate(heard && !usesNativeContinuation && providerPromptMetrics is not null
+                ? await providerPromptMetrics.GetModelSupportAsync(provider, cancellationToken)
+                : await providerTurnExecutor.GetModelSupportAsync(provider, cancellationToken));
         }
         catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
         {
@@ -6386,7 +6394,7 @@ internal sealed class RunWorker(
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
         var voiceChannel = await VoiceChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
-            claim.IsSubagent, cancellationToken, claim.Id);
+            claim.IsSubagent, cancellationToken);
         var mcpChange = await McpRunSelection.SinceLastRunAsync(connection, ownerDb.Transaction, claim, cancellationToken);
         // A subagent asks its parent, never the user.
         var openQuestions = claim.IsSubagent ? null

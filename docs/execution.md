@@ -121,7 +121,7 @@ A provider reuses its cached prompt only up to the first difference, so each req
 
 A wake, steering message or Harness notice delivered during a run is sent as a message of its own after the work done until then (follow-ups with no work between them share one). It is stored at the end of the run's input message, and `messages.delivered_inputs` records the run sequence it followed (from schema 62; [`DeliveredInput.cs`](../src/Harness.Server/DeliveredInput.cs)), so a rebuilt prompt (a resumed run, a checkpoint, the next run) has it at the same place, as the same bytes. A notice that waited for the run joins its input before the first request and is part of that message. The transcript shows each at that place too, as a message of its own (`DeliveredMessages`; [`delivered`](api.md#delivered-messages)), without the label the model reads before it. An input that a compaction inside the run already covers stays right after the run's input. For runs from before schema 62 the place is unknown: theirs stay in the run's input message.
 
-What still changes messages that were already sent:
+What still changes messages that were already sent (what else makes a provider read a conversation again: [context.md](context.md#when-does-the-model-read-the-conversation-again)):
 
 | Change | When | Effect |
 |---|---|---|

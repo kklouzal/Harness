@@ -188,7 +188,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     public IProviderTurnExecutor TurnExecutor =>
         new OpenAiHttpProviderTurnExecutor(ProviderType, this, supportsReasoningEffort: true,
             supportsImageToolResults: SupportsImages, supportsVideoToolResults: SupportsVideos, supportsAudioToolResults: SupportsAudio,
-            resolveProfile: contextService.ResolveThinkingProfileAsync,
+            resolveProfile: contextService.ResolveRunThinkingProfileAsync,
             // vLLM documents continue_final_message. llama.cpp refuses an assistant prefill while thinking is enabled,
             // and TensorFold declares no continuation, so their interrupted turns are regenerated (docs/providers.md).
             supportsAssistantContinuation: IsVllm, mediaMustBeAdvertised: MediaMustBeAdvertised);

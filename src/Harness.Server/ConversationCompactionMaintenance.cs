@@ -277,8 +277,17 @@ internal sealed class ConversationCompactionMaintenance(
                 ? settings.ProtectedSuffixTokens
                 : (int)Math.Min(
                     int.MaxValue, (long)settings.ProtectedSuffixTokens * 4);
-            var protectedSuffixTarget = ConversationCompactionPlanner.EffectiveProtectedSuffix(
-                configuredProtectedSuffix, contextMaximum);
+            var protectedSuffixCap = ConversationCompactionPlanner.ProtectedSuffixCap(contextMaximum);
+            if (measurement is not null)
+            {
+                // Everything a compaction keeps besides the history: the system prompt, the tools, the skills and the summaries.
+                var fixedUsage = measurement.BaseWindowTokens + (long)await measurement.WeightAsync(SkillContextSession.ReserveRebuild(
+                    HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []), loaded.Skills, newWindow: true));
+                if (loaded.ActiveCompaction is null)
+                    fixedUsage += LongEventAdmission.SummaryTokens(await runtimeSettings.GetAsync(cancellationToken));
+                protectedSuffixCap = ConversationCompactionPlanner.ProtectedSuffixCap(contextMaximum, settings.TriggerPercentage, fixedUsage);
+            }
+            var protectedSuffixTarget = Math.Min(configuredProtectedSuffix, protectedSuffixCap);
             // The shortest group suffix reaching the protected target, or null when the
             // current task and recent iterations leave no eligible prefix.
             async Task<(int Count, int Usage)?> SelectProtectedSuffixAsync()
@@ -323,14 +332,14 @@ internal sealed class ConversationCompactionMaintenance(
 
             // Completed runs are normally whole groups, so ordinary cutoffs stay at run
             // boundaries. A completed run that would carry the protected suffix past its
-            // 25%-of-capacity cap, or that is the first group when whole groups leave no
+            // cap, or that is the first group when whole groups leave no
             // eligible prefix, is split at its provider turns like an active run so its
             // earlier turns stay compactable.
             // A whole run group with tools is never the active run, which is already split.
             var suffix = await SelectProtectedSuffixAsync();
             var boundaryGroup = suffix is { } wholeSuffix ? groups[groups.Count - wholeSuffix.Count] : groups[0];
             Guid? boundarySplitRunId = null;
-            if ((suffix is null || suffix.Value.Usage > ConversationCompactionPlanner.ProtectedSuffixCap(contextMaximum))
+            if ((suffix is null || suffix.Value.Usage > protectedSuffixCap)
                 && boundaryGroup is { Kind: ConversationCompactionProjection.RunKind, Tools.Count: > 0 })
             {
                 boundarySplitRunId = boundaryGroup.SourceId;

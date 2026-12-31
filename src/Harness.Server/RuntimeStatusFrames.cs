@@ -6,8 +6,9 @@ using Npgsql;
 // processed. The window is the retained-skill window (active compaction, provider
 // configuration and reasoning effort): adopting a compaction or switching provider
 // already rebuilds the prefix, and no frame of another window renders. Another
-// reasoning effort alone does not: most templates put it at the end of the prompt, so
-// the frames go on under its key (ContinueAsync). Frames are never message content, so
+// reasoning effort or another setting of the same provider and model alone does not
+// (many templates put the effort at the end of the prompt), so the frames go on under
+// the new key (ContinueAsync). Frames are never message content, so
 // compaction summarizer sources (durable rows) cannot contain them.
 //
 // Project instructions (ProjectInstructions) and coding-mode notices (CodingOverlay)
@@ -267,8 +268,9 @@ internal static class RuntimeStatusFrames
     }
 
     /// <summary>
-    /// A run whose window has no frame yet, and whose scope last ran on the same model with another reasoning effort: the
-    /// frames and skill deliveries of that window go on under this run's key, so its prompt starts with what was sent.
+    /// A run whose window has no frame yet, and whose scope last ran on the same model with another reasoning effort or other
+    /// provider settings: the frames and skill deliveries of that window go on under this run's key, so its prompt starts with
+    /// what was sent.
     /// Returns the key they had, or null when there is no such window.
     /// </summary>
     /// <param name="stored">The windows of the scope's frames, the last recorded last.</param>
@@ -278,17 +280,21 @@ internal static class RuntimeStatusFrames
     {
         var known = stored.ToList();
         if (known.Count == 0) return null;
-        var efforts = new List<string?>();
-        await using (var command = new NpgsqlCommand(
-            "SELECT DISTINCT provider_reasoning_effort FROM runs WHERE execution_scope_id=@scope AND owner_user_id=@owner", connection, transaction))
+        var earlier = new HashSet<string>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT DISTINCT provider_reasoning_effort,provider_configuration::text FROM runs
+            WHERE execution_scope_id=@scope AND owner_user_id=@owner AND provider_id=@provider AND provider_model=@model
+            """, connection, transaction))
         {
             command.Parameters.AddWithValue("scope", scopeId);
             command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+            command.Parameters.AddWithValue("provider", claim.ProviderId);
+            command.Parameters.AddWithValue("model", claim.ProviderModel);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) efforts.Add(reader.IsDBNull(0) ? null : reader.GetString(0));
+            while (await reader.ReadAsync(cancellationToken))
+                earlier.Add(SkillContextSession.WindowKey(compactionId, claim.ProviderId, claim.ProviderModel, reader.GetString(1),
+                    reader.IsDBNull(0) ? null : reader.GetString(0)));
         }
-        var earlier = efforts.Select(effort => SkillContextSession.WindowKey(compactionId, claim.ProviderId, claim.ProviderModel,
-            claim.ProviderConfigurationJson, effort)).ToHashSet();
         if (known.FindLast(earlier.Contains) is not { } from) return null;
         await using var move = new NpgsqlCommand(string.Concat(WindowTables.Select(table =>
             $"UPDATE {table} SET window_key=@window WHERE scope_id=@scope AND window_key=@from;\n")) + """
