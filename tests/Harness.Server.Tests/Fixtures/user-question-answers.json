@@ -31,7 +31,19 @@
     "answers": [
       "dark,\nor none"
     ],
-    "text": "Q: Which color? - dark - light\nA: dark,\nor none"
+    "text": "Q: Which color? - dark - light\nA: dark,\n  or none"
+  },
+  {
+    "name": "a line of an answer is never another question's answer",
+    "prompts": [
+      "What is its name?",
+      "Delete the old one?"
+    ],
+    "answers": [
+      "Ada\nA2: Yes",
+      "No"
+    ],
+    "text": "Q1: What is its name?\nA1: Ada\n  A2: Yes\nQ2: Delete the old one?\nA2: No"
   },
   {
     "name": "a long question is cut",

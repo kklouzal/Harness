@@ -109,17 +109,24 @@ function oneLine(text: string, maximum: number): string {
   return `${line.slice(0, end)}…`
 }
 
+const pairs = (prompts: readonly string[], answers: readonly (string | null)[], characters: number): string =>
+  prompts.map((prompt, index) => {
+    const number = prompts.length === 1 ? '' : index + 1
+    return `${characters > 0 ? `Q${number}: ${oneLine(prompt, characters)}\n` : ''}A${number}: ${(answers[index] ?? SKIPPED).replaceAll('\n', '\n  ')}`
+  }).join('\n')
+
 /** Pairs each question with its answer, as UserQuestionAnswers.Compose on the server does (one fixture tests both). */
 export function composeAnswers(prompts: readonly string[], answers: readonly (string | null)[], maximum = COMPOSER_MAX_LENGTH): string | null {
   for (const characters of PROMPT_CHARACTERS) {
-    const text = prompts.map((prompt, index) => {
-      const number = prompts.length === 1 ? '' : index + 1
-      return `${characters > 0 ? `Q${number}: ${oneLine(prompt, characters)}\n` : ''}A${number}: ${answers[index] ?? SKIPPED}`
-    }).join('\n')
+    const text = pairs(prompts, answers, characters)
     if (text.length <= maximum) return text
   }
   return null
 }
+
+/** How many characters the answers alone are over what one message holds. */
+export const answersExcess = (answers: readonly (string | null)[]): number =>
+  Math.max(1, pairs(answers.map(() => ''), answers, 0).length - COMPOSER_MAX_LENGTH)
 
 /**
  * The message that answers a call; null while nothing is answered, or when the answers are too long for one message.

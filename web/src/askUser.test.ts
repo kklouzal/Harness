@@ -3,6 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import {
   answerMessage,
+  answersExcess,
   composeAnswers,
   EMPTY_ENTRY,
   openQuestionTools,
@@ -104,6 +105,8 @@ test('one question answered at once is answered in the bare words; otherwise the
   const long = { choices: [], text: 'x'.repeat(COMPOSER_MAX_LENGTH), own: true }
   assert.equal(answerMessage([question], [long], true)?.length, COMPOSER_MAX_LENGTH)
   assert.equal(answerMessage([question, question], [long, entry], true), null)
+  // "A1: " before the long answer, then "\nA2: Staging".
+  assert.equal(answersExcess([long.text, 'Staging']), 4 + '\nA2: Staging'.length)
 })
 
 test('the web and the server compose the same answers', () => {

@@ -205,9 +205,9 @@ internal static partial class UserQuestionAnswers
         labels.Count == 0 ? typed : string.Join("; ", labels) + (typed is null ? "" : "; also: " + typed);
 
     /// <summary>
-    /// Pairs each question with its answer (null: skipped): "Q: … / A: …" for one, numbered for several. Long questions are
-    /// repeated shorter, and at last not at all, when the message would exceed <paramref name="maximum"/> characters; null when
-    /// the answers alone do.
+    /// Pairs each question with its answer (null: skipped): "Q: … / A: …" for one, numbered for several. The further lines of an
+    /// answer are indented, so that none of them reads as another question's answer. Long questions are repeated shorter, and at
+    /// last not at all, when the message would exceed <paramref name="maximum"/> characters; null when the answers alone do.
     /// </summary>
     internal static string? Compose(IReadOnlyList<string> prompts, IReadOnlyList<string?> answers, int maximum = FeatureEndpoints.MaxMessageLength)
     {
@@ -220,7 +220,7 @@ internal static partial class UserQuestionAnswers
                 var number = prompts.Count == 1 ? "" : (index + 1).ToString(CultureInfo.InvariantCulture);
                 if (text.Length > 0) text.Append('\n');
                 if (characters > 0) text.Append('Q').Append(number).Append(": ").Append(OneLine(prompts[index], characters)).Append('\n');
-                text.Append('A').Append(number).Append(": ").Append(answers[index] ?? Skipped);
+                text.Append('A').Append(number).Append(": ").Append((answers[index] ?? Skipped).Replace("\n", "\n  ", StringComparison.Ordinal));
             }
             if (text.Length <= maximum) return text.ToString();
         }
