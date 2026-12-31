@@ -227,9 +227,10 @@ impl Shared {
     /// Opens the browser, and says why the first time.
     fn use_browser(&self, address: &str, problem: String) {
         let opened = (self.options.browser)(address);
-        let problem = format!("{problem} {} {ENGINE_HELP}", if opened { "Harness opens in your browser instead." } else { "Your browser could not be opened either." });
-        if self.state().problem.replace(problem.clone()).is_none() {
-            self.toaster.show(Notice { conversation: None, title: if opened { "Harness opened in your browser" } else { "Harness could not be opened" }.into(), body: problem });
+        let (title, instead) = if opened { ("Harness opened in your browser", "Harness opens in your browser instead.") } else { ("Harness could not be opened", "Your browser could not be opened either.") };
+        // The desktop shows four lines at most, so what the title says is only in the settings window's text.
+        if self.state().problem.replace(format!("{problem} {instead} {ENGINE_HELP}")).is_none() {
+            self.toaster.show(Notice { conversation: None, title: title.into(), body: format!("{problem} {ENGINE_HELP}") });
         }
     }
 }
@@ -394,7 +395,7 @@ mod tests {
             assert!(problem.starts_with(reason) && problem.contains("Harness opens in your browser instead.") && problem.contains(ENGINE_HELP), "{problem}");
             wait_for("the notice", || !bed.notices.0.lock().unwrap().is_empty());
             let notices = bed.notices.0.lock().unwrap();
-            assert_eq!((notices.len(), notices[0].title.as_str(), notices[0].body.as_str()), (1, "Harness opened in your browser", problem.as_str()));
+            assert_eq!((notices.len(), notices[0].title.as_str(), notices[0].body.as_str()), (1, "Harness opened in your browser", problem.replace("Harness opens in your browser instead. ", "").as_str()));
         }
     }
 
