@@ -419,8 +419,14 @@ internal sealed record CodingBranch(
 internal sealed record CodingCheckpoint(
     Guid Id, Guid ConversationId, int Sequence, CodingCheckpointKind Kind, Guid? RunId, int? RunSequence,
     string? RefName, string CommitSha, string TreeSha, string? Label, int FilesChanged, int Insertions,
-    int Deletions, IReadOnlyList<string> OmittedFiles, DateTime CreatedAt, bool RefDeleted)
+    int Deletions, IReadOnlyList<string> OmittedFiles, DateTime CreatedAt, bool RefDeleted, Guid? CopiedFromId = null)
 {
+    /// <summary>The ID that the earlier messages of a branched conversation, and the trailer of its commit, give this checkpoint.</summary>
+    internal Guid OriginalId => CopiedFromId ?? Id;
+
+    /// <summary>Where a branched conversation started; the checkpoints before it came with its history.</summary>
+    internal bool IsBranchStart => Label is { } label && CodingService.BranchedLabels.Contains(label, StringComparer.Ordinal);
+
     internal static string KindName(CodingCheckpointKind kind) => kind switch
     {
         CodingCheckpointKind.Base => "base",
@@ -509,7 +515,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     internal const string CheckpointColumns = """
         k.id, k.conversation_id, k.sequence, k.kind, k.run_id, k.run_sequence, k.ref_name, k.commit_sha, k.tree_sha,
         k.label, k.files_changed, k.insertions, k.deletions, k.omitted_files::text, k.created_at,
-        k.ref_deleted_at IS NOT NULL
+        k.ref_deleted_at IS NOT NULL, k.copied_from_id
         """;
 
     private const string RewindColumns = """
@@ -1372,13 +1378,47 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     {
         await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(
-            $"SELECT {CheckpointColumns} FROM coding_checkpoints k WHERE k.id = @id AND k.conversation_id = @conversation;", connection);
+        // Also by the original's ID, which the earlier messages of a branched conversation name.
+        await using var command = new NpgsqlCommand($"""
+            SELECT {CheckpointColumns} FROM coding_checkpoints k
+            WHERE k.conversation_id = @conversation AND (k.id = @id OR k.copied_from_id = @id) ORDER BY k.id = @id DESC, k.sequence LIMIT 1;
+            """, connection);
         command.Parameters.AddWithValue("id", checkpointId);
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
     }
+
+    // The checkpoint (files) that holds the files as they were at "target": a turn (created_at, id), the time up to which
+    // rewinds and checkpoints without a turn of this conversation count (before), how much of that turn itself does
+    // (through, the sequence of its last stored row that counts, or null), and a time after which nothing counts (cap). For
+    // edit and resend, and for a branch (BranchPointFiles). A checkpoint from before the person's own sync was restored as it is on
+    // the synced branch (CodingService.SyncedCounterpartAsync), at synced_commit. What the agent restores, which may be one path of
+    // many, is in the checkpoint after it, if it changed anything.
+    internal const string FilesAtTargetSql = """
+        recorded AS (
+            SELECT k.id, k.created_at FROM coding_checkpoints k, target
+            WHERE k.conversation_id = @conversation AND k.created_at < target.cap
+              AND (k.kind = 'base' OR (k.run_id IS NULL AND k.created_at < target.before)
+                   OR EXISTS(SELECT 1 FROM runs earlier WHERE earlier.id = k.run_id AND earlier.conversation_id = @conversation
+                       AND (earlier.created_at, earlier.id) < (target.created_at, target.id))
+                   OR (k.run_id = target.id AND target.through IS NOT NULL AND k.kind <> 'turn'
+                       AND COALESCE(k.run_sequence <= target.through, k.created_at < target.before))
+                   OR (NOT EXISTS(SELECT 1 FROM runs own WHERE own.id = k.run_id AND own.conversation_id = @conversation)
+                       AND k.created_at < target.before))
+            ORDER BY k.sequence DESC LIMIT 1
+        ), restored AS (
+            SELECT w.checkpoint_id AS id, w.created_at, CASE WHEN EXISTS(SELECT 1 FROM coding_checkpoints sync, coding_checkpoints k
+                    WHERE sync.conversation_id = @conversation AND sync.run_id IS NULL AND sync.kind = 'sync' AND sync.created_at < w.created_at
+                      AND k.id = w.checkpoint_id AND sync.sequence > k.sequence) THEN COALESCE(w.reset_tip, w.previous_tip) END AS synced_commit
+            FROM coding_rewinds w, target
+            WHERE w.conversation_id = @conversation AND w.created_at < LEAST(target.before, target.cap) AND w.state <> 'redone' AND w.origin = 'user'
+            ORDER BY w.created_at DESC LIMIT 1
+        ), files AS (
+            SELECT id, created_at, synced_commit FROM (SELECT id, created_at, NULL::text AS synced_commit FROM recorded UNION ALL SELECT * FROM restored) point
+            ORDER BY created_at DESC LIMIT 1
+        )
+        """;
 
     /// <summary>
     /// The checkpoint holding the files as they were when <paramref name="runId"/> started (edit and
@@ -1390,24 +1430,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     internal static async Task<Guid?> EditRestorePointAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid conversationId, Guid runId, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("""
-            WITH target AS (SELECT created_at, id FROM runs WHERE id = @run AND conversation_id = @conversation),
-            recorded AS (
-                SELECT k.id, k.created_at FROM coding_checkpoints k, target
-                WHERE k.conversation_id = @conversation
-                  AND (k.kind = 'base' OR (k.run_id IS NULL AND k.created_at < target.created_at)
-                       OR EXISTS(SELECT 1 FROM runs earlier WHERE earlier.id = k.run_id AND earlier.conversation_id = @conversation
-                           AND (earlier.created_at, earlier.id) < (target.created_at, target.id))
-                       OR (NOT EXISTS(SELECT 1 FROM runs own WHERE own.id = k.run_id AND own.conversation_id = @conversation)
-                           AND k.created_at < target.created_at))
-                ORDER BY k.sequence DESC LIMIT 1
-            ), restored AS (
-                SELECT w.checkpoint_id AS id, w.created_at FROM coding_rewinds w, target
-                WHERE w.conversation_id = @conversation AND w.created_at < target.created_at AND w.state <> 'redone'
-                ORDER BY w.created_at DESC LIMIT 1
-            )
-            SELECT id FROM (SELECT * FROM recorded UNION ALL SELECT * FROM restored) point
-            ORDER BY created_at DESC LIMIT 1;
+        await using var command = new NpgsqlCommand($"""
+            WITH target AS (SELECT created_at, id, created_at AS before, NULL::integer AS through, 'infinity'::timestamptz AS cap FROM runs
+                WHERE id = @run AND conversation_id = @conversation),
+            {FilesAtTargetSql}
+            SELECT id FROM files;
             """, connection, transaction);
         command.Parameters.AddWithValue("run", runId);
         command.Parameters.AddWithValue("conversation", conversationId);
@@ -1430,6 +1457,26 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
+    }
+
+    /// <summary>The commit the conversation's git branch was at when a checkpoint was recorded: the newest turn commit, milestone or
+    /// sync before it, or where a rewind since then left the branch. Null: the branch's start.</summary>
+    internal async Task<string?> BranchTipAtAsync(Guid ownerUserId, CodingCheckpoint checkpoint, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT tip FROM (
+                SELECT commit_sha AS tip, created_at FROM coding_checkpoints
+                WHERE conversation_id = @conversation AND kind <> 'snapshot' AND sequence < @sequence AND ref_deleted_at IS NULL
+                UNION ALL
+                SELECT reset_tip, created_at FROM coding_rewinds
+                WHERE conversation_id = @conversation AND reset_tip IS NOT NULL AND state <> 'redone' AND created_at < @at) moved
+            ORDER BY created_at DESC LIMIT 1;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("conversation", checkpoint.ConversationId);
+        command.Parameters.AddWithValue("sequence", checkpoint.Sequence);
+        command.Parameters.AddWithValue("at", checkpoint.CreatedAt);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
     }
 
     /// <summary>Whether the user synced the branch with its base (a <c>sync</c> checkpoint without a run: a rebase)
@@ -2175,7 +2222,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         reader.IsDBNull(offset + 9) ? null : reader.GetString(offset + 9),
         reader.GetInt32(offset + 10), reader.GetInt32(offset + 11), reader.GetInt32(offset + 12),
         JsonSerializer.Deserialize<string[]>(reader.GetString(offset + 13)) ?? [],
-        reader.GetDateTime(offset + 14), reader.GetBoolean(offset + 15));
+        reader.GetDateTime(offset + 14), reader.GetBoolean(offset + 15),
+        reader.IsDBNull(offset + 16) ? null : reader.GetGuid(offset + 16));
 
     private static CodingRewind ReadRewind(NpgsqlDataReader reader, int offset) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetGuid(offset + 2), reader.GetString(offset + 3),

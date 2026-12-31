@@ -11,7 +11,7 @@ import {
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const checkpoint = (sequence: number, kind: CodingCheckpoint['kind'], runId: string | null, label: string | null = null): CodingCheckpoint => ({
   id: id(sequence), sequence, kind, runId, runSequence: null, label, commit: 'a'.repeat(40), filesChanged: 1, insertions: 1,
-  deletions: 0, omittedFiles: [], available: true, createdAt: '2026-10-26T10:00:00Z',
+  deletions: 0, omittedFiles: [], available: true, branchStart: false, createdAt: '2026-10-26T10:00:00Z',
 })
 
 test('checkpoints group by run, newest first, with lone base and milestones', () => {
@@ -48,6 +48,15 @@ test('a sync or milestone without a run is its own entry and restores files only
     null, null,
     'The branch start belongs to no turn, so only its files can be restored.',
   ])
+})
+
+test('the point a conversation was branched at is its own entry above the turns that came with it', () => {
+  const run = id(900)
+  const start = { ...checkpoint(4, 'turn', run, 'Branched here'), branchStart: true }
+  const groups = groupCheckpoints([checkpoint(5, 'turn', id(901), 'Coder: y'), start, checkpoint(3, 'turn', run, 'Coder: x'), checkpoint(2, 'snapshot', run)])
+  assert.deepEqual(groups.map(group => [checkpointGroupTitle(group, null), group.items.length]), [['Coder: y', 1], ['Branched here', 1], ['Coder: x', 2]])
+  assert.equal(checkpointLabel(start, groups[1]!), 'Branched here')
+  assert.equal(conversationRewindUnavailable(start), null)
 })
 
 test('a run split across pages stays one group', () => {

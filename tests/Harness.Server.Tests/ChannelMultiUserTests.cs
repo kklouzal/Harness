@@ -200,7 +200,7 @@ public sealed class ChannelMultiUserTests
         Assert.Equal("Agent prompt.", CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null));
         Assert.Equal("Agent prompt.\n\n" + MultiUserChannel.PromptBlock,
             CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null, multiUserChannel: true));
-        var coding = new CodingOverlayContext("Project", "harness/branch", "main", Guid.NewGuid(), false);
+        var coding = new CodingOverlayContext("Project", "main", Guid.NewGuid(), false);
         Assert.Equal("Agent prompt.\n\n" + MultiUserChannel.PromptBlock + "\n\n" + CodingOverlay.Block(coding) + "\n\nframe",
             CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, coding, "frame", multiUserChannel: true));
         // The prompt text, verbatim (docs/channels.md#multi-user-channels).

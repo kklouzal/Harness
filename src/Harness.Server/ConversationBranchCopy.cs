@@ -116,7 +116,8 @@ internal static class ConversationBranchCopy
             FROM message_skill_attachments chosen JOIN messages m ON m.id=chosen.message_id WHERE m.run_id=ANY(@runs)
             """,
             [("message_id", Id("chosen.message_id"))], ["skill_id", "owner_user_id", "ordinal"], Left: []),
-        // The path stays the original's: it is part of the text the model saw, and the file is in the agent's workspace.
+        // The path stays the original's: it is part of the text the model saw, and the file is in the agent's workspace. A project
+        // conversation's worktree gets a copy at that path (ProjectFromConversation.CopyBranchFilesAsync).
         new("message_attachments", "file", $"""
             FROM message_attachments file LEFT JOIN messages carrier ON carrier.id={Id("file.message_id")}
                 LEFT JOIN tool_executions tool ON tool.id={Id("file.source_tool_execution_id")}
@@ -251,10 +252,47 @@ internal static class ConversationBranchCopy
             Left: ["needed_run_id"])
     ];
 
-    internal static IEnumerable<Table> All => [.. Tables, Compactions, .. Windowed];
+    // A project conversation's checkpoints up to the point and the rewinds that explain them: what an edit, /undo or another
+    // branch of the copied turns goes back to. The commits are shared with the original; one ref of the branch keeps them
+    // (CodingService.KeepCopiedCheckpointsAsync). What a note told the agent after the point, it is told here again.
+    private static string NotedBefore(string alias) => $"CASE WHEN {alias}.noted_at<@run_less_before THEN {alias}.noted_at END";
+    private static readonly Table[] Checkpoints =
+    [
+        new("coding_checkpoints", "k", $"""
+            FROM coding_checkpoints k LEFT JOIN runs r ON r.id=k.run_id AND r.conversation_id=@source
+            WHERE k.conversation_id=@source AND k.ref_deleted_at IS NULL AND (k.kind='base'
+                -- The person's own, and those of subagents that work in the same worktree.
+                OR r.id IS NULL AND k.created_at<@files_before
+                OR r.id=ANY(@runs) AND ({Through}=2147483647 OR k.kind<>'turn'
+                    AND COALESCE(k.run_sequence<={Through}, r.id=@cut_run AND k.created_at<@files_before)))
+            """,
+            [
+                ("id", Id("k.id")), ("conversation_id", "@branch"), ("run_id", Id("k.run_id")), ("copied_from_id", Root("k")),
+                ("ref_name", "'refs/harness/checkpoints/'||@branch::text||'/history'"), ("noted_at", NotedBefore("k"))
+            ],
+            ["sequence", "kind", "run_sequence", "commit_sha", "tree_sha", "label", "files_changed", "insertions", "deletions", "omitted_files",
+                "created_at"],
+            Left: ["ref_deleted_at"]),
+        new("coding_rewinds", "w", $"""
+            FROM coding_rewinds w JOIN coding_checkpoints copy ON copy.id={Id("w.checkpoint_id")}
+            WHERE w.conversation_id=@source AND w.created_at<@files_before AND w.state NOT IN ('pending','redone')
+            """,
+            [
+                ("id", Id("w.id")), ("conversation_id", "@branch"), ("checkpoint_id", "copy.id"), ("target_run_id", Id("w.target_run_id")),
+                // Nothing to redo here: the branch has no safety point.
+                ("state", "'superseded'"), ("settled_at", "COALESCE(w.settled_at, w.created_at)"),
+                ("safety_ref", $"'refs/harness/safety/'||@branch::text||'/'||{Id("w.id")}"), ("noted_at", NotedBefore("w"))
+            ],
+            ["scope", "origin", "visible_through_run_sequence", "safety_commit", "previous_tip", "reset_tip", "restored_paths", "hides_target",
+                "created_at"],
+            Left: ["applied_run_id"])
+    ];
 
+    internal static IEnumerable<Table> All => [.. Tables, Compactions, .. Windowed, .. Checkpoints];
+
+    /// <param name="filesBefore">For a project conversation: the time up to which its checkpoints belong to the point.</param>
     internal static async Task CopyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid source, Guid branch,
-        ConversationBranchPoint point, int timeoutSeconds, CancellationToken cancellationToken)
+        ConversationBranchPoint point, DateTime? filesBefore, int timeoutSeconds, CancellationToken cancellationToken)
     {
         var branchScope = Guid.Empty;
         Guid[] runs = [];
@@ -306,6 +344,7 @@ internal static class ConversationBranchCopy
             forkedThread = await fork.ExecuteScalarAsync(cancellationToken) as string;
         (from, to) = await WindowsAsync(summary, branchSummary);
         if (from.Length > 0) foreach (var table in Windowed) await CopyTableAsync(table);
+        if (filesBefore is not null) foreach (var table in Checkpoints) await CopyTableAsync(table);
         await using (var settle = Command($"""
             -- By UPDATE: a trigger then records what the summary covers (CompactedHistoryPayload), and starts a new number.
             UPDATE execution_scopes SET active_compaction_id=@summary WHERE id=@branch_scope AND @summary IS NOT NULL;
@@ -400,6 +439,7 @@ internal static class ConversationBranchCopy
             command.Parameters.AddWithValue("run_less_before", runLessBefore);
             command.Parameters.AddWithValue("run_less_id", runLessId);
             command.Parameters.AddWithValue("run_less_included", runLessIncluded);
+            command.Parameters.Add("files_before", NpgsqlDbType.TimestampTz).Value = (object?)filesBefore ?? DBNull.Value;
             command.Parameters.Add("forked_thread", NpgsqlDbType.Text).Value = (object?)forkedThread ?? DBNull.Value;
             command.Parameters.AddWithValue("from_windows", from);
             command.Parameters.AddWithValue("to_windows", to);

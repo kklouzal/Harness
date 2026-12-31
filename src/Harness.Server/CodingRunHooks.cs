@@ -152,7 +152,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
 
     /// <summary>
     /// The coding notice due at this run's input (mode change, files-only rewind notes, the user's own syncs and
-    /// milestones and, for the conversation's own turns, the not yet delivered fork note), or null.
+    /// milestones and, for the conversation's own turns, the not yet delivered fork note or a branch's first note), or null.
     /// </summary>
     internal async Task<(string Content, IReadOnlyList<Guid> Rewinds, bool ForkNoted, IReadOnlyList<Guid> Checkpoints)?> FrameAsync(string? lastNoticedMode,
         CancellationToken cancellationToken)
@@ -161,16 +161,18 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
             cancellationToken);
         var checkpoints = await CodingOverlay.PendingUserCheckpointNotesAsync(service.Store.ConnectionString, claim.OwnerUserId,
             Worktree.ConversationId, cancellationToken);
-        var fork = claim.IsSubagent || claim.ConversationId != Worktree.ConversationId
-            ? null
-            : await CodingOverlay.PendingForkNoteAsync(service.Store.ConnectionString, claim.OwnerUserId, Worktree.ConversationId, cancellationToken);
+        var own = !claim.IsSubagent && claim.ConversationId == Worktree.ConversationId;
+        var fork = own
+            ? await CodingOverlay.PendingForkNoteAsync(service.Store.ConnectionString, claim.OwnerUserId, Worktree.ConversationId, cancellationToken)
+            : null;
+        var branched = own ? await service.BranchNoteAsync(Worktree, claim, root.ExecPath, cancellationToken) : null;
         var devices = false;
         if (Mode == CodingMode.Plan)
             await using (var ownerDb = await OwnerDb.ScopeAsync(service.Store.ConnectionString, claim.OwnerUserId, cancellationToken))
                 devices = await NodeSelectionStore.HasNodeToolsAsync(ownerDb.Connection, ownerDb.Transaction, claim.OwnerUserId, claim.DefaultNodeId,
                     claim.NodeScope, cancellationToken);
         var content = CodingOverlay.FrameContent(Mode, lastNoticedMode, Worktree.ConversationId, rewinds, fork, claim.IsSubagent, checkpoints,
-            shared: claim.IsSubagent && claim.ConversationId != Worktree.ConversationId, devices: devices);
+            shared: claim.IsSubagent && claim.ConversationId != Worktree.ConversationId, devices: devices, branched: branched);
         return content is null ? null
             : (content, rewinds.Select(rewind => rewind.Id).ToArray(), fork is not null, checkpoints.Select(point => point.Id).ToArray());
     }

@@ -63,6 +63,8 @@ type CodingInspectorProps = {
   rewind: (checkpoint: CodingCheckpoint, scope: RewindScope) => Promise<boolean>
   redo: () => void
   fork: (checkpoint: CodingCheckpoint) => void
+  /** Branches the conversation at a checkpoint, with its messages, and opens the branch; why it did not, or null. */
+  branchAt: BranchAt | null
   pullRequestOpen: boolean
   /** Commits what no turn has committed yet as a named checkpoint (POST .../checkpoints); true when one was recorded. */
   saveMilestone: (label: string) => Promise<boolean>
@@ -76,7 +78,7 @@ type CodingInspectorProps = {
   /** The project's share (null on the workspace disk). While it is offline, panes that read the tree wait for it. */
   storage: ProjectStorageView | null
   /** Why the tree may not be read yet (codingModel `treeWait`), or null: tree panes and checkpoint diffs wait for it. */
-  treeWait: 'project' | 'share' | 'offline' | null
+  treeWait: 'project' | 'share' | 'offline' | 'files' | null
   checkStorage: () => void
   /** Marks the project offline when a read was refused for its storage (`503 project_storage_offline`). */
   reportStorageFailure: (failure: unknown) => boolean
@@ -87,6 +89,8 @@ type CodingInspectorProps = {
   /** Reads the coding state again (after a parked branch was merged or deleted). */
   refreshState: () => void
 }
+
+type BranchAt = (checkpoint: CodingCheckpoint) => Promise<string | null>
 
 /** Every pane's read reports a storage refusal here, so the inspector shows the offline state instead of the error. */
 const StorageReport = createContext<(failure: unknown) => boolean>(() => false)
@@ -221,8 +225,8 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
               {tab === 'changes' ? 'Changes are read from the worktree on the share.' : tab === 'files' ? 'Files are read from the share.'
                 : 'Problems are read with the project’s language settings on the share.'} This pane loads again when the share answers.</p>}
           </div>}
-          {treePane && !offline && props.treeWait !== null && !(tab === 'changes' && props.archived) && <p className="muted pane-status" role="status">
-            {props.treeWait === 'project' ? 'Loading the project…' : 'Checking the project’s share…'}</p>}
+          {treePane && !offline && props.treeWait !== null && !(tab === 'changes' && props.archived) && <div className="coding-pane-content"><p className="muted pane-status" role="status">
+            {props.treeWait === 'project' ? 'Loading the project…' : props.treeWait === 'files' ? 'Preparing the files…' : 'Checking the project’s share…'}</p></div>}
           {tab === 'changes' && !offline && !props.archived && props.parkedBranches.length > 0 && <ParkedBranches {...props} />}
           {tab === 'changes' && props.archived && <ArchivedWorktree view="changes" />}
           {tab === 'changes' && !props.archived && props.treeWait === null && <ChangesPane {...props} />}
@@ -487,7 +491,7 @@ function LazyPatchFile({ conversationId, against, path }: { conversationId: stri
 // Checkpoints --------------------------------------------------------------------------------
 
 function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, diagnostics, pendingRewind, rewindAction, rewind, redo,
-  fork, pullRequestOpen, storage, treeWait, saveMilestone, milestoneAction, mode, archived, terminals, milestoneName, setMilestoneName
+  branchAt, fork, pullRequestOpen, storage, treeWait, saveMilestone, milestoneAction, mode, archived, terminals, milestoneName, setMilestoneName
 }: CodingInspectorProps & { milestoneName: string; setMilestoneName: (name: string) => void }) {
   // Checkpoint rows are database records and stay listed; restoring, forking and diffs need the share
   // (and wait while its state is not yet known).
@@ -563,7 +567,7 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
       reason={terminalHint ?? milestoneDisabledReason({ runActive, plan: mode === 'plan', offline })} />}
     {archived && terminalHint && <p className="muted pane-status">{terminalHint}</p>}
     {runActive && <p className="muted pane-status">Rewinds are available once the current turn finishes.</p>}
-    {offline && <p className="muted pane-status">Rewinds, forks and checkpoint diffs are available again when the share answers.</p>}
+    {offline && <p className="muted pane-status">Rewinds, branches and checkpoint diffs are available again when the share answers.</p>}
     {status.error && <PaneError message={status.error} retry={() => { setStatus({ loading: true, error: null }); setAttempt(value => value + 1) }} />}
     {items === null && status.loading && <p className="muted pane-status" role="status">Loading checkpoints…</p>}
     {items?.length === 0 && <p className="muted pane-status">No checkpoints yet. Harness records one after every tool step that changes files,
@@ -571,7 +575,7 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
     <ol className="checkpoint-timeline">
       {groups.map(group => <CheckpointGroupView group={group} key={group.key} activeRunId={activeRunId} conversationId={conversationId}
         blocked={blocked} rewindBlocked={rewindBlocked} selected={selected} select={id => setSelected(current => current === id ? null : id)}
-        request={(checkpoint, scope) => setConfirm({ checkpoint, scope })} fork={fork} />)}
+        request={(checkpoint, scope) => setConfirm({ checkpoint, scope })} branchAt={branchAt} fork={fork} />)}
     </ol>
     {more && (olderError ? <PaneError message={olderError} retry={loadOlder} />
       : <button className="secondary-button load-earlier" disabled={olderRead !== null} onClick={loadOlder} type="button">
@@ -621,7 +625,7 @@ const historyDiagnostics = (diagnostics: readonly CodingDiagnostic[]) =>
 
 const kindTone: Record<CodingCheckpoint['kind'], string> = { base: 'info', snapshot: 'step', turn: 'turn', milestone: 'milestone', sync: 'sync' }
 
-function CheckpointGroupView({ group, activeRunId, conversationId, rewindBlocked, blocked, selected, select, request, fork }: {
+function CheckpointGroupView({ group, activeRunId, conversationId, rewindBlocked, blocked, selected, select, request, branchAt, fork }: {
   group: CheckpointGroup
   activeRunId: string | null
   conversationId: string
@@ -630,6 +634,7 @@ function CheckpointGroupView({ group, activeRunId, conversationId, rewindBlocked
   selected: string | null
   select: (id: string) => void
   request: (checkpoint: CodingCheckpoint, scope: RewindScope) => void
+  branchAt: BranchAt | null
   fork: (checkpoint: CodingCheckpoint) => void
 }) {
   const title = checkpointGroupTitle(group, activeRunId)
@@ -640,7 +645,7 @@ function CheckpointGroupView({ group, activeRunId, conversationId, rewindBlocked
   if (lone) return <li className="checkpoint-group lone" data-kind={lone.kind}>
     <span aria-hidden="true" className={`checkpoint-dot ${kindTone[lone.kind]}`} />
     <ol className="checkpoint-items">
-      <CheckpointItem checkpoint={lone} conversationId={conversationId} fork={fork} group={group} key={lone.id} blocked={blocked}
+      <CheckpointItem checkpoint={lone} conversationId={conversationId} branchAt={branchAt} fork={fork} group={group} key={lone.id} blocked={blocked}
         open={selected === lone.id} request={request} rewindBlocked={rewindBlocked} title={title} toggle={() => select(lone.id)} />
     </ol>
   </li>
@@ -654,14 +659,15 @@ function CheckpointGroupView({ group, activeRunId, conversationId, rewindBlocked
       </div>
     </div>
     <ol className="checkpoint-items">
-      {group.items.map(checkpoint => <CheckpointItem checkpoint={checkpoint} conversationId={conversationId} fork={fork} group={group}
+      {group.items.map(checkpoint => <CheckpointItem checkpoint={checkpoint} conversationId={conversationId} group={group}
+        branchAt={group.runId !== null && group.runId === activeRunId ? null : branchAt} fork={fork}
         key={checkpoint.id} blocked={blocked} open={selected === checkpoint.id} request={request} rewindBlocked={rewindBlocked}
         toggle={() => select(checkpoint.id)} />)}
     </ol>
   </li>
 }
 
-function CheckpointItem({ checkpoint, group, conversationId, open, toggle, rewindBlocked, blocked, request, fork, title }: {
+function CheckpointItem({ checkpoint, group, conversationId, open, toggle, rewindBlocked, blocked, request, branchAt, fork, title }: {
   checkpoint: CodingCheckpoint
   blocked: boolean
   group: CheckpointGroup
@@ -672,8 +678,18 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, rewin
   toggle: () => void
   rewindBlocked: boolean
   request: (checkpoint: CodingCheckpoint, scope: RewindScope) => void
+  /** Null for a subagent's checkpoints and those of the turn that still runs. */
+  branchAt: BranchAt | null
   fork: (checkpoint: CodingCheckpoint) => void
 }) {
+  const [branching, setBranching] = useState(false)
+  const [branchError, setBranchError] = useState<string | null>(null)
+  const branch = async () => {
+    if (branching || !branchAt) return
+    setBranching(true)
+    setBranchError(null)
+    try { setBranchError(await branchAt(checkpoint)) } finally { setBranching(false) }
+  }
   const detailsId = useId()
   const label = title ?? checkpointLabel(checkpoint, group)
   const filesOnly = conversationRewindUnavailable(checkpoint)
@@ -695,9 +711,13 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, rewin
           onClick={() => request(checkpoint, 'files_and_conversation')} type="button"><Icon name="rewind" />Rewind files &amp; conversation</button>}
         <button aria-haspopup="dialog" className="secondary-button" disabled={rewindBlocked || !checkpoint.available} onClick={() => request(checkpoint, 'files')}
           type="button">Rewind files only</button>
-        <button aria-haspopup="dialog" className="ghost-button" disabled={blocked || !checkpoint.available} onClick={() => fork(checkpoint)} type="button">
-          <Icon name="branch" />Fork new conversation</button>
+        {branchAt && checkpoint.kind !== 'base' && <button aria-disabled={branching || undefined} className="secondary-button" disabled={blocked || !checkpoint.available}
+          onClick={() => void branch()} title="Go on from here in a new conversation, with the messages up to this point and these files. This one stays as it is." type="button">
+          <Icon name="branch" />{branching ? 'Branching…' : 'Branch'}</button>}
+        <button aria-haspopup="dialog" className="ghost-button" disabled={blocked || !checkpoint.available} onClick={() => fork(checkpoint)} type="button"
+          title="Start an empty conversation from these files, without the messages">New conversation with these files</button>
       </div>
+      {branchError && <p className="coding-notice danger compact" role="alert">{branchError}</p>}
       {!checkpoint.available && <p className="muted">This snapshot was pruned by retention; it can no longer be restored.</p>}
       {filesOnly !== null && <p className="muted">{filesOnly}</p>}
       {checkpoint.kind !== 'base' && checkpoint.available && !blocked && <CheckpointDiff checkpoint={checkpoint} conversationId={conversationId} />}

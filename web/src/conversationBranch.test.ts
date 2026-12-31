@@ -3,7 +3,8 @@ import test from 'node:test'
 
 import type { Message } from './appTypes.ts'
 import { COMPOSER_MAX_LENGTH } from './appState.ts'
-import { branchPath, decodeBranch, isBranchableConversation, isBranchableMessage } from './conversationBranch.ts'
+import { ApiError } from './appApi.ts'
+import { branchPath, decodeBranch, filesDiffer, isBranchableConversation, isBranchableMessage } from './conversationBranch.ts'
 
 const message = (fields: Partial<Message> = {}) => ({ id: 'message', conversationId: 'chat', runId: 'turn', role: 'user', content: 'Paint it teal',
   createdAt: '2026-01-02T03:04:05Z', ...fields }) as Message
@@ -20,10 +21,15 @@ test('settled messages of either side offer a branch', () => {
   assert.equal(isBranchableMessage(message({ role: 'assistant', content: 'x'.repeat(COMPOSER_MAX_LENGTH + 1) }), null), true)
 })
 
-test('coding conversations and subagent transcripts offer none', () => {
-  assert.equal(isBranchableConversation({ projectId: null, parentConversationId: null }), true)
-  assert.equal(isBranchableConversation({ projectId: 'project', parentConversationId: null }), false)
-  assert.equal(isBranchableConversation({ projectId: null, parentConversationId: 'chat' }), false)
+test('subagent transcripts offer none', () => {
+  assert.equal(isBranchableConversation({ parentConversationId: null }), true)
+  assert.equal(isBranchableConversation({ parentConversationId: 'chat' }), false)
+})
+
+test('only files that cannot be restored are a question; every other refusal is an error', () => {
+  assert.equal(filesDiffer(new ApiError('The branch would start without model.bin.', 409, 'files_differ')), 'The branch would start without model.bin.')
+  assert.equal(filesDiffer(new ApiError('That turn is still running.', 409, 'conversation_busy')), null)
+  assert.equal(filesDiffer(new Error('files_differ')), null)
 })
 
 test('the answer is the new chat and, at a person\'s message, its text', () => {

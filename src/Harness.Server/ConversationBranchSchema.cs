@@ -133,4 +133,11 @@ internal static class ConversationBranchSchema
         CREATE TRIGGER runs_directory_activity AFTER INSERT ON runs
             FOR EACH ROW WHEN (NEW.copied_from_id IS NULL) EXECUTE FUNCTION harness_notify_conversation_activity();
         """;
+
+    /// <summary>
+    /// Schema 71: branches of project conversations take the original's checkpoints over (docs/coding.md "Branch a conversation").
+    /// The copied messages and the commits name them by the original's ID, which is the first original's for a branch of a
+    /// branch too. Null for every checkpoint a conversation recorded itself, so existing rows stay as they are.
+    /// </summary>
+    internal const string CheckpointsSql = "ALTER TABLE coding_checkpoints ADD COLUMN IF NOT EXISTS copied_from_id uuid;";
 }

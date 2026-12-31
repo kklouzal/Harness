@@ -229,7 +229,6 @@ public sealed partial class SubagentStoreTests
                 Assert.Equal(member != owner, overlay.Child);
                 Assert.Equal(isolated && member == owner, overlay.Member);
                 var branch = await rig.Branch(owner);
-                Assert.Equal(branch.BranchName, overlay.Branch);
                 Assert.Equal(branch.BaseBranch, overlay.BaseBranch);
                 // Coding, and a worktree of its own only for the owner itself.
                 Assert.Equal((true, member == owner), await CodingStore.CodingCatalogAsync(f.ConnectionString, f.Parent.OwnerUserId, member,
