@@ -258,7 +258,6 @@ export async function latencyFixture(dist, { think = 15, chats = CHATS, longItem
     /** Sends the conversation's current state, as after any durable change. */
     publish: (conversationId) => { changed(conversationId); return emit(conversationId, 'conversation-state', snapshot(conversation(conversationId))) },
     openStreams: () => streams.size,
-    /** Starts a run with `content` as its message, as a turn from another device does. */
     /** A conversation's running team: `step` counts up one member's tokens and publishes it, as a team at work does. */
     team: (conversationId, size) => {
       const id = (space, n) => `${space}0000000-0000-4000-8000-${String(n).padStart(12, '0')}`, now = Date.now()
@@ -269,6 +268,7 @@ export async function latencyFixture(dist, { think = 15, chats = CHATS, longItem
       publish()
       return { step: (n) => { const at = n % size; items[at] = { ...items[at], promptTokens: items[at].promptTokens + 900, completionTokens: items[at].completionTokens + 60 }; publish() } }
     },
+    /** Starts a run with `content` as its message, as a turn from another device does. */
     start: (conversationId, content) => admit(conversation(conversationId), { content }).run,
     /** Streams `text` as the running run's reply: a piece of `size` characters every `interval` milliseconds. */
     async stream(conversationId, text, { size = 24, interval = 16 } = {}) {
