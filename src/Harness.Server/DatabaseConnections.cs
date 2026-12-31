@@ -14,8 +14,11 @@ internal static class DatabaseConnections
     // (OwnerTransaction), and the one connection that listens is not pooled (CommittedNoticeListener). The reset cost seven
     // statements for each use of a connection and threw away the plans that triggers and policies had cached.
     // A statement a connection runs again is prepared there, so the often repeated ones are planned once.
+    // The pool stays below the 97 connections PostgreSQL gives a plain login by default, with room for those outside it: a
+    // request at the limit then waits for one that is returned, where the server would refuse it.
     private static readonly (string Key, string Value)[] Defaults =
-        [("No Reset On Close", "true"), ("Max Auto Prepare", "128"), ("Auto Prepare Min Usages", "3")];
+        [("No Reset On Close", "true"), ("Max Auto Prepare", "128"), ("Auto Prepare Min Usages", "3"),
+         ("Maximum Pool Size", "90")];
 
     private sealed record Resolved(string Configured, string? Role, string Value);
     // The server has one connection string: the last answer is the answer.

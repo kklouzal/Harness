@@ -16,6 +16,7 @@ public sealed partial class DatabaseConnectionsTests
         Assert.True(resolved.NoResetOnClose);
         Assert.Equal(128, resolved.MaxAutoPrepare);
         Assert.Equal(3, resolved.AutoPrepareMinUsages);
+        Assert.Equal(90, resolved.MaxPoolSize);
         Assert.Equal("-c jit=off -c random_page_cost=1.1", resolved.Options);
         Assert.Equal("db.invalid", resolved.Host);
         Assert.Equal("-c jit=off -c random_page_cost=1.1 -c role=tests",
@@ -26,9 +27,10 @@ public sealed partial class DatabaseConnectionsTests
     public void WhatTheOperatorWroteWins()
     {
         var resolved = new NpgsqlConnectionStringBuilder(DatabaseConnections.Resolve(
-            Plain + ";No Reset On Close=false;Max Auto Prepare=0;Options=-c jit=on -c statement_timeout=9s", "tests"));
+            Plain + ";No Reset On Close=false;Max Auto Prepare=0;Maximum Pool Size=20;Options=-c jit=on -c statement_timeout=9s", "tests"));
         Assert.False(resolved.NoResetOnClose);
         Assert.Equal(0, resolved.MaxAutoPrepare);
+        Assert.Equal(20, resolved.MaxPoolSize);
         // PostgreSQL takes the last value of a setting that is given twice.
         Assert.Equal("-c jit=off -c random_page_cost=1.1 -c jit=on -c statement_timeout=9s", resolved.Options);
     }
