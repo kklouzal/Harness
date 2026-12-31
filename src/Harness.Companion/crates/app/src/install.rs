@@ -584,16 +584,16 @@ fn remove_install_tree(_paths: &Paths) -> Result<(), Failure> {
     std::fs::copy(current_exe()?, &copy).map_err(|e| Failure::io("uninstall helper copy", e))?;
     platform::delete_at_next_signin(&copy);
     let mut finisher = std::process::Command::new(&copy).arg("uninstall-finish").stdin(std::process::Stdio::piped()).spawn().map_err(|e| Failure::io("uninstall helper", e))?;
-    // Closed by this process's end, which the copy waits for: the last message stays until the person has read it.
+    // Closed by this process's end, from which the copy counts its time: the last message stays until the person has read it.
     std::mem::forget(finisher.stdin.take());
     Ok(())
 }
 
-/// The temporary copy's job: wait for the uninstaller to exit, then remove the tree.
+/// The temporary copy's job: remove the tree. The uninstaller's own file goes only after its exit, which closes the standard input.
 pub fn uninstall_finish() -> Result<(), Failure> {
-    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
     let paths = Paths::for_user()?;
-    let until = Instant::now() + Duration::from_secs(30);
+    let uninstaller = std::thread::spawn(|| std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()));
+    let mut until = None;
     loop {
         let mut clean = true;
         for dir in [&paths.install_root, &paths.data] {
@@ -606,7 +606,7 @@ pub fn uninstall_finish() -> Result<(), Failure> {
         if clean {
             return Ok(());
         }
-        if Instant::now() >= until {
+        if uninstaller.is_finished() && Instant::now() >= *until.get_or_insert_with(|| Instant::now() + Duration::from_secs(30)) {
             return Err(Failure::new(codes::FILE_IO_ERROR, "Some companion files could not be removed."));
         }
         std::thread::sleep(Duration::from_millis(500));
