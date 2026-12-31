@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http.HttpResults;
 using Npgsql;
 using NpgsqlTypes;
 using System.Security.Cryptography;
@@ -48,6 +49,7 @@ internal static class FeatureEndpoints
             InteractiveTerminalEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/history-window", HistoryWindowAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/history", HistoryAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions", ListConversationToolExecutionsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions/output", ListToolOutputAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/subagents", ListLinkedSubagentsAsync);
@@ -1985,13 +1987,13 @@ internal static class FeatureEndpoints
             {
                 if (!await reader.ReadAsync(cancellationToken))
                     // Every run up to the cursor fit: the window reaches the start unless counting stopped early.
-                    return Results.Ok(new { fromRunId = runs > limit ? from : null, fromRunSequence = (int?)null });
+                    return Results.Ok(new HistoryWindowStart(runs > limit ? from : null, null));
                 runs++;
                 items += reader.GetInt64(1);
                 if (items + reader.GetInt64(2) > limit) break;
                 from = reader.GetGuid(0);
             }
-            if (from is not null) return Results.Ok(new { fromRunId = from, fromRunSequence = (int?)null });
+            if (from is not null) return Results.Ok(new HistoryWindowStart(from, null));
             split = reader.GetGuid(0);
             budget = limit.Value - reader.GetInt64(2);
             older = await reader.ReadAsync(cancellationToken);
@@ -1999,9 +2001,59 @@ internal static class FeatureEndpoints
         var cut = await HistoryWindowCutAsync(ownerDb.Connection, split, split == beforeRunId ? beforeRunSequence : null,
             budget, limit.Value, cancellationToken);
         // The first run's start is the start of the history.
-        return Results.Ok(cut is null && !older
-            ? new { fromRunId = (Guid?)null, fromRunSequence = (int?)null }
-            : new { fromRunId = (Guid?)split, fromRunSequence = cut });
+        return Results.Ok(cut is null && !older ? new HistoryWindowStart(null, null) : new HistoryWindowStart(split, cut));
+    }
+
+    private sealed record HistoryWindowStart(Guid? FromRunId, int? FromRunSequence);
+
+    /// <summary>
+    /// One window of the history in one answer, so that opening a conversation costs the browser one round trip: the start
+    /// that <see cref="HistoryWindowAsync"/> gives for <paramref name="limit"/>, or the given one, and the four lists narrowed
+    /// to it as each list's own route narrows them (reasoning without text, tool output sizes for older rows).
+    /// </summary>
+    private static async Task<IResult> HistoryAsync(
+        Guid conversationId,
+        int? limit,
+        Guid? fromRunId,
+        int? fromRunSequence,
+        Guid? beforeRunId,
+        int? beforeRunSequence,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        RunExecutionSettlement settlement,
+        CancellationToken cancellationToken)
+    {
+        var start = new HistoryWindowStart(fromRunId, fromRunSequence);
+        if (limit is not null)
+        {
+            if (fromRunId is not null || fromRunSequence is not null) return Invalid("limit and fromRunId cannot be combined.");
+            var window = await HistoryWindowAsync(
+                conversationId, limit, beforeRunId, beforeRunSequence, configuration, currentIdentity, cancellationToken);
+            if (window is not Ok<HistoryWindowStart> { Value: { } newest }) return window;
+            start = newest;
+        }
+        var (from, sequence) = start;
+        var messages = ListMessagesAsync(
+            conversationId, from, sequence, beforeRunId, beforeRunSequence, configuration, currentIdentity, cancellationToken);
+        var reasoning = ListReasoningMessagesAsync(
+            conversationId, "false", from, sequence, beforeRunId, beforeRunSequence, configuration, currentIdentity, cancellationToken);
+        var runs = ListRunsAsync(
+            conversationId, from, sequence, beforeRunId, beforeRunSequence, configuration, currentIdentity, settlement, cancellationToken);
+        var tools = ListConversationToolExecutionsAsync(
+            conversationId, "false", from, sequence, beforeRunId, beforeRunSequence, configuration, currentIdentity, cancellationToken);
+        var lists = await Task.WhenAll(messages, reasoning, runs, tools);
+        // A list refuses as its own route does (an unknown conversation or cursor); the refusals are the same for all four.
+        if (lists.FirstOrDefault(list => list is not IStatusCodeHttpResult { StatusCode: StatusCodes.Status200OK }) is { } refusal) return refusal;
+        object? Rows(int index) => ((IValueHttpResult)lists[index]).Value;
+        return Results.Ok(new
+        {
+            start.FromRunId,
+            start.FromRunSequence,
+            messages = Rows(0),
+            reasoningMessages = Rows(1),
+            runs = Rows(2),
+            toolExecutions = Rows(3)
+        });
     }
 
     /// <summary>

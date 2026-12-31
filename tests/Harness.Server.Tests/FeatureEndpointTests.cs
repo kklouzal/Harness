@@ -254,7 +254,12 @@ public sealed class FeatureEndpointTests
             var message = whole["messages"][0].GetProperty("id").GetGuid();
             using (var missing = await client.GetAsync(Path("history-window", "limit=3", $"beforeRunId={message}")))
                 Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
-            foreach (var (list, extra) in lists)
+            foreach (var query in new[] { "limit=0", "limit=3&fromRunId=" + message, "fromRunSequence=3" })
+                using (var invalid = await client.GetAsync(Path("history", query)))
+                    Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            using (var unknown = await client.GetAsync(HistoryPath(Guid.NewGuid(), "history", "limit=3")))
+                Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+            foreach (var (list, extra) in lists.Append(("history", null)))
                 foreach (var cursor in new[] { "fromRunId", "beforeRunId" })
                     using (var missing = await client.GetAsync(Path(list, extra, $"{cursor}={message}")))
                         Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
@@ -308,6 +313,15 @@ public sealed class FeatureEndpointTests
             foreach (var (list, extra) in HistoryLists)
                 lists[list] = (await client.GetFromJsonAsync<JsonElement[]>(HistoryPath(conversationId, list, extra,
                     Cursor("from", from.RunId, from.RunSequence), Cursor("before", before.RunId, before.RunSequence))))!;
+            // The one read the browser makes for a window answers the same rows as the start and the four lists apart.
+            var budget = sequences ? $"limit={limit}" : Cursor("from", from.RunId, null);
+            var window = await client.GetFromJsonAsync<JsonElement>(HistoryPath(conversationId, "history", budget,
+                Cursor("before", before.RunId, before.RunSequence)));
+            Assert.Equal(from.RunId, window.GetProperty("fromRunId").Deserialize<Guid?>());
+            Assert.Equal(from.RunSequence, window.GetProperty("fromRunSequence").Deserialize<int?>());
+            foreach (var (list, property) in new[] { ("messages", "messages"), ("reasoning-messages", "reasoningMessages"),
+                ("runs", "runs"), ("tool-executions", "toolExecutions") })
+                Assert.Equal(lists[list].Select(row => row.GetRawText()), window.GetProperty(property).EnumerateArray().Select(row => row.GetRawText()));
             windows.Add(new(from, before, lists));
             if (from.RunId is null) return windows;
             Assert.True(windows.Count <= 2000, "the walk back must end");

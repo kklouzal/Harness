@@ -178,15 +178,15 @@ async function handle(server, route, labels) {
     entry.status = 200
     return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': fixture stream ends, as a dropped connection does\n\n' })
   }
-  // Whole histories: every window reaches the first run.
-  if (pathname.endsWith('/history-window')) return reply({ fromRunId: null })
-  if (pathname.endsWith('/messages')) return reply([{ id: 'message-a', conversationId: conversationOf(server.account), runId: null, runSequence: null, role: 'user', content: `${server.account.secret} message`, createdAt: stamp,
-    attachments: [{ id: attachmentId, fileName: 'photo.png', kind: 'image', mediaType: 'image/png', previewable: true, byteLength: 4, sha256: 'f'.repeat(64), workspacePath: 'inbox/photo.png', createdAt: stamp }] }])
+  // The whole history: the window reaches the first run.
+  if (pathname.endsWith('/history')) return reply({ fromRunId: null, fromRunSequence: null, reasoningMessages: [], runs: [], toolExecutions: [],
+    messages: [{ id: 'message-a', conversationId: conversationOf(server.account), runId: null, runSequence: null, role: 'user', content: `${server.account.secret} message`, createdAt: stamp,
+      attachments: [{ id: attachmentId, fileName: 'photo.png', kind: 'image', mediaType: 'image/png', previewable: true, byteLength: 4, sha256: 'f'.repeat(64), workspacePath: 'inbox/photo.png', createdAt: stamp }] }] })
   if (/\/api\/attachments\/.*\/(preview|content)$/.test(pathname)) { entry.status = 200; return route.fulfill({ status: 200, contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64') }) }
   if (/\/execution-scopes$/.test(pathname)) return reply({ selectionRequired: false, scopes: [] })
   if (/\/context-estimate$/.test(pathname)) return reply({ contextMaximum: 8192, currentPromptTokens: 10, promptTokens: 10, candidateMessageTokens: 0, availableTokens: 8000 })
   if (/\/conversations\/[^/]+\/mcp$/.test(pathname)) return reply({ readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } })
-  if (/\/conversations\/[^/]+\/(runs|tool-executions|compactions|reasoning-messages|exec-jobs|attachments)$/.test(pathname)) return reply([])
+  if (/\/conversations\/[^/]+\/(compactions|exec-jobs|attachments)$/.test(pathname)) return reply([])
   if (/\/conversations\/[^/]+\/node-selection$/.test(pathname)) return reply({ conversationId: conversationOf(server.account), source: 'web', editable: true, reason: null, hidden: true, scope: 'any_device', nodeId: null, node: null, options: [] })
   if (pathname === '/api/provider/status') return reply({ provider: 'Shared provider', model: 'small', status: 'reachable', contextMaximum: 8192, contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed', providerRuntime: null })
   if (pathname === '/api/provider-plugins') return reply([])

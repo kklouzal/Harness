@@ -1,4 +1,8 @@
 import { api } from './appApi.ts'
+import {
+  decodeConversationMessages, decodeConversationReasoning, decodeConversationRuns, decodeConversationToolExecutions, decodeRunsProviderMetrics,
+} from './appState.ts'
+import type { Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { isRecord } from './jsonValues.ts'
 import { compareText, compareTimestamps } from './timestampOrder.ts'
 
@@ -29,37 +33,59 @@ const conversationPath = (conversationId: string) => `/api/conversations/${encod
 
 const isRunSequence = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
 
-/** Where the newest window before `before` (or the newest of all) starts; null when it reaches the first run. A server
- * without run sequences answers whole runs. */
-export async function readHistoryWindowStart(conversationId: string, before: HistoryCursor | null,
-  signal: AbortSignal, request: typeof api = api): Promise<HistoryCursor | null> {
-  const query = new URLSearchParams({ limit: String(HISTORY_WINDOW_ITEMS) })
-  if (before !== null) {
-    query.set('beforeRunId', before.runId)
-    if (before.runSequence !== null) query.set('beforeRunSequence', String(before.runSequence))
-  }
-  const value = await request<unknown>(`${conversationPath(conversationId)}/history-window?${query}`, { signal })
+/** What one history read covers: the newest window of HISTORY_WINDOW_ITEMS, or with `from` everything from that position
+ * on (null: from the first run); either up to `before` when it is given. */
+export type HistoryRange = { from?: HistoryCursor | null; before?: HistoryCursor }
+
+const addCursor = (query: URLSearchParams, name: 'from' | 'before', cursor: HistoryCursor | null | undefined) => {
+  if (!cursor) return
+  query.set(`${name}RunId`, cursor.runId)
+  if (cursor.runSequence !== null) query.set(`${name}RunSequence`, String(cursor.runSequence))
+}
+const withQuery = (path: string, query: URLSearchParams) => query.size > 0 ? `${path}?${query}` : path
+
+export function historyPath(conversationId: string, { from, before }: HistoryRange): string {
+  const query = new URLSearchParams(from === undefined ? { limit: String(HISTORY_WINDOW_ITEMS) } : undefined)
+  addCursor(query, 'from', from)
+  addCursor(query, 'before', before)
+  return withQuery(`${conversationPath(conversationId)}/history`, query)
+}
+
+/** One window of the history: its first position (null when it reaches the first run) and its rows. Reasoning and older
+ * tool rows carry sizes; their text is read when a row opens. */
+export type HistoryWindow = {
+  from: HistoryCursor | null
+  messages: Message[]
+  reasoningMessages: ReasoningMessage[]
+  runs: Run[]
+  toolExecutions: ToolExecution[]
+}
+
+export async function readHistory(conversationId: string, range: HistoryRange, signal: AbortSignal,
+  request: typeof api = api): Promise<HistoryWindow> {
+  return decodeHistory(await request<unknown>(historyPath(conversationId, range), { signal }), conversationId)
+}
+
+function decodeHistory(value: unknown, conversationId: string): HistoryWindow {
   const runSequence = isRecord(value) ? value.fromRunSequence ?? null : undefined
   if (!isRecord(value) || !(value.fromRunId === null || typeof value.fromRunId === 'string')
     || !(runSequence === null || isRunSequence(runSequence)) || value.fromRunId === null && runSequence !== null)
     throw new Error('History window returned an invalid response.')
-  return value.fromRunId === null ? null : { runId: value.fromRunId, runSequence }
+  return {
+    from: value.fromRunId === null ? null : { runId: value.fromRunId, runSequence },
+    messages: decodeConversationMessages(value.messages, conversationId),
+    reasoningMessages: decodeConversationReasoning(value.reasoningMessages, conversationId),
+    // Metrics first: an invalid telemetry DTO keeps its specific error.
+    runs: decodeConversationRuns(decodeRunsProviderMetrics(value.runs), conversationId),
+    toolExecutions: decodeConversationToolExecutions(value.toolExecutions, conversationId),
+  }
 }
 
-export type HistoryList = 'messages' | 'reasoning-messages?includeContent=false' | 'runs' | 'tool-executions?includeOutput=false'
-
-/** A list read narrowed to the positions from `from` (inclusive) to `before` (exclusive); whole without either. */
-export function historyListPath(conversationId: string, list: HistoryList, from: HistoryCursor | null,
-  before: HistoryCursor | null = null): string {
-  const [name, own] = list.split('?') as [string, string | undefined]
-  const query = new URLSearchParams(own)
-  for (const [prefix, cursor] of [['from', from], ['before', before]] as const) {
-    if (cursor === null) continue
-    query.set(`${prefix}RunId`, cursor.runId)
-    if (cursor.runSequence !== null) query.set(`${prefix}RunSequence`, String(cursor.runSequence))
-  }
-  const text = query.toString()
-  return `${conversationPath(conversationId)}/${name}${text ? `?${text}` : ''}`
+/** One list from the position `from` on; whole when it is null. */
+export function historyListPath(conversationId: string, list: 'messages' | 'runs', from: HistoryCursor | null): string {
+  const query = new URLSearchParams()
+  addCursor(query, 'from', from)
+  return withQuery(`${conversationPath(conversationId)}/${list}`, query)
 }
 
 /** The floor after a read of the window that starts at `from`; its run is among `runs`: the read runs (a run sits at its
