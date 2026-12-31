@@ -13,7 +13,9 @@ internal static class ChannelChatterEndpoints
 
     /// <summary>
     /// Whether conversation <c>c</c> is a multi-user Cloak conversation: a multi-user binding of a Cloak account writes to
-    /// it, as its own conversation or as one of its forum posts (subagent children have neither).
+    /// it, as its own conversation or as one of its forum posts (subagent children have neither). A list asks this once per
+    /// conversation, so the history and the inbox are each asked for the first row in the order of their conversation index:
+    /// one busy channel's rows make the planner expect rows in every conversation, and a plain EXISTS then reads the whole table.
     /// </summary>
     internal const string ChatterConversationSql = """
         (EXISTS (SELECT 1 FROM channel_bindings chatter_binding
@@ -23,9 +25,10 @@ internal static class ChannelChatterEndpoints
                       SELECT 1 FROM channel_binding_subconversations chatter_post
                       WHERE chatter_post.binding_id=chatter_binding.id AND chatter_post.owner_user_id=c.owner_user_id
                         AND chatter_post.conversation_id=c.id)))
-         OR EXISTS (SELECT 1 FROM channel_chatter_history history
-                    WHERE history.owner_user_id=c.owner_user_id AND history.conversation_id=c.id)
-         OR EXISTS (SELECT 1 FROM channel_inbound_events settled
+         OR (SELECT history.conversation_id=c.id FROM channel_chatter_history history
+             WHERE history.owner_user_id=c.owner_user_id AND history.conversation_id>=c.id
+             ORDER BY history.conversation_id LIMIT 1) IS TRUE
+         OR (SELECT TRUE FROM channel_inbound_events settled
                     JOIN channel_bindings settled_binding ON settled_binding.id=settled.binding_id
                         AND settled_binding.owner_user_id=settled.owner_user_id AND settled_binding.account_id=settled.account_id
                         AND settled_binding.multi_user AND settled_binding.conversation_kind='group'
@@ -36,7 +39,8 @@ internal static class ChannelChatterEndpoints
                                       WHERE history.event_id=settled.id AND history.owner_user_id=settled.owner_user_id
                                         AND NOT history.retired)
                       AND (settled.status='admitted' OR settled.status='ignored'
-                          AND settled.disposition IN ('agent_name_not_present', 'message_deleted'))))
+                          AND settled.disposition IN ('agent_name_not_present', 'message_deleted'))
+                    ORDER BY COALESCE(settled.occurred_at, settled.created_at), settled.id LIMIT 1) IS TRUE)
         """;
 
     private const string BindingMatchSql = """

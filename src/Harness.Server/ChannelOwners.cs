@@ -7,10 +7,15 @@ using Npgsql;
 /// </summary>
 internal static class ChannelOwners
 {
+    // The receipts question is the first owner at or after this one in the index, not an EXISTS: nearly every receipt belongs
+    // to one owner, so PostgreSQL expects an EXISTS to match at once and reads the whole table for an owner who has none.
     private const string HasChannelStateSql = """
         (EXISTS (SELECT 1 FROM channel_routes route WHERE route.owner_user_id=u.id)
-         OR EXISTS (SELECT 1 FROM channel_event_receipts receipt WHERE receipt.owner_user_id=u.id))
+         OR (SELECT receipt.owner_user_id FROM channel_event_receipts receipt
+             WHERE receipt.owner_user_id>=u.id ORDER BY receipt.owner_user_id LIMIT 1)=u.id)
         """;
+
+    internal const string AllWithChannelStateSql = $"SELECT u.id FROM users u WHERE {HasChannelStateSql} ORDER BY u.id;";
 
     internal static Task<IReadOnlyList<Guid>> ActiveAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, $"""
@@ -29,7 +34,7 @@ internal static class ChannelOwners
 
     /// <summary>Every owner with channel state, in any account state, for settlement only.</summary>
     internal static Task<IReadOnlyList<Guid>> AllWithChannelStateAsync(string connectionString, CancellationToken cancellationToken) =>
-        ReadAsync(connectionString, $"SELECT u.id FROM users u WHERE {HasChannelStateSql} ORDER BY u.id;", null, cancellationToken);
+        ReadAsync(connectionString, AllWithChannelStateSql, null, cancellationToken);
 
     /// <summary>Owners with a route on one connection, in any state: what a connection-level fact must reach.</summary>
     internal static Task<IReadOnlyList<Guid>> OfConnectionAsync(string connectionString, Guid account, CancellationToken cancellationToken) =>
