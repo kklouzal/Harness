@@ -1,8 +1,8 @@
 /// <summary>
 /// The search by words in an owner's own messages, for the web's search box (ConversationMessageSearch) and for
 /// memory_search without embeddings (MemoryStore.SearchWordsAsync). PostgreSQL uses an index condition under a row-level
-/// policy only when its operator is leakproof, and full text's @@ is not: the serving role would read every message and
-/// parse its text again. So harness_find_messages, a definer function, asks the text index and returns only which of the
+/// policy only when its operator is leakproof, and full text's @@ is not: the serving role would parse the text of
+/// every message of the owner again. So harness_find_messages, a definer function, asks the text index and returns only which of the
 /// current owner's messages match, never text. It decides nothing about visibility: the caller reads the messages by
 /// their IDs under row-level security, with its own conditions.
 ///

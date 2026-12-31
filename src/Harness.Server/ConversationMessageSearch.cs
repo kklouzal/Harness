@@ -15,7 +15,7 @@ using Npgsql;
 //                                 77 % of all messages contain 77 ms; ts_headline for the 20 returned rows adds ~10 ms
 // The serving role never got that index: below a row-level policy @@ is no index condition (MessageWordSearch). Whole
 // searches as that role, with 20,000 / 200,000 synthetic messages of about 220 words:
-//   a condition on messages       2.6 s / 29-35 s, whatever the word (every text parsed again)
+//   a condition on messages       2.6 s / 29-35 s, whatever the word (every text of the owner parsed again)
 //   harness_find_messages (used)  a rare word or a name 3-5 ms / 3 ms, a common word 31 / 209 ms, one letter 53 / 479 ms,
 //                                 eight common words 38 / 304 ms, the costliest text found for 100 characters 0.3 / 3.4 s
 // So words (with a prefix match on each, which is how people type a search) rather than arbitrary substrings.
