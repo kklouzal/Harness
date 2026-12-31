@@ -94,7 +94,7 @@ Core-managed status/skill projections do not become new user messages merely bec
 
 ## Delivery and observability
 
-Transient fan-out is bounded and process-local. Slow or reconnected clients must reconcile against canonical snapshots; token usage, deltas, sequence identity, and response completion are not interchangeable. Browser drafts remain local. A message sent while a run is active is held by the server ([the message queue](api.md#the-message-queue)) and sent when that run ends; a tab keeps only what the server has not accepted yet (a failed request, an answer bound to a question, a context choice).
+Transient fan-out is bounded and process-local. Slow or reconnected clients must reconcile against canonical snapshots; token usage, deltas, sequence identity, and response completion are not interchangeable. Browser drafts remain local. A message sent while a run is active is held by the server ([the message queue](api.md#the-message-queue)) and sent when that run ends; a tab keeps only what the server has not accepted yet (a failed request, a context choice).
 
 Health exposes server/database/runtime readiness separately from provider capabilities. Stored context estimates, provider-reported occupancy, cumulative token usage, and cached-token counts each have their own units and scope. A cache hit does not remove occupied context. Historical deployment logs describe their recorded revision, not the working tree in this package.
 
