@@ -74,6 +74,33 @@ const timed = async (page, act, until) => {
   return done
 }
 
+/** What the page has to do, and how evenly it draws, while `act` runs in the longest chat with a run at work. */
+async function busy(browser, fixture, say, act) {
+  const { page, context, cdp } = await open(browser, fixture, PHONE_WIFI)
+  const id = chatId(0)
+  await showChat(page, fixture, id); await settle(page)
+  fixture.start(id, 'Write it'); fixture.publish(id); await settle(page)
+  await cdp.send('Performance.enable')
+  const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(({ name, value }) => [name, value]))
+  const before = await metrics()
+  await page.evaluate(() => {
+    window.__long.length = 0; window.__frames = []
+    let last = performance.now(); window.__sampling = true
+    const frame = (now) => { window.__frames.push(now - last); last = now; if (window.__sampling) requestAnimationFrame(frame) }
+    requestAnimationFrame(frame)
+  })
+  await act(page)
+  const after = await metrics()
+  const seen = await page.evaluate(() => { window.__sampling = false; return { frames: window.__frames, long: window.__long.map(([, duration]) => duration) } })
+  say('script ms', (after.ScriptDuration - before.ScriptDuration) * 1000)
+  say('layout+style ms', (after.LayoutDuration + after.RecalcStyleDuration - before.LayoutDuration - before.RecalcStyleDuration) * 1000)
+  say('task ms', (after.TaskDuration - before.TaskDuration) * 1000)
+  say('frames over 50 ms', seen.frames.filter((frame) => frame > 50).length)
+  say('longest frame', Math.max(...seen.frames))
+  say('long tasks', seen.long.length)
+  await context.close()
+}
+
 const scenarios = {
   async 'open cold, desktop'(browser, fixture, say) { await opened(browser, fixture, DESK, say) },
   async 'open cold, slow phone'(browser, fixture, say) { await opened(browser, fixture, PHONE, say) },
@@ -105,34 +132,19 @@ const scenarios = {
     await context.close()
   },
   async 'stream 20,000 characters, phone cpu'(browser, fixture, say) {
-    const { page, context, cdp } = await open(browser, fixture, PHONE_WIFI)
-    const id = chatId(0)
-    await showChat(page, fixture, id); await settle(page)
-    await page.evaluate(async (id) => { /* the page is quiet */ }, id)
-    fixture.start(id, 'Write it'); fixture.publish(id); await settle(page)
-    await cdp.send('Performance.enable')
-    const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(({ name, value }) => [name, value]))
-    const before = await metrics()
-    await page.evaluate(() => {
-      window.__long.length = 0; window.__frames = []
-      let last = performance.now(); window.__sampling = true
-      const frame = (now) => { window.__frames.push(now - last); last = now; if (window.__sampling) requestAnimationFrame(frame) }
-      requestAnimationFrame(frame)
+    const text = answer(3, 20_000)
+    await busy(browser, fixture, say, async (page) => {
+      const start = performance.now()
+      await fixture.stream(chatId(0), text, { size: 24, interval: 16 })
+      await page.waitForFunction((end) => document.querySelector('.partial-assistant')?.textContent.includes(end), text.slice(-12).split('\n').at(-1).replace(/[|`*]/g, '').trim().slice(-6))
+      say('whole answer shown after ms', performance.now() - start)
     })
-    const text = answer(3, 20_000), start = performance.now()
-    await fixture.stream(id, text, { size: 24, interval: 16 })
-    await page.waitForFunction((end) => document.querySelector('.partial-assistant')?.textContent.includes(end), text.slice(-12).split('\n').at(-1).replace(/[|`*]/g, '').trim().slice(-6))
-    const lag = performance.now() - start
-    const after = await metrics()
-    const seen = await page.evaluate(() => { window.__sampling = false; return { frames: window.__frames, long: window.__long.map(([, duration]) => duration) } })
-    say('script ms', (after.ScriptDuration - before.ScriptDuration) * 1000)
-    say('layout+style ms', (after.LayoutDuration + after.RecalcStyleDuration - before.LayoutDuration - before.RecalcStyleDuration) * 1000)
-    say('task ms', (after.TaskDuration - before.TaskDuration) * 1000)
-    say('whole answer shown after ms', lag)
-    say('frames over 50 ms', seen.frames.filter((frame) => frame > 50).length)
-    say('longest frame', Math.max(...seen.frames))
-    say('long tasks', seen.long.length)
-    await context.close()
+  },
+  async 'team of 32 subagents at work for 10 s, phone cpu'(browser, fixture, say) {
+    await busy(browser, fixture, say, async (page) => {
+      const team = fixture.team(chatId(0), 32)
+      for (let n = 0; n < 100; n++) { await page.waitForTimeout(100); team.step(n) }
+    })
   },
   async 'type in the longest chat, phone cpu'(browser, fixture, say) {
     const { page, context } = await open(browser, fixture, PHONE_WIFI)

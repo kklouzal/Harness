@@ -141,6 +141,7 @@ export async function latencyFixture(dist, { think = 15, chats = CHATS, longItem
   }
   const snapshot = (data) => ({ conversationId: data.conversationId, agentId, messages: data.messages.slice(-50), runs: data.runs.slice(-100), reasoningMessages: data.reasoning.slice(-50),
     toolExecutions: data.tools.slice(-100), execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null, targetedHistoryInvalidation: true,
+    ...(data.subagents ? { subagents: data.subagents } : {}),
     coverage: { messagesComplete: data.messages.length <= 50, reasoningComplete: data.reasoning.length <= 50, runsComplete: data.runs.length <= 100, toolsComplete: data.tools.length <= 100, compactionsComplete: true,
       historyComplete: data.messages.length <= 50 && data.tools.length <= 100 && data.runs.length <= 100 && data.reasoning.length <= 50 } })
 
@@ -258,6 +259,16 @@ export async function latencyFixture(dist, { think = 15, chats = CHATS, longItem
     publish: (conversationId) => { changed(conversationId); return emit(conversationId, 'conversation-state', snapshot(conversation(conversationId))) },
     openStreams: () => streams.size,
     /** Starts a run with `content` as its message, as a turn from another device does. */
+    /** A conversation's running team: `step` counts up one member's tokens and publishes it, as a team at work does. */
+    team: (conversationId, size) => {
+      const id = (space, n) => `${space}0000000-0000-4000-8000-${String(n).padStart(12, '0')}`, now = Date.now()
+      const items = Array.from({ length: size }, (_, n) => ({ id: id('e', n), conversationId: id('f', n), handle: 'worker-' + (size - n), title: 'Check part ' + (size - n), status: 'running',
+        createdAt: new Date(now - n * 1_000).toISOString(), startedAt: new Date(now - n * 1_000).toISOString(), completedAt: null, retiresAt: null, promptTokens: 1_000, completionTokens: 0,
+        outputTokensPerSecond: 40, error: null, parentHandle: null, depth: 1, waitingFor: null }))
+      const publish = () => { conversation(conversationId).subagents = { items: [...items], truncated: false, teamMessagesVersion: '1' }; emit(conversationId, 'conversation-state', snapshot(conversation(conversationId))) }
+      publish()
+      return { step: (n) => { const at = n % size; items[at] = { ...items[at], promptTokens: items[at].promptTokens + 900, completionTokens: items[at].completionTokens + 60 }; publish() } }
+    },
     start: (conversationId, content) => admit(conversation(conversationId), { content }).run,
     /** Streams `text` as the running run's reply: a piece of `size` characters every `interval` milliseconds. */
     async stream(conversationId, text, { size = 24, interval = 16 } = {}) {
