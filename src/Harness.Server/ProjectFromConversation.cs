@@ -353,7 +353,7 @@ internal static partial class ProjectFromConversation
     /// workspace into its new worktree: attachments, background command logs and saved command, MCP and device outputs,
     /// which the transcript names and Harness looks up under the conversation's root. Part of the worktree's creation, so a
     /// failure leaves the worktree pending and the next attempt repeats what is missing. Nothing for a conversation that did
-    /// not move.
+    /// not move. What a branch or its original (docs/context.md "Branch") also names is copied, and the workspace keeps its own.
     /// </summary>
     internal static async Task CarryFilesAsync(CodingStore store, WorkspaceSettings workspaces, CodingBranch branch, string worktree,
         CancellationToken cancellationToken)
@@ -390,10 +390,10 @@ internal static partial class ProjectFromConversation
         }
 
         foreach (var (id, path) in attachments) await CarryAttachmentAsync(id, path);
-        foreach (var conversation in members) CarryTree($"{JobsDirectory}/{conversation:D}");
+        foreach (var (conversation, shared) in await JobOwnersAsync()) CarryTree($"{JobsDirectory}/{conversation:D}", shared);
         foreach (var directory in OutputDirectories)
-            foreach (var execution in await SavedOutputsAsync(directory))
-                CarryTree($"{directory}/{execution:N}");
+            foreach (var (execution, shared) in await SavedOutputsAsync(directory))
+                CarryTree($"{directory}/{execution:N}", shared);
         await using (var ownerDb = await store.ScopeAsync(owner, cancellationToken))
         {
             await using var command = new NpgsqlCommand(
@@ -408,7 +408,7 @@ internal static partial class ProjectFromConversation
             var target = ".harness/" + path;
             await using var ownerDb = await store.BeginAsync(owner, cancellationToken);
             byte[] content;
-            await using (var read = new NpgsqlCommand("SELECT content FROM message_attachments WHERE id = @id;",
+            await using (var read = new NpgsqlCommand($"SELECT {AttachmentSql.Content} FROM message_attachments a WHERE a.id = @id;",
                 ownerDb.Connection, ownerDb.Transaction))
             {
                 read.Parameters.AddWithValue("id", id);
@@ -425,15 +425,40 @@ internal static partial class ProjectFromConversation
             update.Parameters.AddWithValue("path", path);
             update.Parameters.AddWithValue("target", target);
             if (await update.ExecuteNonQueryAsync(cancellationToken) != 1) return; // Deleted meanwhile: the copy goes too.
+            await using var others = new NpgsqlCommand(
+                "SELECT EXISTS(SELECT 1 FROM message_attachments WHERE agent_id = @agent AND workspace_relative_path = @path);",
+                ownerDb.Connection, ownerDb.Transaction);
+            others.Parameters.AddWithValue("agent", branch.AgentId);
+            others.Parameters.AddWithValue("path", path);
+            var shared = (bool)(await others.ExecuteScalarAsync(cancellationToken))!;
             // Kept from here on: a commit whose answer is lost may have named the copy, and one that did not leaves it to the
             // next attempt.
             copy.Commit();
             await ownerDb.CommitAsync(cancellationToken);
-            WorkspaceFileSystem.TryDeleteFileAndEmptyParent(path, agentRoot);
+            if (!shared) WorkspaceFileSystem.TryDeleteFileAndEmptyParent(path, agentRoot);
+        }
+
+        // The conversations whose command logs these transcripts name: their own, and those a branch was made from.
+        async Task<IReadOnlyList<(Guid Conversation, bool Shared)>> JobOwnersAsync()
+        {
+            await using var ownerDb = await store.ScopeAsync(owner, cancellationToken);
+            await using var command = new NpgsqlCommand("""
+                WITH RECURSIVE origin(id, own) AS (
+                    SELECT id, TRUE FROM conversations WHERE id = ANY(@conversations)
+                    UNION
+                    SELECT c.branched_from_conversation_id, FALSE FROM origin JOIN conversations c ON c.id = origin.id
+                    WHERE c.branched_from_conversation_id IS NOT NULL)
+                SELECT id, NOT own OR EXISTS(SELECT 1 FROM conversations b WHERE b.branched_from_conversation_id = origin.id) FROM origin;
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("conversations", members.ToArray());
+            var named = new List<(Guid, bool)>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) named.Add((reader.GetGuid(0), reader.GetBoolean(1)));
+            return named;
         }
 
         // The tool calls of these conversations that have an output in the agent workspace's directory.
-        async Task<IReadOnlyList<Guid>> SavedOutputsAsync(string directory)
+        async Task<IReadOnlyList<(Guid Execution, bool Shared)>> SavedOutputsAsync(string directory)
         {
             var saved = new List<Guid>();
             try
@@ -444,28 +469,36 @@ internal static partial class ProjectFromConversation
             }
             catch (IOException failure) when (WorkspaceFileSystem.IsMissingPath(failure)) { return []; }
             await using var ownerDb = await store.ScopeAsync(owner, cancellationToken);
-            await using var command = new NpgsqlCommand(
-                "SELECT id FROM tool_executions WHERE id = ANY(@saved) AND conversation_id = ANY(@conversations);", ownerDb.Connection);
+            await using var command = new NpgsqlCommand("""
+                SELECT named.id, bool_or(NOT named.member) FROM (
+                    SELECT id, conversation_id = ANY(@conversations) AS member FROM tool_executions WHERE id = ANY(@saved)
+                    UNION ALL
+                    SELECT copied_from_id, conversation_id = ANY(@conversations) FROM tool_executions WHERE copied_from_id = ANY(@saved)) named
+                GROUP BY named.id HAVING bool_or(named.member);
+                """, ownerDb.Connection);
             command.Parameters.AddWithValue("saved", saved.ToArray());
             command.Parameters.AddWithValue("conversations", members.ToArray());
-            var owned = new List<Guid>();
+            var owned = new List<(Guid, bool)>();
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) owned.Add(reader.GetGuid(0));
+            while (await reader.ReadAsync(cancellationToken)) owned.Add((reader.GetGuid(0), reader.GetBoolean(1)));
             return owned;
         }
 
         // Renamed when both roots are on one mount. A project on a share gets a copy, and the workspace keeps its own.
-        void CarryTree(string path)
+        void CarryTree(string path, bool shared)
         {
             using var source = WorkspaceFileSystem.OpenParentIfExists(agentRoot, path);
             if (source is null || source.Inspect(source.FileName).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
             using var target = WorkspaceFileSystem.OpenParent(worktree, path, createParents: true);
             target.DeleteTree(target.FileName); // An interrupted copy; the source is still whole.
-            try { source.TryMoveTo(target); }
-            catch (IOException failure) when (WorkspaceFileSystem.IsCrossMountPublication(failure))
-            {
-                ProjectImport.CopyTree(source, target, source.FileName, cancellationToken);
-            }
+            if (!shared)
+                try
+                {
+                    source.TryMoveTo(target);
+                    return;
+                }
+                catch (IOException failure) when (WorkspaceFileSystem.IsCrossMountPublication(failure)) { }
+            ProjectImport.CopyTree(source, target, source.FileName, cancellationToken);
         }
     }
 }

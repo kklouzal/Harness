@@ -170,7 +170,7 @@ public sealed partial class SubagentStoreTests
         var tool = await fixture.Tool(claim);
         await using var connection = await fixture.Open();
         await using var transaction = await connection.BeginTransactionAsync(fixture.Token);
-        var job = await store.EnqueueAsync(claim, claim.AgentId, tool, "printf evidence", "override", 60, true,
+        var job = await store.EnqueueAsync(claim, claim.AgentId, tool, "printf evidence", "override", 60, true, false,
             connection, transaction, fixture.Token);
         await transaction.CommitAsync(fixture.Token);
         return job;

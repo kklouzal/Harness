@@ -3,7 +3,7 @@ import { api } from './appApi.ts'
 import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type MessageSearchHit } from './conversationCreation.ts'
 import { formatDate, formatDateTime, formatTime } from './dateTime.ts'
 import type { Agent, Conversation } from './appTypes.ts'
-import { memoryRequestAttentionText, type AttentionPage } from './notifications.ts'
+import { memoryRequestAttentionText, questionConversations, type AttentionPage } from './notifications.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { channelConversationBadge, type ChannelConversation } from './channelConversations.ts'
 import type { ConversationDirectoryView } from './conversationDirectory.ts'
@@ -172,18 +172,18 @@ export const ConversationRail = memo(function ConversationRail({
           <button className="link-button" onClick={attention.retry} type="button">Retry</button>
         </p>}
         <div aria-label="Conversations needing input">
-          {page.pendingQuestions.map((question) => (
+          {questionConversations(page.pendingQuestions).map(({ question, count }) => (
             <button
               aria-current={question.conversationId === selectedConversationId
                 ? 'true' : undefined}
               className={`${workspaceClasses.row} conversation-needs-input`}
-              key={question.executionId}
+              key={question.conversationId}
               onClick={() => openConversation(question.conversationId)}
               type="button"
             >
               <span className="agent-list-copy">
                 <strong>{question.conversationTitle}</strong>
-                <small>{question.agentName}</small>
+                <small>{question.agentName}{count > 1 ? ` · ${count} open questions` : ''}</small>
               </span>
               <span className="needs-input-label">Needs input</span>
             </button>

@@ -4376,8 +4376,7 @@ test('semantic turn presentations map to encrypted Cloak cards without truncatin
   assert.equal(update.embed.color, '#3b82f6')
 })
 
-test('semantic questions render numbered multi-select and custom-response guidance', () => {
-  const command = {
+const questionCommand = (question) => ({
     deliveryId: 'delivery-question', content: 'Which environments?',
     conversationKind: 'group', scopeId: 'server', conversationId: 'channel',
     threadId: null, targetUserId: null, groupId: null, replyTo: null,
@@ -4393,13 +4392,15 @@ test('semantic questions render numbered multi-select and custom-response guidan
           { id: '1', label: 'Staging', description: 'Internal validation' },
           { id: '2', label: 'Production', description: null },
         ],
+        ...question,
       },
     },
-  }
-  const card = cloakCardProjection(command)
+})
+
+test('semantic questions render numbered multi-select and the way to answer in one\'s own words', () => {
+  const card = cloakCardProjection(questionCommand())
   assert.match(card.embed.description, /1\. Staging — Internal validation/)
-  assert.match(card.embed.description, /one or more numbers separated by commas/)
-  assert.match(card.embed.description, /custom response/)
+  assert.match(card.embed.description, /Answer with one or more numbers separated by commas as the next message here, or reply to this message in your own words\.$/)
   assert.equal(card.embed.footer.text, 'Context utilization unavailable')
   assert.equal(card.components[0].components[0].type, 'select')
   assert.equal(card.components[0].components[0].customId,
@@ -4407,8 +4408,21 @@ test('semantic questions render numbered multi-select and custom-response guidan
   assert.equal(card.components[0].components[0].maxValues, 2)
   assert.deepEqual(card.components[0].components[0].options.map((choice) => choice.value),
     ['1', '2'])
-  assert.equal(card.components[1].components[0].customId,
-    'harness:q:custom:question-1')
+  assert.deepEqual(card.components[1].components.map((button) => [button.label, button.customId]),
+    [['Type an answer', 'harness:q:custom:question-1']])
+})
+
+test('a question without choices takes a typed answer, one of several can be skipped, a closed one neither', () => {
+  const open = cloakCardProjection(questionCommand({ choices: [], allowSkip: true }))
+  assert.match(open.embed.description, /Reply to this message with your answer, or use the button below\.$/)
+  assert.deepEqual(open.components.map((row) => row.components.map((button) => [button.type, button.label, button.customId])),
+    [[['button', 'Type an answer', 'harness:q:custom:question-1'], ['button', 'Skip', 'harness:q:skip:question-1']]])
+  // An MCP or device question takes only its own choices.
+  const closed = cloakCardProjection(questionCommand({ allowMultiple: false, allowCustomResponse: false }))
+  assert.match(closed.embed.description, /Reply with one number\.$/)
+  assert.equal(closed.components.length, 1)
+  for (const invalid of [{ choices: [], allowCustomResponse: false }, { choices: [{ id: '1', label: 'Only', description: null }] }, { allowSkip: 'yes' }])
+    assert.throws(() => cloakCardProjection(questionCommand(invalid)), /Invalid Cloak semantic question/)
 })
 
 test('Cloak interactions become ordinary durable replies without losing post routing', () => {
@@ -4452,15 +4466,14 @@ test('Cloak question interactions carry their durable question identity and expl
 })
 
 test('Cloak ask_user answers carry the 32-digit question identity Core gives their cards', () => {
-  // AskUserTool.ToQuestion names the question by its tool execution, Guid.ToString("N").
+  // AskUserTool.QuestionId: the tool execution for the first question, a derived name (version 5) for the others.
   const questionId = 'a4827c9a57b040ed8fb0070655932481'
   const interaction = { id: 'click', messageId: 'card', userId: 'user', serverId: 'server',
     channelId: 'channel', threadId: null, postId: null, createdAt: null }
-  for (const kind of ['one', 'many', 'modal']) {
-    const event = interactionInboundEnvelope(
-      { ...interaction, customId: `harness:q:${kind}:${questionId}` }, '1', {})
-    assert.equal(event.questionId, questionId)
-  }
+  for (const kind of ['one', 'many', 'modal', 'skip'])
+    for (const id of [questionId, 'a4827c9a57b050ed8fb0070655932481'])
+      assert.equal(interactionInboundEnvelope(
+        { ...interaction, customId: `harness:q:${kind}:${id}` }, '1', {}).questionId, id)
   for (const malformed of [`${questionId}0`, questionId.slice(1), `${questionId.slice(0, 31)}g`,
     'a4827c9a57b040ed8fb0-070655932481', 'a4827c9a57b090ed8fb0070655932481'])
     assert.throws(() => interactionInboundEnvelope(

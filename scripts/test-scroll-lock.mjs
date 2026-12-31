@@ -110,7 +110,7 @@ const run = (conversationId, runId, n, status) => ({ id: runId, ownerUserId: own
 const tool = (conversationId, runId, toolId, n, k, sequence) => ({ id: toolId, ownerUserId: owner, agentId, conversationId, runId, sequence: k,
   runSequence: sequence, providerCallId: `call-${n}-${k}`, providerTurnId: `turn-${n}`, providerToolName: 'exec',
   providerArgumentsJson: '{"command":"ls"}', command: 'ls', status: 'succeeded', stdout: `listing ${n}.${k}`, stderr: '', error: null, exitCode: 0,
-  requestedAt: at(n, 1 + k), startedAt: at(n, 1 + k), completedAt: at(n, 1 + k), question: null })
+  requestedAt: at(n, 1 + k), startedAt: at(n, 1 + k), completedAt: at(n, 1 + k) })
 function history(conversationId, prefix, runCount, { running = false } = {}) {
   const runs = [], messages = [], tools = [], reasoning = []
   for (let n = 1; n <= runCount; n++) {

@@ -2,9 +2,13 @@
 
 ## Durable questions
 
-`ask_user` records one bounded pending question and ends the current turn. Its single/multiple-choice/custom-answer rules are part of the tool contract. Surrounding whitespace is trimmed; a bare string choice is read as its label and an empty or `null` choice description as omitted, with a result `note` naming the canonical object form. Rejections name the field (and choice number) to change. The pending record survives reconnect/restart until user input is durably accepted or the question is dismissed. Internal timer/job/Cron notices do not constitute a human answer.
+`ask_user` asks 1 to 96 questions in one call and ends the current turn. Each question has a `prompt`, optional `choices` (2 to 12) and optional `allow_multiple`; without choices it asks for text. A typed answer is always possible, whatever the choices, so the model offers no "Other" choice. Surrounding whitespace is trimmed; a bare string choice is read as its label and an empty or `null` choice description as omitted, with a result `note` naming the canonical object form. Rejections name the question and the field (and choice number) to change. The earlier form with one question at the top level (`prompt`, `choices`, `allow_multiple` and its aliases) is still read, and `allow_custom_response` is ignored.
 
-The browser’s owner-scoped attention stream refreshes its pending-question set on connection and drives the Chat badge, title and in-page toasts. This works without browser push permission. SSE is transient presentation; PostgreSQL retains pending attention.
+Each call is one pending record (`pending_user_questions`). It survives reconnects and restarts and ends only when it is answered, when the user dismisses it, when its turn is rewound or deleted, or when the context is cleared. Any other message, from the web, a channel, the queue, steering, a command or a timer, is an ordinary turn and leaves it open. The new turn's [status block](context.md#context_status) then says in one line which questions are still unanswered, so the agent neither asks again nor takes the message for an answer. While a question is open Harness does not continue a [goal](commands.md#goals) or the [task ledger](coding.md#the-task-ledger) by itself.
+
+A conversation can have several open calls, at most 20; the next one is refused with that reason. The web shows them together above the message box, oldest first ([answering a question](api.md#answering-a-question)); channels show one question at a time ([channels](channels.md#answering-a-question)).
+
+The browser’s owner-scoped attention stream refreshes its pending-question set on connection and drives the Chat badge, title and in-page toasts. The badge and title count calls ("1 question needs an answer"); the conversation list shows each waiting conversation once, with the number of its open questions when there are several. This works without browser push permission. SSE is transient presentation; PostgreSQL retains pending attention.
 
 A [device confirmation](companion.md#device-protections) waiting for the owner needs attention the same way: it sends a `needs_input` notification (push and in-page toast, under the question preference) when it is created, pushed only while it is still pending; the event carries `deviceConfirmationId`, so the toast says the agent needs approval (the push shows Harness's fixed text, as every push does), and the attention state lists the conversations holding pending confirmations (`deviceConfirmations`), which the web UI counts in the navigation badge and the tab title with the questions and lists under **Needs approval** in the conversation rail. Its notification has no run, so it never takes the place of the run's own notification, and it gets no reminder: the confirmation expires first.
 
@@ -14,7 +18,7 @@ An agent's [heartbeat](execution.md#agent-heartbeat) notifies only when it has a
 
 A turn that Harness continues by itself sends no completion notification: one that a [goal](commands.md#goals) or the [task ledger](coding.md#the-task-ledger) sends on. The turn that ends or pauses the goal sends its usual one, so a goal of many turns notifies once.
 
-One reminder becomes due **900 seconds** after a question is saved. The worker persists that reminder before publication. It is notification-only: it does not wake an LLM or create a run. Answer/dismissal removes associated notification retries; pending questions do not age-expire on their own.
+One reminder becomes due **900 seconds** after a question is saved, one for each call. The worker persists that reminder before publication. It is notification-only: it does not wake an LLM or create a run. Answer/dismissal removes that call's notification retries; pending questions do not age-expire on their own.
 
 ## Web Push setup
 

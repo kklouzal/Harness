@@ -10,6 +10,7 @@ import {
   decodeAttentionPage,
   isAttentionInvalidation,
   notificationText,
+  questionConversations,
   pushSubscriptionPath,
   updatePushPreferences,
   disablePush,
@@ -60,7 +61,9 @@ test('attention pages reject an older shape, more than one page and inconsistent
   assert.equal(decodeAttentionPage({ ...page, totalCount: 51, pendingQuestions: rows.slice(0, 50) }, unscoped)?.pendingQuestions.length, 50)
   assert.equal(decodeAttentionPage({ ...page, totalCount: 0 }, unscoped), null)
   assert.equal(decodeAttentionPage({ ...page, totalCount: 2 ** 53 }, unscoped), null)
-  assert.equal(decodeAttentionPage({ ...page, pendingQuestions: [pending, { ...pending, executionId: 'other' }] }, unscoped), null)
+  // A conversation can have several open questions, each once.
+  assert.equal(decodeAttentionPage({ ...page, pendingQuestions: [pending, { ...pending, executionId: 'other' }] }, unscoped)?.pendingQuestions.length, 2)
+  assert.equal(decodeAttentionPage({ ...page, pendingQuestions: [pending, pending] }, unscoped), null)
   assert.equal(decodeAttentionPage({ ...page, nextCursor: 'a1.0' }, unscoped), null)
 })
 
@@ -86,11 +89,11 @@ test('the badge counts questions, device approvals and failed memory requests to
   const noMemory = { totalCount: 0, requests: [] }
   assert.deepEqual(attentionSummary(null), { count: 0, label: '' })
   assert.deepEqual(attentionSummary({ totalCount: 1, deviceConfirmations: { totalCount: 0, conversations: [] }, memoryRequests: noMemory }),
-    { count: 1, label: '1 conversation needs input' })
+    { count: 1, label: '1 question needs an answer' })
   assert.deepEqual(attentionSummary({ totalCount: 0, deviceConfirmations: { totalCount: 1, conversations: [approval] }, memoryRequests: noMemory }),
     { count: 1, label: '1 device action needs approval' })
   assert.deepEqual(attentionSummary({ totalCount: 2, deviceConfirmations: { totalCount: 3, conversations: [approval] }, memoryRequests: noMemory }),
-    { count: 5, label: '2 conversations need input, 3 device actions need approval' })
+    { count: 5, label: '2 questions need an answer, 3 device actions need approval' })
   assert.deepEqual(attentionSummary({ totalCount: 0, deviceConfirmations: { totalCount: 0, conversations: [] },
     memoryRequests: { totalCount: 2, requests: [memoryRequest] } }), { count: 2, label: '2 memory requests failed' })
 })
@@ -115,21 +118,27 @@ test('attention pages carry the failed memory requests, exactly, and say what fa
 test('attention pages name every waiting conversation and answer exactly the selected one', () => {
   const request = { cursor: null, conversationId: 'conversation-a' }
   const scoped = { ...page, pendingConversationIds: ['conversation-z', 'conversation-a'],
-    selected: { conversationId: 'conversation-a', pendingQuestion: pending } }
+    selected: { conversationId: 'conversation-a', pendingQuestions: [pending, { ...pending, executionId: 'execution-b' }] } }
   const decoded = decodeAttentionPage(scoped, request)
   assert.deepEqual(decoded?.pendingConversationIds, ['conversation-z', 'conversation-a'])
   for (const invalid of [undefined, null, 'conversation-a', [''], [3], Array.from({ length: 1001 }, (_, index) => `conversation-${index}`)])
     assert.equal(decodeAttentionPage({ ...scoped, pendingConversationIds: invalid }, request), null)
-  assert.equal(decoded?.selected?.pendingQuestion?.executionId, 'execution-a')
-  assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-a', pendingQuestion: null } },
-    request)?.selected?.pendingQuestion, null)
+  assert.deepEqual(decoded?.selected?.pendingQuestions.map((question) => question.executionId), ['execution-a', 'execution-b'])
+  assert.deepEqual(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-a', pendingQuestions: [] } },
+    request)?.selected?.pendingQuestions, [])
   assert.equal(decodeAttentionPage(scoped, unscoped), null)
-  assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-b', pendingQuestion: null } }, request), null)
+  assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-b', pendingQuestions: [] } }, request), null)
   assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-a',
-    pendingQuestion: { ...pending, conversationId: 'conversation-b' } } }, request), null)
+    pendingQuestions: [{ ...pending, conversationId: 'conversation-b' }] } }, request), null)
   assert.equal(attentionPagePath(unscoped), '/api/notifications/state/v2')
   assert.equal(attentionPagePath({ ...request, cursor }),
     `/api/notifications/state/v2?cursor=${cursor}&conversationId=conversation-a`)
+})
+
+test('the list names a waiting conversation once, with the number of its questions', () => {
+  const other = { ...pending, conversationId: 'conversation-b', executionId: 'execution-b' }
+  assert.deepEqual(questionConversations([pending, other, { ...pending, executionId: 'execution-c' }]),
+    [{ question: pending, count: 2 }, { question: other, count: 1 }])
 })
 
 test('attention invalidations are the one constant protocol event', () => {

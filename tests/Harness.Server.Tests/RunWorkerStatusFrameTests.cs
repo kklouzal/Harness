@@ -150,7 +150,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 async Task RunAsync(string model, string? effort)
                 {
                     await ExecuteAsync(fixture.ConnectionString, $"""
-                        UPDATE runs SET provider_model='{model}',provider_reasoning_effort=NULLIF('{effort}','')
+                        UPDATE runs SET provider_model='{model}',provider_reasoning_effort=NULLIF('{effort}',''),
+                            provider_configuration='{ThinkingTestConfiguration.Boolean}'::jsonb
                         WHERE conversation_id=@id AND status='queued'
                         """, fixture.ConversationId);
                     await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, (await RunWorker.ClaimAsync(fixture.ConnectionString))!,

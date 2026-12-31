@@ -127,7 +127,8 @@ internal sealed class AssistantAttachmentService(
     ProviderImageGenerationService? images = null,
     MediaMemoryGate? memory = null,
     ProviderAudioGenerationService? audio = null,
-    AudioSourceResolver? audioSources = null)
+    AudioSourceResolver? audioSources = null,
+    ProviderVideoGenerationService? videos = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -244,7 +245,7 @@ internal sealed class AssistantAttachmentService(
 
     internal async Task<string> GenerateImageAsync(
         RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string workspace,
-        ImageToolArguments arguments, CancellationToken cancellationToken)
+        ImageToolArguments arguments, CancellationToken cancellationToken, IHeldCall? call = null)
     {
         if (images is null) throw new InvalidOperationException("Image generation is unavailable for this run.");
         using var held = new MediaMemoryLeases();
@@ -265,7 +266,7 @@ internal sealed class AssistantAttachmentService(
             _ => throw new ProviderProtocolException("Image provider returned unsupported media.")
         };
         return await PersistAsync(claim, agentId, toolExecutionId, workspace, tool,
-            name + extension, image.MediaType, image.Content, cancellationToken, image);
+            name + extension, image.MediaType, image.Content, cancellationToken, image, call: call);
 
         async Task<ProviderGeneratedImage> EditAsync(ImageEditArguments edit)
         {
@@ -291,6 +292,40 @@ internal sealed class AssistantAttachmentService(
             held.Hold(await _memory.AcquireAsync(weight, MediaMemoryGate.ToolWait, cancellationToken)
                 ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(weight), retryable: true));
         }
+    }
+
+    /// <summary>
+    /// Pictures and memory are held only while the job is handed over and while the finished file is stored: the server works for
+    /// minutes in between.
+    /// </summary>
+    internal async Task<string> GenerateVideoAsync(RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string workspace,
+        VideoGenerateArguments arguments, Action<ProviderVideoProgress>? progress, CancellationToken cancellationToken, IHeldCall? call = null)
+    {
+        if (videos is null) throw new InvalidOperationException("Video generation is unavailable for this run.");
+        ProviderVideoGenerationService.Run run;
+        using (var sources = new MediaMemoryLeases())
+        {
+            var start = await ReadImageAsync(workspace, arguments.StartImage, "start_image", cancellationToken);
+            var end = arguments.EndImage is { } path ? await ReadImageAsync(workspace, path, "end_image", cancellationToken) : null;
+            // As for a picture: 10 bytes for each byte sent.
+            var weight = MediaMemoryGate.WeightOfCost(16L * 1024 * 1024 + 10L * (start.Content.Length + (end?.Content.Length ?? 0)));
+            sources.Hold(await _memory.AcquireAsync(weight, MediaMemoryGate.ToolWait, cancellationToken)
+                ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(weight), retryable: true));
+            run = await videos.StartAsync(claim.OwnerUserId, new(arguments.Prompt, arguments.Sound, start, end, arguments.Seconds,
+                arguments.Size, arguments.Quality, arguments.Model), cancellationToken);
+        }
+        await run.FollowAsync(progress, cancellationToken);
+        using var held = new MediaMemoryLeases();
+        // Minutes of work are done, so its file waits longer for room than a call that can simply be made again.
+        var bytes = await run.ReadAsync(async length => held.Hold(await _memory.AcquireAsync(length, MediaMemoryGate.BackgroundWait, cancellationToken)
+            ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(length), retryable: true)), cancellationToken);
+        var job = run.Job;
+        return await PersistAsync(claim, agentId, toolExecutionId, workspace, VideoGenerateTool.Name, "video.mp4", "video/mp4", bytes, cancellationToken,
+            extra: new()
+            {
+                ["generation"] = new { width = job.Width, height = job.Height, duration_seconds = job.Seconds, fps = job.Fps, model = job.Model, quality = job.Mode, seed = job.Seed },
+                ["inspection"] = "You have not seen it. To check it, call media_view with workspace_path as path (requires supported video input)."
+            }, call: call);
     }
 
     private static async Task<SourceImage> ReadImageAsync(string workspace, string path, string argument, CancellationToken cancellationToken) =>
@@ -375,10 +410,14 @@ internal sealed class AssistantAttachmentService(
         CancellationToken cancellationToken,
         ProviderGeneratedImage? image = null,
         string? note = null,
-        Dictionary<string, object?>? extra = null)
+        Dictionary<string, object?>? extra = null,
+        IHeldCall? call = null)
     {
         if (!AttachmentLimits.FitsFileLimit(bytes))
             throw new IOException(AttachmentLimits.FileLimitMessage);
+        // In the background its own result is long saved (the receipt), and its run may have ended. The file then waits for the
+        // message that follows the notice about its job (BackgroundFiles).
+        var background = call is not null && !await call.AnsweredAsync();
         var attachmentId = Guid.NewGuid();
         var relativePath = Path.Combine(
                 ExecutionRootLayout.ManagedAreaDirectory(workspace, "outbox"), attachmentId.ToString("D"), fileName)
@@ -415,16 +454,19 @@ internal sealed class AssistantAttachmentService(
             await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerUserId, cancellationToken);
             var connection = ownerDb.Connection;
             var transaction = ownerDb.Transaction;
-            await using (var active = new NpgsqlCommand("""
-            SELECT tool.provider_tool_name
+            string? receipt = null;
+            await using (var active = new NpgsqlCommand($"""
+            SELECT tool.provider_tool_name, tool.provider_result_content
             FROM tool_executions tool
             INNER JOIN runs run
               ON run.id=tool.run_id AND run.owner_user_id=tool.owner_user_id
              AND run.conversation_id=tool.conversation_id
             WHERE tool.id=@tool AND tool.run_id=@run
               AND tool.owner_user_id=@owner AND tool.conversation_id=@conversation
-              AND tool.agent_id=@agent AND tool.status='running'
-              AND run.status='running'
+              AND tool.agent_id=@agent
+              AND {(background
+                ? "tool.status='succeeded' AND EXISTS (SELECT 1 FROM exec_jobs job WHERE job.id=tool.id AND job.status='running')"
+                : "tool.status='running' AND run.status='running'")}
             FOR UPDATE OF tool, run;
             """, connection, transaction))
             {
@@ -433,22 +475,25 @@ internal sealed class AssistantAttachmentService(
                 active.Parameters.AddWithValue("owner", claim.OwnerUserId);
                 active.Parameters.AddWithValue("conversation", claim.ConversationId);
                 active.Parameters.AddWithValue("agent", agentId);
-                var actualToolName = await active.ExecuteScalarAsync(cancellationToken) as string;
-                if (!string.Equals(actualToolName, expectedToolName, StringComparison.Ordinal))
+                await using var reader = await active.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken) || reader.GetString(0) != expectedToolName)
                     throw new InvalidOperationException(
                         "Attachment tool execution was no longer active.");
+                if (background) receipt = reader.GetString(1);
             }
 
-            await using (var totals = new NpgsqlCommand("""
-            SELECT count(*), COALESCE(sum(attachment.byte_length), 0)
-            FROM message_attachments attachment
-            INNER JOIN tool_executions tool
-              ON tool.id=attachment.source_tool_execution_id
-            WHERE tool.run_id=@run AND tool.owner_user_id=@owner
-              AND tool.conversation_id=@conversation
-              AND attachment.message_id IS NULL;
-            """, connection, transaction))
+            if (!background)
             {
+                await using var totals = new NpgsqlCommand("""
+                    SELECT count(*), COALESCE(sum(attachment.byte_length), 0)
+                    FROM message_attachments attachment
+                    INNER JOIN tool_executions tool
+                      ON tool.id=attachment.source_tool_execution_id
+                    WHERE tool.run_id=@run AND tool.owner_user_id=@owner
+                      AND tool.conversation_id=@conversation
+                      AND attachment.message_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM exec_jobs job WHERE job.id=tool.id);
+                    """, connection, transaction);
                 totals.Parameters.AddWithValue("run", claim.Id);
                 totals.Parameters.AddWithValue("owner", claim.OwnerUserId);
                 totals.Parameters.AddWithValue("conversation", claim.ConversationId);
@@ -491,7 +536,7 @@ internal sealed class AssistantAttachmentService(
                 insert.Parameters.AddWithValue("tool", toolExecutionId);
                 insert.Parameters.AddWithValue("run", claim.Id);
                 insert.Parameters.AddWithValue("result", providerContent);
-                if (await insert.ExecuteNonQueryAsync(cancellationToken) != 2)
+                if (await insert.ExecuteNonQueryAsync(cancellationToken) != (background ? 1 : 2))
                     throw new InvalidOperationException(
                         "Attachment tool execution was no longer active while saving its result.");
             }
@@ -500,7 +545,7 @@ internal sealed class AssistantAttachmentService(
                 _connectionString, createdFile,
                 new(attachmentId, claim.OwnerUserId, agentId, claim.ConversationId, fileName,
                     kind, mediaType, bytes.LongLength, hash, relativePath, toolExecutionId,
-                    claim.Id, expectedToolName, providerContent), cancellationToken);
+                    claim.Id, expectedToolName, receipt ?? providerContent), cancellationToken);
             return providerContent;
         }
         catch (Exception failure)

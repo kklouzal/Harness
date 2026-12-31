@@ -43,9 +43,9 @@ internal sealed class DeviceJobSupervisor(
 
     /// <summary>The durable row, committed before anything reaches the device, so a job can never run unrecorded.</summary>
     internal async Task<Guid> ReserveAsync(RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string command, Guid deviceId,
-        string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, (int Rows, int Columns)? terminal, CancellationToken token)
+        string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, bool yields, (int Rows, int Columns)? terminal, CancellationToken token)
     {
-        var id = Guid.NewGuid();
+        var id = yields ? toolExecutionId : Guid.NewGuid(); // As ExecJobStore.EnqueueAsync.
         await using var scope = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, token);
         var connection = scope.Connection;
         await using var insert = new NpgsqlCommand("""
@@ -73,13 +73,15 @@ internal sealed class DeviceJobSupervisor(
         return id;
     }
 
-    internal async Task AttachAsync(Guid ownerId, Guid jobId, string deviceJobId, CancellationToken token)
+    /// <param name="yields">The turn ends to wait for the job. Not before it has started: a start without an answer leaves the turn to go on.</param>
+    internal async Task AttachAsync(Guid ownerId, Guid jobId, string deviceJobId, bool yields, CancellationToken token)
     {
         await using (var scope = await OwnerDb.ScopeAsync(_connectionString, ownerId, token))
         await using (var update = new NpgsqlCommand(
-            "UPDATE exec_jobs SET device_job_id=@device_job WHERE id=@id AND owner_user_id=@owner AND device_id IS NOT NULL;", scope.Connection, scope.Transaction))
+            "UPDATE exec_jobs SET device_job_id=@device_job, moved=@yields, yielded=@yields WHERE id=@id AND owner_user_id=@owner AND device_id IS NOT NULL;", scope.Connection, scope.Transaction))
         {
             update.Parameters.AddWithValue("device_job", deviceJobId);
+            update.Parameters.AddWithValue("yields", yields);
             update.Parameters.AddWithValue("id", jobId);
             update.Parameters.AddWithValue("owner", ownerId);
             await update.ExecuteNonQueryAsync(token);
@@ -339,7 +341,7 @@ internal sealed class DeviceJobSupervisor(
         {
             try
             {
-                await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
+                await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None, workspace);
                 return;
             }
             catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
@@ -416,7 +418,7 @@ internal sealed class DeviceJobSupervisor(
 
     // The same terminal transition and wake as an execution-container job, so a cancelled job stays cancelled.
     private async Task CompleteAsync(Guid jobId, Guid ownerId, Guid conversationId, string commandText, string status, int? exitCode, string? error,
-        long stdoutBytes, long stderrBytes, CancellationToken token)
+        long stdoutBytes, long stderrBytes, CancellationToken token, string? workspace = null)
     {
         await using var work = await OwnerDb.BeginAsync(_connectionString, ownerId, token);
         var (connection, transaction) = (work.Connection, work.Transaction);
@@ -453,7 +455,10 @@ internal sealed class DeviceJobSupervisor(
                 finalError = reader.IsDBNull(3) ? null : reader.GetString(3);
                 finalCommand = reader.GetString(4);
                 interactive = reader.GetBoolean(5);
-                if (reader.GetBoolean(6)) moved = new();
+                if (reader.GetBoolean(6))
+                    moved = workspace is null ? new() : new(
+                        ExecJobStore.ReadTail(workspace, conversationId, jobId, ExecJobStore.JobOutputPath(conversationId, jobId, "stdout.log"), "stdout.log"),
+                        ExecJobStore.ReadTail(workspace, conversationId, jobId, ExecJobStore.JobOutputPath(conversationId, jobId, "stderr.log"), "stderr.log"));
             }
         }
         // ExecJobStore.CancelAsync already enqueued the wake for a cancelled job, and the unique key keeps a repeat harmless.

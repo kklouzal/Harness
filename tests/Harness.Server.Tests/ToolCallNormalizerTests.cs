@@ -254,12 +254,6 @@ public sealed class ToolCallNormalizerTests
     private static readonly Dictionary<string, IReadOnlyDictionary<string, string>> RequestedAliases = new(StringComparer.Ordinal)
     {
         [CronTools.EditName] = new Dictionary<string, string>(StringComparer.Ordinal) { ["revision"] = "expected_revision" },
-        [AskUserTool.Name] = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["question"] = "prompt",
-            ["options"] = "choices",
-            ["multiSelect"] = "allow_multiple"
-        },
         [SubagentTools.SubagentName] = new Dictionary<string, string>(StringComparer.Ordinal) { ["description"] = "title" }
     };
 
@@ -271,19 +265,6 @@ public sealed class ToolCallNormalizerTests
     public void RequestedAliasShapesSatisfyTheRegistryContractAndFeedEveryReparsingProjection()
     {
         Assert.Empty(ToolArgumentAliases.Validate(HarnessToolCatalog.All, RequestedAliases));
-
-        // The executed (normalized) arguments are what provider_arguments_json stores, so
-        // the ask_user question projection (UI and channels) re-parses them successfully.
-        var askUser = NormalizeWithRequestedAliases(AskUserTool.Name,
-            "{\"question\":\"Deploy where?\",\"options\":[{\"label\":\"Staging\"},{\"label\":\"Production\"}],\"multiSelect\":\"true\"}");
-        Assert.Null(askUser.Error);
-        Assert.Equal("{\"prompt\":\"Deploy where?\",\"choices\":[{\"label\":\"Staging\"},{\"label\":\"Production\"}],\"allow_multiple\":true}",
-            askUser.ArgumentsJson);
-        var question = AskUserTool.ProjectQuestion(Guid.NewGuid(), AskUserTool.Name, "succeeded", askUser.ArgumentsJson);
-        Assert.NotNull(question);
-        Assert.Equal("Deploy where?", question.Prompt);
-        Assert.True(question.AllowMultiple);
-        Assert.Equal(2, question.Choices.Count);
 
         var cron = NormalizeWithRequestedAliases(CronTools.EditName,
             "{\"action\":\"remove\",\"job_id\":\"" + JobId + "\",\"revision\":\"4\"}");

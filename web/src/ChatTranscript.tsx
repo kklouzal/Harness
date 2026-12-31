@@ -14,7 +14,9 @@ import { openCronHistory } from './cronHistoryLink.ts'
 import { isRewoundRow, renderTranscript, rewoundRunIds, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
+import { isBranchableMessage } from './conversationBranch.ts'
 import type { QuestionTool } from './askUser.ts'
+import { QuestionRecord } from './QuestionRecord.tsx'
 import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
@@ -24,8 +26,6 @@ import {
   ConversationCompactionBubble,
   LoadedContentStatus,
   ToolGroupBubble,
-  UserQuestionCard,
-  type QuestionAction,
   assistantInitial,
   attachmentKindLabel,
   useLoadedContent,
@@ -42,8 +42,8 @@ type ChatTranscriptProps = {
   rows: ChatTranscriptRow[]
   runs: Run[]
   questionByTerminalMessageId: ReadonlyMap<string, QuestionTool>
-  activeQuestionId: string | null
-  queuedQuestionIds: ReadonlySet<string>
+  /** The calls that still wait for an answer, given below the transcript (QuestionPicker.tsx). */
+  openQuestionIds: ReadonlySet<string>
   deferredQuestionIds: ReadonlySet<string>
   presentedQuestionIds: ReadonlySet<string>
   expandReasoningBlocks: boolean
@@ -56,14 +56,14 @@ type ChatTranscriptProps = {
   toolOutput: ContentLoader<ToolOutput> | null
   /** Reads a summary's text when its divider opens; stable for the conversation's lifetime. */
   compactionText: ContentLoader<CompactionText> | null
-  answerQuestion: (executionId: string, content: string) => boolean
-  dismissQuestion: ((executionId: string) => Promise<void>) | undefined
-  /** A one-step answer for one question (a coding conversation's Switch to Build); memoized by the owner. */
-  questionAction: QuestionAction | null
   /** The conversation's agent, which labels assistant messages; null shows the role. */
   assistantName: string | null
   /** Edit and resend a turn's user message; null while editing is not possible (active work). */
   editTurn: ((message: Message) => void) | null
+  /** Branch from a settled message into a new chat, done when that is open or refused; null where it is not possible. */
+  branchFrom: ((message: Message) => Promise<void>) | null
+  /** The turn that still runs or waits: its messages offer no Branch. */
+  unsettledRunId?: string | null
   /** "Open subagent" on subagent controls and reports; null where none can be opened (a child's own transcript). */
   subagentLinks: SubagentLinks | null
   /** "Attach" on resource links of MCP tool receipts; null where nothing can be staged. */
@@ -77,13 +77,13 @@ type ChatTranscriptProps = {
 
 /**
  * The durable transcript window. Its props change only with durable history,
- * question state or the reasoning toggle, so streaming deltas, live activity and
+ * the open questions or the reasoning toggle, so streaming deltas, live activity and
  * composer edits in the chat owner skip this subtree entirely.
  */
 export const ChatTranscript = memo(function ChatTranscript({
-  rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-  presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, answerQuestion, dismissQuestion, questionAction, assistantName,
-  editTurn, subagentLinks, mcpResourceLinks, injections = null, chatter = null, olderRowsHidden = false,
+  rows, runs, questionByTerminalMessageId, openQuestionIds, deferredQuestionIds,
+  presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, assistantName,
+  editTurn, branchFrom, unsettledRunId = null, subagentLinks, mcpResourceLinks, injections = null, chatter = null, olderRowsHidden = false,
 }: ChatTranscriptProps) {
   const chatterView = useChannelChatter(chatter)
   const chatterItems = chatterView?.items
@@ -101,9 +101,9 @@ export const ChatTranscript = memo(function ChatTranscript({
   const placement = useMemo(() => injections ? placeInjections(rows, injections.injections, injections.inputSpans) : null, [injections, rows])
   const elements = useMemo((): TranscriptElementCache => new Map(), [
     placement,
-    runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-    presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, answerQuestion, dismissQuestion, questionAction, assistantName,
-    editTurn, subagentLinks, mcpResourceLinks, inlineClips,
+    runsById, questionByTerminalMessageId, openQuestionIds, deferredQuestionIds,
+    presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, assistantName,
+    editTurn, branchFrom, unsettledRunId, subagentLinks, mcpResourceLinks, inlineClips,
   ])
   const rewoundRuns = useMemo(() => rewoundRunIds(rows), [rows])
   const injectionsStatus = injections ? injectionsStatusText(injections) : null
@@ -113,33 +113,28 @@ export const ChatTranscript = memo(function ChatTranscript({
       const usage = messageUsageLabel(message, runsById)
       const questionTool = questionByTerminalMessageId.get(message.id)
       return questionTool ? (
-        <UserQuestionCard
+        <QuestionRecord
           key={questionTool.id}
-          action={questionAction}
+          agentName={assistantName}
           contextLabel={usage}
-          interaction={questionTool.id === activeQuestionId
-            ? 'active'
-            : queuedQuestionIds.has(questionTool.id) ? 'queued' : 'closed'}
-          onAnswer={answerQuestion}
-          onDismiss={dismissQuestion}
+          open={openQuestionIds.has(questionTool.id)}
           timestamp={message.createdAt}
           tool={questionTool}
         />
       ) : <TranscriptMessage assistantName={assistantName} inlineClips={inlineClips} message={message} usage={usage}
         notice={harnessNoticeLabel(message, message.runId === null ? null : runsById.get(message.runId))}
-        onEdit={editTurn && isEditableTurnMessage(message) && message.content.length <= COMPOSER_MAX_LENGTH ? editTurn : null} subagentLinks={subagentLinks} />
+        onEdit={editTurn && isEditableTurnMessage(message) && message.content.length <= COMPOSER_MAX_LENGTH ? editTurn : null}
+        onBranch={branchFrom && isBranchableMessage(message, unsettledRunId) ? branchFrom : null} subagentLinks={subagentLinks} />
     },
     (tools) => (
       <ToolGroupBubble
-        activeQuestionId={activeQuestionId}
+        assistantName={assistantName}
         deferredQuestionIds={deferredQuestionIds}
         expandTools={expandTools}
         mcpResourceLinks={mcpResourceLinks}
-        onQuestionAnswer={answerQuestion}
+        openQuestionIds={openQuestionIds}
         outputLoader={toolOutput}
-        questionAction={questionAction}
         presentedQuestionIds={presentedQuestionIds}
-        queuedQuestionIds={queuedQuestionIds}
         subagentLinks={subagentLinks}
         tools={tools}
       />
@@ -225,21 +220,35 @@ function LongInputBody({ content }: { content: string }) {
   </>
 }
 
+/** Copying a long history takes seconds. The button says so and stays, so the keyboard keeps its place when that fails. */
+function BranchButton({ message, onBranch }: { message: Message; onBranch: (message: Message) => Promise<void> }) {
+  const [branching, setBranching] = useState(false)
+  const reply = message.role === 'assistant'
+  return <button aria-disabled={branching || undefined} aria-label={branching ? undefined : reply ? 'Branch from this reply' : 'Branch from this message'}
+    className="message-branch" type="button" onClick={async () => {
+      if (branching) return
+      setBranching(true)
+      try { await onBranch(message) } finally { setBranching(false) }
+    }} title={reply ? 'Continue from the end of this turn in a new chat. This one stays as it is.'
+      : 'Go on from just before this message in a new chat, with its text ready to change. This one stays as it is.'}>{branching ? 'Branching…' : 'Branch'}</button>
+}
+
 /**
  * One durable message. SSE snapshots replace message objects with equal
  * decoded copies, so equality is by rendered value rather than identity; an
  * unchanged message never re-parses its markdown.
  */
-const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit, subagentLinks, inlineClips, notice }: {
+const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit, onBranch, subagentLinks, inlineClips, notice }: {
   message: Message
   /** Set when this is the opening message of a turn Harness started itself (transcript.ts harnessNoticeLabel): the
-   * message is labelled as Harness's notice, not something the user typed, and offers no Edit. */
+   * message is labelled as Harness's notice, not something the user typed, and offers no Edit or Branch. */
   notice: string | null
   /** Tool calls whose clip the transcript shows at the call: left out of this message's files. */
   inlineClips: ReadonlySet<string>
   usage: string | null
   assistantName: string | null
   onEdit: ((message: Message) => void) | null
+  onBranch: ((message: Message) => Promise<void>) | null
   subagentLinks: SubagentLinks | null
 }) {
   // A wake turn's input carries the reports of the subagents it resumes the parent for.
@@ -262,6 +271,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
         {message.content && <CopyButton className="message-copy" label={message.role === 'assistant' ? 'Copy reply as Markdown' : 'Copy message'} text={() => message.content} />}
         {onEdit && !notice && <button className="message-edit" onClick={() => onEdit(message)} type="button"
           title="Edit this message and send it again; it and everything after it are hidden.">Edit</button>}
+        {onBranch && !notice && <BranchButton message={message} onBranch={onBranch} />}
         </span>
         <time dateTime={message.createdAt}>{time}</time>
       </div>
@@ -298,7 +308,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
   )
 }, (previous, next) => previous.usage === next.usage && previous.assistantName === next.assistantName
   && previous.notice === next.notice && previous.inlineClips === next.inlineClips
-  && previous.onEdit === next.onEdit && previous.subagentLinks === next.subagentLinks
+  && previous.onEdit === next.onEdit && previous.onBranch === next.onBranch && previous.subagentLinks === next.subagentLinks
   && renderedMessageEqual(previous.message, next.message))
 
 /**

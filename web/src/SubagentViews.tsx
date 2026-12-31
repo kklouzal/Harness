@@ -3,15 +3,15 @@
 // child conversation's own SSE stream and REST history, so the parent conversation's live state, queued turns and
 // composer stay untouched while a child is shown.
 import { formatTime } from './dateTime.ts'
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { applyAssistantDelta, isAssistantDelta, visiblePartialText, type PartialAssistant } from './assistantDelta.ts'
 import { createCompactionReader, latestFailedCompaction as findLatestFailedCompaction, mergeHistoricalCompactions } from './compactionHistory.ts'
 import { createCompactionTextLoader, type CompactionText } from './compactionText.ts'
 import { waitingMessages } from './pendingSteering.ts'
-import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds } from './askUser.ts'
+import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds, type QuestionTool } from './askUser.ts'
 import { ApiError, api, createRequestId, failureText, jsonRequest, mergeOrdered } from './appApi.ts'
 import {
-  applyToolCallStart, decodeConversationMessages, decodeConversationReasoning, decodeConversationRuns, decodePendingQuestionReceipt,
+  applyToolCallStart, decodeConversationMessages, decodeConversationReasoning, decodeConversationRuns, decodePendingQuestionReceipts,
   decodeConversationToolExecutions, decodeRunsProviderMetrics, isConversationState, isToolCallStart, reconcileReadMembership,
   reconcileToolCallStarts, reconcileToolExecutions, snapshotNeedsHistoryReconciliation, type LiveToolCallStart,
 } from './appState.ts'
@@ -39,7 +39,9 @@ import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutp
 import { hasRunDiagnostic } from './transcript.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { useChatHistory } from './useChatHistory.ts'
-import { JumpToLatest, QuestionAgentName } from './AppPrimitives.tsx'
+import { JumpToLatest } from './AppPrimitives.tsx'
+import { OpenQuestions, useQuestionStorage } from './QuestionPicker.tsx'
+import { removeQuestionDraft } from './questionDrafts.ts'
 import { Icon } from './icons.tsx'
 import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
@@ -268,8 +270,6 @@ type ChildState = {
   maintenanceFailures: MaintenanceFailure[]
 }
 const emptyChild: ChildState = { messages: [], reasoningMessages: [], runs: [], toolExecutions: [], compactions: [], olderCompactions: [], pendingSteering: null, maintenanceFailures: [] }
-const NO_IDS: ReadonlySet<string> = new Set()
-const answerNothing = () => false
 const NO_ELICITATIONS: McpElicitation[] = []
 const historyProblem = (noun: string) => `The ${noun}’s full history could not be loaded`
 
@@ -635,39 +635,53 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       setStopRequest(current => current?.runId === runId ? { runId, error: failureText(reason, stopFailure ?? 'The run could not be stopped.') } : current)
     })
   }
-  // The conversation's pending question, answered or dismissed here when the subject allows it. The server names the one
-  // pending question; it is read again whenever the latest run changes, which is when a question appears or is settled.
+  // The conversation's open questions, answered or dismissed here when the subject allows it. They are read again
+  // whenever the latest run changes, which is when one appears or is settled.
   const answers = subject.answers === true
   // readProblem and problem are separate: a later successful read clears a failed read's notice, never a failed send's.
-  const [question, setQuestion] = useState<{ pendingId: string | null; sentId: string | null; problem: string | null; readProblem: string | null }>(
-    { pendingId: null, sentId: null, problem: null, readProblem: null })
+  const [questions, setQuestions] = useState<{ open: QuestionTool[]; sent: ReadonlySet<string>; problem: string | null; readProblem: string | null }>(
+    { open: [], sent: new Set(), problem: null, readProblem: null })
+  const openQuestionIds = useMemo(() => new Set(questions.open.map(tool => tool.id)), [questions.open])
+  const questionStorage = useQuestionStorage()
   const questionKey = answers ? `${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${attempt}` : null
   useEffect(() => {
     if (questionKey === null) return
     const controller = new AbortController()
     api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question`, { signal: controller.signal })
-      .then(value => setQuestion(current => ({ ...current, readProblem: null, pendingId: decodePendingQuestionReceipt(value, conversationId)?.id ?? null })))
+      .then(value => setQuestions(current => ({ ...current, readProblem: null, open: decodePendingQuestionReceipts(value, conversationId) as QuestionTool[] })))
       .catch((reason: unknown) => {
-        if (!controller.signal.aborted) setQuestion(current => ({ ...current, readProblem: failureText(reason, `The ${noun}’s pending question could not be read.`) }))
+        if (!controller.signal.aborted) setQuestions(current => ({ ...current, readProblem: failureText(reason, `The ${noun}’s open questions could not be read.`) }))
       })
     return () => controller.abort()
   }, [conversationId, noun, questionKey])
-  // Stable while the question's state is: the memoized transcript is not rendered again for every streamed delta.
-  const answerQuestion = useCallback((executionId: string, content: string) => {
-    if (executionId !== question.pendingId || question.sentId === executionId) return false
-    setQuestion(current => ({ pendingId: executionId, sentId: executionId, problem: null, readProblem: current.readProblem }))
-    api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/turns`,
-      jsonRequest({ content, requestId: createRequestId(), answerToQuestionId: executionId }))
-      .catch((reason: unknown) => setQuestion(current => current.sentId === executionId
-        ? { ...current, sentId: null, problem: failureText(reason, 'The answer could not be sent.') } : current))
+  const questionSettled = (executionId: string) => {
+    removeQuestionDraft(questionStorage, executionId)
+    setQuestions(current => ({ ...current, problem: null, open: current.open.filter(tool => tool.id !== executionId),
+      sent: new Set([...current.sent].filter(id => id !== executionId)) }))
+  }
+  // The same answer sent again after a lost response is the same request, which the server resolves to the first one.
+  const answerRequests = useRef(new Map<string, { content: string; requestId: string }>())
+  const answerQuestion = useStableCallback((executionId: string, content: string) => {
+    if (!openQuestionIds.has(executionId) || questions.sent.has(executionId)) return false
+    setQuestions(current => ({ ...current, problem: null, sent: new Set(current.sent).add(executionId) }))
+    const earlier = answerRequests.current.get(executionId)
+    const request = earlier?.content === content ? earlier : { content, requestId: createRequestId() }
+    answerRequests.current.set(executionId, request)
+    // This route gives the answer to a run that can take it, or admits it as the next turn.
+    api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/queue`, jsonRequest({ ...request, answerToQuestionId: executionId }))
+      .then(() => questionSettled(executionId))
+      .catch((reason: unknown) => setQuestions(current => ({ ...current, problem: failureText(reason, 'The answer could not be sent.'),
+        sent: new Set([...current.sent].filter(id => id !== executionId)) })))
     return true
-  }, [conversationId, question.pendingId, question.sentId])
-  const dismissQuestion = useCallback((executionId: string) => {
-    return api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, { method: 'DELETE' })
-      .then(() => setQuestion(current => current.pendingId === executionId ? { pendingId: null, sentId: null, problem: null, readProblem: null } : current))
-      .catch((reason: unknown) => setQuestion(current => ({ ...current, problem: failureText(reason, 'The question could not be dismissed.') })))
-  }, [conversationId])
-  const sentQuestionIds = useMemo(() => question.sentId === null ? NO_IDS : new Set([question.sentId]), [question.sentId])
+  })
+  const dismissQuestion = useStableCallback((executionId: string) =>
+    api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, { method: 'DELETE' })
+      .then(() => questionSettled(executionId))
+      .catch((reason: unknown) => {
+        // Gone already (answered or dismissed elsewhere): the same end state.
+        if (reason instanceof ApiError && reason.status === 404) questionSettled(executionId)
+        else setQuestions(current => ({ ...current, problem: failureText(reason, 'The question could not be dismissed.') }))
+      }))
   const stop = subject.stop && activeRun ? { run: stopRun, busy: stopRequest?.runId === activeRun.id && stopRequest.error === null,
     error: stopRequest?.runId === activeRun.id ? stopRequest.error : null, onEscape: stopRef !== undefined } : null
   const escapeStop = useStableCallback(() => { if (stop && !stop.busy) stop.run() })
@@ -687,12 +701,12 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       ? providerWaitHeadline(pausedRun.providerWait, pausedRun.providerName) : null} status={status}
       title={details.title} />
     {summary}
-    {(question.problem ?? question.readProblem) && <div className="subagent-view-problem" role="alert"><p>{question.problem ?? question.readProblem}</p></div>}
+    {(questions.problem ?? questions.readProblem) && <div className="subagent-view-problem" role="alert"><p>{questions.problem ?? questions.readProblem}</p></div>}
     {view.problem && <div className="subagent-view-problem" role="status">
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
     </div>}
-    <QuestionAgentName value={assistantName}><AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider
+    <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider
       value={subject === SUBAGENT_SUBJECT ? commands : null}><div
       aria-label={subject.transcriptLabel}
       className="messages subagent-messages"
@@ -710,20 +724,17 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         {!view.loading && !view.problem && rows.length === 0 && !hasOlderHistory && <p className="muted">{noun === 'subagent'
           ? 'No messages yet. This subagent has not received its task or produced output.' : `No messages yet. This ${noun} has not run.`}</p>}
         <ChatTranscript
-          activeQuestionId={answers && question.sentId !== question.pendingId ? question.pendingId : null}
-          answerQuestion={answers ? answerQuestion : answerNothing}
           assistantName={assistantName}
+          branchFrom={null}
           deferredQuestionIds={deferredQuestionIds}
-          dismissQuestion={answers ? dismissQuestion : undefined}
           editTurn={null}
           expandReasoningBlocks={expandReasoningBlocks}
           expandTools={expandTools}
           injections={showInjections ? injections : null}
           mcpResourceLinks={null}
+          openQuestionIds={openQuestionIds}
           presentedQuestionIds={presentedQuestionIds}
-          questionAction={null}
           questionByTerminalMessageId={questionByTerminalMessageId}
-          queuedQuestionIds={sentQuestionIds}
           reasoningContent={loaders?.reasoning ?? null}
           rows={rows}
           runs={runs}
@@ -751,6 +762,9 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       </div>
     </div>
     <JumpToLatest following={history.following} jump={history.jumpToLatest} />
-    </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock></QuestionAgentName>
+    </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock>
+    {answers && <OpenQuestions action={null} agentName={assistantName} directId={!activeRun && questions.open.length === 1 && questions.open[0]!.runId === latestRun?.id ? questions.open[0]!.id : null}
+      locked={null} note={activeRun ? `This ${noun} is working. An answer it cannot take now is refused and stays here, so you can send it when the run ends.` : null} onAnswer={answerQuestion} onDismiss={dismissQuestion}
+      sentIds={questions.sent} tools={questions.open} />}
   </>
 }

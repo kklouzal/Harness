@@ -275,7 +275,7 @@ const representativeConversationState = () => ({
     requestedAt: '2026-01-01T00:00:01Z',
     startedAt: '2026-01-01T00:00:01Z',
     completedAt: '2026-01-01T00:00:02Z',
-    question: null as ToolExecution['question'],
+    questions: undefined as ToolExecution['questions'],
   }],
   execJobs: [{
     id: 'job-a',
@@ -526,10 +526,10 @@ test('conversation-state validation accepts a pending tool with a request time b
   assert.equal(isConversationState(state, 'conversation-a'), true)
 })
 
-test('conversation-state validation accepts a bounded provider-neutral user question', () => {
+test('conversation-state validation accepts bounded provider-neutral user questions', () => {
   const state = representativeConversationState()
   state.toolExecutions[0].providerToolName = 'ask_user'
-  state.toolExecutions[0].question = {
+  const question = {
     id: 'question-a',
     prompt: 'Where should this deploy?',
     choices: [
@@ -539,27 +539,34 @@ test('conversation-state validation accepts a bounded provider-neutral user ques
     allowMultiple: false,
     allowCustomResponse: true,
   }
-  assert.equal(isConversationState(state, 'conversation-a'), true)
-
-  state.toolExecutions[0].question.choices[1] = {
-    ...state.toolExecutions[0].question.choices[1], id: '1',
+  const accepts = (questions: ToolExecution['questions']) => {
+    state.toolExecutions[0].questions = questions
+    return isConversationState(state, 'conversation-a')
   }
-  assert.equal(isConversationState(state, 'conversation-a'), false)
+  const copies = (count: number) => Array.from({ length: count }, (_, index) => ({ ...question, id: `question-${index}` }))
+  assert.equal(accepts([question]), true)
+  // One without choices is answered in the user's own words.
+  assert.equal(accepts([question, { ...question, id: 'question-b', choices: [] }]), true)
+  assert.equal(accepts(copies(96)), true)
+  assert.equal(accepts(copies(97)), false)
+  assert.equal(accepts([]), false)
+  assert.equal(accepts([question, question]), false)
+  assert.equal(accepts([{ ...question, choices: [question.choices[0]!, { ...question.choices[1]!, id: '1' }] }]), false)
 })
 
-test('a pending-question receipt decodes the conversation\'s current question, whichever it is', async () => {
-  const { decodePendingQuestionReceipt } = await import('./appState.ts')
+test('the pending-question receipts decode the conversation\'s open questions, whichever they are', async () => {
+  const { decodePendingQuestionReceipts } = await import('./appState.ts')
   const state = representativeConversationState()
-  const row = { ...state.toolExecutions[0], providerToolName: 'ask_user', status: 'succeeded', exitCode: 0, question: {
+  const row = { ...state.toolExecutions[0], providerToolName: 'ask_user', status: 'succeeded', exitCode: 0, questions: [{
     id: 'question-a', prompt: 'Deploy?', choices: [{ id: '1', label: 'Yes', description: null }, { id: '2', label: 'No', description: null }],
-    allowMultiple: false, allowCustomResponse: false } }
-  assert.equal(decodePendingQuestionReceipt({ question: null }, 'conversation-a'), null)
-  // A newer question than the attention page named is still a valid receipt; the caller shows nothing for it.
-  assert.deepEqual(decodePendingQuestionReceipt({ question: row }, 'conversation-a'), row)
-  for (const value of [{}, { question: row, extra: true }, { question: { ...row, question: null } },
-    { question: { ...row, rewound: true } }, { question: { ...row, status: 'done' } }])
-    assert.throws(() => decodePendingQuestionReceipt(value, 'conversation-a'), /pending question receipt returned an invalid response/)
-  assert.throws(() => decodePendingQuestionReceipt({ question: row }, 'conversation-b'), /invalid response/)
+    allowMultiple: false, allowCustomResponse: true }] }
+  assert.deepEqual(decodePendingQuestionReceipts({ questions: [] }, 'conversation-a'), [])
+  // Others than the attention page named are still valid receipts; the caller shows nothing for them.
+  assert.deepEqual(decodePendingQuestionReceipts({ questions: [row, { ...row, id: 'later' }] }, 'conversation-a'), [row, { ...row, id: 'later' }])
+  for (const value of [{}, { questions: [row], extra: true }, { questions: null }, { questions: [{ ...row, questions: undefined }] },
+    { questions: [{ ...row, rewound: true }] }, { questions: [{ ...row, status: 'done' }] }])
+    assert.throws(() => decodePendingQuestionReceipts(value, 'conversation-a'), /pending questions returned an invalid response/)
+  assert.throws(() => decodePendingQuestionReceipts({ questions: [row] }, 'conversation-b'), /invalid response/)
 })
 
 test('conversation-state validation rejects malformed user-question controls', () => {
@@ -571,12 +578,12 @@ test('conversation-state validation rejects malformed user-question controls', (
     ],
     allowMultiple: false, allowCustomResponse: false,
   }
-  assert.equal(isConversationState(withTool('question', { ...question, prompt: ' Choose. ' }), 'conversation-a'), false)
-  assert.equal(isConversationState(withTool('question', { ...question, id: ' question-a' }), 'conversation-a'), false)
-  assert.equal(isConversationState(withTool('question', { ...question, choices: question.choices.slice(0, 1) }), 'conversation-a'), false)
-  assert.equal(isConversationState(withTool('question', { ...question, allowMultiple: 'yes' }), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('questions', [{ ...question, prompt: ' Choose. ' }]), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('questions', [{ ...question, id: ' question-a' }]), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('questions', [{ ...question, choices: question.choices.slice(0, 1) }]), 'conversation-a'), false)
+  assert.equal(isConversationState(withTool('questions', [{ ...question, allowMultiple: 'yes' }]), 'conversation-a'), false)
   const incoherent = representativeConversationState()
-  incoherent.toolExecutions[0].question = question
+  incoherent.toolExecutions[0].questions = [question]
   assert.equal(isConversationState(incoherent, 'conversation-a'), false)
 })
 
@@ -842,9 +849,9 @@ test('server-trimmed text keeps the server whitespace definition (U+FEFF kept, U
   }
   const asked = representativeConversationState()
   asked.toolExecutions[0].providerToolName = 'ask_user'
-  asked.toolExecutions[0].question = question
+  asked.toolExecutions[0].questions = [question]
   assert.equal(isConversationState(asked, 'conversation-a'), true)
-  asked.toolExecutions[0].question = { ...question, prompt: 'Choose.\u0085' }
+  asked.toolExecutions[0].questions = [{ ...question, prompt: 'Choose.\u0085' }]
   assert.equal(isConversationState(asked, 'conversation-a'), false)
 })
 

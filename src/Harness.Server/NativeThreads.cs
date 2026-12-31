@@ -6,6 +6,9 @@ using Npgsql;
 /// conversation to a new one. runs.provider_continuation_id names the thread a run's turn went into, and
 /// runs.provider_native_turn_id its confirmed end there. Until that end is confirmed the thread may hold any part of the run,
 /// so no later turn continues it.
+/// A branch (docs/context.md "Branch") starts with the thread of the conversation it came from and the last turn it shares with
+/// it, execution_scopes.provider_continuation_fork_turn_id: its first turn forks that thread there. The thread that turn went into
+/// replaces both, and a trigger (ConversationBranchSchema) names it in what the fork took over.
 /// </summary>
 internal static class NativeThreads
 {
@@ -93,7 +96,8 @@ internal static class NativeThreads
                       -- A run that something else ended (a withdrawn skill) says so in its error.
                       AND r.status IN ('running','cancelled') AND r.error IS NULL AND r.transcript_hidden_by IS NULL
                       AND scope.evidence_epoch=@epoch AND scope.active_compaction_id IS NOT DISTINCT FROM @compaction
-                      AND (scope.provider_continuation_id IS NULL OR scope.provider_continuation_id=@thread)
+                      AND (scope.provider_continuation_id IS NULL OR scope.provider_continuation_id=@thread
+                          OR scope.provider_continuation_fork_turn_id IS NOT NULL)
                       -- A tool that finished while its result was no longer wanted: the thread has it as stopped.
                       AND NOT EXISTS (SELECT 1 FROM tool_executions te WHERE te.run_id=r.id AND te.provider_call_id=ANY(@open)
                           AND (te.error IS NULL OR NOT te.error=ANY(@stopped)))

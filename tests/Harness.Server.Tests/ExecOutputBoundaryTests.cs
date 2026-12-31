@@ -119,7 +119,7 @@ public sealed class ExecOutputBoundaryTests : IDisposable
     [InlineData("""{"command":"true","background":true,"max_output_tokens":512}""", "'max_output_tokens' is for foreground commands")]
     public void AnOutputBoundThatCannotApplyIsRejected(string json, string expected)
     {
-        Assert.False(ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out _, out var error));
+        Assert.False(ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out _, out _, out var error));
         Assert.Contains(expected, error, StringComparison.Ordinal);
     }
 
@@ -132,7 +132,7 @@ public sealed class ExecOutputBoundaryTests : IDisposable
     [InlineData("""{"command":"true","max_output_bytes":1500,"max_output_tokens":500}""", 1_500)]
     public void ALimitInTokensIsALimitInBytes(string json, int? expected)
     {
-        Assert.True(ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out var bytes, out var error), error);
+        Assert.True(ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out var bytes, out _, out var error), error);
         Assert.Equal(expected, bytes);
     }
 

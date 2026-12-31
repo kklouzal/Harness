@@ -243,16 +243,19 @@ public sealed partial class SubagentStoreTests
 
     // A command its run waited for until it moved to the background (ForegroundCommands) is still part of its task. The member
     // reports once, when it has the result, so its parent pays for one turn and not for one that says the build still runs.
+    // The same holds for one that its run yielded to, also while it waits for a slot.
     [PostgreSqlTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AMemberWaitsForItsMovedCommandAndReportsOnce(bool endedBeforeItsRun)
+    [InlineData("running")]
+    [InlineData("queued")]
+    [InlineData("succeeded")]
+    public async Task AMemberWaitsForItsMovedCommandAndReportsOnce(string status)
     {
+        var endedBeforeItsRun = status == "succeeded";
         await WithStore(async f =>
         {
             var child = await f.Create();
             await f.Running(child);
-            var job = await InsertJobAsync(f, child, endedBeforeItsRun ? "succeeded" : "running", moved: true);
+            var job = await InsertJobAsync(f, child, status, moved: true);
             if (endedBeforeItsRun) await EnqueueJobNoticeAsync(f, child, job, "succeeded", 10);
             await f.Complete(child, "The build runs in the background.");
             Assert.Equal(0L, await f.WakeCount(child.Id));
@@ -260,7 +263,7 @@ public sealed partial class SubagentStoreTests
             if (!endedBeforeItsRun)
             {
                 Assert.Equal(0L, await f.AutonomousWakes(child.Conversation));
-                await f.Execute("UPDATE exec_jobs SET status='succeeded',exit_code=0,completed_at=clock_timestamp() WHERE id=@job", ("job", job));
+                await f.Execute("UPDATE exec_jobs SET status='succeeded',exit_code=0,started_at=COALESCE(started_at,clock_timestamp()),completed_at=clock_timestamp() WHERE id=@job", ("job", job));
                 await EnqueueJobNoticeAsync(f, child, job, "succeeded", 10);
             }
             var resumed = Assert.IsType<Child>(await f.Activate(child.Conversation));

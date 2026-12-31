@@ -31,7 +31,7 @@ public sealed class ImageGenerationToolTests
         Assert.Contains("unless requested", ImageGenerateTool.ToolDefinition.Description, StringComparison.Ordinal);
         var schema = ImageGenerateTool.ToolDefinition.InputSchema;
         Assert.Equal(new[] { "prompt", "negative_prompt" }, schema.GetProperty("required").EnumerateArray().Select(value => value.GetString()));
-        Assert.Equal(new[] { "prompt", "negative_prompt", "size" }, schema.GetProperty("properties").EnumerateObject().Select(value => value.Name));
+        Assert.Equal(new[] { "prompt", "negative_prompt", "size", "background", "yield" }, schema.GetProperty("properties").EnumerateObject().Select(value => value.Name));
         Assert.Equal(new[] { "square", "portrait", "landscape" }, schema.GetProperty("properties").GetProperty("size").GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
         Assert.DoesNotContain("base64", schema.GetRawText(), StringComparison.Ordinal);
         Assert.Contains("negative_prompt", schema.GetRawText(), StringComparison.Ordinal);

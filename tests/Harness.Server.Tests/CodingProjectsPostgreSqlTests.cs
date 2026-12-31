@@ -146,8 +146,7 @@ public sealed class CodingProjectsPostgreSqlTests
             VALUES (@execution, @owner, @agent, @conversation, @run, 1, 1, 'pending-question', @turn, 'ask_user', @arguments,
                 '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0, clock_timestamp() - interval '1 second', clock_timestamp());
             INSERT INTO pending_user_questions (conversation_id, owner_user_id, run_id, tool_execution_id)
-            VALUES (@conversation, @owner, @run, @execution)
-            ON CONFLICT (conversation_id) DO UPDATE SET run_id = EXCLUDED.run_id, tool_execution_id = EXCLUDED.tool_execution_id;
+            VALUES (@conversation, @owner, @run, @execution);
             """, connection);
         insert.Parameters.AddWithValue("run", run);
         insert.Parameters.AddWithValue("owner", harness.Owner.Id);
@@ -370,6 +369,52 @@ public sealed class CodingProjectsPostgreSqlTests
 
             using var again = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Again", import = new { conversationId = chat, paths = Array.Empty<string>() } }, Token);
             Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
+        }
+
+        // A chat and its branch name the same attachment, saved output and command log: the first to move copies them, the last takes them.
+        [PostgreSqlTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AChatAndItsBranchBothKeepTheirFilesWhenEachMoves(bool branchFirst)
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-from-branch");
+            var agent = await CreateAgentAsync(harness.Client);
+            var chat = await CreateChatAsync(harness, agent, "Site rebuild");
+            var workspace = Path.Combine(harness.OwnerRoot, agent.ToString("D"));
+            using var upload = new MultipartFormDataContent();
+            using var bytes = new ByteArrayContent("the brief\n"u8.ToArray());
+            bytes.Headers.ContentType = new("text/plain");
+            upload.Add(bytes, "file", "brief.txt");
+            using var staged = await harness.Client.PostAsync($"/api/conversations/{chat}/attachments", upload, Token);
+            var attachment = await Json(staged);
+            var inbox = attachment.GetProperty("workspacePath").GetString()!;
+            using (var turn = await harness.Client.PostAsJsonAsync($"/api/conversations/{chat}/turns",
+                       new { content = "Rebuild the site", attachmentIds = new[] { attachment.GetProperty("id").GetGuid() } }, Token))
+                await FinishRunAsync(harness, (await Json(turn)).GetProperty("run").GetProperty("id").GetGuid());
+            var call = Assert.Single(await InsertToolCallsAsync(harness, agent, chat, ("exec", new { command = "make" })));
+            string[] saved = [$".harness/exec-output/{call:N}/stdout.log", $".harness/exec-jobs/{chat:D}/{Guid.NewGuid():D}/stdout.log"];
+            foreach (var path in saved) await WriteAsync(workspace, path, path);
+            await FinishRunAsync(harness, await AdmitTurnAsync(harness, chat, "Deploy it"));
+            var point = (await GetJsonAsync(harness, $"/api/conversations/{chat}/messages")).EnumerateArray().Last().GetProperty("id").GetGuid();
+            using var branched = await harness.Client.PostAsJsonAsync($"/api/conversations/{chat}/branch", new { messageId = point }, Token);
+            Assert.True(branched.StatusCode == HttpStatusCode.Created, await branched.Content.ReadAsStringAsync(Token));
+            var branch = (await Json(branched)).GetProperty("conversation").GetProperty("id").GetGuid();
+
+            Guid[] order = branchFirst ? [branch, chat] : [chat, branch];
+            foreach (var conversation in order)
+            {
+                using var moved = await harness.Client.PostAsJsonAsync("/api/projects",
+                    new { name = $"Site {conversation:N}", import = new { conversationId = conversation, paths = Array.Empty<string>() } }, Token);
+                Assert.True(moved.StatusCode == HttpStatusCode.Created, await moved.Content.ReadAsStringAsync(Token));
+                Assert.Equal(JsonValueKind.Null, (await Json(moved)).GetProperty("worktreeError").ValueKind);
+                var worktree = harness.Service.Worktree((await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!).ServerPath;
+                Assert.Equal("the brief\n", await File.ReadAllTextAsync(Path.Combine(worktree, ".harness", inbox), Token));
+                foreach (var path in saved) Assert.Equal(path, await File.ReadAllTextAsync(Path.Combine(worktree, path), Token));
+                if (conversation == order[0]) Assert.All([inbox, .. saved], path => Assert.True(File.Exists(Path.Combine(workspace, path)), path));
+            }
+            // Nothing in the workspace names the attachment any more. Saved outputs stay there: the other chat's transcript still names them.
+            Assert.False(File.Exists(Path.Combine(workspace, inbox)));
         }
 
         [PostgreSqlFact]
@@ -2263,13 +2308,19 @@ public sealed class CodingProjectsPostgreSqlTests
                 Assert.Equal(HttpStatusCode.OK, plan.StatusCode);
             var question = await InsertPendingQuestionAsync(harness, agent, conversation,
                 """{"prompt":"Switch to Build mode?","choices":[{"label":"Yes"},{"label":"Not yet"}],"intent":"request_build_mode"}""");
-            Assert.Equal(question, (await GetJsonAsync(harness, $"/api/conversations/{conversation}/coding"))
-                .GetProperty("buildRequested").GetProperty("questionId").GetGuid());
+            async Task<Guid> BuildRequestAsync() => (await GetJsonAsync(harness, $"/api/conversations/{conversation}/coding"))
+                .GetProperty("buildRequested").GetProperty("questionId").GetGuid();
+            Assert.Equal(question, await BuildRequestAsync());
             Assert.NotNull((await SnapshotAsync(harness, conversation)).BuildRequested);
-            await InsertPendingQuestionAsync(harness, agent, conversation, """{"prompt":"Which parser?","choices":["A","B"]}""");
-            Assert.Null((await SnapshotAsync(harness, conversation)).BuildRequested);
+            // Another question opens beside it and changes nothing; a revised plan's request takes the control over.
+            await InsertPendingQuestionAsync(harness, agent, conversation, """{"questions":[{"prompt":"Which parser?","choices":["A","B"]}]}""");
+            Assert.Equal(question, await BuildRequestAsync());
+            var revised = await InsertPendingQuestionAsync(harness, agent, conversation,
+                """{"questions":[{"prompt":"Switch to Build mode with the revised plan?","choices":["Yes","Not yet"]}],"intent":"request_build_mode"}""");
+            Assert.Equal(revised, await BuildRequestAsync());
             using (var build = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "build" }, Token))
                 Assert.Equal(HttpStatusCode.OK, build.StatusCode);
+            Assert.Null((await SnapshotAsync(harness, conversation)).BuildRequested);
 
             // The default branch of a local-only project renames (ref, HEAD and every conversation's base) while idle.
             var current = (await harness.Store.GetProjectAsync(harness.Owner.Id, project, Token))!;

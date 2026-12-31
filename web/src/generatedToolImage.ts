@@ -3,25 +3,28 @@ import type { ToolExecution } from './appTypes.ts'
 import { MediaThumbnail } from './mediaThumbnail.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
-/** The tools whose result is one picture, the same list as the server's preview route (`ImageTools.Names`). */
-export const generatedImageTools: ReadonlySet<string | null | undefined> = new Set(['image_generate', 'image_edit', 'image_upscale'])
+/** The tools whose result is one picture or video, as the server's preview routes have them (`ImageTools.Names`, `VideoGenerateTool`). */
+export const generatedMediaTools: ReadonlyMap<string | null | undefined, 'image' | 'video'> =
+  new Map([['image_generate', 'image'], ['image_edit', 'image'], ['image_upscale', 'image'], ['video_generate', 'video']])
 
+/** The picture or video that a call made. */
 export function GeneratedToolImage({ tool, expanded }: {
   tool: Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
   expanded: boolean
 }) {
   const [failed, setFailed] = useState(false)
   const retrying = useRef(false)
-  if (!expanded || !generatedImageTools.has(tool.providerToolName) || tool.status !== 'succeeded') return null
-  const source = sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/image`)
-  if (failed) return unavailable('image', source, () => { retrying.current = true; setFailed(false) })
-  return createElement(MediaThumbnail, { media: { kind: 'image', name: 'Generated image', source, download: source }, onError: () => setFailed(true),
+  const kind = generatedMediaTools.get(tool.providerToolName)
+  if (!expanded || !kind || tool.status !== 'succeeded') return null
+  const source = sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/${kind}`)
+  if (failed) return unavailable(kind, source, () => { retrying.current = true; setFailed(false) })
+  return createElement(MediaThumbnail, { media: { kind, name: `Generated ${kind}`, source, download: source }, onError: () => setFailed(true),
     ref: (thumbnail: HTMLButtonElement | null) => {
       if (thumbnail && retrying.current) { retrying.current = false; thumbnail.focus({ preventScroll: true }) }
     } })
 }
 
-function unavailable(kind: 'audio' | 'image', source: string, retry: () => void) {
+function unavailable(kind: 'audio' | 'image' | 'video', source: string, retry: () => void) {
   return createElement('p', { className: 'tool-phase-note media-recovery' },
     createElement('span', { role: 'status' }, `Generated ${kind} preview is unavailable.`),
     createElement('button', { type: 'button', className: 'secondary-button', onClick: retry }, 'Retry preview'),

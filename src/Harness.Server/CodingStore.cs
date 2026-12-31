@@ -1121,7 +1121,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     /// <summary>
     /// What the Projects section says of its conversations' work, for the whole list in one query: <c>Running</c> (a queued or
-    /// running run) and <c>NeedsInput</c> (a pending <c>ask_user</c> question: the <c>pending_user_questions</c> row the
+    /// running run) and <c>NeedsInput</c> (a pending <c>ask_user</c> question: a <c>pending_user_questions</c> row, which the
     /// attention list reads, <see cref="AttentionPages"/>). Only conversations with either are returned.
     /// </summary>
     internal async Task<IReadOnlyDictionary<Guid, (bool Running, bool NeedsInput)>> ListConversationActivityAsync(Guid ownerUserId,
@@ -1774,7 +1774,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>
-    /// The pending <c>ask_user</c> question with intent <c>request_build_mode</c> of a coding
+    /// The newest pending <c>ask_user</c> question with intent <c>request_build_mode</c> of a coding
     /// conversation in Plan mode (its tool execution ID), or null. The executed arguments are
     /// re-parsed like every question projection, so an unparsable row never claims the intent.
     /// </summary>
@@ -1786,14 +1786,17 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             FROM pending_user_questions q
             JOIN tool_executions te ON te.id = q.tool_execution_id
             JOIN coding_conversations cc ON cc.conversation_id = q.conversation_id AND cc.mode = 'plan'
-            WHERE q.conversation_id = @conversation AND te.provider_tool_name = 'ask_user' AND te.status = 'succeeded';
+            WHERE q.conversation_id = @conversation AND te.provider_tool_name = 'ask_user' AND te.status = 'succeeded'
+                AND te.provider_arguments_json IS NOT NULL
+            ORDER BY q.created_at DESC, q.tool_execution_id DESC;
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken) || reader.IsDBNull(1)) return null;
-        return AskUserTool.TryParseArguments(reader.GetString(1), out var arguments, out _)
-               && arguments!.Intent == AskUserTool.RequestBuildModeIntent
-            ? reader.GetGuid(0) : null;
+        while (await reader.ReadAsync(cancellationToken))
+            if (AskUserTool.TryParseArguments(reader.GetString(1), out var arguments, out _)
+                && arguments!.Intent == AskUserTool.RequestBuildModeIntent)
+                return reader.GetGuid(0);
+        return null;
     }
 
     /// <summary>

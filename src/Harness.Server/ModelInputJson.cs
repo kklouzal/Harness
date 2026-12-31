@@ -25,6 +25,13 @@ internal static class ModelInputJson
 
     internal static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Options);
 
+    // Stored text given to the model as a tool result (memories, earlier messages, skills): characters stay as they are, as in
+    // the file tools' results, instead of six for an apostrophe or a letter outside ASCII. "<" alone stays escaped, as the
+    // default encoder had it, so that nothing kept from another conversation can read as a chat template's markup
+    // (<|im_end|>, <start_of_turn>, <tool_call>); in JSON it only occurs inside strings.
+    internal static string SerializeStored<T>(T value) =>
+        JsonSerializer.Serialize(value, WithoutNulls).Replace("<", @"\u003C", StringComparison.Ordinal);
+
     internal static string SerializeWithoutNulls<T>(T value) => JsonSerializer.Serialize(value, WithoutNulls);
 
     // The same omission for a receipt assembled as a JsonObject (its own properties, not nested objects).

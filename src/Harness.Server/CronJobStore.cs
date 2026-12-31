@@ -592,7 +592,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             // keeps it from holding one row while it waits for another that an outbox expiry or a run's settlement holds.
             await ChannelOutboxStore.LockConversationDeliveryAsync(connection, transaction, ownerUserId, [conversationId], cancellationToken);
             await ConversationWakeStore.LockConversationRunsAndWakesAsync(connection, transaction, ownerUserId, [conversationId], cancellationToken);
-            await using var command = new NpgsqlCommand("DELETE FROM conversations WHERE id=@id AND owner_user_id=@owner", connection, transaction);
+            await using var command = new NpgsqlCommand("DELETE FROM conversations WHERE id=@id AND owner_user_id=@owner", connection, transaction) { CommandTimeout = ConversationBranchSchema.DeleteTimeoutSeconds };
             command.Parameters.AddWithValue("id", conversationId); command.Parameters.AddWithValue("owner", ownerUserId);
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Admitted scheduled conversation disappeared before deletion.");

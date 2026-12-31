@@ -11,7 +11,7 @@ internal static class MemoryRecallTestSupport
         var (words, literal) = ActiveMemoryText.SearchWords(query);
         var search = await new MemoryRecallSearch(connectionString).SearchAsync(owner, agent, words, null,
             new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true, literal), MemoryRecallSearch.ListSize, token);
-        return MemoryRecallSearch.ToolResults(search.Candidates, limit, new HashSet<string>(StringComparer.Ordinal))
+        return MemoryRecallSearch.ToolResults(search.Candidates, limit, RecallWords.Parse(query), new HashSet<string>(StringComparer.Ordinal))
             .Select(result => new Recalled(result.Id, result.Snippet)).ToArray();
     }
 }

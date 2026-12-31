@@ -124,12 +124,12 @@ internal sealed class SubagentStore(
         ({SubagentSettings.TeamTokenBudgetSql} > 0 AND harness_team_turn_tokens({team}) >= {SubagentSettings.TeamTokenBudgetSql})
         """;
 
-    // What a waiting member waits for: a command of its own that moved to the background (ForegroundCommands), its own
+    // What a waiting member waits for: a command of its own that moved or yielded to the background (ForegroundCommands), its own
     // children's reports, or a message (its parent's reply).
     private static string WaitingForSql(string member) => $"""
         (SELECT CASE WHEN NOT waiting.on_children THEN 'reply'
                 WHEN EXISTS (SELECT 1 FROM exec_jobs waiting_command WHERE waiting_command.conversation_id=waiting.conversation_id
-                    AND waiting_command.moved AND (waiting_command.status='running' OR EXISTS (SELECT 1 FROM conversation_wakes waiting_notice
+                    AND waiting_command.moved AND (waiting_command.status IN ('queued','running') OR EXISTS (SELECT 1 FROM conversation_wakes waiting_notice
                         WHERE waiting_notice.kind='exec_job' AND waiting_notice.source_id=waiting_command.id AND waiting_notice.delivered_at IS NULL))) THEN 'command'
                 ELSE 'children' END
             FROM team_waits waiting WHERE waiting.conversation_id={member}.conversation_id)
@@ -734,7 +734,9 @@ internal sealed class SubagentStore(
                     ? item.BranchStatus == "parked" ? work + " (branch parked)" : work : "none",
         }.Where(entry => entry.Value is not null).ToDictionary());
         var missing = handles?.Where(handle => !handle.Contains('#') && items.All(item => item.Handle != handle))
-            .Select(handle => new Dictionary<string, object?> { ["handle"] = handle, ["state"] = "unknown" }) ?? [];
+            .Select(handle => new Dictionary<string, object?> { ["handle"] = handle, ["state"] = "unknown" }).ToArray() ?? [];
+        if (missing.Length > 0 && await ConversationBranchNote.IsBranchAsync(connection, transaction, parent.OwnerUserId, parent.ConversationId, token))
+            foreach (var item in missing) item["note"] = ConversationBranchNote.Unknown;
         // The provider tokens of every member below this agent, nested ones and retired ones included: the whole team for
         // its root, the agent's own sub-team for a member (the agent's own runs are its own context).
         string teamTokens;
@@ -1007,12 +1009,12 @@ internal sealed class SubagentStore(
         await using var commands = new NpgsqlCommand("""
             WITH moved AS MATERIALIZED (
                 SELECT job.id,job.status FROM exec_jobs job WHERE job.conversation_id=@conversation AND job.owner_user_id=@owner AND job.moved
-                    AND (job.status='running' OR EXISTS(SELECT 1 FROM conversation_wakes notice
+                    AND (job.status IN ('queued','running') OR EXISTS(SELECT 1 FROM conversation_wakes notice
                         WHERE notice.kind='exec_job' AND notice.source_id=job.id AND notice.delivered_at IS NULL))),
             revoked AS (
                 UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch+1
                 WHERE conversation_id=@conversation AND owner_user_id=@owner AND @idle AND EXISTS(SELECT 1 FROM moved))
-            SELECT ARRAY(SELECT id FROM moved WHERE status='running');
+            SELECT ARRAY(SELECT id FROM moved WHERE status IN ('queued','running'));
             """, connection, transaction);
         commands.Parameters.AddWithValue("conversation", member.ConversationId);
         commands.Parameters.AddWithValue("owner", owner);

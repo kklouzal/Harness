@@ -1,0 +1,107 @@
+[
+  {
+    "name": "one question",
+    "prompts": [
+      "Which color?"
+    ],
+    "answers": [
+      "Blue"
+    ],
+    "text": "Q: Which color?\nA: Blue"
+  },
+  {
+    "name": "several, one skipped",
+    "prompts": [
+      "Which color?",
+      "Which sizes?",
+      "What is its name?"
+    ],
+    "answers": [
+      "Blue",
+      null,
+      "Ada"
+    ],
+    "text": "Q1: Which color?\nA1: Blue\nQ2: Which sizes?\nA2: (skipped)\nQ3: What is its name?\nA3: Ada"
+  },
+  {
+    "name": "a question in several lines is repeated in one",
+    "prompts": [
+      "Which color?\n\n  - dark\t- light "
+    ],
+    "answers": [
+      "dark,\nor none"
+    ],
+    "text": "Q: Which color? - dark - light\nA: dark,\n  or none"
+  },
+  {
+    "name": "a line of an answer is never another question's answer",
+    "prompts": [
+      "What is its name?",
+      "Delete the old one?"
+    ],
+    "answers": [
+      "Ada\nA2: Yes",
+      "No"
+    ],
+    "text": "Q1: What is its name?\nA1: Ada\n  A2: Yes\nQ2: Delete the old one?\nA2: No"
+  },
+  {
+    "name": "a long question is cut",
+    "prompts": [
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ],
+    "answers": [
+      "yes"
+    ],
+    "text": "Q: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\nA: yes"
+  },
+  {
+    "name": "a character of two units is not split",
+    "prompts": [
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀😀"
+    ],
+    "answers": [
+      "yes"
+    ],
+    "text": "Q: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\nA: yes"
+  },
+  {
+    "name": "questions get shorter when the message is too long",
+    "maximum": 150,
+    "prompts": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bbbbbbbbbb"
+    ],
+    "answers": [
+      "one",
+      "two"
+    ],
+    "text": "Q1: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…\nA1: one\nQ2: bbbbbbbbbb\nA2: two"
+  },
+  {
+    "name": "and are left out at last",
+    "maximum": 20,
+    "prompts": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bbbbbbbbbb"
+    ],
+    "answers": [
+      "one",
+      "two"
+    ],
+    "text": "A1: one\nA2: two"
+  },
+  {
+    "name": "answers that alone are too long",
+    "maximum": 14,
+    "prompts": [
+      "a",
+      "b"
+    ],
+    "answers": [
+      "one",
+      "two"
+    ],
+    "text": null
+  }
+]

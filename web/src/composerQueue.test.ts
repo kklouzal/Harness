@@ -5,6 +5,7 @@ import {
   composerActionLabel,
   dispatchableHead,
   hasActiveRun,
+  insertAnswer,
   removeDispatchedHead,
   removeLocalQueuedTurn,
   restoreEditingQueuedTurn,
@@ -60,19 +61,25 @@ test('queued turns append and dispatch strictly FIFO', () => {
   assert.deepEqual(removeDispatchedHead(queue, 'first').map((turn) => turn.id), ['second'])
 })
 
-test('during a run a plain message goes to the server queue at once; a bound one waits for the run to end', () => {
+test('during a run a message and an answer go to the server at once; one that continues a chosen context waits for the run to end', () => {
   const observation = {
     activeRun: true,
     runs: [{ id: 'run-active', status: 'running' as const }],
     latestRun: { id: 'run-active', status: 'running' as const },
   }
   assert.equal(dispatchableHead([queued('first'), queued('second')], observation)?.id, 'first')
-  // An answer to a question and a turn that continues a chosen context are turns, never queue entries.
-  assert.equal(dispatchableHead([{ ...queued('answer'), answerToQuestionId: 'question-1' }, queued('second')], observation), null)
+  assert.equal(dispatchableHead([{ ...queued('answer'), answerToQuestionId: 'question-1' }, queued('second')], observation)?.id, 'answer')
   assert.equal(dispatchableHead([{ ...queued('resume'), resumeRunId: 'run-old' }], observation), null)
   // One the server could not hold (queue_unavailable, a wake with priority) waits for the run it was told to wait for.
   assert.equal(dispatchableHead([{ ...queued('first', 'waiting-for-terminal'), retryAfterRunId: 'run-active' }], observation), null)
   assert.equal(dispatchableHead([queued('failed', 'failed'), queued('second')], observation), null)
+})
+
+test('an answer goes before the messages this tab still holds, but not before the one being sent', () => {
+  const answer = { ...queued('answer'), answerToQuestionId: 'question-1' }
+  assert.deepEqual(insertAnswer([], answer), [answer])
+  assert.deepEqual(insertAnswer([queued('failed', 'failed'), queued('next')], answer).map((turn) => turn.id), ['answer', 'failed', 'next'])
+  assert.deepEqual(insertAnswer([queued('now', 'dispatching'), queued('next')], answer).map((turn) => turn.id), ['now', 'answer', 'next'])
 })
 
 test('an in-place queue edit holds its FIFO position until the edit is saved', () => {

@@ -1466,6 +1466,60 @@ public sealed partial class RunWorkerPostgreSqlTests
             }
         }
 
+        // A start without an answer leaves the turn to go on: it has nothing to wait for, and its reply is a reply.
+        [PostgreSqlTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACommandOnADeviceEndsTheTurnOnlyOnceItHasStarted(bool starts)
+        {
+            await using var rig = await NodeRigAsync();
+            var (supervisor, store, _) = JobRig(rig);
+            var service = WithJobs(rig, supervisor);
+            var release = new TaskCompletionSource();
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.ProcessStart => starts ? FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 1))
+                    : new(call.CallId ?? Guid.NewGuid(), "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown, "no answer", true, false), true),
+                CompanionProtocol.Methods.CallInspect => FakeDeviceRouter.Ok(call, new CompanionCallInspectResult("unknown", null, null, null, null)),
+                CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, release.Task.IsCompleted
+                    ? new CompanionInspectResult("exited", 0, null, null, ((CompanionInspectParams)call.Params!).StdoutOffset == 0 ? Stream("built") : Stream("", 5), Stream(""),
+                        "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")
+                    : new CompanionInspectResult("running", null, null, null, Stream(""), Stream(""), "2026-11-02T18:00:00Z", null)),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            using var stop = new CancellationTokenSource();
+            await supervisor.StartAsync(stop.Token);
+            try
+            {
+                var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+                var results = new List<HarnessToolResult>();
+                var executor = new DelegateTurnExecutor(async (_, request, token) =>
+                {
+                    results.Add(await request.OrderedToolCallback!(new(new("bg", ExecTool.Name, JsonSerializer.Serialize(new { command = "make", node = "dev-01", background = true, @yield = true })), []), token));
+                    return new("t", "t", "The device did not answer.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+                });
+                await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim, providerTurnExecutor: executor,
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution, nodeTools: service,
+                    execRuntime: new RecordingExecRuntime(rig.Workspaces), execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+
+                Assert.Equal(starts, results[0].Success);
+                Assert.Equal(starts ? "Paused until a command ends. Harness will wake this conversation then." : "The device did not answer.",
+                    await rig.ScalarAsync<string>("SELECT content FROM messages WHERE run_id=@run AND role='assistant' ORDER BY run_sequence DESC LIMIT 1", ("run", claim.Id)));
+                Assert.Equal(starts, await rig.ScalarAsync<bool>("SELECT moved AND yielded FROM exec_jobs WHERE originating_run_id=@run", ("run", claim.Id)));
+                if (!starts) return;
+                release.SetResult();
+                // The notice is the result, as for a command that was moved.
+                Assert.Contains("\nbuilt\n", await EventuallyAsync(() => rig.ScalarAsync<string>(
+                    "SELECT COALESCE((SELECT content FROM conversation_wakes WHERE kind='exec_job' AND conversation_id=@conversation), '')", ("conversation", rig.Fixture.ConversationId)),
+                    notice => notice!.Length > 0, "notice"), StringComparison.Ordinal);
+            }
+            finally
+            {
+                await stop.CancelAsync();
+                await supervisor.StopAsync(CancellationToken.None);
+            }
+        }
+
         // A43 and 12.3: a server or proxy replacement ends the connection, so the device has cancelled the job. The row is not the
         // sidecar's to interrupt blindly: the next lifetime reads how the job really ended, with its output, and reports it interrupted.
         [PostgreSqlFact]

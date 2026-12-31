@@ -139,7 +139,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("succeeded", state.Status);
                 Assert.Single(state.Messages, value => value == "A decision is needed.");
                 Assert.DoesNotContain("Provider tail must not replace the question.", state.Messages);
-                Assert.Equal("Choose a lane.\n\n1. Canary\n2. Stable\n\nReply with one number.", state.Messages[^1]);
+                Assert.Equal("Choose a lane.\n\n1. Canary\n2. Stable\n\nAnswer with one number, or in your own words.", state.Messages[^1]);
                 Assert.NotNull(await ReadPendingQuestionId(fixture.ConnectionString, fixture.ConversationId));
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }

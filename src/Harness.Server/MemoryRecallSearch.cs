@@ -23,9 +23,11 @@ internal sealed class MemoryRecallSearch(string connectionString)
     /// What one search reads. <paramref name="LiteralWords"/> matches the words as written (PostgreSQL's <c>simple</c>
     /// configuration, computed per passage) instead of English full text: memory_search's query of only stop words, such as
     /// a person named Will or May, which English full text cannot match at all. Saved memories only, never transcripts.
+    /// <paramref name="Names"/> are more terms of the text query: names as written (<see cref="RecallWords.NamesQuery"/>),
+    /// which full text keeps as one word.
     /// </summary>
     internal sealed record Scope(bool Transcripts, Guid? ExcludeConversation, bool ExplicitRemembers, bool WholePageFallback,
-        bool LiteralWords = false);
+        bool LiteralWords = false, string Names = "");
 
     internal sealed record Result(IReadOnlyList<ActiveMemoryCandidate> Candidates, IReadOnlyList<double> VectorBackground);
 
@@ -121,6 +123,11 @@ internal sealed class MemoryRecallSearch(string connectionString)
                 JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
                 WHERE sc.owner_user_id = @owner AND b.multi_user
             UNION SELECT task.conversation_id FROM team_members task WHERE task.owner_user_id = @owner
+            -- Beats that were indexed before the index left them out (AgentHeartbeat.ConversationSql).
+            UNION SELECT heartbeat.conversation_id FROM cron_jobs heartbeat WHERE heartbeat.owner_user_id = @owner AND heartbeat.kind = 'heartbeat'
+        ), held AS MATERIALIZED (
+            -- What a branch took over from its original is in its context already, like its own messages.
+            SELECT copied_from_id AS id FROM messages WHERE conversation_id = @current AND copied_from_id IS NOT NULL
         ), eligible AS NOT MATERIALIZED (
             -- Inlined where it is used: each list checks only its nearest rows, in order, until it is full.
             SELECT am.memory_id, am.source_message_id, am.conversation_id, am.content, am.embedding,
@@ -134,6 +141,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
             LEFT JOIN runs r ON r.id = m.run_id AND r.owner_user_id = @owner
             WHERE am.owner_user_id = @owner AND am.agent_id = @agent
               AND am.conversation_id NOT IN (SELECT id FROM excluded)
+              AND am.source_message_id NOT IN (SELECT id FROM held)
               -- Other people's words: a run of a multi-user channel binding, whatever the binding is now.
               AND NOT COALESCE(r.multi_user_channel, FALSE)
               AND NOT EXISTS (SELECT 1 FROM memory_index_jobs job WHERE job.source_message_id = am.source_message_id)
@@ -199,7 +207,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
     {
         if (scope.LiteralWords && scope.Transcripts)
             throw new ArgumentException("Literal-word matching applies to saved memories only.", nameof(scope));
-        var tsquery = ActiveMemoryText.TsQuery(words);
+        var tsquery = string.Join(" | ", new[] { ActiveMemoryText.TsQuery(words), scope.Names }.Where(terms => terms.Length > 0));
         var rows = new List<Row>();
         // One snapshot: curation replaces an explicit request with Wiki content atomically.
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
@@ -270,34 +278,50 @@ internal sealed class MemoryRecallSearch(string connectionString)
         }
     }
 
+    /// <summary>A Wiki page or an explicit request as memory_search shows it.</summary>
+    /// <param name="Cosine">Of its best passage; null when it was found by words alone.</param>
+    /// <param name="Text">The passages it was found by, whole.</param>
+    internal sealed record PageHit(Guid Id, DateTime Updated, string Snippet, double? Cosine, string Text);
+
+    // A long header leaves room for the passage under it.
+    private const int MaximumShownHeader = 200;
+
     /// <summary>
-    /// memory_search's results from fused candidates: each Wiki page (or explicit request) once, by its memory id, in the
-    /// order of its best passage. The snippet is that passage under its header (page title and section) and, when it was
-    /// matched before the results were full, the page's second-best one. An exact duplicate body is left out (separate
-    /// identities stay stored).
+    /// memory_search's pages from fused candidates: each Wiki page (or explicit request) once, by its memory id, in the
+    /// order of its best passage. The snippet is that passage under its header (page title and section), a long one by the
+    /// part with the query's words, and, when it was matched before the results were full, the page's second-best one. An
+    /// exact duplicate body is left out (separate identities stay stored).
     /// </summary>
-    internal static List<(Guid Id, string Snippet)> ToolResults(IReadOnlyList<ActiveMemoryCandidate> candidates, int limit,
-        ISet<string> seenContent)
+    internal static List<PageHit> ToolResults(IReadOnlyList<ActiveMemoryCandidate> candidates, int limit,
+        RecallWords words, ISet<string> seenContent)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MemoryTools.MaxLimit);
-        var results = new List<(Guid Id, string Snippet)>(limit);
+        var results = new List<PageHit>(limit);
         var pages = new Dictionary<Guid, (int Index, string Header, bool Complete)>();
         foreach (var candidate in candidates)
         {
             if (results.Count == limit) break;
             var known = pages.TryGetValue(candidate.SourceId, out var page);
             if (page.Complete || !seenContent.Add(NormalizeBody(candidate.Content))) continue;
-            var headed = candidate.Header.Length == 0 ? candidate.Content : candidate.Header + "\n" + candidate.Content;
+            var header = candidate.Header.Length == 0 ? "" : TextBounds.Ellipsize(candidate.Header, MaximumShownHeader) + "\n";
+            var text = header + candidate.Content;
             if (!known)
             {
                 pages[candidate.SourceId] = (results.Count, candidate.Header, false);
-                results.Add((candidate.SourceId, MemoryTools.Snippet(headed)));
+                results.Add(new(candidate.SourceId, candidate.Timestamp, header + Shown(header.Length), candidate.Cosine, text));
                 continue;
             }
             pages[candidate.SourceId] = page with { Complete = true };
-            results[page.Index] = (candidate.SourceId, results[page.Index].Snippet + (candidate.Header == page.Header
-                ? "\n…\n" + MemoryTools.Snippet(candidate.Content) : "\n\n" + MemoryTools.Snippet(headed)));
+            var first = results[page.Index];
+            results[page.Index] = first with
+            {
+                Snippet = first.Snippet + (candidate.Header == page.Header ? "\n…\n" + Shown(0) : "\n\n" + header + Shown(header.Length)),
+                Cosine = candidate.Cosine is { } cosine ? Math.Max(cosine, first.Cosine ?? cosine) : first.Cosine,
+                Text = first.Text + "\n" + text
+            };
+
+            string Shown(int taken) => words.Cut(candidate.Content, MemoryTools.MaxSnippetLength - taken).Text;
         }
         return results;
     }

@@ -297,7 +297,7 @@ internal sealed class ActiveMemoryCalibrationWorker(
                 SELECT m.conversation_id, left(m.content, 4000) FROM messages m
                 JOIN conversations c ON c.id=m.conversation_id AND c.owner_user_id=m.owner_user_id AND c.agent_id=@agent
                 JOIN runs r ON r.id=m.run_id AND r.owner_user_id=m.owner_user_id
-                WHERE m.owner_user_id=@owner AND m.role='user' AND m.run_sequence=0 AND {TranscriptVisibility.MessageSql("m")}
+                WHERE m.owner_user_id=@owner AND m.role='user' AND m.run_sequence=0 AND m.copied_from_id IS NULL AND {TranscriptVisibility.MessageSql("m")}
                   AND m.created_at > clock_timestamp() - interval '30 days'
                   AND NOT COALESCE(r.multi_user_channel, FALSE) AND NOT COALESCE(r.request_id LIKE 'wake:%', FALSE)
                   AND NOT EXISTS (SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id=r.id)

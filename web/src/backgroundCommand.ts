@@ -4,9 +4,10 @@ import type { ExecJob, ExecJobStatus, ToolExecution } from './appTypes.ts'
 import type { ExecJobNotice } from './execJobActions.ts'
 import { execJobStatuses } from './execJobScheduling.ts'
 import { requestExecJobCancellation } from './execJobs.ts'
+import { generatedMediaTools } from './generatedToolImage.ts'
 import { isRecord } from './jsonValues.ts'
 
-/** How a command stands that moved to the background while its call ran (MovedCommandResponse on the server). */
+/** How a call stands that runs in the background, moved there or started there (MovedCommandResponse on the server). */
 export type MovedCommand = { status: ExecJobStatus; exitCode: number | null; completedAt: string | null }
 
 export const isMovedCommand = (value: unknown): value is MovedCommand =>
@@ -33,10 +34,11 @@ export function withMovedCommandJobs<T extends Pick<ToolExecution, 'id' | 'backg
   return changed ? updated : tools
 }
 
-/** The calls that may be able to move to the background: commands, on SSH hosts too, and MCP calls (server__tool). The server knows
- * for each one, so the page asks it. */
+/** The calls that may be able to move to the background: commands, on SSH hosts too, pictures and videos in the making, and MCP calls
+ * (server__tool). The server knows for each one, so the page asks it. */
 export const mayMoveToBackground = (tool: Pick<ToolExecution, 'providerToolName' | 'status'>): boolean => tool.status === 'running'
-  && (tool.providerToolName === 'exec' || tool.providerToolName === 'ssh' || tool.providerToolName?.includes('__') === true)
+  && (tool.providerToolName === 'exec' || tool.providerToolName === 'ssh' || generatedMediaTools.has(tool.providerToolName)
+    || tool.providerToolName?.includes('__') === true)
 
 /** What a transcript offers for its commands; null in one without controls. */
 export type BackgroundCommandActions = {

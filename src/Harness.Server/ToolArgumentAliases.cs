@@ -25,7 +25,6 @@ internal static class ToolArgumentAliases
     internal static readonly IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> ByTool =
         new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
         {
-            [AskUserTool.Name] = AskUserTool.ArgumentAliases,
             [CronTools.EditName] = CronTools.ArgumentAliases,
             [ExecInteractiveTool.Name] = ExecInteractiveTool.ArgumentAliases,
             [ExecStatusTool.Name] = ExecStatusTool.ArgumentAliases,

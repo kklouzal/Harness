@@ -79,7 +79,7 @@ public sealed class BackgroundCommandEndpointTests
             using (var refused = await client.PostAsync($"{toolCalls}/{other}/background", null, Token))
             {
                 Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-                Assert.Contains("Only a running command, on Harness, a device or an SSH host, or a running MCP call", (await Body(refused)).GetProperty("error").GetString(), StringComparison.Ordinal);
+                Assert.Contains("Only a running command, on Harness, a device or an SSH host, a running MCP call or a picture or video in the making", (await Body(refused)).GetProperty("error").GetString(), StringComparison.Ordinal);
             }
             using (var unknown = await client.PostAsync($"{toolCalls}/{Guid.NewGuid()}/background", null, Token))
                 Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);

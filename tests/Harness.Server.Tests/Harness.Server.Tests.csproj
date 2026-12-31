@@ -20,6 +20,7 @@
   <ItemGroup>
     <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/channel-name-cues.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Fixtures/user-question-answers.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/video-view.*" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/fake-lsp-server.mjs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/fake-formatter.mjs" CopyToOutputDirectory="PreserveNewest" />

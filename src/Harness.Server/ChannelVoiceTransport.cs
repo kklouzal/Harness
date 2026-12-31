@@ -889,7 +889,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(
-            "SELECT content FROM message_attachments WHERE id=@id AND owner_user_id=@owner", ownerDb.Connection);
+            $"SELECT {AttachmentSql.Content} FROM message_attachments a WHERE a.id=@id AND a.owner_user_id=@owner", ownerDb.Connection);
         command.Parameters.AddWithValue("id", attachmentId);
         command.Parameters.AddWithValue("owner", item.OwnerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) as byte[];

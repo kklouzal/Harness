@@ -1671,7 +1671,10 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 /* A channel's conversation keeps its note on a line of its own. */
 [data-view="chat"] .workspace-content > .workspace-header > .workspace-heading-copy:has(> .workspace-header-meta) { flex-wrap: wrap; }
 [data-view="chat"] .workspace-content > .workspace-header > .workspace-heading-copy:has(> .workspace-header-meta) > .eyebrow { max-width: 40%; }
-[data-view="chat"] .workspace-content > .workspace-header .workspace-header-meta { flex: 1 0 100%; margin: 0; }
+[data-view="chat"] .workspace-content > .workspace-header .workspace-header-meta { flex: 1 0 100%; min-width: 0; margin: 0; }
+/* One line, however long the original's title is. */
+.branch-origin { display: flex; gap: 0.35em; white-space: nowrap; }
+.branch-origin > .link-button { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar { flex: 0 1 auto; flex-wrap: nowrap; }
 .workspace-toolbar > .run-button { flex: none; }
 /* Put away: one row with the agent, the title, the timer, Stop while a run works, and the MCP control while a server needs
@@ -2048,32 +2051,68 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .file-diff-hunk { color: var(--color-info); background: var(--color-info-bg); }
 .file-diff-note { color: var(--color-muted-strong); font-style: italic; }
 .tool-bubble .tool-raw-result > summary { padding: var(--space-1) 0 0; color: var(--color-muted); }
-.messages article.ask-user-card { padding: 0; overflow: hidden; border-color: var(--color-positive-border); background: linear-gradient(180deg, var(--color-positive-surface), var(--color-positive-bg)); box-shadow: inset 2px 0 var(--color-positive), var(--shadow-md); font-size: var(--text-sm); }
-.ask-user-card > form { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5) var(--space-4); }
-.ask-user-header { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
-.ask-user-header strong { color: var(--color-positive-text); font-size: var(--text-2xs); font-weight: 650; letter-spacing: 0.07em; text-transform: uppercase; }
-.ask-user-header span { color: var(--color-muted); font-size: var(--text-xs); text-align: right; }
-.ask-user-prompt { margin: 0; color: var(--color-text); font-size: 0.9375rem; font-weight: 600; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
-.ask-user-card fieldset { display: grid; gap: var(--space-3); padding: 0; border: 0; }
-.ask-user-card legend { margin-bottom: var(--space-2); padding: 0; color: var(--color-muted-strong); font-size: var(--text-xs); font-weight: 500; }
+/* A call to ask_user where it was made (QuestionRecord.tsx): a pointer to the panel below while it is open, then what was asked. */
+.messages article.ask-user-card { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4); font-size: var(--text-sm); }
+.messages article.ask-user-card[data-open] { border-color: var(--color-positive-border); background: var(--color-positive-bg); }
+.ask-user-header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-1) var(--space-3); }
+.ask-user-header strong { color: var(--color-muted-strong); font-size: var(--text-2xs); font-weight: 650; letter-spacing: 0.07em; text-transform: uppercase; }
+.ask-user-card[data-open] .ask-user-header strong { color: var(--color-positive-text); }
+.ask-user-header span { color: var(--color-muted); font-size: var(--text-xs); }
+.ask-user-card summary { cursor: pointer; color: var(--color-text-soft); font-size: var(--text-xs); }
+.ask-user-record { display: grid; gap: var(--space-3); margin: var(--space-1) 0 0; padding: 0; list-style: none; }
+.ask-user-record > li:not(:only-child) { list-style: decimal; margin-left: 1.75rem; }
+.ask-user-record .ask-user-prompt { font-size: var(--text-sm); font-weight: 550; }
+.ask-user-record ul { margin: var(--space-1) 0 0; padding-left: 1.25rem; color: var(--color-text-soft); overflow-wrap: anywhere; }
+.ask-user-prompt { margin: 0; padding: 0; color: var(--color-text); font-size: 0.9375rem; font-weight: 600; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-user-prompt > small { color: var(--color-muted-strong); font-size: var(--text-xs); font-weight: 500; }
+
+/* The open questions between the transcript and the message box (QuestionPicker.tsx). Each form scrolls inside the panel,
+   its buttons stay in view. */
+.open-questions { display: flex; flex: none; flex-direction: column; min-width: 0; max-height: min(32rem, calc(var(--visual-viewport-height, 100dvh) * 0.55)); margin: 0 var(--chat-gutter) var(--space-2); overflow: hidden; border: 1px solid var(--color-positive-border); border-radius: var(--radius-surface); background: linear-gradient(180deg, var(--color-positive-surface), var(--color-positive-bg)), var(--color-frame); box-shadow: var(--shadow-md); font-size: var(--text-sm); }
+.open-questions > h3 { flex: none; margin: 0; }
+.open-questions > h3 > button { display: flex; align-items: center; justify-content: flex-start; width: 100%; min-height: var(--control-height-sm); gap: var(--space-2); padding: var(--space-1) var(--space-3); border: 0; border-radius: 0; color: var(--color-positive-text); background: transparent; box-shadow: none; font-size: var(--text-xs); font-weight: 650; text-align: left; }
+.open-questions > h3 > button:hover:not(:disabled) { color: var(--color-positive-text); background: var(--color-positive-hover-bg); }
+.open-questions > h3 > button:focus-visible { outline-offset: -2px; }
+.open-questions > h3 > button > .icon { flex: none; transition: transform var(--duration) var(--ease); }
+.open-questions > h3 > button[aria-expanded="true"] > .icon { transform: rotate(90deg); }
+.open-questions > h3 > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.open-questions > h3 > button > small { flex: none; margin-left: auto; color: var(--color-muted-strong); font-size: var(--text-xs); font-weight: 500; }
+.open-questions-forms { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-padding-bottom: 4rem; }
+.ask-user-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: 0 var(--space-4) var(--space-3); outline: none; }
+.ask-user-form + .ask-user-form { padding-top: var(--space-3); border-top: 1px solid var(--color-positive-border); }
+.ask-user-form fieldset { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); min-width: 0; margin: 0; padding: 0; border: 0; }
+.ask-user-form progress { width: 100%; height: 0.25rem; overflow: hidden; border: 0; border-radius: var(--radius-control); background: var(--color-choice-border); appearance: none; }
+.ask-user-form progress::-webkit-progress-bar { background: transparent; }
+.ask-user-form progress::-webkit-progress-value { background: var(--color-positive); }
+.ask-user-form progress::-moz-progress-bar { background: var(--color-positive); }
+.ask-user-status, .ask-user-hint { margin: 0; color: var(--color-muted-strong); font-size: var(--text-xs); }
+.ask-user-form .error { margin: 0; }
 .ask-user-choices { display: grid; gap: var(--space-2); }
-.ask-user-choice { display: flex; align-items: flex-start; gap: var(--space-3); margin: 0; padding: 0.625rem var(--space-3); border: 1px solid var(--color-choice-border); border-radius: var(--radius-control); background: var(--color-choice-bg); cursor: pointer; transition: border-color var(--duration) ease, background var(--duration) ease; }
+.ask-user-choice { display: flex; align-items: flex-start; gap: var(--space-3); margin: 0; padding: 0.5rem var(--space-3); border: 1px solid var(--color-choice-border); border-radius: var(--radius-control); background: var(--color-choice-bg); cursor: pointer; transition: border-color var(--duration) ease, background var(--duration) ease; }
 .ask-user-choice:hover { border-color: var(--color-positive); background: var(--color-positive-hover-bg); }
 .ask-user-choice:has(input:checked) { border-color: var(--color-positive); background: var(--color-choice-selected); box-shadow: 0 0 0 1px rgba(var(--rgb-positive), 0.16); }
 .ask-user-choice span { display: grid; min-width: 0; gap: 0.15rem; }
 .ask-user-choice strong { color: var(--color-text-item); font-size: var(--text-sm); font-weight: 550; overflow-wrap: anywhere; }
 .ask-user-choice small { color: var(--color-muted-strong); font-size: var(--text-xs); font-weight: 450; line-height: 1.45; overflow-wrap: anywhere; }
-.ask-user-custom { display: grid; gap: 0.375rem; margin: 0; color: var(--color-muted-strong); font-size: var(--text-xs); }
-.ask-user-custom textarea { min-height: 3.5rem; max-height: 10rem; margin: 0; resize: vertical; }
-.ask-user-submit { justify-self: start; min-width: 9rem; }
+.ask-user-own { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.375rem; cursor: auto; }
+.ask-user-own > label { display: flex; align-items: flex-start; gap: var(--space-3); margin: 0; cursor: pointer; }
+.ask-user-form textarea { width: 100%; min-height: 2.5rem; max-height: 10rem; margin: 0; resize: vertical; field-sizing: content; }
+.ask-user-form fieldset:disabled .ask-user-choice { cursor: default; opacity: 0.68; }
+.ask-user-form fieldset:disabled .ask-user-choice:hover { border-color: var(--color-choice-border); background: var(--color-choice-bg); }
+.ask-user-overview { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; }
+.ask-user-overview button { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; width: 100%; min-height: 0; gap: 0.125rem; padding: 0.375rem var(--space-2); border-color: transparent; color: var(--color-text); background: transparent; box-shadow: none; font-size: var(--text-sm); font-weight: 450; text-align: left; white-space: normal; }
+.ask-user-overview button:hover:not(:disabled) { border-color: var(--color-positive-border); background: var(--color-positive-hover-bg); }
+.ask-user-overview span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.ask-user-overview span:first-child { color: var(--color-muted-strong); font-size: var(--text-xs); }
+.ask-user-overview span:last-child { font-weight: 550; }
+.ask-user-overview .ask-user-skipped { color: var(--color-muted); font-weight: 450; font-style: italic; }
 .ask-user-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.ask-user-quick-action { flex-wrap: wrap; margin-bottom: var(--space-2); }
+.ask-user-form > .ask-user-actions:not(.ask-user-quick-action) { position: sticky; bottom: 0; z-index: 1; margin: 0 calc(-1 * var(--space-4)); padding: var(--space-2) var(--space-4); background: var(--color-positive-surface); }
+.ask-user-form > .ask-user-actions + .ask-user-hint { margin-top: calc(-1 * var(--space-1)); }
+/* It changes its look with its meaning (Skip, Next), which a colour transition would show unreadable. */
+.ask-user-submit { min-width: 7.5rem; transition: none; }
+.ask-user-dismiss { margin-left: auto; }
 .ask-user-quick-action small { color: var(--color-muted); }
-.ask-user-card fieldset:disabled .ask-user-choice { cursor: default; opacity: 0.68; }
-.ask-user-card fieldset:disabled .ask-user-choice:hover { border-color: var(--color-choice-border); background: var(--color-choice-bg); }
-.messages article.ask-user-queued { border-color: var(--color-tool-border); background: var(--color-tool-bg); box-shadow: inset 2px 0 var(--color-tool-heading); }
-.ask-user-queued .ask-user-header strong { color: var(--color-tool-heading); }
-.messages article.ask-user-closed { border-color: var(--color-border); background: var(--color-surface); box-shadow: none; }
 .messages article.mcp-elicitation-card { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5); border-color: var(--color-info-border); background: var(--color-info-bg); box-shadow: inset 2px 0 var(--color-info), var(--shadow-md); font-size: var(--text-sm); }
 .messages article.mcp-elicitation-card.settled { border-color: var(--color-border); background: var(--color-surface); box-shadow: none; }
 .mcp-elicitation-header { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--space-1) var(--space-3); }
@@ -2143,7 +2182,6 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
   .messages article.device-confirmation-card { padding: var(--space-3); }
   .device-confirmation-actions > button { flex: 1 1 auto; }
 }
-.ask-user-closed .ask-user-header strong { color: var(--color-muted-strong); }
 .messages article .plain-message-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .messages article[data-role="user"] .plain-message-body { color: var(--color-text); }
 
@@ -2456,7 +2494,9 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .slash-command-notice .side-answer-label { color: var(--color-role-label); font-size: var(--text-xs); font-weight: 600; }
 .slash-command-notice .side-answer-body .side-answer-question { margin-block: var(--space-1) var(--space-2); color: var(--color-muted-strong); white-space: pre-wrap; }
 .messages article .message-header .message-actions { display: inline-flex; align-items: center; gap: var(--space-1); margin-left: auto; }
-.messages article .message-header .message-edit, .messages article .message-header .message-copy { min-height: 1.5rem; padding: 0 var(--space-2); font-size: var(--text-2xs); }
+.messages article .message-header .message-edit, .messages article .message-header .message-branch, .messages article .message-header .message-copy { min-height: 1.5rem; padding: 0 var(--space-2); font-size: var(--text-2xs); }
+/* On every message, so as quiet as Copy; Edit, on a few, stands out. */
+.messages article .message-header .message-branch:not(:hover, :focus-visible) { color: var(--color-muted-strong); }
 /* Copy stays out of the way until its message is pointed at or it has focus; touch screens have no hover, so it shows dimmed. */
 .copy-button { user-select: none; }
 .copy-button span { color: inherit; }
@@ -2514,8 +2554,6 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
   .coding-bar:has(> .coding-notice) { grid-auto-rows: max-content; max-height: 38dvh; overflow-y: auto; }
 }
 .rewind-notice { margin: 0 var(--chat-gutter) var(--space-2); flex: none; }
-/* The selected conversation's pending question from a turn outside the loaded history. */
-.earlier-question { margin: 0 var(--chat-gutter) var(--space-2); flex: none; max-height: 40vh; overflow-y: auto; }
 .rail-notice { margin: 0 var(--space-2) var(--space-2); flex: none; }
 .rail-error { display: grid; gap: var(--space-2); justify-items: start; margin: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); color: var(--color-danger); background: var(--color-danger-bg); font-size: var(--text-xs); }
 .rail-error p { margin: 0; }
@@ -3270,7 +3308,12 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   /* Two rows: the branch beside the mode, and the actions. */
   .coding-bar-main { flex-wrap: wrap; }
   .branch-chip { flex: 1 1 8rem; max-width: calc(100% - 10rem); }
-  .rewind-notice, .earlier-question { margin-inline: var(--space-2); }
+  .rewind-notice, .open-questions { margin-inline: var(--space-2); }
+  .ask-user-form { padding-inline: var(--space-3); }
+  .ask-user-form > .ask-user-actions:not(.ask-user-quick-action) { margin-inline: calc(-1 * var(--space-3)); padding-inline: var(--space-3); }
+  .ask-user-actions button { padding-inline: 0.625rem; }
+  .ask-user-submit { min-width: 4.5rem; }
+  .ask-user-time { display: none; }
   .pr-popover { position: fixed; top: auto; right: var(--space-2); bottom: var(--space-2); left: var(--space-2); width: auto; max-height: 70dvh; overflow-y: auto; transform-origin: bottom center; }
   /* Forms and browsing panels get the whole screen. Keep the buttons of short
      decisions beside the question, with the original page visible behind them. */

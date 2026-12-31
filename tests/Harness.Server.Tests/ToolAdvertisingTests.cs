@@ -37,6 +37,7 @@ public sealed class ToolAdvertisingTests
             ("image_generate", "Create an image from text", "{\"prompt\":\"A blue ceramic cup on a wooden table\",\"negative_prompt\":\"blur, watermark\"}"),
             ("image_edit", "Repaint an existing image", "{\"source_image\":\"out/cup.png\",\"prompt\":\"A red cup\",\"negative_prompt\":\"blur\",\"areas\":[{\"left\":20,\"top\":30,\"right\":60,\"bottom\":80}]}"),
             ("image_upscale", "Enlarge an image", "{\"source_image\":\"out/cup.png\",\"scale\":2}"),
+            ("video_generate", "Make a short video", "{\"start_image\":\"out/cup.png\",\"prompt\":\"Steam rises from the cup\",\"background\":true}"),
             ("media_view", "actual media input", "{\"path\":\"out/screenshot.png\"}"),
             ("skill_lookup", "unfamiliar work", "{\"query\":\"PostgreSQL migration failure recovery\"}"),
             ("skill_save", "asks to make or save a skill", "{\"note\":\"Restore a minified bundle's source: extract, format, diff against the original.\"}"),
@@ -47,7 +48,7 @@ public sealed class ToolAdvertisingTests
             ("cron_list", "schedules", "{}"),
             ("cron_edit", "recurring work", "{\"action\":\"create\",\"prompt\":\"Perform the requested daily report.\",\"interval_seconds\":86400}"),
             ("yield_until", "future check", "{\"delay_seconds\":60,\"reason\":\"Check the requested remote result.\"}"),
-            ("ask_user", "blocking choice", "{\"prompt\":\"Which deployment scope is authorized?\",\"choices\":[{\"label\":\"Test only\"},{\"label\":\"Do not deploy\"}],\"allow_custom_response\":true}"),
+            ("ask_user", "blocking choice", "{\"questions\":[{\"prompt\":\"Which deployment scope is authorized?\",\"choices\":[{\"label\":\"Test only\"},{\"label\":\"Do not deploy\"}]}]}"),
             ("subagent", "scoped work", "{\"action\":\"create\",\"title\":\"Review parser\",\"prompt\":\"Read the parser and its tests; report edge cases without editing files.\"}"),
             ("team", "final call", "{\"action\":\"wait\",\"for\":\"all\"}")
         ];
@@ -67,13 +68,13 @@ public sealed class ToolAdvertisingTests
     public void EveryCurrentForegroundToolHasExactlyOneSelectionExample()
     {
         Assert.Equal(Offered.Select(tool => tool.Name), Examples().Select(row => (string)row[0]));
-        Assert.Equal(34, HarnessToolCatalog.All.Count);
+        Assert.Equal(35, HarnessToolCatalog.All.Count);
     }
 
     [Fact]
     public void ChildCatalogKeepsTeamAndOmitsDelegationContinuationsAndUserQuestions()
     {
-        Assert.Equal(32, HarnessToolCatalog.ChildTools.Count);
+        Assert.Equal(33, HarnessToolCatalog.ChildTools.Count);
         var expected = HarnessToolCatalog.All.Where(tool =>
             tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name)).Append(SubagentTools.TeamDefinition);
         Assert.Equal(expected.Select(tool => tool.Name), HarnessToolCatalog.ChildTools.Select(tool => tool.Name));
@@ -329,7 +330,7 @@ public sealed class ToolAdvertisingTests
         "file_create" => FileTools.TryParseCreateArguments(json, out _, out _),
         "attach_file" => AttachFileTool.TryParseArguments(json, out _, out _),
         "tts" => TextToSpeechTool.TryParseArguments(json, out _, out _),
-        "image_generate" or "image_edit" or "image_upscale" => ImageTools.TryParse(name, json, out _, out _),
+        "image_generate" or "image_edit" or "image_upscale" or "video_generate" => ImageTools.TryParse(name, json, out _, out _),
         "media_view" => MediaViewTool.TryParseArguments(json, out _, out _),
         "skill_lookup" => SkillLookupTool.TryParseArguments(json, out _, out _),
         "skill_save" => SkillSaveTool.TryParseArguments(json, out _, out _),

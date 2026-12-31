@@ -217,15 +217,19 @@ internal static class RowLevelSecurity
 
         """;
 
+    // Inlined into every policy: no SET clause, which would stop inlining, and PARALLEL SAFE, which a protected
+    // table's plans need to run in parallel. It uses built-ins only, schema-qualified, and is not SECURITY DEFINER.
+    internal const string CurrentOwnerSql = """
+        CREATE OR REPLACE FUNCTION harness_current_owner() RETURNS uuid
+            LANGUAGE sql STABLE PARALLEL SAFE
+            AS $$ SELECT NULLIF(pg_catalog.current_setting('harness.owner_user_id', TRUE), '')::pg_catalog.uuid $$;
+
+
+        """;
+
     internal static string PoliciesSql()
     {
-        // Inlined into every policy: no SET clause, which would stop inlining, and PARALLEL SAFE, which a protected
-        // table's plans need to run in parallel. It uses built-ins only, schema-qualified, and is not SECURITY DEFINER.
-        var sql = new System.Text.StringBuilder("""
-            CREATE OR REPLACE FUNCTION harness_current_owner() RETURNS uuid
-                LANGUAGE sql STABLE PARALLEL SAFE
-                AS $$ SELECT NULLIF(pg_catalog.current_setting('harness.owner_user_id', TRUE), '')::pg_catalog.uuid $$;
-
+        var sql = new System.Text.StringBuilder(CurrentOwnerSql + """
             -- An owner transaction may lock a shared row (harness_update's USING), and the policy's WITH CHECK refuses
             -- any new row that stays shared. What it cannot see is the old row, so this refuses an owner taking one.
             CREATE OR REPLACE FUNCTION harness_refuse_shared_row_claim() RETURNS trigger

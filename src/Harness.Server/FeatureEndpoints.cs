@@ -9,7 +9,7 @@ internal static class FeatureEndpoints
     private const int MaxAgentNameLength = 100;
     internal const int MaxSystemPromptBytes = 48 * 1024;
     private const int MaxConversationTitleLength = 200;
-    private const int MaxMessageLength = 20_000;
+    internal const int MaxMessageLength = 20_000;
     private const int MaxTurnRequestIdLength = 200;
 
     internal static void MapHarnessFeatures(this WebApplication app)
@@ -1236,7 +1236,7 @@ internal static class FeatureEndpoints
                       c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                       (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = c.id),
                       (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = c.id),
-                      {ChannelChatterEndpoints.ChatterConversationSql}
+                      {ChannelChatterEndpoints.ChatterConversationSql}, {ConversationOrigin.ColumnsSql("c")}
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
@@ -1247,7 +1247,7 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("conversation");
-            response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10) };
+            response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10), BranchedFrom = ConversationOrigin.Read(reader, 11) };
         }
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
@@ -2330,6 +2330,7 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
+        UserNotificationBroadcaster notificationBroadcaster,
         IPendingConversationRewindSource pendingRewinds,
         CancellationToken cancellationToken)
     {
@@ -2459,8 +2460,12 @@ internal static class FeatureEndpoints
             if (await advanceCommand.ExecuteScalarAsync(cancellationToken) is not Guid)
                 throw new InvalidOperationException("Conversation context changed while it was being cleared.");
         }
+        // The agent no longer knows what it asked in this context, so nothing could use the answer.
+        var endedQuestions = await PendingUserQuestionStore.ClearAsync(connection, transaction, currentIdentity.User.Id, conversationId,
+            null, cancellationToken, scopeId);
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        if (endedQuestions) notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Ok(new { status = "cleared", contextResetId = resetId });
     }
 
@@ -2520,7 +2525,7 @@ internal static class FeatureEndpoints
             return Invalid($"Title must contain 1 to {MaxConversationTitleLength} characters after trimming.");
         }
 
-        const string sql = $"""
+        var sql = $"""
             UPDATE conversations
             SET title = @title
             WHERE id = @id AND owner_user_id = @owner_user_id
@@ -2529,7 +2534,8 @@ internal static class FeatureEndpoints
                 selected_model, reasoning_effort,
                 (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = conversations.id),
                 (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = conversations.id),
-                (SELECT {ChannelChatterEndpoints.ChatterConversationSql} FROM conversations c WHERE c.id = conversations.id);
+                (SELECT {ChannelChatterEndpoints.ChatterConversationSql} FROM conversations c WHERE c.id = conversations.id),
+                {ConversationOrigin.ColumnsSql("conversations")};
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -2544,7 +2550,7 @@ internal static class FeatureEndpoints
             return ApiErrors.NotFound("conversation");
         }
 
-        var response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10) };
+        var response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10), BranchedFrom = ConversationOrigin.Read(reader, 11) };
         await reader.DisposeAsync();
         await ownerDb.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
@@ -2662,7 +2668,7 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "Cannot delete a conversation while it has an active run or queued, running, or process-unsettled background exec job." });
             if (reader.GetBoolean(1) && phase != DeletionPhase.BeforeStop)
                 return Results.Conflict(new { error = "Delegated task transcripts are retained with their parent. Parent deletion requires all child execution and background jobs to be settled." });
-            // Messages that wait unsent (a queue held for a question or behind a stopped run) go only by choice.
+            // Messages that wait unsent (a queue held behind a stopped run) go only by choice.
             if (reader.GetBoolean(2) && !discardQueue)
                 return Results.Conflict(new
                 {
@@ -2684,7 +2690,7 @@ internal static class FeatureEndpoints
         }
         await ChannelOutboxStore.LockConversationDeliveryAsync(connection, transaction, currentIdentity.User.Id, [conversationId], cancellationToken);
         await ConversationWakeStore.LockConversationRunsAndWakesAsync(connection, transaction, currentIdentity.User.Id, [conversationId], cancellationToken);
-        await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
+        await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction) { CommandTimeout = ConversationBranchSchema.DeleteTimeoutSeconds })
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
@@ -2726,7 +2732,6 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
-        UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Content) || !TextBounds.IsPersistable(request.Content) || request.Content.Length > MaxMessageLength)
@@ -2780,10 +2785,6 @@ internal static class FeatureEndpoints
             }
         }
 
-        _ = await PendingUserQuestionStore.ClearAsync(
-            connection, transaction, currentIdentity.User.Id, conversationId,
-            null, cancellationToken);
-
         MessageResponse response;
         await using (var insertCommand = new NpgsqlCommand(insertSql, connection, transaction))
         {
@@ -2805,7 +2806,6 @@ internal static class FeatureEndpoints
 
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
-        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Json(response, statusCode: StatusCodes.Status201Created);
     }
 
@@ -3766,7 +3766,10 @@ internal static class FeatureEndpoints
         // The scheduled job whose own conversation this is, which the web opens as the job's run history; only
         // GET /api/conversations?ids= can name such a conversation.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        Guid? CronJobId = null);
+        Guid? CronJobId = null,
+        // The conversation this one was branched from (ConversationBranchService), while that one exists.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        ConversationOrigin? BranchedFrom = null);
 
     /// <summary>Reads the ten conversation columns, in <see cref="ConversationResponse"/> order.</summary>
     internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(

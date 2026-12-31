@@ -498,7 +498,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     }
 
     private static async Task<(Guid ConversationId, Guid ToolId)>
-        InsertCompactedToolHistoryAsync(string connectionString, Guid ownerId)
+        InsertCompactedToolHistoryAsync(string connectionString, Guid ownerId, int resultWords = 45)
     {
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
@@ -545,7 +545,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             VALUES (@tool, @owner, @agent, @conversation, @completed_run,
                     1, 1, 'call-history', gen_random_uuid(), 'exec',
                     jsonb_build_object('payload', repeat('x', 450))::text,
-                    repeat('result ', 45), 'historical command', 'succeeded',
+                    repeat('result ', @result_words), 'historical command', 'succeeded',
                     '', '', 0,
                     clock_timestamp() - interval '4 minutes 50 seconds',
                     clock_timestamp() - interval '4 minutes 49 seconds',
@@ -586,6 +586,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         command.Parameters.AddWithValue("completed_run", completedRunId);
         command.Parameters.AddWithValue("active_run", activeRunId);
         command.Parameters.AddWithValue("tool", toolId);
+        command.Parameters.AddWithValue("result_words", resultWords);
         command.Parameters.AddWithValue("compaction", compactionId);
         await command.ExecuteNonQueryAsync();
         return (conversationId, toolId);
@@ -1296,7 +1297,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 var registry = new ProviderRegistryStore(configuration);
                 var provider = Assert.IsType<ProviderConfig>(
                     await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-                var plugin = new ExactCompactionPlugin(provider.Type);
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 4_000, bytesPerToken: 1);
                 var adapters = new ProviderAdapterCatalog([plugin]);
                 var policy = new CompactionPolicySettings(70, 10, 16);
                 var compactionService = new ProviderCompactionService(
@@ -1305,7 +1306,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     configuration, policy, adapters, compactionService,
                     NullLogger<ToolPairCompactionMaintenance>.Instance);
                 var (conversationId, toolId) = await InsertCompactedToolHistoryAsync(
-                    connectionString, owner.Id);
+                    connectionString, owner.Id, resultWords: 230);
 
                 await maintenance.MaintainConversationAsync(
                     owner.Id, conversationId, provider, DateTime.UtcNow,

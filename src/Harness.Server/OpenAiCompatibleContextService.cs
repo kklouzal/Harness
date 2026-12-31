@@ -27,6 +27,10 @@ internal sealed class OpenAiCompatibleContextService
     internal Task<ProviderThinkingProfile> ResolveThinkingProfileAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
         thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
 
+    /// <summary>The same for a run, which waits longer for a provider that has not answered yet.</summary>
+    internal Task<ProviderThinkingProfile> ResolveRunThinkingProfileAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken, forRun: true);
+
     internal const string HttpClientName = "openai-compatible.context";
     internal const string NotUsedForConversations = "Not checked; this provider is not used for conversations.";
     internal const string LlamaChatCountEndpoint = "v1/chat/completions/input_tokens";

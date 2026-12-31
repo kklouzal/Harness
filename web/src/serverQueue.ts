@@ -5,10 +5,9 @@ import { compareTimestamps } from './timestampOrder.ts'
 // The conversation's message queue lives on the server (POST /api/conversations/{id}/queue): a message sent while a
 // run is active waits there and becomes a turn of its own when that run ends, whether or not any tab is open. The
 // conversation's live state lists the waiting messages (`queuedTurns`), so every tab and device shows the same queue
-// and can edit or delete an entry. While the conversation waits for the person, the queue is held (`queueHold`): with
-// a question open nothing is sent until it is answered or dismissed, and what a stopped run left behind (a deletion
-// that was then refused) goes on after the next message. What a tab still holds itself is only what the server has not accepted yet (an
-// upload in flight, a failed request, an answer bound to a question, a context choice): composerQueue.ts.
+// and can edit or delete an entry. What a stopped run left behind (a deletion that was then refused) is held
+// (`queueHold`) until the next message. What a tab still holds itself is only what the server has not accepted yet (an
+// upload in flight, a failed request, a context choice): composerQueue.ts.
 
 export const isQueueVersion = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
@@ -35,17 +34,19 @@ export type ServerQueuedTurn = {
 }
 
 /** Why the queue is not being sent although no run is working (`queueHold` of the live state). */
-export type QueueHold = 'question' | 'stopped'
+export type QueueHold = 'stopped'
 
-/** POST /queue: the message waits behind the active run (or in a held queue), or (none was active, or it already was sent) is a turn. */
+/** POST /queue: the message waits behind the active run (or in a held queue), is a turn (none was active, or it already
+ * was sent), or answers an open question: the working agent gets it after its current step. */
 export type QueueResponse =
   | { disposition: 'queued'; entry: ServerQueuedTurn }
   | { disposition: 'turn'; turn: { message: Message; run: Run } | unknown }
+  | { disposition: 'answered' }
 
-/** A local turn the server queue takes: plain text and files. An answer to a question and a turn that continues a
- * chosen context are bound to state the queue does not carry, so they are sent as turns when no run is active. */
-export function queueableTurn(turn: Pick<QueuedTurn, 'answerToQuestionId' | 'resumeRunId'>): boolean {
-  return !turn.answerToQuestionId && !turn.resumeRunId
+/** A local turn POST /queue takes while a run is active: plain text and files, and an answer to a question. A turn that
+ * continues a chosen context is bound to state the queue does not carry, so it is sent as a turn when no run is active. */
+export function queueableTurn(turn: Pick<QueuedTurn, 'resumeRunId'>): boolean {
+  return !turn.resumeRunId
 }
 
 /**
@@ -127,11 +128,8 @@ export const QUEUE_EXPLANATION = 'Messages saved on the server are sent one at a
 export const STEER_EXPLANATION = 'Steer puts the first one into the running work now instead.'
 
 /** Shown with a held queue: why nothing is being sent, and what sends it. */
-export function queueHoldExplanation(hold: QueueHold): string {
-  return hold === 'question'
-    ? 'Queued messages wait for your answer: they were sent before the agent asked its question, so they do not answer it. Answer or dismiss the question, and they are sent in order, each as its own turn.'
-    : 'Queued messages are waiting: the work before them was stopped. They are sent in order after the next message you send (a message you edit and send again counts); delete the ones you no longer want. Clear context and Compact leave them queued.'
-}
+export const QUEUE_HOLD_EXPLANATION =
+  'Queued messages are waiting: the work before them was stopped. They are sent in order after the next message you send (a message you edit and send again counts); delete the ones you no longer want. Clear context and Compact leave them queued.'
 
 /** Why Clear context and Compact cannot be used right now, in the words of their tooltips; null when they can. A held
  * queue is not a reason: nothing is about to be sent, and both leave it as it is. */

@@ -387,6 +387,11 @@ public sealed partial class MemoryStorePostgreSqlTests
                 command.Parameters.AddWithValue("name", name);
             });
 
+        internal Task MakeHeartbeatAsync(Guid conversationId) => ExecuteAsync("""
+            INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, isolated, next_run_at, kind)
+            SELECT gen_random_uuid(), owner_user_id, agent_id, id, 'Look around.', 3600, 600, TRUE, clock_timestamp(), 'heartbeat' FROM conversations WHERE id=@id
+            """, command => command.Parameters.AddWithValue("id", conversationId));
+
         private Task InsertConversationRowAsync(Guid ownerId, Guid agentId, Guid conversationId, string title) => ExecuteAsync(
             "INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@id, @owner_id, @agent_id, @title)",
             command =>
@@ -1046,8 +1051,8 @@ public sealed partial class MemoryStorePostgreSqlTests
             Assert.Equal(MemoryStore.IndexRetryResult.Conflict, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source]));
         }
 
-        // A rewound message is never recalled, so the index worker settles its job without embedding it
-        // and the pending count reported to a run does not count it.
+        // A rewound message and a heartbeat's beat are never recalled, so the index worker settles their jobs without
+        // embedding them and the pending count reported to a run does not count them.
         [PostgreSqlFact]
         public async Task HiddenMessagesAreNeitherEmbeddedNorCountedPending()
         {
@@ -1057,14 +1062,20 @@ public sealed partial class MemoryStorePostgreSqlTests
             var visible = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "visible pending");
             var hidden = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "rewound pending");
             await fixture.HideMessageAsync(hidden);
-            Assert.True(await fixture.JobExistsAsync(hidden));
+            var beats = await fixture.InsertConversationAsync(fixture.OwnerA, fixture.AgentA, AgentHeartbeat.ConversationTitle);
+            await fixture.MakeHeartbeatAsync(beats);
+            var beat = await fixture.InsertMessageAsync(fixture.AgentA, beats, "user", "beat pending");
+            Assert.True(await fixture.JobExistsAsync(hidden) && await fixture.JobExistsAsync(beat));
             Assert.Equal(1, await store.CountPendingIndexMessagesAsync(fixture.OwnerA, fixture.AgentA, Guid.Empty, CancellationToken.None));
 
-            await fixture.PrioritizeJobsAsync(hidden);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            Assert.Equal(0, handler.CallCount);
-            Assert.False(await fixture.JobExistsAsync(hidden));
-            Assert.False(await fixture.MemoryExistsAsync(hidden));
+            foreach (var unread in new[] { hidden, beat })
+            {
+                await fixture.PrioritizeJobsAsync(unread);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                Assert.Equal(0, handler.CallCount);
+                Assert.False(await fixture.JobExistsAsync(unread));
+                Assert.False(await fixture.MemoryExistsAsync(unread));
+            }
             Assert.True(await fixture.JobExistsAsync(visible));
         }
 

@@ -297,6 +297,8 @@ export type Conversation = {
   projectId: string | null
   /** The delegating conversation of a subagent child, which is shown only inside it (SubagentViews.tsx); null otherwise. */
   parentConversationId: string | null
+  /** The conversation it was branched from (conversationBranch.ts), while that one exists. */
+  branchedFrom?: { id: string; title: string } | null
   /** When it was last active (its newest turn's start, else its creation), from the conversation list and
    * the create response; absent on other reads, and for a conversation without a turn that predates creation times. */
   lastActivityAt?: string | null
@@ -467,6 +469,7 @@ type UserQuestionChoice = {
 export type UserQuestion = {
   id: string
   prompt: string
+  /** Empty for a question that is answered in the user's own words only. */
   choices: UserQuestionChoice[]
   allowMultiple: boolean
   allowCustomResponse: boolean
@@ -490,7 +493,8 @@ export type ToolExecution = {
   requestedAt: string
   startedAt: string | null
   completedAt: string | null
-  question: UserQuestion | null
+  /** What a succeeded ask_user call asked, one to 96 questions; absent on every other row. */
+  questions?: UserQuestion[]
   rewound?: boolean
   /** Only on a command that moved to the background while it ran; its job has this call's ID. */
   background?: import('./backgroundCommand.ts').MovedCommand
@@ -650,7 +654,7 @@ export type ConversationState = {
   pendingSteering?: PendingSteering
   /** Messages waiting in the conversation's server-side queue, in the order they will be sent; absent when none waits. */
   queuedTurns?: import('./serverQueue.ts').ServerQueuedTurn[]
-  /** Present while that queue is held with no run working: for an open question, or behind a stopped run. */
+  /** Present while that queue is held with no run working: behind a stopped run. */
   queueHold?: import('./serverQueue.ts').QueueHold
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]

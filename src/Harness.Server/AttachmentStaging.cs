@@ -225,6 +225,14 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
             if (copy is not null)
             {
                 if (confirmMissingCopies) return RetireStatus.ConfirmationNotApplicable;
+                if (!ManagedAttachmentRetirements.HasOwnFile(copy))
+                {
+                    await using var delete = new NpgsqlCommand("DELETE FROM message_attachments WHERE id=@id", connection, transaction);
+                    delete.Parameters.AddWithValue("id", attachmentId);
+                    await delete.ExecuteNonQueryAsync(cancellationToken);
+                    await transaction.CommitAsync(cancellationToken);
+                    return RetireStatus.Retired;
+                }
                 await ManagedAttachmentRetirements.RecordAsync(connection, transaction, copy, "user_deleted", cancellationToken);
                 await ManagedAttachmentRetirements.CommitAsync(connection, transaction, _connectionString, [copy], cancellationToken);
             }

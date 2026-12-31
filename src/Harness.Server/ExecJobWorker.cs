@@ -232,7 +232,7 @@ internal sealed class ExecJobWorker(
             FROM candidate WHERE job.id = candidate.id
             RETURNING job.id, job.owner_user_id, job.agent_id, job.conversation_id, job.command,
                       job.timeout_policy, job.timeout_seconds,
-                      harness_esphome_run_origin(job.originating_run_id,job.owner_user_id);
+                      harness_esphome_run_origin(job.originating_run_id,job.owner_user_id), job.moved;
             """;
 
     // One claim per call: the rotation gives the next free lane to the next owner with a job waiting.
@@ -272,7 +272,7 @@ internal sealed class ExecJobWorker(
             claim = await reader.ReadAsync(token)
                 ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3),
                     reader.GetString(4), reader.GetString(5), reader.GetInt32(6),
-                    reader.IsDBNull(7) ? null : reader.GetGuid(7))
+                    reader.IsDBNull(7) ? null : reader.GetGuid(7), reader.GetBoolean(8))
                 : null;
         if (claim is not null)
         {
@@ -429,7 +429,7 @@ internal sealed class ExecJobWorker(
             var stdout = ExecJobStore.ReadTail(workspace, claim.ConversationId, claim.Id, claim.StdoutPath, "stdout.log");
             var stderr = ExecJobStore.ReadTail(workspace, claim.ConversationId, claim.Id, claim.StderrPath, "stderr.log");
             if (!outputMeasured) (stdoutBytes, stderrBytes) = (stdout.Bytes, stderr.Bytes);
-            if (claim.Moved) moved = new(stdout, stderr);
+            if (claim.Moved) moved = new(stdout, stderr, claim.MakesFile);
         }
 
         try
@@ -581,7 +581,7 @@ internal sealed class ExecJobWorker(
     private static string Bound(string value, int length) => TextBounds.BoundDiagnostic(value, length);
     internal sealed record JobClaim(
         Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command,
-        string TimeoutPolicy, int TimeoutSeconds, Guid? VoiceOriginRunId = null, bool Moved = false)
+        string TimeoutPolicy, int TimeoutSeconds, Guid? VoiceOriginRunId = null, bool Moved = false, bool MakesFile = false)
     {
         internal string StdoutPath => ExecJobStore.JobOutputPath(ConversationId, Id, "stdout.log");
         internal string StderrPath => ExecJobStore.JobOutputPath(ConversationId, Id, "stderr.log");

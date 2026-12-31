@@ -4,9 +4,11 @@ import { goalFollowUpText, goalStatusText, isGoalText, MAXIMUM_GOAL_CHARACTERS, 
 import { Icon } from './icons.tsx'
 
 /** `run` sends /goal with these arguments; true once the server accepted it. */
-export const ConversationGoalBar = memo(function ConversationGoalBar({ goal, runActive, busy, run }: {
+export const ConversationGoalBar = memo(function ConversationGoalBar({ goal, runActive, questionOpen, busy, run }: {
   goal: ConversationGoal
   runActive: boolean
+  /** The agent asked the user something and waits for the answer. */
+  questionOpen: boolean
   busy: boolean
   run: (argument: string) => Promise<boolean>
 }) {
@@ -30,7 +32,7 @@ export const ConversationGoalBar = memo(function ConversationGoalBar({ goal, run
         <button aria-controls={textId} aria-expanded={open} className="goal-bar-toggle" onClick={() => setOpen(!open)} type="button">
           <Icon name="chevronRight" />
           <strong>Goal</strong>
-          <span className="goal-bar-status" role="status">{goalStatusText(goal, runActive)}</span>
+          <span className="goal-bar-status" role="status">{goalStatusText(goal, runActive, questionOpen)}</span>
           {!open && <span className="goal-bar-summary">{goal.text}</span>}
         </button>
         <div className="goal-bar-actions">

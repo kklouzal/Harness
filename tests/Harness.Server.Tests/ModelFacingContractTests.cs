@@ -56,7 +56,7 @@ public sealed class ModelFacingContractTests
     [Fact]
     public void PrivateFunctionsAreNotIntroducedIntoTheForegroundOrChildCatalog()
     {
-        Assert.Equal(34, HarnessToolCatalog.All.Count);
+        Assert.Equal(35, HarnessToolCatalog.All.Count);
         Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name.StartsWith("submit_", StringComparison.Ordinal));
         // A member loses subagent, yield_until and ask_user, and gains team.
         Assert.Equal(HarnessToolCatalog.All.Count - 2, HarnessToolCatalog.ChildTools.Count);
@@ -144,8 +144,7 @@ public sealed class ModelFacingContractTests
         const string json = "{\"prompt\":\"Which result?\",\"choices\":[{\"label\":\"Keep\"},{\"label\":\"Revise\"}]}";
         Assert.True(AskUserTool.TryParseArguments(json, out var question, out var error));
         Assert.Null(error);
-        Assert.False(question!.AllowMultiple);
-        Assert.False(question.AllowCustomResponse);
+        Assert.False(Assert.Single(question!.Questions).AllowMultiple);
         Assert.Contains("Final tool", AskUserTool.ToolDefinition.Description);
         Assert.Contains("Final tool", ContextTools.CompactToolDefinition.Description);
     }

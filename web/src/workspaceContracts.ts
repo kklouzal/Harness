@@ -49,6 +49,8 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
         && value.projectId === null)
       || ![value.lastActivityAt, value.createdAt].every((time) => time === undefined || time === null
         || typeof time === 'string' && !Number.isNaN(Date.parse(time)))
+      || !(value.branchedFrom === undefined || value.branchedFrom === null
+        || isRecord(value.branchedFrom) && id(value.branchedFrom.id) && text(value.branchedFrom.title))
       || !(value.channelChatter === undefined || typeof value.channelChatter === 'boolean')
       || !(value.cronJobId === undefined || value.cronJobId === null || id(value.cronJobId)))
     throw new Error('Conversation data is invalid.')
@@ -58,8 +60,9 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
     reasoningEffort: value.reasoningEffort, projectId: value.projectId, parentConversationId: value.parentConversationId,
     ...(typeof value.lastActivityAt === 'string' ? { lastActivityAt: value.lastActivityAt } : {}),
     ...(typeof value.createdAt === 'string' ? { createdAt: value.createdAt } : {}),
-    // Always set, so a merged list row (conversationDirectory.ts) loses a flag the server no longer sends.
+    // Always set, so a merged list row (conversationDirectory.ts) loses what the server no longer sends.
     channelChatter: value.channelChatter === true,
+    branchedFrom: isRecord(value.branchedFrom) ? { id: value.branchedFrom.id as string, title: value.branchedFrom.title as string } : null,
     ...(id(value.cronJobId) ? { cronJobId: value.cronJobId } : {}),
   }
 }

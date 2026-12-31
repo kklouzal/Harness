@@ -1016,9 +1016,14 @@ internal sealed class RunWorker(
         var mcpSelection = mcpTools is null || claim.IsSubagent || (providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0
             ? null : new McpRunSelection(connectionString, claim);
         McpRunCatalog mcpCatalog;
-        await using (var mcpScope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
-            mcpCatalog = await McpRunCatalog.LoadAsync(mcpScope.Connection, mcpScope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
+        bool heard;
+        await using (var scope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
+        {
+            mcpCatalog = await McpRunCatalog.LoadAsync(scope.Connection, scope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
                 cancellationToken);
+            heard = await VoiceChannel.LoadAsync(scope.Connection, scope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.IsSubagent,
+                cancellationToken);
+        }
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId,
             languageTools is null ? null : (connection, transaction, token) =>
                 LanguagePackStore.AnyInstalledAsync(connectionString, token, connection, transaction), mcpCatalog,
@@ -1057,8 +1062,11 @@ internal sealed class RunWorker(
         HarnessProviderModelSupport modelSupport;
         try
         {
-            modelSupport = HarnessProviderModelSupport.Validate(
-                await providerTurnExecutor.GetModelSupportAsync(provider, cancellationToken));
+            // A run waits up to a minute for a provider that is slow to say what its template does (ThinkingControlDiscovery).
+            // Someone who listens would hear a minute of silence: there it asks as the pages do, for a few seconds.
+            modelSupport = HarnessProviderModelSupport.Validate(heard && !usesNativeContinuation && providerPromptMetrics is not null
+                ? await providerPromptMetrics.GetModelSupportAsync(provider, cancellationToken)
+                : await providerTurnExecutor.GetModelSupportAsync(provider, cancellationToken));
         }
         catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
         {
@@ -2085,6 +2093,7 @@ internal sealed class RunWorker(
                 Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
                 Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay, ForegroundCommands: foregroundCommands);
 
+            var awaited = new List<string>(); // The tools of the calls that this turn ends to wait for (BackgroundStart).
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
                 var parsedCall = acceptedCalls[callIndex];
@@ -2132,7 +2141,7 @@ internal sealed class RunWorker(
                     await PersistSuccessAsync(
                         connectionString, claim, runSequence,
                         result.TerminalContent,
-                        result.Question is null ? null : parsedCall.ExecutionId,
+                        result.Asked ? parsedCall.ExecutionId : null,
                         cancellationToken, voiceOutboxWakeSignal);
                     return;
                 }
@@ -2141,6 +2150,7 @@ internal sealed class RunWorker(
                     replays[callIndex].ResultContent(ModelFacingResult(parsedCall, result.Content)),
                     result.Image, result.Video, result.Audio).WithSource(parsedCall.ExecutionId));
                 if (result.Moved) toolContext = toolContext with { AfterMovedCommand = true };
+                if (result.Yields) awaited.Add(parsedCall.Call.Name);
             }
 
             noteReceipt = messages.LastOrDefault(message => message.Kind == HarnessMessageKind.ToolResult)?.SourceMessageId;
@@ -2148,6 +2158,13 @@ internal sealed class RunWorker(
             // D1.7: the completed group is a tool-group checkpoint when it could change files.
             if (contextTools.Coding is { } groupCoding && acceptedCalls.Any(MayChangeFiles))
                 await groupCoding.CompleteGroupAsync(runSequence - 1, cancellationToken);
+
+            if (awaited.Count > 0)
+            {
+                await PersistSuccessAsync(connectionString, claim, runSequence, BackgroundStart.AssistantContent(awaited), null,
+                    cancellationToken, voiceOutboxWakeSignal);
+                return;
+            }
 
             // Native steering owns wake delivery for steering-capable providers. Keeping
             // boundary delivery on the non-steering lane avoids racing an accepted offer
@@ -2195,7 +2212,6 @@ internal sealed class RunWorker(
                 if (notificationBroadcaster is not null && steered.Chatter is { } chatter)
                     foreach (var change in chatter)
                         notificationBroadcaster.NotifyChannelChatter(claim.OwnerUserId, change.ConversationId, change.EventId);
-                if (steered.ClearedPendingQuestion) notificationBroadcaster?.NotifyAttentionChanged(claim.OwnerUserId);
                 return true;
             }
             if (contextTools.Pending is null) contextTools.PreviousNoOp = null;
@@ -2297,6 +2313,9 @@ internal sealed class RunWorker(
                 connectionString, claim, continuationId, cancellationToken);
             continuationId = null;
         }
+        // The turn a branch's first one goes on from, in the thread of the conversation it was branched from.
+        string? ForkTurnId() => continuationId is not null && continuationId == context.ProviderContinuationId
+            ? context.ProviderContinuationForkTurnId : null;
         var unseen = continuationId is null ? null
             : await NativeThreads.UnseenAsync(connectionString, claim, context, continuationId, cancellationToken);
         if (continuationId is not null && unseen is null)
@@ -2306,17 +2325,23 @@ internal sealed class RunWorker(
         }
         var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
         using var mediaLeases = new MediaMemoryLeases();
-        // Such an agent gets no runtime status, so what was switched among its MCP tools since its last turn goes with its input.
-        // Its tool list changed with it, so its thread starts anew either way: this changes nothing that was sent.
-        List<HarnessMessage> WithMcpChange(List<HarnessMessage> input)
+        // Such an agent gets no runtime status, so what was switched among its MCP tools since its last turn, which of its questions
+        // are still open, and a branch's note go with its input. That input is new: this changes nothing that was sent.
+        List<HarnessMessage> WithTurnNotices(List<HarnessMessage> input)
         {
-            if (context.McpChange is { } change && input.FindIndex(message => message.Kind == HarnessMessageKind.User
+            var notices = string.Join("\n\n", new[]
+            {
+                context.FirstOfBranch ? ConversationBranchNote.InputBlock : null,
+                context.McpChange is { } change ? McpToolNotice.InputBlock(change) : null,
+                context.OpenQuestions is { } open ? PendingUserQuestionStore.InputBlock(open) : null
+            }.OfType<string>());
+            if (notices.Length > 0 && input.FindIndex(message => message.Kind == HarnessMessageKind.User
                     && message.SourceMessageId == context.StatusAnchor) is >= 0 and var at)
-                input[at] = input[at].WithContent(McpToolNotice.InputBlock(change) + "\n\n" + input[at].Content);
+                input[at] = input[at].WithContent(notices + "\n\n" + input[at].Content);
             return input;
         }
         var messages = supportsNativeContinuation
-            ? WithMcpChange(SelectNativeTurnMessages(context.Messages,
+            ? WithTurnNotices(SelectNativeTurnMessages(context.Messages,
                 [.. unseen?.Messages ?? [], .. RuntimeStatusFrames.ProjectInstructionsOnly(context.CurrentRunMessages, context.Frames)], continuationId))
             : context.Messages.ToList();
         if (skillStore is not null)
@@ -2332,7 +2357,7 @@ internal sealed class RunWorker(
         // skills of that window.
         async Task PrepareFreshInputAsync()
         {
-            messages = WithMcpChange(context.Messages.ToList());
+            messages = WithTurnNotices(context.Messages.ToList());
             if (skillStore is not null)
             {
                 skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
@@ -2517,6 +2542,8 @@ internal sealed class RunWorker(
             var outputPersistenceFailed = false;
             string? completedAssistantContent = null;
             string? movedStep = null; // The step (HarnessToolInvocation.Step) whose command moved to the background.
+            string? awaitingStep = null; // The step after which the turn ends to wait for its background calls (BackgroundStart).
+            var awaited = new List<string>();
             // The native turn's calls that wait for a result, and how many got one: a thread is kept only if it has them all.
             NativeThreads.Fence? nativeTurn = null;
             var openCalls = new HashSet<string>(StringComparer.Ordinal);
@@ -2619,10 +2646,12 @@ internal sealed class RunWorker(
                     // The provider's own words to the model stay as they are: the record says what the model was told.
                     if (badCalls.Plain && invocation.Call.Refusal is null)
                         parsedCall = Plainly(parsedCall, invocation.Call, toolCatalog.Tools);
-                    if (pendingTerminalContent is not null || contextTools.Pending is not null)
+                    if (contextTools.Pending is not null || pendingTerminalContent is not null
+                        && !(awaitingStep is not null && invocation.Step == awaitingStep && parsedCall.ContextCompact is null))
                     {
-                        parsedCall = RejectAfterParsing(parsedCall,
-                            "A terminal tool was already called and must be the final tool call in a turn.");
+                        parsedCall = RejectAfterParsing(parsedCall, awaitingStep is null
+                            ? "A terminal tool was already called and must be the final tool call in a turn."
+                            : "Not run: your turn has ended to wait for the call you started with 'yield'.");
                     }
                     LogCorrection(logger, claim, parsedCall);
                     var precedingOutput = invocation.PrecedingOutput
@@ -2695,12 +2724,17 @@ internal sealed class RunWorker(
                     // D1.7: each native callback is its own tool group.
                     if (contextTools.Coding is { } coding && MayChangeFiles(parsedCall))
                         await coding.CompleteGroupAsync(runSequence - 1, callbackCancellationToken);
+                    if (toolResult.Yields)
+                    {
+                        awaitingStep = invocation.Step;
+                        awaited.Add(parsedCall.Call.Name);
+                        pendingTerminalContent = BackgroundStart.AssistantContent(awaited);
+                    }
                     if (toolResult.TerminalContent is not null)
                     {
+                        awaitingStep = null;
                         pendingTerminalContent = toolResult.TerminalContent;
-                        pendingQuestionExecutionId = toolResult.Question is null
-                            ? null
-                            : parsedCall.ExecutionId;
+                        pendingQuestionExecutionId = toolResult.Asked ? parsedCall.ExecutionId : null;
                     }
                     activityTracker?.ProviderProgress(claim.Id);
                     if (parsedCall.ContextCompact is null) contextTools.PreviousNoOp = null;
@@ -2759,7 +2793,7 @@ internal sealed class RunWorker(
                         messages = await skillSession.SubmitAsync(messages, cancellationToken);
                     await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
                     if (supportsNativeContinuation)
-                        nativeTurn = await NativeThreads.BeginAsync(connectionString, claim, continuationId, cancellationToken);
+                        nativeTurn = await NativeThreads.BeginAsync(connectionString, claim, ForkTurnId() is null ? continuationId : null, cancellationToken);
                     contextInjections.CaptureRequest(messages, toolCatalog.Tools, mediaEvidenceLabels: false,
                         wireTexts: NativeWireTexts(provider.Type, resumeContextCheckpoint, continuationId, messages));
                     using var foregroundActivity = skillActivity?.BeginForeground(provider);
@@ -2796,6 +2830,7 @@ internal sealed class RunWorker(
                             ThinkingTokenBudget: -1,
                             RunId: claim.Id,
                             Attribution: claim.UsageAttribution,
+                            ContinuationForkTurnId: ForkTurnId(),
                             ToolCallStartedCallback: call =>
                             {
                                 ProviderResultContract.ValidateToolCallStart(call);
@@ -2915,7 +2950,7 @@ internal sealed class RunWorker(
                                 failure.PartialTurn, cancellationToken);
                     }
                     if (failure.PartialTurn.Kept is { } kept && nativeTurn is not null && kept.AnsweredCalls == returnedCalls
-                        && (continuationId is null || continuationId == kept.ContinuationId)
+                        && (continuationId is null || ForkTurnId() is not null || continuationId == kept.ContinuationId)
                         && await NativeThreads.KeepAsync(connectionString, claim, kept, nativeTurn, continuationFingerprint!, openCalls,
                             unseen?.Runs ?? [], logger)
                         && kept.NativeTurnId is not null && skillSession is not null)
@@ -3166,10 +3201,11 @@ internal sealed class RunWorker(
                 out var steerOnComplete,
                 out var timeoutSeconds,
                 out var maxOutputBytes,
+                out var yields,
                 out var error)
                 ? new ParsedToolCall(
                     call, command!, null, null, null, null, null,
-                    Background: background, Parallel: parallel,
+                    Background: background, Yields: yields, Parallel: parallel,
                     TimeoutSeconds: timeoutSeconds,
                     SteerOnComplete: steerOnComplete,
                     MaxOutputBytes: maxOutputBytes)
@@ -3327,7 +3363,8 @@ internal sealed class RunWorker(
         if (call.Name == SshTool.Name)
         {
             return SshTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
-                ? new ParsedToolCall(call, null, null, null, null, null, null, Ssh: arguments)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Ssh: arguments,
+                    Background: arguments!.Start.Requested, Yields: arguments.Start.Yields)
                 : Malformed(error);
         }
         if (GitTools.IsKnown(call.Name))
@@ -3366,10 +3403,11 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, AudioGeneration: arguments)
                 : Malformed(error);
         }
-        if (ImageTools.Names.Contains(call.Name))
+        if (ImageTools.Names.Contains(call.Name) || call.Name == VideoGenerateTool.Name)
         {
             return ImageTools.TryParse(call.Name, call.ArgumentsJson, out var arguments, out var error)
-                ? new ParsedToolCall(call, null, null, null, null, null, null, Image: arguments)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Image: arguments,
+                    Background: arguments!.Start.Requested, Yields: arguments.Start.Yields)
                 : Malformed(error);
         }
         if (call.Name == MemoryTools.SearchName)
@@ -3666,6 +3704,10 @@ internal sealed class RunWorker(
 
     private static void RejectNonTerminalCalls(ParsedToolCall[] calls)
     {
+        // The turn ends after this step, so nothing is left that a checkpoint could serve.
+        if (calls is [.. var before, { ContextCompact: not null }] && before.Any(call => call is { ArgumentError: null, Yields: true }))
+            calls[^1] = RejectAfterParsing(calls[^1],
+                $"{ContextTools.CompactName} was not run: another call of this step ends your turn ('yield').");
         for (var index = 0; index < calls.Length - 1; index++)
         {
             if (calls[index].AskUser is null && calls[index].YieldUntil is null
@@ -3956,7 +3998,7 @@ internal sealed class RunWorker(
                     context.MediaLimits, hiddenPath,
                     settings?.ForegroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
                     settings?.BackgroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
-                    context.MediaLeases, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes);
+                    context.MediaLeases, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes, Yields: call.Yields);
                 NodeToolOutcome noded;
                 if (call is { Command: not null, Background: false })
                 {
@@ -3975,7 +4017,8 @@ internal sealed class RunWorker(
                     noded.Result.Success ? "succeeded" : "execution_failed",
                     noded.Result.Success ? null : noded.Error, cancellationToken, mediaPreview: noded.Result.MediaPreview);
                 NotifyChanged();
-                return new(noded.Result.Content, noded.Result.Success, Image: noded.Result.Image, Video: noded.Result.Video, Audio: noded.Result.Audio);
+                return new(noded.Result.Content, noded.Result.Success, Image: noded.Result.Image, Video: noded.Result.Video, Audio: noded.Result.Audio,
+                    Yields: call.Yields && noded.Result.Success);
             }
 
             if (context.Claim.IsSubagent && !context.Claim.MemberDelegates && call.Call.Name == SubagentTools.SubagentName)
@@ -4066,7 +4109,7 @@ internal sealed class RunWorker(
                         SshTool.Connects(sshArguments, hosts) ? RequireRuntime(context) : null, null, streams: false, (held, token) =>
                             SshTool.RunAsync(service, held?.Environment ?? RequireRuntime(context), context.Claim.OwnerUserId, hosts, sshArguments, token),
                         result => JobResult(result.Content, result.Success, "A target was refused or a host did not complete; see the result."), cancellationToken);
-                if (movedReceipt is not null) return new(movedReceipt, Success: true, Moved: true);
+                if (movedReceipt is not null) return InBackground(call, movedReceipt);
                 EnsureProviderToolResultBound(sshContent);
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim, call.ExecutionId, sshContent,
                     sshSucceeded ? "succeeded" : "execution_failed",
@@ -4183,6 +4226,7 @@ internal sealed class RunWorker(
                     call.Command,
                     call.TimeoutSeconds,
                     call.SteerOnComplete,
+                    call.Yields,
                     context.ExecJobStore,
                     context.RuntimeSettingsAccessor,
                     cancellationToken);
@@ -4190,7 +4234,7 @@ internal sealed class RunWorker(
                     context.Claim.OwnerUserId, context.Claim.ConversationId);
                 context.DeltaBroadcaster?.NotifyDurableStateChanged(
                     context.Claim.OwnerUserId, context.Claim.ConversationId);
-                return new(content, Success: true);
+                return new(content, Success: true, Yields: call.Yields);
             }
 
             if (call.YieldUntil is not null)
@@ -4344,7 +4388,7 @@ internal sealed class RunWorker(
                 content = ModelInputJson.Serialize(read.Payload);
                 // An unknown job is a failed lookup, like every other tool's not-found result.
                 status = read.Status is null ? "execution_failed" : "succeeded";
-                error = read.Status is null ? ExecJobStore.JobNotFoundError : null;
+                error = read.NotFound;
             }
             else if (call.ExecHistory is not null)
             {
@@ -4371,6 +4415,8 @@ internal sealed class RunWorker(
                     cancelJobId,
                     cancellationToken);
                 if (cancellation.Found) observedExecJobId = cancelJobId;
+                error = cancellation.Found ? null
+                    : await context.ExecJobStore.JobNotFoundAsync(context.Claim.OwnerUserId, context.Claim.ConversationId, cancellationToken);
                 // Cancelling a job that already ended is not an error: the result says how it ended.
                 content = cancellation.Cancelled
                     ? JsonSerializer.Serialize(new { job_id = cancelJobId, status = cancellation.Status })
@@ -4381,9 +4427,8 @@ internal sealed class RunWorker(
                             status = cancellation.Status,
                             note = $"Nothing was cancelled: the job had already ended ({cancellation.Status})."
                         })
-                        : JsonSerializer.Serialize(new { job_id = cancelJobId, status = cancellation.Status, error = ExecJobStore.JobNotFoundError });
+                        : JsonSerializer.Serialize(new { job_id = cancelJobId, status = cancellation.Status, error });
                 status = cancellation.Found ? "succeeded" : "execution_failed";
-                error = cancellation.Found ? null : ExecJobStore.JobNotFoundError;
             }
             else if (call.FileList is not null)
             {
@@ -4542,11 +4587,20 @@ internal sealed class RunWorker(
             {
                 if (context.AssistantAttachments is null)
                     throw new InvalidOperationException("Image attachment storage is unavailable for this run.");
-                content = await context.AssistantAttachments.GenerateImageAsync(
-                    context.Claim, context.AgentId, call.ExecutionId,
-                    context.Workspace, call.Image, cancellationToken);
+                var video = call.Image as VideoGenerateArguments;
+                var broadcaster = context.DeltaBroadcaster;
+                var (made, movedReceipt) = await HoldAsync(context, call, ImageTools.JobCommand(call.Call.Name, call.Image),
+                    video is null ? TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds) : ProviderVideoContract.MaxDuration,
+                    null, null, streams: false, (held, token) => video is null
+                        ? context.AssistantAttachments.GenerateImageAsync(context.Claim, context.AgentId, call.ExecutionId,
+                            context.Workspace, call.Image, token, held)
+                        : context.AssistantAttachments.GenerateVideoAsync(context.Claim, context.AgentId, call.ExecutionId, context.Workspace, video,
+                            broadcaster is null ? null : at => broadcaster.PublishToolProgress(context.Claim.OwnerUserId, context.Claim.ConversationId,
+                                context.Claim.Id, call.ExecutionId, new(at.Step, at.Steps > 0 ? at.Steps : null, at.Phase)), token, held),
+                    result => JobResult(result, true, ""), cancellationToken, makesFile: true);
+                if (movedReceipt is not null) return InBackground(call, movedReceipt);
                 NotifyChanged();
-                return new(content, Success: true);
+                return new(made, Success: true);
             }
             else if (call.AudioGeneration is not null)
             {
@@ -4560,163 +4614,15 @@ internal sealed class RunWorker(
             }
             else if (call.Search is not null)
             {
-                if (context.MemoryWikiStore is null)
-                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                // One query embedding serves the Wiki passages and the conversation messages. Saved memories are also
-                // matched lexically, so they are searched even when the embedding provider is unavailable.
-                MemoryStore.QueryEmbedding? queryEmbedding = null;
-                ConversationRecallUnavailableException? embeddingUnavailable = null;
-                if (context.MemoryStore is not null)
-                {
-                    try
-                    {
-                        queryEmbedding = await context.MemoryStore.EmbedQueryAsync(context.Claim.OwnerUserId, call.Search.Query,
-                            MemoryTools.SearchEmbeddingBudget, cancellationToken);
-                    }
-                    catch (ConversationRecallUnavailableException unavailable)
-                    {
-                        embeddingUnavailable = unavailable;
-                    }
-                }
-                var (searchWords, literalWords) = ActiveMemoryText.SearchWords(call.Search.Query);
-                var storedRecall = await context.MemoryWikiStore.Recall.SearchAsync(
-                    context.Claim.OwnerUserId,
-                    context.AgentId,
-                    searchWords,
-                    queryEmbedding,
-                    new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true, literalWords),
-                    MemoryRecallSearch.ListSize,
-                    cancellationToken);
-                var seenContent = new HashSet<string>(StringComparer.Ordinal);
-                var results = MemoryRecallSearch.ToolResults(storedRecall.Candidates, call.Search.Limit, seenContent);
-                void AddResult(Guid id, string memory)
-                {
-                    if (results.Count == call.Search.Limit) return;
-                    if (!seenContent.Add(MemoryRecallSearch.NormalizeBody(memory))) return;
-                    results.Add((id, MemoryTools.Snippet(memory)));
-                }
-
-                // Conversation history needs the embedding provider and a current index. Report any reduced coverage so
-                // an empty or short result is never presented as complete recall.
-                string? recallNote = null;
-                if (results.Count < call.Search.Limit && context.MemoryStore is not null)
-                {
-                    var conversationSearched = false;
-                    try
-                    {
-                        if (embeddingUnavailable is not null) throw embeddingUnavailable;
-                        var messageResults = await context.MemoryStore.SearchAsync(
-                            context.Claim.OwnerUserId,
-                            context.AgentId,
-                            call.Search.Query,
-                            call.Search.Limit,
-                            cancellationToken,
-                            queryEmbedding);
-                        conversationSearched = true;
-                        foreach (var result in messageResults)
-                            AddResult(result.Id, result.Content);
-                        var pending = await context.MemoryStore.CountPendingIndexMessagesAsync(
-                            context.Claim.OwnerUserId, context.AgentId, context.Claim.Id, cancellationToken);
-                        if (pending > 0)
-                            recallNote = (pending >= MemoryStore.MaxReportedPendingIndexMessages ? "At least " : "")
-                                + pending.ToString(CultureInfo.InvariantCulture)
-                                + (pending == 1
-                                    ? " conversation message is still being indexed and is not searchable yet; "
-                                    : " conversation messages are still being indexed and are not searchable yet; ")
-                                + "retry later if older conversation details may matter.";
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (ConversationRecallUnavailableException unavailable)
-                    {
-                        if (context.Logger?.IsEnabled(LogLevel.Information) == true) context.Logger.LogInformation(
-                            unavailable.InnerException,
-                            "Conversation-memory recall was unavailable for run {RunId}; returning {ResultCount} saved-memory results",
-                            context.Claim.Id,
-                            results.Count);
-                        recallNote = unavailable.Message
-                            + " Only saved memories were searched; missing results are not proof of absence.";
-                    }
-                    catch (Exception exception) when (results.Count > 0 || conversationSearched)
-                    {
-                        if (context.Logger?.IsEnabled(LogLevel.Warning) == true) context.Logger.LogWarning(
-                            exception,
-                            "Conversation-memory fallback failed for run {RunId}; returning {ResultCount} durable-memory results",
-                            context.Claim.Id,
-                            results.Count);
-                        // Only the informational pending-index count can fail after a
-                        // completed conversation search; recall itself was not reduced.
-                        if (!conversationSearched)
-                            recallNote = "Conversation-history recall failed; only saved memories were searched, "
-                                + "so missing results are not proof of absence.";
-                    }
-                }
-                else if (results.Count == 0 && context.MemoryStore is null)
-                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                content = ToolResultNote.Append(JsonSerializer.Serialize(new
-                {
-                    results = results.Select(result => new
-                    {
-                        id = MemoryTools.StableId(result.Id),
-                        snippet = result.Snippet
-                    })
-                }), recallNote);
+                var inContext = context.ContextTools?.Context is { } loaded
+                    ? new MessagesInContext(context.Claim.Id, loaded.DurableMessages, loaded.DurableTools) : null;
+                content = await MemoryRecall().SearchAsync(call.Search, context.Claim.Id, inContext, cancellationToken);
                 status = "succeeded";
                 error = null;
             }
             else if (call.Get is not null)
             {
-                if (call.Get.Source == "candidate" && context.MemoryEditQueue is null)
-                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                var stored = call.Get.Source is "memory" or "candidate"
-                             && context.MemoryEditQueue is not null
-                    ? await context.MemoryEditQueue.GetReceiptAsync(
-                        context.Claim.OwnerUserId,
-                        context.AgentId,
-                        call.Get.Id,
-                        cancellationToken)
-                    : null;
-                var page = stored is null
-                           && call.Get.Source is "memory" or "wiki"
-                           && context.MemoryWikiStore is not null
-                    ? await context.MemoryWikiStore.GetByIdAsync(
-                            context.Claim.OwnerUserId,
-                            context.AgentId,
-                            call.Get.Id,
-                            cancellationToken)
-                    : null;
-                if (stored is null && page is null
-                    && call.Get.Source is "memory" or "message"
-                    && context.MemoryStore is null)
-                    throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                var result = stored is null && page is null
-                             && call.Get.Source is "memory" or "message"
-                    ? await context.MemoryStore!.GetAsync(
-                            context.Claim.OwnerUserId,
-                            context.AgentId,
-                            call.Get.Id,
-                            cancellationToken)
-                    : null;
-                var rememberedId = page?.Id ?? result?.Id;
-                var rememberedContent = page?.Markdown ?? result?.Content;
-                content = stored is not null
-                    ? MemoryTools.RequestResult(stored)
-                    : JsonSerializer.Serialize(rememberedId is null
-                    ? new { found = false, memory = (object?)null }
-                    : new
-                    {
-                        found = true,
-                        memory = (object?)new
-                        {
-                            id = MemoryTools.StableId(rememberedId.Value),
-                            title = page?.Title,
-                            path = page?.Path,
-                            content = rememberedContent
-                        }
-                    }, ModelInputJson.EscapedWithoutNulls);
-                content = ToolResultNote.Append(content, call.Get.Note);
+                content = await MemoryRecall().GetAsync(call.Get, cancellationToken);
                 status = "succeeded";
                 error = null;
             }
@@ -4726,7 +4632,8 @@ internal sealed class RunWorker(
                     throw new InvalidOperationException("Memory storage is unavailable for this run.");
                 var recent = await context.MemoryEditQueue.ListRecentAsync(
                     context.Claim.OwnerUserId, context.AgentId, call.MemoryList.Limit, cancellationToken);
-                content = JsonSerializer.Serialize(new
+                var waiting = await MemoryRecall().WaitingAsync(null, [], cancellationToken);
+                content = ModelInputJson.SerializeStored(new
                 {
                     memories = recent.Select(item => new
                     {
@@ -4736,8 +4643,10 @@ internal sealed class RunWorker(
                         snippet = MemoryTools.Snippet(item.Content),
                         updated_at = item.UpdatedAt,
                         curation_status = item.CurationStatus
-                    })
-                }, ModelInputJson.EscapedWithoutNulls);
+                    }),
+                    requested_changes = waiting,
+                    note = waiting is null ? null : MemoryRecallTool.WaitingNote
+                });
                 status = "succeeded";
                 error = null;
             }
@@ -4786,8 +4695,9 @@ internal sealed class RunWorker(
                 error = result.Error;
             }
             else if (call.AskUser is not null
-                     && AskUserTool.IntentRefusal(call.AskUser, context.Coding is not null,
-                         context.Root.Mode) is { } refusal)
+                     && (AskUserTool.IntentRefusal(call.AskUser, context.Coding is not null, context.Root.Mode)
+                         ?? (await PendingUserQuestionStore.IsFullAsync(context.ConnectionString, context.Claim.OwnerUserId,
+                             context.Claim.ConversationId, cancellationToken) ? PendingUserQuestionStore.TooMany : null)) is { } refusal)
             {
                 content = ModelInputJson.Serialize(new { status = "refused", error = refusal });
                 status = "execution_failed";
@@ -4795,7 +4705,7 @@ internal sealed class RunWorker(
             }
             else if (call.AskUser is not null)
             {
-                // The question itself is durable in provider_arguments_json.
+                // The questions themselves are durable in provider_arguments_json.
                 // Channel and first-party UI projections can render it without
                 // holding this run open or coupling tool execution to a provider.
                 content = AskUserTool.ProviderResult(call.AskUser.Note);
@@ -4831,14 +4741,12 @@ internal sealed class RunWorker(
                 cancellationToken,
                 observedExecJobId);
             NotifyChanged();
-            var question = status == "succeeded" && call.AskUser is not null
-                ? AskUserTool.ToQuestion(call.ExecutionId, call.AskUser)
-                : null;
             return new(
                 content,
                 status == "succeeded",
-                question,
-                question is null ? null : AskUserTool.AssistantContent(question));
+                status == "succeeded" && call.AskUser is not null
+                    ? AskUserTool.AssistantContent(AskUserTool.ToQuestions(call.ExecutionId, call.AskUser)) : null,
+                Asked: status == "succeeded" && call.AskUser is not null);
         }
         catch (OperationCanceledException exception)
         {
@@ -5001,6 +4909,9 @@ internal sealed class RunWorker(
         void NotifyChanged() =>
             context.DeltaBroadcaster?.NotifyDurableStateChanged(
                 context.Claim.OwnerUserId, context.Claim.ConversationId);
+
+        MemoryRecallTool MemoryRecall() => new(context.Claim.OwnerUserId, context.AgentId, context.Claim.ConversationId,
+            context.MemoryWikiStore, context.MemoryEditQueue, context.MemoryStore, context.Logger);
     }
 
     /// <summary>What a parsed call would run or touch, for dispatch policies.</summary>
@@ -5492,7 +5403,7 @@ internal sealed class RunWorker(
             // its insert checks the conversation and then the run, while this locks the run and then the conversation,
             // so the two deadlocked and the finished run failed with 40P01.
             await using var command = new NpgsqlCommand("""
-            SELECT scope.provider_continuation_id, a.system_prompt
+            SELECT CASE WHEN scope.provider_continuation_fork_turn_id IS NULL THEN scope.provider_continuation_id END, a.system_prompt
             FROM runs r
             INNER JOIN conversations c
               ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -5533,7 +5444,7 @@ internal sealed class RunWorker(
               AND r.conversation_id = @conversation_id AND r.status = 'running'
               AND c.id = r.execution_scope_id AND c.owner_user_id = r.owner_user_id
               AND (c.provider_continuation_id IS NULL
-                   OR c.provider_continuation_id = @thread_id);
+                   OR c.provider_continuation_id = @thread_id OR c.provider_continuation_fork_turn_id IS NOT NULL);
 
             -- The runs whose messages this turn brought into the thread (NativeThreads.UnseenAsync).
             WITH brought AS (
@@ -5589,8 +5500,8 @@ internal sealed class RunWorker(
         if (lastAssistantSequence is int usageSequence)
             await CaptureAssistantUsageAsync(connection, transaction, claim, usageSequence, cancellationToken);
 
-        await PersistPendingQuestionAsync(
-            connection, transaction, claim, pendingQuestionExecutionId, cancellationToken);
+        if (pendingQuestionExecutionId is { } asked)
+            await PendingUserQuestionStore.AddAsync(connection, transaction, claim, asked, cancellationToken);
 
         await using (var command = new NpgsqlCommand("""
             UPDATE runs SET status = 'succeeded',
@@ -5857,6 +5768,8 @@ internal sealed class RunWorker(
             if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
             if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
             if (statusSink.McpLine is { } mcpChange) status = RuntimeContextStatusService.WithTeam(status, mcpChange);
+            if (statusSink.QuestionLine is { } openQuestions) status = RuntimeContextStatusService.WithTeam(status, openQuestions);
+            if (statusSink.BranchLine is { } branched) status = RuntimeContextStatusService.WithTeam(status, branched);
             if (!RuntimeStatusFrames.TryProject(
                     messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
             var projectedTokens = counted is null ? (int?)null : await CountPromptAsync(projected);
@@ -6261,7 +6174,8 @@ internal sealed class RunWorker(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit, cc.completed_at, scope.id, {CompactedHistoryPayload.OmitSql("scope.id")}
+                   cc.context_usage_unit, cc.completed_at, scope.id, {CompactedHistoryPayload.OmitSql("scope.id")},
+                   scope.provider_continuation_fork_turn_id
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -6346,8 +6260,12 @@ internal sealed class RunWorker(
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
         var voiceChannel = await VoiceChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
-            claim.IsSubagent, cancellationToken, claim.Id);
+            claim.IsSubagent, cancellationToken);
         var mcpChange = await McpRunSelection.SinceLastRunAsync(connection, ownerDb.Transaction, claim, cancellationToken);
+        // A subagent asks its parent, never the user.
+        var openQuestions = claim.IsSubagent ? null
+            : await PendingUserQuestionStore.NoticeAsync(connection, ownerDb.Transaction, claim, cancellationToken);
+        var firstOfBranch = await ConversationBranchNote.IsDueAsync(connection, ownerDb.Transaction, claim, cancellationToken);
         var subagents = await SubagentNumber.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
             cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, ownerDb.Transaction);
@@ -6375,6 +6293,7 @@ internal sealed class RunWorker(
         var compaction = ActiveConversationCompaction.Read(reader, 4);
         var scopeId = reader.GetGuid(15);
         var omitNext = reader.GetBoolean(16);
+        var providerContinuationForkTurnId = reader.IsDBNull(17) ? null : reader.GetString(17);
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -6431,11 +6350,12 @@ internal sealed class RunWorker(
                 .ToList(),
             providerContinuationId,
             providerContinuationFingerprint,
+            providerContinuationForkTurnId,
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
             agentSystemPrompt, SystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true },
-            mcpChange, subagents);
+            mcpChange, firstOfBranch, subagents, openQuestions);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -6906,7 +6826,7 @@ internal sealed class RunWorker(
 
     private static async Task<string> PersistBackgroundExecQueuedAsync(
         string connectionString, RunClaim claim, Guid agentId, Guid executionId,
-        string commandText, int? requestedTimeoutSeconds, bool steerOnComplete,
+        string commandText, int? requestedTimeoutSeconds, bool steerOnComplete, bool yields,
         ExecJobStore store,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor, CancellationToken cancellationToken)
     {
@@ -6925,10 +6845,10 @@ internal sealed class RunWorker(
         };
         var jobId = await store.EnqueueAsync(
             claim, agentId, executionId, commandText, timeoutPolicy, timeoutSeconds,
-            steerOnComplete,
+            steerOnComplete, yields,
             connection, transaction, cancellationToken);
         var providerContent = ModelInputJson.Serialize(await store.QueuedProviderPayloadAsync(
-            claim.OwnerUserId, jobId, timeoutSeconds, steerOnComplete, connection, transaction, cancellationToken));
+            claim.OwnerUserId, jobId, timeoutSeconds, steerOnComplete, yields, connection, transaction, cancellationToken));
         await using var complete = new NpgsqlCommand("""
             UPDATE tool_executions
             SET status = 'succeeded', stdout = @stdout, exit_code = 0,
@@ -6972,17 +6892,23 @@ internal sealed class RunWorker(
             cancellationToken,
             observedExecJobId, mediaPreview);
 
-    private static ForegroundCommands.Command MovableCall(ToolExecutionContext context, ParsedToolCall call, string text, TimeSpan limit, Guid? device = null) =>
+    private static ForegroundCommands.Command MovableCall(ToolExecutionContext context, ParsedToolCall call, string text, TimeSpan limit, Guid? device = null,
+        bool makesFile = false) =>
         new(context.Claim, context.AgentId, context.Root, call.ExecutionId, text, limit, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes,
-            context.Claim is { CronConversation: false, BackgroundAfterSeconds: { } seconds } ? TimeSpan.FromSeconds(seconds) : null, device);
+            context.Claim is { CronConversation: false, BackgroundAfterSeconds: { } seconds } ? TimeSpan.FromSeconds(seconds) : null, device,
+            new(call.Background, call.Yields), makesFile);
+
+    // The model itself chose the background for a call it started there, so the rest of its step cannot count on the result.
+    private static ExecutedToolResult InBackground(ParsedToolCall call, string receipt) =>
+        new(receipt, Success: true, Moved: !call.Background, Yields: call.Yields);
 
     // A long call whose work this server follows itself; it too can move to the background (ForegroundCommands.HoldAsync).
     private static async Task<(T Result, string? MovedReceipt)> HoldAsync<T>(ToolExecutionContext context, ParsedToolCall call, string text, TimeSpan limit,
         IExecRuntime? runtime, Guid? device, bool streams, Func<IHeldCall?, CancellationToken, Task<T>> execute, Func<T, ExecTool.ExecResult> describe,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool makesFile = false)
     {
         if (context.ForegroundCommands is not { } commands) return (await execute(null, cancellationToken), null);
-        var (result, receipt) = await commands.HoldAsync(MovableCall(context, call, text, limit, device), runtime, streams,
+        var (result, receipt) = await commands.HoldAsync(MovableCall(context, call, text, limit, device, makesFile), runtime, streams,
             held => execute(held, held.Token), describe, cancellationToken);
         return (result!, receipt);
     }
@@ -7309,8 +7235,8 @@ internal sealed class RunWorker(
         await InsertNativeOutputAsync(connection, transaction, claim, runSequence, content, reasoning: false, cancellationToken);
         await CaptureAssistantUsageAsync(connection, transaction, claim, runSequence, cancellationToken);
 
-        await PersistPendingQuestionAsync(
-            connection, transaction, claim, pendingQuestionExecutionId, cancellationToken);
+        if (pendingQuestionExecutionId is { } asked)
+            await PendingUserQuestionStore.AddAsync(connection, transaction, claim, asked, cancellationToken);
 
         await using (var complete = new NpgsqlCommand(completeSql, connection, transaction))
         {
@@ -7338,28 +7264,16 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         var pending = new List<(Guid Id, long ByteLength)>();
-        await using (var select = new NpgsqlCommand("""
-            SELECT attachment.id, attachment.byte_length
-            FROM message_attachments attachment
-            INNER JOIN tool_executions tool
-              ON tool.id=attachment.source_tool_execution_id
-             AND tool.owner_user_id=attachment.owner_user_id
-             AND tool.conversation_id=attachment.conversation_id
-            WHERE tool.run_id=@run_id AND tool.owner_user_id=@owner_user_id
-              AND tool.conversation_id=@conversation_id
-              AND tool.status='succeeded'
-              AND tool.run_sequence < @assistant_run_sequence
-              AND attachment.message_id IS NULL
-            ORDER BY tool.run_sequence, attachment.created_at, attachment.id
-            FOR UPDATE OF attachment;
-            """, connection, transaction))
+        await using (var select = new NpgsqlCommand(BackgroundFiles.PendingSql, connection, transaction))
         {
             AddActiveRunParameters(select, claim);
             select.Parameters.AddWithValue(
                 "assistant_run_sequence", assistantRunSequence);
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
-                pending.Add((reader.GetGuid(0), reader.GetInt64(1)));
+                // A file made in the background that does not fit any more goes with the message after this one.
+                if (!reader.GetBoolean(2) || BackgroundFiles.Fits(pending.Count, pending.Sum(item => item.ByteLength), reader.GetInt64(1)))
+                    pending.Add((reader.GetGuid(0), reader.GetInt64(1)));
         }
         if (pending.Count == 0) return;
         if (pending.Count > AttachmentLimits.MaxFilesPerTurn
@@ -7388,42 +7302,6 @@ internal sealed class RunWorker(
         if (await attach.ExecuteNonQueryAsync(cancellationToken) != pending.Count)
             throw new InvalidOperationException(
                 "Pending assistant attachments changed while being associated.");
-    }
-
-    private static async Task PersistPendingQuestionAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        RunClaim claim,
-        Guid? executionId,
-        CancellationToken cancellationToken)
-    {
-        if (executionId is null) return;
-        _ = await PendingUserQuestionStore.ClearAsync(
-            connection, transaction, claim.OwnerUserId, claim.ConversationId,
-            null, cancellationToken);
-        const string sql = """
-            INSERT INTO pending_user_questions (
-                conversation_id, owner_user_id, run_id, tool_execution_id)
-            SELECT conversation_id, owner_user_id, run_id, id
-            FROM tool_executions
-            WHERE id=@execution_id AND run_id=@run_id
-              AND owner_user_id=@owner_user_id
-              AND conversation_id=@conversation_id
-              AND provider_tool_name='ask_user' AND status='succeeded'
-            ON CONFLICT (conversation_id) DO UPDATE
-            SET owner_user_id=EXCLUDED.owner_user_id,
-                run_id=EXCLUDED.run_id,
-                tool_execution_id=EXCLUDED.tool_execution_id,
-                created_at=clock_timestamp(),
-                reminder_due_at=clock_timestamp() + interval '900 seconds',
-                reminded_at=NULL;
-            """;
-        await using var command = new NpgsqlCommand(sql, connection, transaction);
-        AddActiveRunParameters(command, claim);
-        command.Parameters.AddWithValue("execution_id", executionId.Value);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException(
-                "The completed ask_user call could not be made pending.");
     }
 
     private static void LogProviderTurn(ILogger<RunWorker>? logger, Guid runId, HarnessTurnResult turn)
@@ -7922,6 +7800,7 @@ internal sealed class RunWorker(
         List<HarnessMessage> CurrentRunMessages,
         string? ProviderContinuationId,
         string? ProviderContinuationFingerprint,
+        string? ProviderContinuationForkTurnId,
         ActiveConversationCompaction? Compaction,
         IReadOnlyList<HarnessDurableMessage> DurableMessages,
         IReadOnlyList<HarnessDurableToolExecution> DurableTools,
@@ -7942,8 +7821,12 @@ internal sealed class RunWorker(
         bool Ledger = false,
         // What the user switched among the MCP tools since the last run (McpRunSelection.SinceLastRunAsync).
         string? McpChange = null,
+        // The first turn that a branch runs itself (ConversationBranchNote).
+        bool FirstOfBranch = false,
         // The user's number of subagents (SubagentNumber); null for a subagent and without the subagent tool.
-        SubagentNumber.State? Subagents = null)
+        SubagentNumber.State? Subagents = null,
+        // Which of its questions the user has not answered (PendingUserQuestionStore.NoticeAsync).
+        string? OpenQuestions = null)
     {
         internal int SubagentLimit => Subagents?.Current ?? SubagentNumber.Automatic;
         internal bool Lead => MainAgent && SubagentLimit != 0;
@@ -7955,7 +7838,8 @@ internal sealed class RunWorker(
                 token => SubagentStore.TeamStatusAsync(connectionString, claim, MainAgent, Ledger, token, SubagentLimit),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
-                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange, datesPrompt);
+                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange, datesPrompt, OpenQuestions,
+                FirstOfBranch ? ConversationBranchNote.Text : null);
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,
@@ -7972,6 +7856,8 @@ internal sealed class RunWorker(
         string? ArgumentError = null,
         Guid ExecutionId = default,
         bool Background = false,
+        // With Background: the turn ends once the calls of its step have run (BackgroundStart).
+        bool Yields = false,
         bool Parallel = false,
         int? TimeoutSeconds = null,
         bool SteerOnComplete = false,
@@ -8017,13 +7903,16 @@ internal sealed class RunWorker(
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
-        UserQuestion? Question = null,
         string? TerminalContent = null,
         HarnessImageInput? Image = null,
         HarnessVideoInput? Video = null,
         HarnessAudioInput? Audio = null,
         // Its command goes on as a background job; the rest of its step does not start (AfterMovedCommand).
-        bool Moved = false);
+        bool Moved = false,
+        // It started in the background and its turn ends to wait for it (BackgroundStart).
+        bool Yields = false,
+        // It asked the user: the run ends, and the call waits for its answer (PendingUserQuestionStore).
+        bool Asked = false);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record ToolExecutionContext(
         string ConnectionString,

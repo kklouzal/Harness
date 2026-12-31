@@ -619,6 +619,33 @@ internal sealed partial class MemoryEditQueue
         return results;
     }
 
+    /// <summary>
+    /// The user's corrections and removals (revise, forget) that curation has not applied yet, newest first: the memories
+    /// still say what they change. Never one that curation finished, refused or failed.
+    /// </summary>
+    internal async Task<IReadOnlyList<WaitingChange>> ListWaitingChangesAsync(
+        Guid ownerUserId, Guid agentId, int limit, CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            SELECT action, left(content, 8000), created_at FROM memory_write_candidates
+            WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id AND origin = 'explicit'
+              AND action IN ('revise', 'forget') AND status IN ('pending', 'processing')
+            ORDER BY created_at DESC, id LIMIT @limit;
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("limit", limit);
+        var changes = new List<WaitingChange>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            changes.Add(new(reader.GetString(0), reader.GetString(1), reader.GetDateTime(2)));
+        return changes;
+    }
+
+    internal sealed record WaitingChange(string Action, string Content, DateTime CreatedAt);
+
     // Title and Path: a Wiki page's; null for a saved memory still awaiting curation.
     internal sealed record RecentMemory(Guid Id, string Content, DateTime UpdatedAt, string CurationStatus,
         string? Title = null, string? Path = null);

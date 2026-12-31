@@ -15,6 +15,12 @@ test('expanded successful generation previews that exact tool through the local 
   }
 })
 
+test('a generated video previews its first frame and opens the player', () => {
+  const html = renderToStaticMarkup(createElement(GeneratedToolImage, { tool: { ...tool, providerToolName: 'video_generate' }, expanded: true }))
+  assert.match(html, /<button[^>]* title="Play"/)
+  assert.match(html, /<video aria-label="Generated video"[^>]* preload="metadata" src="\/api\/tool-executions\/specific-tool-id\/video"/)
+})
+
 test('collapsed, unsuccessful and unrelated tools do not load images', () => {
   for (const props of [
     { tool, expanded: false },

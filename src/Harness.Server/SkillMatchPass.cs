@@ -207,7 +207,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
         var tools = new HashSet<string>(StringComparer.Ordinal);
         await using (var command = new NpgsqlCommand($"""
             SELECT {StepColumnsSql} FROM tool_executions t
-            WHERE t.owner_user_id=@owner AND t.completed_at IS NOT NULL AND t.provider_tool_name IS NOT NULL
+            WHERE t.owner_user_id=@owner AND t.completed_at IS NOT NULL AND t.provider_tool_name IS NOT NULL AND t.copied_from_id IS NULL
             ORDER BY t.completed_at DESC LIMIT @limit;
             """, connection))
         {
@@ -312,7 +312,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
                     WHERE m.run_id=r.id AND m.role='user'),''),
                 {NextUserMessageSql("left(message.content,2000)")}
             FROM runs r
-            WHERE r.owner_user_id=@owner AND r.status NOT IN ('queued','running') AND r.completed_at IS NOT NULL
+            WHERE r.owner_user_id=@owner AND r.status NOT IN ('queued','running') AND r.completed_at IS NOT NULL AND r.copied_from_id IS NULL
               AND (r.completed_at,r.id) > (COALESCE(@at,'-infinity'::timestamptz),COALESCE(@run,'00000000-0000-0000-0000-000000000000'::uuid))
               AND r.completed_at < clock_timestamp() - interval '5 minutes'
               AND NOT harness_memory_lookups_blocked(r.owner_user_id,r.conversation_id)

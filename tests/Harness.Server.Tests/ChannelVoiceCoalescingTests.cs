@@ -130,7 +130,7 @@ public sealed class ChannelVoiceCoalescingTests
                      ExecTool.Name, FileTools.EditName, FileTools.CreateName, MemoryTools.EditName, CronTools.EditName,
                      AskUserTool.Name, YieldUntilTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
                      SkillLookupTool.Name, CloakTools.CaptureName, ImageGenerateTool.Name, ImageEditTool.Name,
-                     ImageUpscaleTool.Name, TextToSpeechTool.Name,
+                     ImageUpscaleTool.Name, VideoGenerateTool.Name, TextToSpeechTool.Name,
                      AttachFileTool.Name, MediaViewTool.Name, PlaywrightPageTool.Name, ContextTools.CompactName,
                      SubagentTools.SubagentName, SubagentTools.TeamName
                  })

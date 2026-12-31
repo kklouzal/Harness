@@ -165,9 +165,9 @@ internal sealed class StorageGovernanceStore
               (SELECT count(*) FROM messages WHERE owner_user_id=@owner),
               (SELECT COALESCE(sum(octet_length(content)), 0) FROM messages WHERE owner_user_id=@owner),
               (SELECT count(*) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NOT NULL),
-              (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NOT NULL),
+              (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NOT NULL AND content_of IS NULL),
               (SELECT count(*) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL),
-              (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL),
+              (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL AND content_of IS NULL),
               (SELECT count(*) FROM message_attachments attachment WHERE owner_user_id=@owner AND {StagedEligibilitySql}),
               (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments attachment WHERE owner_user_id=@owner AND {StagedEligibilitySql}),
               (SELECT count(*) FROM agent_memories WHERE owner_user_id=@owner),
@@ -372,6 +372,19 @@ internal sealed class StorageGovernanceStore
                         explicitReconciliation: false, cancellationToken)) completed++;
             }
             catch (AttachmentRetirementCleanupException failure) { failures.Add(failure); }
+        }
+        // A file that a branch shares with its original has no copy of its own to clean up (AttachmentStaging.RetireAsync).
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
+        await using (var shared = new NpgsqlCommand($"""
+            DELETE FROM message_attachments attachment WHERE attachment.owner_user_id=@owner AND attachment.message_id IS NULL
+                AND attachment.created_at<@cutoff AND NOT {ManagedAttachmentRetirements.OwnFileSql("attachment")}
+                AND NOT EXISTS(SELECT 1 FROM run_steering_requests held WHERE held.conversation_id=attachment.conversation_id
+                    AND held.delivery_status='pending' AND attachment.id=ANY(held.attachment_ids));
+            """, ownerDb.Connection))
+        {
+            shared.Parameters.AddWithValue("owner", ownerUserId);
+            shared.Parameters.AddWithValue("cutoff", Cutoff());
+            completed += await shared.ExecuteNonQueryAsync(cancellationToken);
         }
         var candidates = new List<ManagedAttachmentRetirement>();
         var current = new List<ManagedAttachmentRetirement>();

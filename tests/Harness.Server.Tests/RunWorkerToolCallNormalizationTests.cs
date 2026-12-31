@@ -318,7 +318,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var fixture = await CreateFixture();
             try
             {
-                const string received = "{\"prompt\":\"Deploy where?\",\"choices\":[{\"label\":\"Staging\"},{\"label\":\"Production\"}],\"allow_custom_response\":\"true\"}";
+                const string received = "{\"questions\":[{\"prompt\":\"Deploy where?\",\"choices\":[{\"label\":\"Staging\"},{\"label\":\"Production\"}]}],\"intent\":null}";
                 using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
                     Sse(HttpStatusCode.OK, ToolStream("ask_corrected", "Ask-User", received)))));
                 var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
@@ -328,13 +328,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var row = Assert.Single(await ReadCorrectionAuditAsync(fixture.ConnectionString, fixture.RunId));
                 Assert.Equal(("succeeded", AskUserTool.Name, "Ask-User", received), (row.Status, row.ToolName, row.ReceivedName, row.ReceivedArguments));
                 // UI read models and channel delivery both re-parse the stored arguments.
-                var question = AskUserTool.ProjectQuestion(Guid.NewGuid(), row.ToolName, row.Status, row.Arguments);
-                Assert.NotNull(question);
+                Assert.NotEqual(received, row.Arguments);
+                var question = Assert.Single(AskUserTool.ProjectQuestions(Guid.NewGuid(), row.ToolName, row.Status, row.Arguments)!);
                 Assert.True(question.AllowCustomResponse);
                 Assert.Equal(new[] { "Staging", "Production" }, question.Choices.Select(choice => choice.Label));
-                Assert.Null(AskUserTool.ProjectQuestion(Guid.NewGuid(), row.ToolName, row.Status, received));
                 Assert.NotNull(await ReadPendingQuestionId(fixture.ConnectionString, fixture.ConversationId));
-                Assert.EndsWith("You may instead reply with a custom response.",
+                Assert.EndsWith("or in your own words.",
                     (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Messages[^1], StringComparison.Ordinal);
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }

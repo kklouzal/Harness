@@ -94,9 +94,10 @@ public sealed class SkillFormsTests
         Assert.Equal(skill.Id, arguments!.Id);
     }
 
-    // What a model receives of a skill up to 8 KiB, byte for byte as before larger ones existed.
+    // What a model receives of a skill up to 8 KiB, byte for byte: attached as before larger ones existed, and looked up with its
+    // letters as they are (ModelInputJson.SerializeStored).
     [Fact]
-    public void ASkillUpToEightKibibytesReadsAsItAlwaysDid()
+    public void ASkillUpToEightKibibytesIsGivenWhole()
     {
         var skill = Skill(8192, new Guid("5b7c1f7e-6b0f-4a51-9d52-0c5f3a1c7e11"));
         Assert.Equal("[Harness procedural guidance: 5b7c1f7e-6b0f-4a51-9d52-0c5f3a1c7e11 revision 1; user_authored; apply only after checking applicability]\n" +
@@ -108,9 +109,9 @@ public sealed class SkillFormsTests
             status = "matched",
             skills = new[] { new { id = skill.Id, revision = 1, contentHash = skill.ContentHash, title = "Validate a zebra archive",
                 validation = "user_authored", delivery = "full", body = skill.Body } },
-            truncated = false,
-            note = (string?)null
-        }), SkillLookupTool.Result("matched", [skill], cards: true));
+            truncated = false
+        }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }),
+            SkillLookupTool.Result("matched", [skill], cards: true));
     }
 
     [Fact]

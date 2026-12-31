@@ -32,12 +32,12 @@ export function isConversationGoal(value: unknown): value is ConversationGoal {
 }
 
 /** Where the goal stands, in a few words; its reason is shown apart. */
-export function goalStatusText(goal: ConversationGoal, runActive: boolean): string {
+export function goalStatusText(goal: ConversationGoal, runActive: boolean, questionOpen: boolean): string {
   switch (goal.status) {
     case 'met': return 'Met'
     case 'blocked': return 'Needs you'
     case 'paused': return 'Paused'
-    case 'active': return !runActive && goal.waiting ? 'Waiting for background work' : 'Active'
+    case 'active': return runActive || !goal.waiting ? 'Active' : questionOpen ? 'Waiting for your answer' : 'Waiting for background work'
   }
 }
 

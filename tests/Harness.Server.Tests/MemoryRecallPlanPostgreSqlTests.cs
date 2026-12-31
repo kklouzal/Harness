@@ -94,6 +94,9 @@ public sealed partial class MemoryStorePostgreSqlTests(ITestOutputHelper output)
             explain.Parameters.AddWithValue("index_version", AttachmentIndexProjection.Version);
             explain.Parameters.AddWithValue("embedding", Vector(queryVector));
             explain.Parameters.AddWithValue("candidate_limit", 80);
+            explain.Parameters.AddWithValue("in_context", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids[^20..]);
+            explain.Parameters.AddWithValue("current_run", NpgsqlDbType.Uuid, Guid.NewGuid());
+            explain.Parameters.AddWithValue("loaded_through", 0);
             var raw = Assert.IsType<string>(await explain.ExecuteScalarAsync(token));
             output.WriteLine("sample={0}; cache={1}; plan={2}", sample,
                 sample == 0 ? "uncontrolled" : "warm-after-query", raw);

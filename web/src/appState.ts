@@ -105,7 +105,7 @@ export const toolBubblePresentation = (tool: {
   background?: MovedCommand
 }) => {
   const name = tool.providerToolName ?? 'exec'
-  // A command that moved to the background shows how it stands there; the call itself ended with the move.
+  // A call that runs in the background shows how it stands there; the call itself ended when it went there.
   const moved = tool.background
   const completedAt = moved ? moved.completedAt : tool.completedAt
   const exitCode = moved ? moved.exitCode : tool.exitCode
@@ -114,7 +114,8 @@ export const toolBubblePresentation = (tool: {
     ? 'interactive terminal'
     : name === 'playwright_page' || name === 'playwright_act' || name === 'playwright_inspect' ? 'browser' : name
   const phase = moved
-    ? moved.completedAt === null ? 'running in the background' : `${statusWords(moved.status)} in the background`
+    ? moved.status === 'queued' ? 'waiting to start in the background'
+      : moved.completedAt === null ? 'running in the background' : `${statusWords(moved.status)} in the background`
     : tool.status === 'pending'
     ? 'queued'
     : tool.status === 'running'
@@ -125,8 +126,8 @@ export const toolBubblePresentation = (tool: {
     open: tool.status !== 'succeeded',
     phaseNote: moved
       ? moved.completedAt === null
-        ? 'Moved to the background: the command keeps running, and the agent gets its result when it ends.'
-        : 'Ended after it moved to the background. Its output is under Background jobs.'
+        ? 'In the background: the agent does not wait for this call and gets its result when it ends.'
+        : 'Ended in the background. Its output is under Background jobs.'
       : tool.status === 'pending'
       ? 'Arguments received; waiting for Harness to start this tool.'
       : tool.status === 'running'
@@ -442,9 +443,10 @@ const isUserQuestion = (value: unknown): boolean => {
       value.id.length > 50 ||
       typeof value.prompt !== 'string' || !isServerTrimmed(value.prompt) ||
       value.prompt.length === 0 || value.prompt.length > 2_000 ||
-      !Array.isArray(value.choices) || value.choices.length < 2 || value.choices.length > 12 ||
+      !Array.isArray(value.choices) || value.choices.length === 1 || value.choices.length > 12 ||
       typeof value.allowMultiple !== 'boolean' ||
-      typeof value.allowCustomResponse !== 'boolean') return false
+      typeof value.allowCustomResponse !== 'boolean' ||
+      value.choices.length === 0 && !value.allowCustomResponse) return false
   const ids = new Set<string>()
   return value.choices.every((choice) => {
     if (!isRecord(choice) || !isId(choice.id) || !isServerTrimmed(choice.id) ||
@@ -458,6 +460,9 @@ const isUserQuestion = (value: unknown): boolean => {
     return true
   })
 }
+/** One ask_user call's questions (AskUserTool.MaxQuestions). */
+const isUserQuestions = (value: unknown): boolean => Array.isArray(value) && value.length >= 1 && value.length <= 96 &&
+  value.every(isUserQuestion) && new Set(value.map((question) => question.id)).size === value.length
 
 export function isToolCallStart(
   value: unknown,
@@ -606,8 +611,8 @@ const isToolExecution = (tool: unknown, conversationId: string): tool is Snapsho
   isNullableString(tool.error) && isNullableInteger(tool.exitCode) &&
   isTimestamp(tool.requestedAt) && isNullableTimestamp(tool.startedAt) &&
   isNullableTimestamp(tool.completedAt) &&
-  (tool.question === null || isUserQuestion(tool.question)) &&
-  (tool.question === null || tool.status === 'succeeded' && tool.providerToolName === 'ask_user') &&
+  (tool.questions === undefined ||
+    tool.status === 'succeeded' && tool.providerToolName === 'ask_user' && isUserQuestions(tool.questions)) &&
   isRewoundFlag(tool.rewound) && (tool.background === undefined || isMovedCommand(tool.background))
 
 const decodeRows = <T,>(value: unknown, isRow: (row: unknown) => row is T, label: string): T[] => {
@@ -625,19 +630,14 @@ export const decodeConversationRuns = (value: unknown, conversationId: string): 
   decodeRows(value, (row): row is SnapshotRun => isRun(row, conversationId), 'runs')
 export const decodeConversationToolExecutions = (value: unknown, conversationId: string): SnapshotToolExecution[] =>
   decodeRows(value, (row): row is SnapshotToolExecution => isToolExecution(row, conversationId), 'tool executions')
-/** GET .../pending-question: the selected conversation's exact pending question receipt, or null.
- * A receipt for another conversation, or one that is not an answerable question, is invalid. The server
- * returns the conversation's current question, which can already be a newer one than the page named
- * (a new ask_user replaced it before the attention reread): that receipt is valid, and the caller shows
- * nothing for it (earlierPendingQuestion) until the page names it. */
-export function decodePendingQuestionReceipt(value: unknown, conversationId: string): SnapshotToolExecution | null {
-  if (!isRecord(value) || Object.keys(value).length !== 1 || !('question' in value))
-    throw new Error('The pending question receipt returned an invalid response.')
-  const question = value.question
-  if (question === null) return null
-  if (!isToolExecution(question, conversationId) || question.question === null || question.rewound === true)
-    throw new Error('The pending question receipt returned an invalid response.')
-  return question
+/** GET .../pending-question: the exact receipts of the conversation's open ask_user calls, oldest first.
+ * A receipt for another conversation, or one that is not an answerable call, is invalid. The list can already
+ * differ from the attention page's (a call was made or answered in between): the caller shows what the page names. */
+export function decodePendingQuestionReceipts(value: unknown, conversationId: string): SnapshotToolExecution[] {
+  if (!isRecord(value) || Object.keys(value).length !== 1 || !Array.isArray(value.questions) ||
+      !value.questions.every((row) => isToolExecution(row, conversationId) && row.questions !== undefined && row.rewound !== true))
+    throw new Error('The pending questions returned an invalid response.')
+  return value.questions
 }
 export const decodeStagedAttachments = (value: unknown): SnapshotAttachment[] =>
   decodeRows(value, isAttachment, 'attachments')
@@ -721,12 +721,14 @@ export function decodeServerQueuedTurn(value: unknown): import('./serverQueue.ts
   return value
 }
 
-/** POST /queue: the message waits (`queued`) or is a turn (`turn`, decoded by decodeAcceptedTurn). */
+/** POST /queue: the message waits (`queued`), is a turn (`turn`, decoded by decodeAcceptedTurn), or answers a question
+ * for the working agent (`answered`; it is in `pendingSteering` until the agent has it). */
 export function decodeQueueResponse(value: unknown): import('./serverQueue.ts').QueueResponse {
   if (isRecord(value) && value.disposition === 'queued' && isServerQueuedTurn(value.entry))
     return { disposition: 'queued', entry: value.entry }
   if (isRecord(value) && value.disposition === 'turn' && isRecord(value.turn))
     return { disposition: 'turn', turn: value.turn }
+  if (isRecord(value) && value.disposition === 'answered') return { disposition: 'answered' }
   throw new Error('The server returned an invalid result for this message. Retry sends the same request again; it is never sent twice.')
 }
 
@@ -758,7 +760,7 @@ export function isConversationState(
       ('deviceConfirmations' in value && !isDeviceConfirmationList(value.deviceConfirmations)) ||
       ('pendingSteering' in value && !isPendingSteering(value.pendingSteering)) ||
       ('queuedTurns' in value && !isServerQueue(value.queuedTurns)) ||
-      ('queueHold' in value && (!('queuedTurns' in value) || (value.queueHold !== 'question' && value.queueHold !== 'stopped')))) return false
+      ('queueHold' in value && (!('queuedTurns' in value) || value.queueHold !== 'stopped'))) return false
 
   const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
   const runsValid = value.runs.every((run) => isRun(run, conversationId))

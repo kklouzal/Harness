@@ -16,7 +16,9 @@ internal sealed record CodexAppServerExecution(
     IRunSteeringSource? Steering = null,
     Func<IReadOnlyList<CodexAppServerOutputItem>, CancellationToken, Task>? OutputCompletedCallback = null,
     Action<HarnessTurnUsage>? UsageUpdatedCallback = null,
-    GuidanceTransport? Guidance = null);
+    GuidanceTransport? Guidance = null,
+    // The turn goes into a new thread that has ThreadId's turns up to this one; ThreadId itself stays as it is.
+    string? ForkAfterTurnId = null);
 
 internal sealed record CodexAppServerOutputItem(
     bool Reasoning,
@@ -282,7 +284,8 @@ internal sealed class CodexAppServerRuntime(
         string? turnId = null;
         var checkpointRequested = false;
         var checkpointCompleted = false;
-        var threadChanged = execution.ThreadId is null; // Something was sent that adds to the saved thread, or there was none.
+        // Something was sent that adds to the saved thread, or this conversation had none.
+        var threadChanged = execution.ThreadId is null || execution.ForkAfterTurnId is not null;
         try
         {
             lease = await connectionHost.AcquireAsync(
@@ -316,7 +319,12 @@ internal sealed class CodexAppServerRuntime(
                 CodexAppServerProtocol.ThreadResumeResponse resumed;
                 try
                 {
-                    resumed = await connection.RequestAsync<CodexAppServerProtocol.ThreadResumeResponse>(
+                    if (execution.ForkAfterTurnId is { } lastTurn)
+                        resumed = await connection.RequestAsync<CodexAppServerProtocol.ThreadResumeResponse>(
+                            CodexAppServerProtocol.ThreadForkMethod,
+                            new CodexAppServerProtocol.ThreadForkParams(requestedThread, lastTurn, execution.Cwd, execution.Model,
+                                execution.ModelProvider, IsolatedThreadConfig, ExcludeTurns: true), executionTimeout, cancellationToken);
+                    else resumed = await connection.RequestAsync<CodexAppServerProtocol.ThreadResumeResponse>(
                         CodexAppServerProtocol.ThreadResumeMethod,
                         new CodexAppServerProtocol.ThreadResumeParams(
                             ThreadId: requestedThread,
@@ -329,13 +337,20 @@ internal sealed class CodexAppServerRuntime(
                             ExcludeTurns: true), executionTimeout, cancellationToken);
                 }
                 catch (CodexAppServerRemoteException failure) when (failure.Code == -32600
-                    && string.Equals(failure.ExactMessage, $"no rollout found for thread id {requestedThread}", StringComparison.Ordinal))
+                    && (string.Equals(failure.ExactMessage, $"no rollout found for thread id {requestedThread}", StringComparison.Ordinal)
+                        // A fork: the thread no longer has that turn as one of its own.
+                        || execution.ForkAfterTurnId is { } missing
+                            && (failure.ExactMessage == $"turn not found: {missing}"
+                                || failure.ExactMessage?.StartsWith($"lastTurnId '{missing}' ", StringComparison.Ordinal) == true)))
                 {
-                    // The pinned app-server refuses this resume before a turn or tool callback can start.
+                    // The pinned app-server refuses this resume or fork before a turn or tool callback can start.
                     cancellationToken.ThrowIfCancellationRequested();
                     throw new CodexContinuationMissingException(failure);
                 }
-                threadId = RequireMatchingId(resumed.Thread?.Id, execution.ThreadId, "resumed thread");
+                threadId = execution.ForkAfterTurnId is null
+                    ? RequireMatchingId(resumed.Thread?.Id, execution.ThreadId, "resumed thread") : RequireId(resumed.Thread?.Id, "forked thread");
+                if (execution.ForkAfterTurnId is not null && threadId == requestedThread)
+                    throw new CodexAppServerProtocolException("Codex app-server thread/fork returned the thread it was to fork.");
                 nativeModel = RequireBoundedId(resumed.Model, "model", ProviderConfig.MaxModelLength);
                 nativeCwd = RequireNativeCwd(resumed.Cwd);
             }

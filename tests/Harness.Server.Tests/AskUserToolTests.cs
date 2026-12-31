@@ -23,11 +23,11 @@ public sealed class AskUserToolTests
             return arguments!;
         }
         Assert.Equal("The plan is ready. Switch to Build?\n\n" + AskUserTool.ChannelBuildModeHint,
-            AskUserTool.ToChannelQuestion(id, Parse("The plan is ready. Switch to Build?", true)).Prompt);
-        Assert.Equal("Which one?", AskUserTool.ToChannelQuestion(id, Parse("Which one?", false)).Prompt);
+            Assert.Single(AskUserTool.ToChannelQuestions(id, Parse("The plan is ready. Switch to Build?", true))).Prompt);
+        Assert.Equal("Which one?", AskUserTool.ToChannelQuestions(id, Parse("Which one?", false))[0].Prompt);
         var full = new string('x', ChannelPresentationContract.MaxQuestionPromptCharacters);
-        Assert.Equal(full, AskUserTool.ToChannelQuestion(id, Parse(full, true)).Prompt);
-        Assert.Equal("The plan is ready. Switch to Build?", AskUserTool.ToQuestion(id, Parse("The plan is ready. Switch to Build?", true)).Prompt);
+        Assert.Equal(full, AskUserTool.ToChannelQuestions(id, Parse(full, true))[0].Prompt);
+        Assert.Equal("The plan is ready. Switch to Build?", AskUserTool.ToQuestions(id, Parse("The plan is ready. Switch to Build?", true))[0].Prompt);
     }
 
     [Fact]
@@ -35,21 +35,26 @@ public sealed class AskUserToolTests
     {
         var json = JsonSerializer.Serialize(new
         {
-            prompt = "Which environments should I deploy?",
-            choices = new object[]
+            questions = new[]
             {
-                new { label = "Staging", description = "Internal validation" },
-                new { label = "Production" }
-            },
-            allow_multiple = true,
-            allow_custom_response = true
+                new
+                {
+                    prompt = "Which environments should I deploy?",
+                    choices = new object[]
+                    {
+                        new { label = "Staging", description = "Internal validation" },
+                        new { label = "Production" }
+                    },
+                    allow_multiple = true
+                }
+            }
         });
 
         Assert.True(AskUserTool.TryParseArguments(
             json, out var arguments, out var error), error);
         Assert.NotNull(arguments);
-        var question = AskUserTool.ToQuestion(
-            Guid.Parse("123e4567-e89b-42d3-a456-426614174000"), arguments!);
+        var question = Assert.Single(AskUserTool.ToQuestions(
+            Guid.Parse("123e4567-e89b-42d3-a456-426614174000"), arguments!));
         Assert.Equal("123e4567e89b42d3a456426614174000", question.Id);
         Assert.True(question.AllowMultiple);
         Assert.True(question.AllowCustomResponse);
@@ -58,9 +63,8 @@ public sealed class AskUserToolTests
             "Which environments should I deploy?\n\n" +
             "1. Staging — Internal validation\n" +
             "2. Production\n\n" +
-            "Reply with one or more numbers separated by commas.\n" +
-            "You may instead reply with a custom response.",
-            AskUserTool.AssistantContent(question));
+            "Answer with one or more numbers separated by commas, or in your own words.",
+            AskUserTool.AssistantContent([question]));
         using var providerResult = JsonDocument.Parse(AskUserTool.ProviderResult());
         Assert.Equal("awaiting_user",
             providerResult.RootElement.GetProperty("status").GetString());
@@ -84,7 +88,7 @@ public sealed class AskUserToolTests
         Assert.Contains("not a coding conversation", AskUserTool.IntentRefusal(arguments, false, CodingMode.Build));
         Assert.Contains("already in Build mode", AskUserTool.IntentRefusal(arguments, true, CodingMode.Build));
         // The intent is not part of the projected question: every surface renders it unchanged.
-        var question = AskUserTool.ProjectQuestion(Guid.NewGuid(), AskUserTool.Name, "succeeded", asked)!;
+        var question = Assert.Single(AskUserTool.ProjectQuestions(Guid.NewGuid(), AskUserTool.Name, "succeeded", asked)!);
         Assert.Equal(["Yes", "Not yet"], question.Choices.Select(choice => choice.Label));
     }
 
@@ -115,16 +119,17 @@ public sealed class AskUserToolTests
             {"prompt":"  Which target?\n","choices":["Staging",{"label":" Production ","description":""},{"label":"Neither","description":null}]}
             """;
         Assert.True(AskUserTool.TryParseArguments(json, out var arguments, out var error), error);
-        Assert.Equal("Which target?", arguments!.Prompt);
-        Assert.Equal(["Staging", "Production", "Neither"], arguments.Choices.Select(choice => choice.Label));
-        Assert.All(arguments.Choices, choice => Assert.Null(choice.Description));
+        var asked = Assert.Single(arguments!.Questions);
+        Assert.Equal("Which target?", asked.Prompt);
+        Assert.Equal(["Staging", "Production", "Neither"], asked.Choices.Select(choice => choice.Label));
+        Assert.All(asked.Choices, choice => Assert.Null(choice.Description));
         Assert.Contains("{\"label\":", arguments.Note, StringComparison.Ordinal);
         Assert.Contains("omit description", arguments.Note, StringComparison.Ordinal);
         using var result = JsonDocument.Parse(AskUserTool.ProviderResult(arguments.Note));
         Assert.Equal("awaiting_user", result.RootElement.GetProperty("status").GetString());
         Assert.Equal(arguments.Note, result.RootElement.GetProperty("note").GetString());
-        var projected = AskUserTool.ProjectQuestion(Guid.NewGuid(), AskUserTool.Name, "succeeded", json);
-        Assert.Equal(["Staging", "Production", "Neither"], projected!.Choices.Select(choice => choice.Label));
+        var projected = Assert.Single(AskUserTool.ProjectQuestions(Guid.NewGuid(), AskUserTool.Name, "succeeded", json)!);
+        Assert.Equal(["Staging", "Production", "Neither"], projected.Choices.Select(choice => choice.Label));
 
         Assert.True(AskUserTool.TryParseArguments(
             "{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}]}", out arguments, out _));
@@ -132,21 +137,56 @@ public sealed class AskUserToolTests
         Assert.DoesNotContain("note", AskUserTool.ProviderResult(arguments.Note), StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void ArgumentAliasesTargetDeclaredFieldsOnly()
+    // One question's fields at the top level, in either spelling: stored calls have this form, and models write it from habit.
+    [Theory]
+    [InlineData("""{"prompt":"Which?","choices":[{"label":"A"},{"label":"B"}],"allow_multiple":true,"allow_custom_response":false}""")]
+    [InlineData("""{"question":"Which?","options":["A","B"],"multiSelect":"true","header":"Pick"}""")]
+    [InlineData("""{"questions":[{"question":"Which?","options":[{"label":"A"},{"label":"B"}],"multiSelect":true,"header":"Pick"}]}""")]
+    public void TheEarlierFormAndOtherAgentsNamesAreTheSameQuestion(string json)
     {
-        var properties = AskUserTool.ToolDefinition.InputSchema.GetProperty("properties");
-        Assert.Equal(new Dictionary<string, string>
+        Assert.True(AskUserTool.TryParseArguments(json, out var arguments, out var error), error);
+        var question = Assert.Single(AskUserTool.ToQuestions(Guid.NewGuid(), arguments!));
+        Assert.Equal("Which?", question.Prompt);
+        Assert.Equal(["A", "B"], question.Choices.Select(choice => choice.Label));
+        Assert.True(question.AllowMultiple);
+        // Whatever a call says about it, an answer in the user's own words is always possible.
+        Assert.True(question.AllowCustomResponse);
+    }
+
+    [Fact]
+    public void ACallAsksUpToNinetySixQuestionsWithAndWithoutChoices()
+    {
+        static string Ask(int count) => JsonSerializer.Serialize(new { questions = Enumerable.Range(1, count).Select(number => new { prompt = $"Question {number}?" }) });
+        Assert.True(AskUserTool.TryParseArguments(Ask(AskUserTool.MaxQuestions), out var arguments, out var error), error);
+        var execution = Guid.NewGuid();
+        var questions = AskUserTool.ToQuestions(execution, arguments!);
+        Assert.Equal(96, questions.Count);
+        Assert.Equal(execution.ToString("N"), questions[0].Id);
+        // Each question has an identity of its own, the same at every reading and valid as a channel control's.
+        Assert.Equal(96, questions.Select(question => question.Id).Distinct().Count());
+        Assert.Equal(questions.Select(question => question.Id), AskUserTool.ToQuestions(execution, arguments!).Select(question => question.Id));
+        Assert.All(questions.Skip(1), question => Assert.Matches("^[0-9a-f]{12}5[0-9a-f]{3}[89ab][0-9a-f]{15}$", question.Id));
+        Assert.All(questions, question => Assert.Empty(question.Choices));
+        foreach (var count in new[] { 0, AskUserTool.MaxQuestions + 1 })
         {
-            ["question"] = "prompt",
-            ["options"] = "choices",
-            ["multiSelect"] = "allow_multiple"
-        }, AskUserTool.ArgumentAliases);
-        Assert.All(AskUserTool.ArgumentAliases, alias =>
-        {
-            Assert.True(properties.TryGetProperty(alias.Value, out _));
-            Assert.False(properties.TryGetProperty(alias.Key, out _));
-        });
+            Assert.False(AskUserTool.TryParseArguments(Ask(count), out _, out error));
+            Assert.Contains("1 to 96", error);
+        }
+    }
+
+    [Fact]
+    public void SeveralQuestionsReadAsOneNumberedReply()
+    {
+        const string json = """
+            {"questions":[{"prompt":"Which color?","choices":[{"label":"Red","description":"Warm"},{"label":"Blue"}]},
+                {"prompt":"Which sizes?","choices":[{"label":"S"},{"label":"M"}],"allow_multiple":true},{"prompt":"What is its name?"}]}
+            """;
+        Assert.True(AskUserTool.TryParseArguments(json, out var arguments, out var error), error);
+        Assert.Equal("I have 3 questions:\n\n1. Which color? (Red / Blue)\n\n2. Which sizes? (one or more of: S / M)\n\n3. What is its name?",
+            AskUserTool.AssistantContent(AskUserTool.ToQuestions(Guid.NewGuid(), arguments!)));
+        // The Build-mode request is one question by itself: its answer switches the mode.
+        Assert.False(AskUserTool.TryParseArguments(json.TrimEnd()[..^1] + ",\"intent\":\"request_build_mode\"}", out _, out error));
+        Assert.Contains("exactly one question", error);
     }
 
     [Theory]
@@ -155,8 +195,12 @@ public sealed class AskUserToolTests
     [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"\"}]}", "choice 2 requires a nonblank label")]
     [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"Same\"},{\"label\":\"Same\"}]}", "'Same' appears more than once")]
     [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"}]}", "2 to 12")]
-    [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}],\"allow_multiple\":\"yes\"}", "must be booleans")]
-    public void RejectionsNameTheFieldToChange(string json, string expected)
+    [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}],\"allow_multiple\":\"yes\"}", "allow_multiple must be a boolean")]
+    [InlineData("{\"questions\":[{\"prompt\":\"Q?\"},{\"prompt\":\"\"}]}", "question 2: requires prompt")]
+    [InlineData("{\"questions\":[{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"text\":\"B\"}]}]}", "question 1: choice 2")]
+    [InlineData("{\"questions\":[{\"prompt\":\"Q?\"}],\"prompt\":\"Also?\"}", "unsupported property 'prompt'")]
+    [InlineData("{\"questions\":[{\"prompt\":\"Q?\",\"question\":\"Also?\"}]}", "both 'question' and 'prompt'")]
+    public void RejectionsNameTheQuestionAndTheFieldToChange(string json, string expected)
     {
         Assert.False(AskUserTool.TryParseArguments(json, out var arguments, out var error));
         Assert.Null(arguments);
@@ -193,17 +237,16 @@ public sealed class AskUserToolTests
             {"prompt":"Choose a target.","choices":[{"label":"Staging"},{"label":"Production"}],"allow_custom_response":true}
             """;
 
-        var question = AskUserTool.ProjectQuestion(
-            executionId, AskUserTool.Name, "succeeded", json);
+        var question = Assert.Single(AskUserTool.ProjectQuestions(
+            executionId, AskUserTool.Name, "succeeded", json)!);
 
-        Assert.NotNull(question);
         Assert.Equal(executionId.ToString("N"), question.Id);
         Assert.Equal("Choose a target.", question.Prompt);
         Assert.True(question.AllowCustomResponse);
-        Assert.Null(AskUserTool.ProjectQuestion(executionId, "exec", "succeeded", json));
-        Assert.Null(AskUserTool.ProjectQuestion(executionId, AskUserTool.Name, "failed", json));
-        Assert.Null(AskUserTool.ProjectQuestion(executionId, AskUserTool.Name, "succeeded", "{}"));
-        Assert.Null(AskUserTool.ProjectQuestion(executionId, AskUserTool.Name, "succeeded", null));
+        Assert.Null(AskUserTool.ProjectQuestions(executionId, "exec", "succeeded", json));
+        Assert.Null(AskUserTool.ProjectQuestions(executionId, AskUserTool.Name, "failed", json));
+        Assert.Null(AskUserTool.ProjectQuestions(executionId, AskUserTool.Name, "succeeded", "{}"));
+        Assert.Null(AskUserTool.ProjectQuestions(executionId, AskUserTool.Name, "succeeded", null));
     }
 
     [Fact]

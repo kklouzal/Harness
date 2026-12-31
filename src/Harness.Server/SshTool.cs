@@ -52,16 +52,19 @@ internal static class SshTool
                     minimum = 1,
                     maximum = MaximumTimeoutSeconds,
                     description = $"run only: per host, default {DefaultTimeoutSeconds}. A host that runs longer is reported timed_out."
-                }
+                },
+                background = BackgroundStart.BackgroundSchema,
+                yield = BackgroundStart.YieldSchema
             },
             required = new[] { "action" },
             additionalProperties = false
         }), RequiresStrictArguments: false);
 
-    internal sealed record Arguments(string Action, string? Match, IReadOnlyList<string> Targets, string? Command, int TimeoutSeconds);
+    internal sealed record Arguments(string Action, string? Match, IReadOnlyList<string> Targets, string? Command, int TimeoutSeconds,
+        BackgroundStart Start = default);
 
     private static readonly string[] ListFields = ["action", "match"];
-    private static readonly string[] RunFields = ["action", "targets", "command", "timeout_seconds"];
+    private static readonly string[] RunFields = ["action", "targets", "command", "timeout_seconds", .. BackgroundStart.Properties];
 
     internal static bool TryParseArguments(string json, out Arguments? arguments, out string? error)
     {
@@ -81,7 +84,9 @@ internal static class SshTool
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in root.EnumerateObject())
             {
-                if (!fields.Contains(property.Name, StringComparer.Ordinal))
+                // A list answers at once, so the default it may carry changes nothing.
+                if (!fields.Contains(property.Name, StringComparer.Ordinal)
+                    && !(BackgroundStart.Properties.Contains(property.Name) && property.Value.ValueKind == JsonValueKind.False))
                     return Fail($"{action} does not accept {DescribeField(property.Name)}; its fields are {string.Join(", ", fields)}", out error);
                 if (!seen.Add(property.Name)) return Fail($"arguments repeat '{property.Name}'", out error);
             }
@@ -115,7 +120,12 @@ internal static class SshTool
             if (root.TryGetProperty("timeout_seconds", out var timeoutValue)
                 && (timeoutValue.ValueKind != JsonValueKind.Number || !timeoutValue.TryGetInt32(out timeout) || timeout is < 1 or > MaximumTimeoutSeconds))
                 return Fail($"timeout_seconds must be an integer from 1 to {MaximumTimeoutSeconds} (a JSON number, not a string)", out error);
-            arguments = new(action, null, targets, command, timeout);
+            if (!BackgroundStart.TryRead(root, Name, out var start, out error))
+            {
+                error += " Nothing was run.";
+                return false;
+            }
+            arguments = new(action, null, targets, command, timeout, start);
             return true;
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException or ArgumentException)

@@ -273,6 +273,37 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("cancel", (await second.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
                 Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, cancelPress.Id));
 
+                // Beside an open question of the agent (ask_user) a typed number could mean either, so only a reply to the
+                // request's message answers the request.
+                await ExecuteAsync(cs, """
+                    WITH call AS (
+                        INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id,
+                            provider_turn_id, provider_tool_name, provider_arguments_json, command, status, provider_result_content, exit_code,
+                            requested_at, started_at, completed_at)
+                        SELECT gen_random_uuid(), r.owner_user_id, c.agent_id, r.conversation_id, r.id, 900, 900, 'ask', gen_random_uuid(), 'ask_user',
+                            '{"questions":[{"prompt":"Which color?","choices":["Red","Blue"]}]}', 'ask_user', 'succeeded', '{"status":"awaiting_user"}', 0,
+                            clock_timestamp(), clock_timestamp(), clock_timestamp()
+                        FROM runs r JOIN conversations c ON c.id=r.conversation_id WHERE r.id=@id
+                        RETURNING conversation_id, owner_user_id, run_id, id)
+                    INSERT INTO pending_user_questions (conversation_id, owner_user_id, run_id, tool_execution_id)
+                    SELECT conversation_id, owner_user_id, run_id, id FROM call;
+                    """, fixture.RunId);
+                answered = Ask(fixture, Form("One more question?", EnumSchema), token);
+                id = await PendingAsync(fixture, "One more question?");
+                var either = await ReceiveAndProcessAsync(fixture, Envelope("either", "allowed", "1"), token);
+                Assert.Equal("received/waiting_for_earlier_message", await Disposition(fixture, either.Id));
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
+                    either.Id, fixture.OwnerId);
+                await ExecuteAsync(cs, """
+                    UPDATE channel_outbox SET status='sent', dispatched_at=clock_timestamp(), external_message_id='request-card' WHERE source_elicitation_id=@id
+                    """, id);
+                await ReceiveAndProcessAsync(fixture, Envelope("reply", "allowed", "1") with
+                {
+                    RepliedTo = new("request-card", "bot", DateTime.UtcNow, "Question")
+                }, token);
+                Assert.Equal("staging", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Content!["target"].GetString());
+                Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pending_user_questions WHERE conversation_id=@id", fixture.ConversationId));
+
                 // No answer became a turn or steering: the run's input and the conversation's runs are unchanged.
                 Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", fixture.ConversationId));
                 Assert.Equal("Ship the release", await ScalarAsync<string>(cs, "SELECT string_agg(content, '|') FROM messages WHERE run_id=@id AND role='user'", fixture.RunId));
