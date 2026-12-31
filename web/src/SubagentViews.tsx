@@ -659,12 +659,16 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     setQuestions(current => ({ ...current, problem: null, open: current.open.filter(tool => tool.id !== executionId),
       sent: new Set([...current.sent].filter(id => id !== executionId)) }))
   }
+  // The same answer sent again after a lost response is the same request, which the server resolves to the first one.
+  const answerRequests = useRef(new Map<string, { content: string; requestId: string }>())
   const answerQuestion = useStableCallback((executionId: string, content: string) => {
     if (!openQuestionIds.has(executionId) || questions.sent.has(executionId)) return false
     setQuestions(current => ({ ...current, problem: null, sent: new Set(current.sent).add(executionId) }))
-    // A working run gets the answer handed over; otherwise the answer is the next turn.
-    api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/${activeRun ? 'queue' : 'turns'}`,
-      jsonRequest({ content, requestId: createRequestId(), answerToQuestionId: executionId }))
+    const earlier = answerRequests.current.get(executionId)
+    const request = earlier?.content === content ? earlier : { content, requestId: createRequestId() }
+    answerRequests.current.set(executionId, request)
+    // This route gives the answer to a run that can take it, or admits it as the next turn.
+    api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/queue`, jsonRequest({ ...request, answerToQuestionId: executionId }))
       .then(() => questionSettled(executionId))
       .catch((reason: unknown) => setQuestions(current => ({ ...current, problem: failureText(reason, 'The answer could not be sent.'),
         sent: new Set([...current.sent].filter(id => id !== executionId)) })))
@@ -758,8 +762,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     </div>
     <JumpToLatest following={history.following} jump={history.jumpToLatest} />
     </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock>
-    {answers && <OpenQuestions action={null} agentName={assistantName} directId={activeRun ? null : questions.open.find(tool => tool.runId === latestRun?.id)?.id ?? null}
-      locked={null} note={activeRun ? `This ${noun} is working and gets your answer when it can take it.` : null} onAnswer={answerQuestion} onDismiss={dismissQuestion}
+    {answers && <OpenQuestions action={null} agentName={assistantName} directId={!activeRun && questions.open.length === 1 && questions.open[0]!.runId === latestRun?.id ? questions.open[0]!.id : null}
+      locked={null} note={activeRun ? `This ${noun} is working. An answer it cannot take now is refused and stays here, so you can send it when the run ends.` : null} onAnswer={answerQuestion} onDismiss={dismissQuestion}
       sentIds={questions.sent} tools={questions.open} />}
   </>
 }

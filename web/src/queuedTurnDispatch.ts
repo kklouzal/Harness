@@ -97,10 +97,11 @@ export function applyAcceptedTurn(environment: AcceptedTurnEnvironment, conversa
  * Run on each change of the selected conversation's queue or run observation.
  *
  * With no run active the head is sent as a turn (POST /turns). While one is active, it goes to POST /queue at once: the
- * server keeps a message and sends it when that run ends (or, if the run ended meanwhile, admits it there and then), and
- * gives an answer to a question to the working agent. A message bound to a chosen context waits here for the run to
- * end. Either request carries the turn's id as its request ID, so a repeated one, on either route, resolves to the entry,
- * answer or turn the first one made.
+ * server keeps a message and sends it when that run ends (or, if the run ended meanwhile, admits it there and then). A
+ * message bound to a chosen context waits here for the run to end. Either request carries the turn's id as its request
+ * ID, so a repeated one, on either route, resolves to the entry or turn the first one made. The answer to a question
+ * always goes to /queue, which gives it to the working agent or admits it as a turn: only that route knows a repeated
+ * answer that a run got, whose question is no longer open.
  */
 export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): void {
   const {
@@ -230,7 +231,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
     }
     return undefined
   })
-  void send(queueable && Boolean(activeRun)).finally(() => {
+  void send(queueable && (Boolean(activeRun) || turn.answerToQuestionId !== undefined)).finally(() => {
     if (!dispatchingConversationIdsRef.current.has(conversationId)) return
     dispatchingConversationIdsRef.current.delete(conversationId)
   })

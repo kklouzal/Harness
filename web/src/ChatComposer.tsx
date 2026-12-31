@@ -74,6 +74,8 @@ type ChatComposerProps = {
   stageMcpAttachments: (conversationId: string, attachments: Attachment[]) => void
   /** History is loading or empty, so there is no context to clear or compact. */
   contextEmpty: boolean
+  /** Questions of the agent wait for an answer: Clear context says that it closes them. */
+  questionsOpen: boolean
   contextStatus: string
   latestRun: Run | null
   activeRun: Run | null
@@ -113,7 +115,7 @@ export const ChatComposer = memo(function ChatComposer({
   queuedEditBusy, queuedEditProblem,
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments,
   stagedSkills, skillNote, attachSkill, removeStagedSkill, uploadingAttachments,
-  attachmentError, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
+  attachmentError, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, questionsOpen, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, expandTools, setExpandTools, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, showChatter, setShowChatter, showUsage, setShowUsage, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
@@ -570,7 +572,7 @@ export const ChatComposer = memo(function ChatComposer({
         <ContextActions key={selectedConversationId} attachmentLimits={attachmentLimitsText}
           clear={clearConversationContext} compact={compactConversation} clearing={clearingContext} compacting={manualCompacting}
           blocked={idleActionBlocked ?? (contextEmpty ? 'Available once the conversation has loaded messages.' : null)}
-          held={Boolean(queueHold && queuedTurns.length)} status={contextStatus} />
+          held={Boolean(queueHold && queuedTurns.length)} questionsOpen={questionsOpen} status={contextStatus} />
         <button aria-describedby={switchingProvider ? 'selection-pending' : waitingForContext ? 'conversation-context-status' : undefined}
           className="message-submit" disabled={switchingProvider || savingEdit || Boolean(queuedEditProblem) || (editedTurn
           ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
@@ -638,7 +640,7 @@ export function TranscriptViewToggles({ expandReasoningBlocks, expandTools, show
 
 /** Phones group the infrequent context operations behind one control. The
  * same actions and confirmation apply at either width, scoped to this chat. */
-function ContextActions({ clear, compact, clearing, compacting, blocked, held, status, attachmentLimits }: {
+function ContextActions({ clear, compact, clearing, compacting, blocked, held, questionsOpen, status, attachmentLimits }: {
   attachmentLimits: string
   clear: () => void
   compact: () => void
@@ -646,11 +648,12 @@ function ContextActions({ clear, compact, clearing, compacting, blocked, held, s
   compacting: boolean
   blocked: string | null
   held: boolean
+  questionsOpen: boolean
   status: string
 }) {
   const [open, setOpen] = useState(false)
   const disabled = blocked !== null || clearing || compacting
-  const clearNote = 'The transcript stays visible, but the next message starts with no prior conversation context.'
+  const clearNote = `The transcript stays visible, but the next message starts with no prior conversation context.${questionsOpen ? ' The agent’s open questions close unanswered.' : ''}`
   const compactNote = 'Summarize older conversation history using the current provider settings.'
   const heldNote = held ? ' Queued messages stay queued.' : ''
   const clearButton = <ConfirmButton className="manual-compaction" confirmLabel="Confirm clear" disabled={disabled}

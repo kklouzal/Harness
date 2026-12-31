@@ -101,11 +101,11 @@ test('with no run active a message is sent as a turn; the queue answers with a t
   assert.deepEqual(ended.requests.map((request) => request.path), [`/api/conversations/${conversationId}/queue`])
   assert.deepEqual(ended.queue(), [])
   assert.deepEqual(published, ['turn'])
-  // So is the answer to a question.
-  const answer = environment([{ id: 'queued-6', content: 'Yes', answerToQuestionId: 'question-1', phase: 'pending' }], async () => turn)
+  // The answer to a question takes the queue's route with no run too: one route, so a repeated request finds the first one.
+  const answer = environment([{ id: 'queued-6', content: 'Yes', answerToQuestionId: 'question-1', phase: 'pending' }], async () => ({ disposition: 'turn', turn }))
   dispatchQueuedHead(answer.value)
   await settled()
-  assert.equal(answer.requests[0]!.path, `/api/conversations/${conversationId}/turns`)
+  assert.equal(answer.requests[0]!.path, `/api/conversations/${conversationId}/queue`)
   assert.deepEqual(answer.queue(), [])
 })
 

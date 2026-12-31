@@ -867,11 +867,12 @@ async function route(state, request) {
         createdAt: stamp(51) }, run: { ...state.transcripts[id].runs[0], id: uuid(45), status: 'queued', startedAt: null, completedAt: null,
         createdAt: stamp(51) }, restoredFiles: 2, checkpointSequence: 4 }, 202)
     }
-    if (tail === 'turns' && method === 'POST') {
+    if ((tail === 'turns' || tail === 'queue') && method === 'POST') {
       const request = body()
-      return json({ message: { id: uuid(803), conversationId: id, runId: uuid(44), runSequence: 0, role: 'user', content: request.content,
+      const turn = { message: { id: uuid(803), conversationId: id, runId: uuid(44), runSequence: 0, role: 'user', content: request.content,
         createdAt: stamp(50) }, run: { ...state.transcripts[id].runs[0], id: uuid(44), status: 'queued', startedAt: null, completedAt: null,
-        createdAt: stamp(50) } }, 202)
+        createdAt: stamp(50) } }
+      return json(tail === 'queue' ? { disposition: 'turn', turn } : turn, 202)
     }
     if (tail === 'exec-jobs') return json(state.execJobs?.[id] ?? [])
     const execJob = tail.startsWith('exec-jobs/') && state.execJobs?.[id]?.find(item => tail === `exec-jobs/${item.id}`)
@@ -2075,10 +2076,10 @@ try {
       await card.getByRole('button', { name: 'Switch to Build' }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'build')
       const deadline = Date.now() + 5000
-      while (!state.bodies.some(item => item.path === `/api/conversations/${c2}/turns`) && Date.now() < deadline) await page.waitForTimeout(50)
+      while (!state.bodies.some(item => item.path === `/api/conversations/${c2}/queue`) && Date.now() < deadline) await page.waitForTimeout(50)
       assert.deepEqual(state.bodies.filter(item => item.path === `/api/conversations/${c2}/coding/mode`).map(item => item.body),
         [{ mode: 'build', revision: 2, cancelRunning: false }])
-      const turn = state.bodies.find(item => item.path === `/api/conversations/${c2}/turns`)?.body
+      const turn = state.bodies.find(item => item.path === `/api/conversations/${c2}/queue`)?.body
       assert.equal(turn?.answerToQuestionId, questionTool)
       assert.match(turn?.content ?? '', /^Switched to Build mode/)
     })

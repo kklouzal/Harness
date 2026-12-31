@@ -7,7 +7,7 @@ import { scopedStorage, type ScopedStorage } from './accountStorage.ts'
 import { ConfirmButton } from './AppPrimitives.tsx'
 import { COMPOSER_MAX_LENGTH, shouldSubmitComposerKey } from './appState.ts'
 import type { UserQuestion } from './appTypes.ts'
-import { answerMessage, questionAnswer, type QuestionEntry, type QuestionTool } from './askUser.ts'
+import { answerMessage, answersExcess, questionAnswer, type QuestionEntry, type QuestionTool } from './askUser.ts'
 import { formatDateTime } from './dateTime.ts'
 import { Icon } from './icons.tsx'
 import { readQuestionDraft, writeQuestionDraft, type QuestionDraft } from './questionDrafts.ts'
@@ -30,6 +30,8 @@ type FormProps = {
   directId: string | null
   /** Answers on their way to the server. */
   sentIds: ReadonlySet<string>
+  /** Those of them that failed and wait in the message queue below for the person to send them again or drop them. */
+  failedIds?: ReadonlySet<string>
   /** Why nothing can be answered right now, in a few words. */
   locked: string | null
   /** When the agent gets an answer given now, while it works. */
@@ -73,7 +75,7 @@ export const OpenQuestions = memo(function OpenQuestions({ tools, agentName, ...
 const touch = () => typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches
 
 /** One call: its only question, or its questions one at a time and then an overview, from which they are sent. */
-function QuestionForm({ tool, directId, sentIds, locked, note, action, onAnswer, onDismiss }: FormProps & { tool: QuestionTool }) {
+function QuestionForm({ tool, directId, sentIds, failedIds, locked, note, action, onAnswer, onDismiss }: FormProps & { tool: QuestionTool }) {
   const { questions } = tool
   const storage = useQuestionStorage()
   const [draft, setDraft] = useState(() => readQuestionDraft(storage, tool.id, questions))
@@ -138,7 +140,7 @@ function QuestionForm({ tool, directId, sentIds, locked, note, action, onAnswer,
     try { await onDismiss(tool.id) } finally { setDismissing(false) }
   }
 
-  const status = sent ? 'Sending your answer…' : dismissing ? 'Dismissing…' : quick?.busy ? 'Switching to Build…'
+  const status = failedIds?.has(tool.id) ? 'Your answer was not sent. Retry, edit or delete it in the list below.' : sent ? 'Sending your answer…' : dismissing ? 'Dismissing…' : quick?.busy ? 'Switching to Build…'
     : locked ?? 'Waiting for your answer'
   const question = questions[draft.step]
   const last = draft.step === questions.length - 1
@@ -173,8 +175,9 @@ function QuestionForm({ tool, directId, sentIds, locked, note, action, onAnswer,
           : <button className="primary-button" disabled={busy} onClick={quick.run} type="button">{quick.busy ? 'Switching…' : quick.label}</button>}
         <small>{quick.detail}</small>
       </div>}
-      {answered > 0 && message === null && (!several || overview) && <p className="error" role="alert">
-        This is too long for one message ({COMPOSER_MAX_LENGTH.toLocaleString()} characters). Shorten what you typed.</p>}
+      {answered > 0 && message === null && <p className="error" role="alert">
+        {several ? 'Your answers together are' : 'Your answer is'} too long for one message ({COMPOSER_MAX_LENGTH.toLocaleString()} characters).
+        Shorten what you typed by {answersExcess(answers).toLocaleString()} or more.</p>}
       <div className="ask-user-actions">
         <button aria-describedby={overview ? `${id}-overview` : undefined} className={`ask-user-submit${skips ? ' secondary-button' : ''}`} disabled={busy || (!several || overview) && message === null} type="submit">
           {!several ? 'Send answer' : overview ? 'Send answers' : fromOverview ? 'Back to overview' : skips ? 'Skip' : last ? 'Check answers' : 'Next'}

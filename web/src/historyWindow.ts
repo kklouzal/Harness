@@ -197,8 +197,9 @@ type HeldRows = RunRows & { runs: readonly RunKey[] }
 /** The floor a view that follows the newest history moves to once it holds more than HISTORY_RELEASE_ITEMS messages and
  * tool rows, so that each repair keeps reading about one window instead of everything that arrived while it was open:
  * where the newest window of HISTORY_WINDOW_ITEMS starts among the held rows, counted and cut as `history-window` does
- * (whole runs, or inside the newest run when it alone is larger, at a provider turn). Undefined when nothing would be released. The rows before it are released (historyRelease) and read again
- * as the next older window, so the server keeps every one of them. */
+ * (whole runs, or inside the newest run when it alone is larger, at a provider turn). Undefined when nothing would be
+ * released. The rows before it are released (historyRelease) and read again as the next older window, so the server keeps
+ * every one of them. */
 export function releasedHistoryFloor(floor: HistoryFloor | undefined, rows: HeldRows): HistoryFloor | undefined {
   if (floor === undefined || rows.messages.length + rows.toolExecutions.length <= HISTORY_RELEASE_ITEMS) return undefined
   const items = new Map<string, number>()

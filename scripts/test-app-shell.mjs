@@ -5472,6 +5472,12 @@ try {
       for (const control of [typed, submit, dismiss]) assert.equal(await control.isEnabled(), true)
       assert.deepEqual(bodies, [])
     })
+    await check('Clear context says that it closes the open question', async () => {
+      await page.getByRole('button', { name: 'Clear context', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'The agent’s open questions close unanswered.' }).waitFor()
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+      assert.deepEqual(bodies, [])
+    })
     await check(`an ordinary message leaves the ${earlier ? 'earlier' : 'loaded'} question open with what was entered`, async () => {
       await page.locator('#message').fill('First tell me how far each one is')
       await page.getByRole('button', { name: 'Send', exact: true }).click()

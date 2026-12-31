@@ -92,12 +92,14 @@ const noneSent = new Set()
 function Questions() {
   const [tools, setTools] = useState(fixture.questions)
   const [sent, setSent] = useState(noneSent)
+  const [failed, setFailed] = useState(noneSent)
   window.ask = (tool) => setTools((current) => [...current, tool])
   window.settle = (id) => setTools((current) => current.filter((tool) => tool.id !== id))
-  window.refuse = () => setSent(noneSent)
+  window.refuse = () => { setSent(noneSent); setFailed(noneSent) }
+  window.fail = () => setFailed(sent)
   return h('section', { className: 'chat-pane', style: { display: 'flex', flexDirection: 'column', height: '100dvh' } },
     h('div', { className: 'messages', style: { flex: '1 1 0', minHeight: 0 } }, h('p', null, 'The transcript stays in view.')),
-    h(OpenQuestions, { tools, agentName: 'Planner', directId: fixture.directId ?? null, sentIds: sent, locked: null, note: fixture.note ?? null, action: null,
+    h(OpenQuestions, { tools, agentName: 'Planner', directId: fixture.directId ?? null, sentIds: sent, failedIds: failed, locked: null, note: fixture.note ?? null, action: null,
       onAnswer(id, content) { window.answers.push([id, content]); setSent(new Set([id])); return true },
       onDismiss: async (id) => { window.dismissed.push(id); window.settle(id) } }),
     h('form', { className: 'composer' }, h('textarea', { id: 'message', 'aria-label': 'Message', placeholder: 'Message Planner' })))
@@ -1421,7 +1423,7 @@ try {
       cronRuns.posts.push('dismissed'); cronRuns.question = null
       return { status: 204, body: '' }
     }
-    if (request.method === 'POST' && request.path === `/api/conversations/${cronConversation}/turns`) {
+    if (request.method === 'POST' && request.path === `/api/conversations/${cronConversation}/queue`) {
       const body = raw.postDataJSON()
       cronRuns.posts.push(body)
       if (cronRuns.refuseAnswer) { cronRuns.refuseAnswer = false; return { status: 409, json: { error: 'The job is busy; try again.' } } }
@@ -1610,7 +1612,8 @@ try {
         assert.equal(cronRuns.posts.length, 2)
         assert.deepEqual([cronRuns.posts[1].answerToQuestionId, typeof cronRuns.posts[1].requestId, cronRuns.posts[1].content],
           [cronQuestionTool.id, 'string', 'Open an issue'])
-        assert.notEqual(cronRuns.posts[0].requestId, cronRuns.posts[1].requestId)
+        // The same answer again is the same request: if only the response was lost, the server finds the first one.
+        assert.equal(cronRuns.posts[0].requestId, cronRuns.posts[1].requestId)
         assert.equal(await page.getByRole('alert').count(), 0)
         await page.getByRole('button', { name: 'Back to schedule', exact: true }).click()
       })
@@ -2549,7 +2552,11 @@ try {
       assert.deepEqual((await answers(page)).at(-1), ['call-1', 'Friday, in stages please\nand tell me'])
       await card.getByRole('status').filter({ hasText: 'Sending your answer…' }).waitFor()
       assert.equal(await focused(page), 'Message')
-      // Refused: the same answer is still there to send again.
+      // Failed: it waits in the message queue below, and the panel says so.
+      await page.evaluate(() => window.fail())
+      await card.getByRole('status').filter({ hasText: 'Your answer was not sent.' }).waitFor()
+      assert.equal(await card.getByRole('button', { name: 'Send answer' }).isDisabled(), true)
+      // Dropped there: the same answer is still here to send again.
       await page.evaluate(() => window.refuse())
       await card.getByRole('status').filter({ hasText: 'Waiting for your answer' }).waitFor()
       assert.equal(await card.getByRole('textbox', { name: 'My own answer' }).inputValue(), 'Friday, in stages please\nand tell me')
@@ -2595,6 +2602,17 @@ try {
         'Q1: How should the release go out?', 'A1: In stages', 'Q2: Which checks must pass before it does?',
         'A2: Unit tests; Browser tests; also: the import by hand', 'Q3: Who should be told when it is done?', 'A3: Ada and the support desk'].join('\n')]])
       await page.evaluate(() => window.refuse())
+    })
+    await check('answers too long for one message are said at the question they are typed at, with how much too long', async () => {
+      await card.getByRole('button', { name: /^3\. Who should be told/ }).click()
+      const box = card.getByRole('textbox', { name: 'Your answer' })
+      await box.fill('x'.repeat(20_000))
+      await card.getByRole('alert').filter({ hasText: /Your answers together are too long for one message \(20,000 characters\)\.\s+Shorten what you typed by \d+ or more\./ }).waitFor()
+      const excess = Number(/by (\d+) or more/.exec(await card.getByRole('alert').textContent())[1])
+      await box.fill('x'.repeat(20_000 - excess))
+      await card.getByRole('alert').waitFor({ state: 'detached' })
+      await card.getByRole('button', { name: 'Back to overview' }).click()
+      assert.equal(await card.getByRole('button', { name: 'Send answers' }).isEnabled(), true)
     })
     await check('dismissing closes the call without an answer', async () => {
       await card.getByRole('button', { name: 'Dismiss', exact: true }).click()

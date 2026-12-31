@@ -899,18 +899,25 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // Answered or dismissed here a moment ago: the open questions are read again after the notification round trip, and
   // until then would offer the same card for a second answer, which the server refuses as stale.
   const [answeredQuestionIds, setAnsweredQuestionIds] = useState<ReadonlySet<string>>(() => new Set())
+  // A call whose row the history just let go stays as it was shown until its receipt is read: its form keeps the focus.
+  const shownQuestionsRef = useRef<readonly ToolExecution[]>([])
   const openQuestions = useMemo(
-    () => openQuestionTools(pendingQuestionIds.filter((id) => !answeredQuestionIds.has(id)), toolExecutions, currentQuestionReceipts?.tools ?? []),
+    () => openQuestionTools(pendingQuestionIds.filter((id) => !answeredQuestionIds.has(id)), toolExecutions,
+      [...currentQuestionReceipts?.tools ?? [], ...shownQuestionsRef.current]),
     [answeredQuestionIds, currentQuestionReceipts, pendingQuestionIds, toolExecutions],
   )
+  useEffect(() => { shownQuestionsRef.current = openQuestions }, [openQuestions])
   const openQuestionIds = useMemo(() => new Set(openQuestions.map((tool) => tool.id)), [openQuestions])
   // Answers this tab still holds: on their way, or waiting for work that nothing can be handed to.
   const queuedQuestionIds = useMemo(() => new Set(localQueuedTurns.flatMap((turn) =>
     turn.answerToQuestionId ? [turn.answerToQuestionId] : [])), [localQueuedTurns])
+  const failedAnswerIds = useMemo(() => new Set(localQueuedTurns.flatMap((turn) =>
+    turn.answerToQuestionId && (turn.phase === 'failed' || turn.phase === 'editing') ? [turn.answerToQuestionId] : [])), [localQueuedTurns])
   // Harness hands messages to a run between its steps, except where the provider runs its own tools.
   const activeProviderType = activeRun ? providers.find((provider) => provider.id === activeRun.providerId)?.type : undefined
   const stepwiseRun = activeProviderType !== 'claude-code' && activeProviderType !== 'codex'
-  const directQuestionId = !activeRun && openQuestions.find((tool) => tool.runId === latestRun?.id)?.id || null
+  // With another question open, even the newest one's answer names its question.
+  const directQuestionId = !activeRun && openQuestions.length === 1 && openQuestions[0]!.runId === latestRun?.id ? openQuestions[0]!.id : null
   const terminalMessageIds = useMemo(
     () => questionTerminalMessageIds(toolExecutions, presentedQuestionIds, messages),
     [messages, presentedQuestionIds, toolExecutions],
@@ -4192,7 +4199,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           key={selectedConversation.id} locked={switchingProvider || switchingToBuild ? 'Waiting for conversation settings…' : null}
           note={!activeRun ? null : stepwiseRun ? 'The agent is working and gets your answer after its current step.'
             : 'The agent is working and gets your answer as its next turn when it finishes.'}
-          onAnswer={stableAnswerQuestion} onDismiss={stableDismissQuestion} sentIds={queuedQuestionIds} tools={openQuestions} />}
+          onAnswer={stableAnswerQuestion} onDismiss={stableDismissQuestion} sentIds={queuedQuestionIds} failedIds={failedAnswerIds} tools={openQuestions} />}
         {selectedConversation && questionReceiptError !== null && <p role="status">
           An open question from an earlier turn could not be loaded. {questionReceiptError}{' '}
           <button type="button" onClick={() => setQuestionReceiptReload((revision) => revision + 1)}>Retry</button>
@@ -4225,6 +4232,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           commandCatalog={commandCatalog}
           compactConversation={stableCompactConversation}
           contextEmpty={conversationContextEmpty}
+          questionsOpen={pendingQuestionIds.length > 0}
           contextStatus={contextStatus}
           discardQueuedTurn={stableDiscardQueuedTurn}
           editedQueuedTurn={editedQueuedTurn}
