@@ -410,10 +410,15 @@ internal static class RunSteeringStore
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         // NO KEY, as RunWorker's output fences: it excludes the steering API and every writer of the run row, not a
-        // foreign-key check of a row referencing the run.
+        // foreign-key check of a row referencing the run. At most steps nothing waits, and the run is not locked.
         await using (var run = new NpgsqlCommand("""
             SELECT 1 FROM runs WHERE id=@run AND owner_user_id=@owner
-                AND conversation_id=@conversation AND status='running' FOR NO KEY UPDATE;
+                AND conversation_id=@conversation AND status='running'
+                AND (EXISTS (SELECT 1 FROM run_steering_requests request
+                        WHERE request.run_id=@run AND request.disposition='boundary' AND request.delivery_status='pending')
+                    OR EXISTS (SELECT 1 FROM channel_inbound_events event
+                        WHERE event.owner_user_id=@owner AND event.steering_run_id=@run AND event.status='received'))
+            FOR NO KEY UPDATE;
             """, connection, transaction))
         {
             AddRun(run, claim);

@@ -157,11 +157,12 @@ internal sealed class ProviderCallRecorder(IConfiguration configuration, ILogger
     /// Runs one provider call and counts it against <paramref name="attribution"/>: the provider's own usage and timings
     /// on success (<paramref name="read"/>), and on failure the usage the failure carries (a cut-off stream, a refused
     /// reply or submission, a native turn's last reported usage). A call without an attribution still runs; that it was
-    /// not counted is logged. The caller's result and exception are returned unchanged.
+    /// not counted is logged. The caller's result and exception are returned unchanged. The write of a succeeded call goes to
+    /// <paramref name="beside"/>, when given, instead of being waited for; it never fails.
     /// </summary>
     internal async Task<T> ObserveAsync<T>(ProviderConfig provider, ProviderCallAttribution? attribution, string operation,
         Func<Task<T>> call, Func<T, (ProviderCallTokens?, HarnessProviderMetrics?)> read, CancellationToken cancellationToken,
-        Func<ProviderCallTokens?>? lastReported = null)
+        Func<ProviderCallTokens?>? lastReported = null, Action<Task>? beside = null)
     {
         if (attribution is null)
         {
@@ -192,7 +193,9 @@ internal sealed class ProviderCallRecorder(IConfiguration configuration, ILogger
             throw;
         }
         var (resultTokens, resultMetrics) = read(result);
-        await RecordAsync(new(attribution, provider, started, Now(), ProviderCallOutcome.Succeeded, resultTokens, resultMetrics));
+        var write = RecordAsync(new(attribution, provider, started, Now(), ProviderCallOutcome.Succeeded, resultTokens, resultMetrics));
+        if (beside is null) await write;
+        else beside(write);
         return result;
     }
 

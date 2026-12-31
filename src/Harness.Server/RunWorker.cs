@@ -1253,6 +1253,7 @@ internal sealed class RunWorker(
         // Accepted provider responses, for the optional per-run step limit.
         var providerSteps = resume?.ProviderSteps ?? 0;
         var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
+        await using var statistics = new CallStatistics();
         // Retries of the current provider call after transient failures without output.
         var transientRetries = 0;
         var transientTimeoutRetries = 0;
@@ -1615,6 +1616,7 @@ internal sealed class RunWorker(
                 }
                 // Before the provider's timeout and foreground activity start, which describe its call alone.
                 contextInjections.CaptureRequest(messages, toolCatalog.Tools);
+                await statistics.WrittenAsync();
                 providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
@@ -1678,6 +1680,7 @@ internal sealed class RunWorker(
                         },
                         ResponseProgress: ResetProviderInactivityDeadline,
                         PromptCaching: HarnessPromptCaching.PreferReuse,
+                        StatisticsWrite: statistics.Started,
                         RequestLane: claim.IsSubagent || claim.Heartbeat
                             ? HarnessProviderRequestLane.BackgroundMaintenance
                             : HarnessProviderRequestLane.ForegroundConversation,
@@ -1783,8 +1786,7 @@ internal sealed class RunWorker(
                 else if (exception is IHarnessCompletionLimitFailure { ProviderMetrics: { } limitMetrics })
                 {
                     ProviderTelemetryContract.ValidateMetrics(limitMetrics);
-                    await PersistUsageAsync(connectionString, claim, false,
-                        null, null, null, null, null, null, limitMetrics, cancellationToken);
+                    await PersistUsageAsync(connectionString, claim, new(false, default, null, null, limitMetrics), cancellationToken);
                 }
                 deltaBroadcaster?.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
@@ -1877,10 +1879,14 @@ internal sealed class RunWorker(
             // A continued reply's prompt held its partial text too.
             if (continuationMessage is null && bounds.Reported(messages, turn.Usage.PromptTokens) is var (reported, maximum, reserved))
                 contextTools.RecordMeasurement(reported, maximum, reserved);
-            await AccumulateAndPersistUsageAsync(
-                connectionString, claim, usageAccumulator, turn.Usage,
-                turn.ProviderMetrics, providerLabel, cancellationToken);
-            NotifySubagentParent(deltaBroadcaster, claim);
+            // A turn with tool calls saves its usage with them, in one transaction.
+            var turnUsage = AccumulateUsage(usageAccumulator, turn.Usage, turn.ProviderMetrics, providerLabel);
+            if (turn.ToolCalls.Count == 0)
+            {
+                await PersistUsageAsync(connectionString, claim, turnUsage, cancellationToken);
+                NotifySubagentParent(deltaBroadcaster, claim);
+                await statistics.WrittenAsync();
+            }
             LogProviderTurn(logger, claim.Id, turn);
             // A model can sample its end token inside its reasoning: finish_reason stop
             // with reasoning only. Retry that turn once with another sampling seed, since a
@@ -2037,7 +2043,8 @@ internal sealed class RunWorker(
                 reasoningSequence, turn.ReasoningContent,
                 assistantSequence, turn.AssistantContent,
                 firstToolSequence, firstToolRunSequence, acceptedCalls,
-                cancellationToken, reasoningId: acceptedReasoning?.Id);
+                cancellationToken, reasoningId: acceptedReasoning?.Id, usage: turnUsage);
+            NotifySubagentParent(deltaBroadcaster, claim);
             toolSequence += acceptedCalls.Length;
             foreach (var acceptedCall in acceptedCalls) leadReminder?.Observe(acceptedCall.Call.Name, toolSequence);
             runSequence += acceptedCalls.Length;
@@ -6634,7 +6641,8 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken,
         Guid? turnGroupId = null,
         IReadOnlyList<HarnessOutputItem>? orderedOutput = null,
-        Guid? reasoningId = null)
+        Guid? reasoningId = null,
+        UsageUpdate? usage = null)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -6644,8 +6652,14 @@ internal sealed class RunWorker(
 
         // NO KEY, here and at the other output fences of a running run: it still excludes every writer of the row (status
         // changes, cancellation, deletion, the other fences), but not a foreign-key check of a row that references the run,
-        // such as an in-flight context capture, which would otherwise wait for this transaction.
-        await using (var lockRun = new NpgsqlCommand("""
+        // such as an in-flight context capture, which would otherwise wait for this transaction. Saving the usage locks it so too.
+        if (usage is not null)
+        {
+            if (!await SaveUsageAsync(connection, claim, usage, cancellationToken))
+                throw new InvalidOperationException(
+                    "Run was no longer active while saving its accepted provider turn.");
+        }
+        else await using (var lockRun = new NpgsqlCommand("""
             SELECT 1
             FROM runs
             WHERE id = @run_id
@@ -7337,17 +7351,27 @@ internal sealed class RunWorker(
             turn.ProviderMetrics?.InputProcessingMilliseconds, turn.ProviderMetrics?.GenerationMilliseconds);
     }
 
+    /// <summary>What a provider turn changes in its run's row: the run's totals so far, and what the provider last measured.</summary>
+    private sealed record UsageUpdate(
+        bool UpdateTotals, RunUsageSnapshot Totals, long? ContextTokens, long? ContextMaximumTokens, HarnessProviderMetrics? Metrics);
+
     private static async Task PersistUsageAsync(
         string connectionString,
         RunClaim claim,
-        bool updateUsage,
-        long? promptTokens,
-        long? completionTokens,
-        long? cachedPromptTokens,
-        long? cacheWritePromptTokens,
-        long? contextTokens,
-        long? contextMaximumTokens,
-        HarnessProviderMetrics? providerMetrics,
+        UsageUpdate update,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        if (!await SaveUsageAsync(ownerDb.Connection, claim, update, cancellationToken))
+            throw new InvalidOperationException(
+                "Run was no longer active while saving provider usage and metrics.");
+    }
+
+    // False when the run is no longer running. The row stays locked, as by FOR NO KEY UPDATE, until the transaction ends.
+    private static async Task<bool> SaveUsageAsync(
+        NpgsqlConnection connection,
+        RunClaim claim,
+        UsageUpdate update,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -7367,60 +7391,55 @@ internal sealed class RunWorker(
             WHERE id = @id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running';
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
-        command.Parameters.AddWithValue("update_usage", updateUsage);
+        command.Parameters.AddWithValue("update_usage", update.UpdateTotals);
         command.Parameters.AddWithValue("update_context",
-            contextTokens.HasValue && contextMaximumTokens.HasValue);
-        command.Parameters.AddWithValue("prompt_tokens", NpgsqlDbType.Bigint, (object?)promptTokens ?? DBNull.Value);
-        command.Parameters.AddWithValue("completion_tokens", NpgsqlDbType.Bigint, (object?)completionTokens ?? DBNull.Value);
-        command.Parameters.AddWithValue("cached_prompt_tokens", NpgsqlDbType.Bigint, (object?)cachedPromptTokens ?? DBNull.Value);
-        command.Parameters.AddWithValue("cache_write_prompt_tokens", NpgsqlDbType.Bigint, (object?)cacheWritePromptTokens ?? DBNull.Value);
-        command.Parameters.AddWithValue("context_tokens", NpgsqlDbType.Bigint,
-            (object?)contextTokens ?? DBNull.Value);
-        command.Parameters.AddWithValue("context_maximum_tokens", NpgsqlDbType.Bigint,
-            (object?)contextMaximumTokens ?? DBNull.Value);
+            update.ContextTokens.HasValue && update.ContextMaximumTokens.HasValue);
+        void Add(string name, long? value) => command.Parameters.AddWithValue(name, NpgsqlDbType.Bigint, (object?)value ?? DBNull.Value);
+        Add("prompt_tokens", update.Totals.PromptTokens);
+        Add("completion_tokens", update.Totals.CompletionTokens);
+        Add("cached_prompt_tokens", update.Totals.CachedPromptTokens);
+        Add("cache_write_prompt_tokens", update.Totals.CacheWritePromptTokens);
+        Add("context_tokens", update.ContextTokens);
+        Add("context_maximum_tokens", update.ContextMaximumTokens);
         command.Parameters.AddWithValue(
             "provider_metrics", NpgsqlDbType.Jsonb,
-            (object?)ProviderTelemetryContract.SerializeMetrics(providerMetrics) ?? DBNull.Value);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException(
-                "Run was no longer active while saving provider usage and metrics.");
+            (object?)ProviderTelemetryContract.SerializeMetrics(update.Metrics) ?? DBNull.Value);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
-    private static async Task AccumulateAndPersistUsageAsync(
-        string connectionString,
-        RunClaim claim,
+    private static UsageUpdate AccumulateUsage(
         RunUsageAccumulator accumulator,
         HarnessTurnUsage usage,
         HarnessProviderMetrics? providerMetrics,
-        string providerDisplayName,
-        CancellationToken cancellationToken)
+        string providerDisplayName)
     {
         ValidateProviderUsage(usage, providerDisplayName);
         ProviderTelemetryContract.ValidateMetrics(providerMetrics);
-        RunUsageSnapshot snapshot;
-        bool updateUsage;
         try
         {
-            updateUsage = accumulator.TryAccumulate(usage, out snapshot);
+            var updateTotals = accumulator.TryAccumulate(usage, out var snapshot);
+            return new(updateTotals, snapshot, usage.ContextTokens, usage.ContextMaximumTokens, providerMetrics);
         }
         catch (OverflowException exception)
         {
             throw new InvalidOperationException(
                 $"{providerDisplayName} cumulative token usage overflowed.", exception);
         }
-        await PersistUsageAsync(
-            connectionString, claim, updateUsage, snapshot.PromptTokens,
-            snapshot.CompletionTokens, snapshot.CachedPromptTokens,
-            snapshot.CacheWritePromptTokens, usage.ContextTokens,
-            usage.ContextMaximumTokens, providerMetrics,
-            cancellationToken);
     }
+
+    private static Task AccumulateAndPersistUsageAsync(
+        string connectionString,
+        RunClaim claim,
+        RunUsageAccumulator accumulator,
+        HarnessTurnUsage usage,
+        HarnessProviderMetrics? providerMetrics,
+        string providerDisplayName,
+        CancellationToken cancellationToken) =>
+        PersistUsageAsync(connectionString, claim, AccumulateUsage(accumulator, usage, providerMetrics, providerDisplayName), cancellationToken);
 
     internal static void ValidateProviderUsage(
         HarnessTurnUsage? usage,
@@ -7792,6 +7811,21 @@ internal sealed class RunWorker(
                 cacheWriteUsageKnown ? cacheWritePromptTokens : null);
             return true;
         }
+    }
+
+    /// <summary>
+    /// The statistics of a run's last provider call, written beside the run. The run waits for them before its next call and
+    /// before its end, so one write at most is open and an ended run has all of its calls.
+    /// </summary>
+    private sealed class CallStatistics : IAsyncDisposable
+    {
+        private Task _write = Task.CompletedTask;
+
+        internal void Started(Task write) => _write = write;
+
+        internal Task WrittenAsync() => _write;
+
+        public ValueTask DisposeAsync() => new(_write);
     }
 
     private readonly record struct RunUsageSnapshot(

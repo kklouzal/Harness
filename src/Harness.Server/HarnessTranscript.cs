@@ -396,6 +396,8 @@ internal sealed record HarnessTurnRequest(
     bool ContinueFinalMessage = false,
     // Whose usage statistics this call counts toward and why (docs/usage.md).
     ProviderCallAttribution? Attribution = null,
+    // Takes the write of a succeeded call's statistics, so that the caller can go on beside it; null: the call waits for it.
+    Action<Task>? StatisticsWrite = null,
     // ContinuationId is the thread of the conversation this one was branched from: the turn goes into a new thread that has
     // that one's turns up to this one (NativeThreads).
     string? ContinuationForkTurnId = null);
