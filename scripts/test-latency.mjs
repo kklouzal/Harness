@@ -280,14 +280,14 @@ try {
     await check('a page that is back on a network reconnects at once and reads the chat once', async () => {
       let from = fixture.requests.length
       const streams = () => requestsOf(id, from).filter((request) => request.path.endsWith('/events')).length
+      // The longest delays: after three failures in a row the next retry is four seconds away.
+      await page.evaluate(() => { Math.random = () => 0.999 })
       fixture.refuseStreams(true); fixture.dropConnections()
-      // After failures in a row the next retry is up to four seconds away.
       await eventually(() => streams() >= 3, 'the page retries', 15_000)
       fixture.refuseStreams(false)
       from = fixture.requests.length
-      await page.evaluate(() => window.dispatchEvent(new Event('online')))
-      await page.waitForTimeout(250)
-      assert.equal(streams(), 1, 'reconnected without the delay')
+      // Said until it is heard: the page may still be learning of the third failure.
+      await eventually(async () => { await page.evaluate(() => window.dispatchEvent(new Event('online'))); return streams() === 1 }, 'the page reconnects without the delay', 2_500)
       await quiet(page)
       assert.equal(tails(id, from).filter((tail) => tail === 'history').length, 1)
       assert.equal(streams(), 1)
