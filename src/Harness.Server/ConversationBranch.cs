@@ -218,7 +218,7 @@ internal sealed class ConversationBranchService(IConfiguration configuration)
 /// <summary>What the agent is told of the branch: its history names commands, subagents and timers that are not here.</summary>
 internal static class ConversationBranchNote
 {
-    internal const string Text = "This chat was branched from an earlier point of another one. Commands, subagents, timers and goals named before "
+    internal const string Text = "This chat was branched from an earlier point of another one. Background work, subagents, timers and goals named before "
         + "this message belong to that chat: they cannot be read, messaged or stopped here, and nothing of them is waited for.";
 
     /// <summary>The note for a run without a status (a native agent), before its message.</summary>
