@@ -282,7 +282,7 @@ export const targetNames = (names: string[]): string => names.map((name) => TARG
 
 /** What an Arch Linux desktop needs before the installer runs, and the lines that start the companion where the desktop does not. */
 export const ARCH_DESKTOPS: Array<{ name: string; commands: string[]; startup: { file: string; lines: string[]; older?: { file: string; lines: string[] } } | null }> = (() => {
-  const install = (...packages: string[]) => `sudo pacman -Syu --needed pipewire wireplumber polkit xdg-desktop-portal ${packages.join(' ')}`
+  const install = (...packages: string[]) => `sudo pacman -Syu --needed pipewire wireplumber polkit xdg-desktop-portal webkitgtk-6.0 ${packages.join(' ')}`
   const launcher = '.local/share/harness-companion/harness-companion launcher'
   return [
     { name: 'KDE Plasma', commands: [install('xdg-desktop-portal-kde')], startup: null },

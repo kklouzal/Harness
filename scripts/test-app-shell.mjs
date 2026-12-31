@@ -292,8 +292,8 @@ try {
 
   async function open({ agents = [{ id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: '' },
     { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: '' }], viewport = { width: 1400, height: 1000 },
-  storage = null, clock = false, providers = [], plugins = null, deviceSignIn = null, providerSignIns = null, channels = null, touch = false } = {}) {
-    const context = await browser.newContext({ viewport, locale: 'en-US', hasTouch: touch })
+  storage = null, clock = false, providers = [], plugins = null, deviceSignIn = null, providerSignIns = null, channels = null, touch = false, userAgent } = {}) {
+    const context = await browser.newContext({ viewport, locale: 'en-US', hasTouch: touch, userAgent })
     const page = await context.newPage(); page.setDefaultTimeout(15000)
     const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0,
       reasoningFails: false, failed: [], callDetailsFails: false, callDetailsOverrides: new Map(), authenticationEvents: new EventEmitter(), providersFail: false,
@@ -5473,6 +5473,42 @@ try {
       assert.deepEqual(state.requests.filter(item => item.method === 'DELETE' ||
         item.method === 'POST' && /\/(turns|queue)$/.test(item.path)), [])
       assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  // Harness Companion's window (web/src/companionWindow.ts) is this app with a user agent of its own.
+  for (const companion of [true, false]) sections.add(async () => {
+    const { context, page, state } = await open(companion ? { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) HarnessCompanion/1.0.0+0a1b2c3d4e5f Safari/605.1.15' } : {})
+    const shows = (search, hash) => page.waitForFunction(([s, h]) => location.search === s && location.hash === h, [search, hash])
+    const conversationInAddress = (id) => companion ? `?conversation=${id}` : ''
+    const heading = (name) => page.getByRole('heading', { name: conversationTitle(name) })
+    await page.goto(origin + '/?conversation=' + beta)
+    await check(companion ? 'the companion window keeps the open conversation in its address and goes to the one it is asked for'
+      : 'a browser keeps no conversation in its address and leaves the companion\'s request unanswered', async () => {
+      await heading('Beta conversation').waitFor()
+      await shows(conversationInAddress(beta), '#/chat')
+      const answered = await page.evaluate((id) => !dispatchEvent(new CustomEvent('harness-open-conversation', { cancelable: true, detail: id })), alpha)
+      assert.equal(answered, companion)
+      if (!companion) await openChat(page, 'Alpha conversation')
+      await heading('Alpha conversation').waitFor()
+      await shows(conversationInAddress(alpha), '#/chat')
+      await page.getByRole('button', { name: 'Help', exact: true }).first().click()
+      await shows('', '#/help')
+      await page.goBack()
+      await shows(conversationInAddress(alpha), '#/chat')
+      await page.reload()
+      await heading('Alpha conversation').waitFor()
+      await shows(conversationInAddress(alpha), '#/chat')
+    })
+    await check(`desktop notifications are ${companion ? 'the companion\'s in its window' : 'set for this browser elsewhere'}`, async () => {
+      await page.getByRole('banner').getByRole('button', { name: 'Account', exact: true }).click()
+      const reads = () => state.requests.filter(({ path: read }) => read === '/api/push/configuration').length, before = reads()
+      await page.locator('[data-view="account"]').getByRole('button', { name: /^Notifications/ }).click()
+      const card = page.getByRole('region', { name: 'Desktop notifications' })
+      await card.getByText('Harness Companion shows notifications on this computer').waitFor({ state: companion ? 'visible' : 'detached' })
+      assert.equal(await card.getByRole('group', { name: 'Notify me when' }).count(), companion ? 0 : 1)
+      assert.equal(reads() - before, companion ? 0 : 1)
     })
     await context.close()
   })

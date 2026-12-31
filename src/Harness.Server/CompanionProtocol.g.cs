@@ -62,6 +62,8 @@ internal static class CompanionProtocol
     internal const long TrustDocBytes = 65536;
     internal const long TrustSpoolFiles = 256;
     internal const long TrustHelperContract = 1;
+    internal const string NotificationsCapability = "notifications";
+    internal const long NotificationTextChars = 200;
 
     internal static class Errors
     {
@@ -516,7 +518,8 @@ internal sealed record CompanionHelloFrame(
     [property: JsonPropertyName("agent_stopped")] bool AgentStopped,
     [property: JsonPropertyName("update")] CompanionUpdateState Update,
     [property: JsonPropertyName("home")] string Home,
-    [property: JsonPropertyName("companion_url")] string CompanionUrl);
+    [property: JsonPropertyName("companion_url")] string CompanionUrl,
+    [property: JsonPropertyName("last_notification_id")] long? LastNotificationId = null);
 
 internal sealed record CompanionWelcomeFrame(
     [property: JsonPropertyName("session_id")] string SessionId,
@@ -526,7 +529,8 @@ internal sealed record CompanionWelcomeFrame(
     [property: JsonPropertyName("companion_url")] string CompanionUrl,
     [property: JsonPropertyName("trust_generation")] long TrustGeneration,
     [property: JsonPropertyName("trust_phase")] string TrustPhase,
-    [property: JsonPropertyName("update")] CompanionUpdateOffer? Update = null);
+    [property: JsonPropertyName("update")] CompanionUpdateOffer? Update = null,
+    [property: JsonPropertyName("harness_url")] string? HarnessUrl = null);
 
 internal sealed record CompanionRefusedFrame(
     [property: JsonPropertyName("code")] string Code,
@@ -583,3 +587,18 @@ internal sealed record CompanionDesktopLostFrame(
 internal sealed record CompanionArtifactAckFrame(
     [property: JsonPropertyName("transfer_id")] string TransferId,
     [property: JsonPropertyName("next_offset")] long NextOffset);
+
+internal sealed record CompanionNotificationFrame(
+    [property: JsonPropertyName("event_id")] long EventId,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("conversation_id")] string ConversationId,
+    [property: JsonPropertyName("conversation_title")] string ConversationTitle,
+    [property: JsonPropertyName("agent_name")] string AgentName,
+    [property: JsonPropertyName("heartbeat")] bool? Heartbeat = null,
+    [property: JsonPropertyName("approval")] bool? Approval = null);
+
+internal sealed record CompanionMissedNotificationsFrame(
+    [property: JsonPropertyName("last_event_id")] long LastEventId,
+    [property: JsonPropertyName("needs_input")] int NeedsInput,
+    [property: JsonPropertyName("turn_completed")] int TurnCompleted,
+    [property: JsonPropertyName("turn_failed")] int TurnFailed);

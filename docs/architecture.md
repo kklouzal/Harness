@@ -49,7 +49,7 @@ Two kinds of private data are also read by an active Administrator: feedback (th
 
 Application libraries remain in the same backend unless an actual isolation or protocol boundary requires a process. Shared readers and parsers consolidate identical contracts; different admission, transaction, credential, or lifecycle policies remain separate.
 
-**Native companion.** A Rust workspace, [`src/Harness.Companion`](../src/Harness.Companion), one executable acting as installer, launcher and app ([companion](companion.md)). Selected: `rustls` over `ring` for TLS and the signed renewal proof, `eframe` with `ksni` and `tray-icon` for windows and the tray, and OpenH264 built from source in an own fragmented MP4 writer for recording ([encoder decision](../src/Harness.Companion/crates/desktop/ENCODER.md)).
+**Native companion.** A Rust workspace, [`src/Harness.Companion`](../src/Harness.Companion), one executable acting as installer, launcher and app ([companion](companion.md)). Selected: `rustls` over `ring` for TLS and the signed renewal proof, `eframe` with `ksni` and `tray-icon` for windows and the tray, the system's own web engine for [the Harness window](companion.md#the-harness-window) (WebView2 through `webview2-com`; WebKitGTK 6.0 opened at run time, so that the companion also starts without it), and OpenH264 built from source in an own fragmented MP4 writer for recording ([encoder decision](../src/Harness.Companion/crates/desktop/ENCODER.md)).
 
 ## End-to-end turn
 

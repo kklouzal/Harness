@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde.workspace = true
 thiserror.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "clipboard"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
@@ -13,6 +14,7 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
 zbus = "6"
+futures-util = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # A second renderer for where OpenGL 2 is missing: a machine with no GL driver, and perhaps Remote Desktop.
@@ -20,6 +22,8 @@ zbus = "6"
 eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features"] }
 wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl"] }
 tray-icon = { version = "0.29", default-features = false }
+# Toast notifications. Already in the build through wgpu.
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

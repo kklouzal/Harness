@@ -54,6 +54,13 @@ internal static class CompanionFrames
         DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed) ? parsed : null;
 
+    // A name a person chose, on its way into another program's notification: one line of bounded length.
+    internal static string ShownText(string value)
+    {
+        var line = string.Concat(value.Select(character => char.IsControl(character) ? ' ' : character)).Trim();
+        return TextBounds.Ellipsize(line, (int)CompanionProtocol.NotificationTextChars);
+    }
+
     internal static string CapabilitySummary(
         IReadOnlyList<string> capabilities, CompanionDesktopReadiness desktop, IReadOnlyList<CompanionShell> shells, string home) =>
         JsonSerializer.Serialize(new { capabilities, desktop, shells, home }, ReadOptions);
@@ -81,6 +88,12 @@ internal sealed class CompanionDeviceSession
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
     private readonly CompanionRouterOptions _options;
+    private readonly bool _notifies;
+    private readonly long? _lastNotificationId;
+    // Until the missed events are counted: those already sent live. After: those the count holds, which the live path may still bring.
+    private readonly HashSet<long> _notified = [];
+    private bool _missedCounted;
+    private bool _welcomed;
     private readonly Channel<byte[]> _control = Channel.CreateBounded<byte[]>(
         new BoundedChannelOptions(ControlQueueCapacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
     private readonly Channel<OutboundChunk> _chunks = Channel.CreateBounded<OutboundChunk>(
@@ -127,12 +140,14 @@ internal sealed class CompanionDeviceSession
     }
 
     internal CompanionDeviceSession(
-        WebSocket socket, CompanionDevicePresence presence, DateTimeOffset credentialNotAfter, ICompanionRouterPersistence persistence,
+        WebSocket socket, CompanionDevicePresence presence, DateTimeOffset credentialNotAfter, long? lastNotificationId, ICompanionRouterPersistence persistence,
         CompanionDeviceRouter router, TimeProvider time, ILogger logger, CompanionRouterOptions options)
     {
         _socket = socket;
         _presence = presence;
         _credentialNotAfter = credentialNotAfter;
+        _notifies = presence.Capabilities.Contains(CompanionProtocol.NotificationsCapability, StringComparer.Ordinal);
+        _lastNotificationId = lastNotificationId;
         _persistence = persistence;
         _router = router;
         _time = time;
@@ -146,7 +161,69 @@ internal sealed class CompanionDeviceSession
 
     private Guid DeviceId => Presence.DeviceId;
 
-    internal void SendWelcome(CompanionWelcomeFrame welcome) => TryQueueControl(CompanionFrames.Encode("welcome", welcome));
+    internal void SendWelcome(CompanionWelcomeFrame welcome)
+    {
+        TryQueueControl(CompanionFrames.Encode("welcome", welcome));
+        Volatile.Write(ref _welcomed, true);
+    }
+
+    // Only a companion that announced the capability knows the frame. One published before the welcome is among the missed.
+    internal void Notify(UserNotification notification)
+    {
+        if (!_notifies || Fenced || !Volatile.Read(ref _welcomed)) return;
+        lock (_notified)
+            if (_missedCounted ? _notified.Remove(notification.Id) : !_notified.Add(notification.Id)) return;
+        SendNotification(notification);
+    }
+
+    private void SendNotification(UserNotification notification) =>
+        TryQueueControl(CompanionFrames.Encode("notification", new CompanionNotificationFrame(
+            notification.Id, notification.Kind, notification.ConversationId.ToString("D"),
+            CompanionFrames.ShownText(notification.ConversationTitle), CompanionFrames.ShownText(notification.AgentName), notification.Heartbeat ? true : null, notification.DeviceConfirmationId is null ? null : true)));
+
+    // Once after the welcome: at most one summary of what happened while the companion was away, and a single event as itself.
+    private async Task SendMissedNotificationsAsync(CancellationToken token)
+    {
+        if (!_notifies) return;
+        try
+        {
+            if (Fenced) return;
+            var missed = await _persistence.ReadMissedNotificationsAsync(Presence.OwnerUserId, _lastNotificationId, token);
+            List<MissedNotification> events;
+            lock (_notified)
+            {
+                // A question and its reminder are one thing to answer.
+                events = [.. missed.Events.Where(item => !_notified.Contains(item.Id))
+                    .DistinctBy(item => (item.QuestionExecutionId, item.QuestionExecutionId is null ? item.Id : 0))];
+                _notified.Clear();
+                _notified.UnionWith(missed.Events.Select(item => item.Id));
+                _missedCounted = true;
+            }
+            if (events.Count == 1 && await _persistence.ReadNotificationAsync(Presence.OwnerUserId, events[0].Id, token) is { } single)
+            {
+                SendNotification(single);
+                events.Clear();
+            }
+            TryQueueControl(CompanionFrames.Encode("missed_notifications", new CompanionMissedNotificationsFrame(missed.LastEventId,
+                events.Count(item => item.Kind.StartsWith("needs_input", StringComparison.Ordinal)),
+                events.Count(item => item.Kind == "turn_completed"),
+                events.Count(item => item.Kind is "turn_failed" or "turn_cancelled"))));
+        }
+        catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException)
+        {
+            // The companion keeps its last event, so its next connection asks again.
+            if (_logger.IsEnabled(LogLevel.Warning)) _logger.LogWarning(exception, "Could not read missed notifications for {Device}", DeviceId);
+        }
+        finally
+        {
+            lock (_notified)
+                if (!_missedCounted)
+                {
+                    _notified.Clear();
+                    _missedCounted = true;
+                }
+        }
+    }
 
     private bool TryQueueControl(byte[] message) => _control.Writer.TryWrite(message);
 
@@ -200,6 +277,7 @@ internal sealed class CompanionDeviceSession
         var writer = WriteLoopAsync(token);
         var liveness = LivenessLoopAsync(token);
         var stateWrites = StateWriteLoopAsync(token);
+        var missed = SendMissedNotificationsAsync(token);
         var first = await Task.WhenAny(reader, writer, liveness);
         var reason = first == reader ? await ObserveAsync(reader, "read_ended")
             : first == writer ? await ObserveAsync(writer, _closeReason)
@@ -212,7 +290,7 @@ internal sealed class CompanionDeviceSession
         _chunks.Writer.TryComplete();
         _stateWrites.Writer.TryComplete();
         _socket.Abort();
-        foreach (var task in new[] { reader, writer, liveness, stateWrites })
+        foreach (var task in new[] { reader, writer, liveness, stateWrites, missed })
             await ObserveAsync(task, string.Empty);
 
         foreach (var pending in _pending.Values) pending.Result.TrySetResult(null);

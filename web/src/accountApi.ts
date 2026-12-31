@@ -194,12 +194,13 @@ export function decodeAccountProviders(value: unknown): AccountProviders {
 
 /**
  * A session's browser and operating system, from the user agent the server recorded at sign-in ("Firefox on Windows").
- * Null when the text names neither: the caller then shows a generic label. Order matters: Edge and Opera also say Chrome,
- * Chrome also says Safari, and Android also says Linux.
+ * Null when the text names neither: the caller then shows a generic label. Order matters: Harness Companion's window
+ * also says which engine it uses, Edge and Opera also say Chrome, Chrome also says Safari, and Android also says Linux.
  */
 export function sessionClientName(userAgent: string | null): string | null {
   if (!userAgent) return null
-  const browser = /\bEdg(?:e|A|iOS)?\//.test(userAgent) ? 'Edge'
+  const browser = /\bHarnessCompanion\//.test(userAgent) ? 'Harness Companion'
+    : /\bEdg(?:e|A|iOS)?\//.test(userAgent) ? 'Edge'
     : /\bOPR\//.test(userAgent) ? 'Opera'
     : /\bFirefox\/|\bFxiOS\//.test(userAgent) ? 'Firefox'
     : /\bChrome\/|\bCriOS\//.test(userAgent) ? 'Chrome'

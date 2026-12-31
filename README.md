@@ -35,7 +35,7 @@ It is one self-contained server with a polished web app, not a framework to asse
 - 🛡️ **Real isolation, not a prompt.** Each account's agents run in their own Kubernetes Pod. Network policy blocks them from your LAN, the database and Harness itself, and an admission policy refuses any Pod that tries to escape its confinement.
 - 🔁 **Durable by design.** Conversations, tool results, jobs, timers and schedules are recorded in PostgreSQL as they happen, so a restart loses nothing that was done. When a model server goes down, work pauses and then resumes on its own once the server is back.
 - 👥 **Made for households and small teams.** Local accounts with private ownership of everything they create, Administrators who manage the instance without reading anyone's content, and HTTPS with your own certificate authority.
-- 🖥️ **Your computers as tools.** The native companion for Windows and Linux lets agents run commands, move files and see and operate the desktop of computers you enroll, over mutually authenticated TLS. SSH hosts work too.
+- 🖥️ **Your computers as tools.** The native companion for Windows and Linux lets agents run commands, move files and see and operate the desktop of computers you enroll, over mutually authenticated TLS. It also opens Harness in its own window and tells you when a turn is done. SSH hosts work too.
 - 🧰 **Batteries included.** Shell and terminals, files, git, a real browser, web search and fetch, MCP servers, voice, image and audio generation, all through a compact, measured tool catalog.
 
 ## Install in one command

@@ -19,6 +19,7 @@ pub mod journal;
 pub mod jws;
 pub mod keystore;
 pub mod machine_trust;
+pub mod notices;
 pub mod output;
 pub mod paths;
 pub mod platform;
@@ -29,6 +30,7 @@ pub mod state;
 pub mod tls;
 pub mod transfer;
 pub mod update;
+pub mod window;
 
 /// Semantic version plus a hash of the companion's source tree, including the lockfile (spec 18.1).
 pub const VERSION: &str = env!("HARNESS_COMPANION_VERSION");

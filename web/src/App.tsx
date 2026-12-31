@@ -95,6 +95,7 @@ import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } fr
 import { FeedbackProvider } from './FeedbackDialog.tsx'
 import { MediaViewerProvider } from './MediaViewer.tsx'
 import { reconcilePushDelivery } from './DesktopNotifications.tsx'
+import { companionSearch, followCompanionWindow, inCompanionWindow } from './companionWindow.ts'
 import { RoleDeniedView } from './RoleDeniedView.tsx'
 import { LeaveGuardContext, SessionDraftContext, useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 import { LazyView } from './ViewLoading.tsx'
@@ -760,6 +761,14 @@ export function App({ session }: { session: AccountSession }) {
     if (synced) window.history.pushState(null, '', url)
     else window.history.replaceState(window.history.state, '', url)
   }, [activeView, settingsSection, administrator, helpTarget.topic])
+
+  // After the effect above, which keeps the query it finds.
+  useEffect(() => {
+    if (!inCompanionWindow || !workspaceNavigationReady) return
+    const search = companionSearch(activeView === 'chat' ? selectedConversationId : null)
+    if (window.location.search !== search) window.history.replaceState(window.history.state, '', window.location.pathname + search + window.location.hash)
+  }, [activeView, selectedConversationId, workspaceNavigationReady])
+  useEffect(() => inCompanionWindow ? followCompanionWindow(window, (id) => stableOpenConversation(id)) : undefined, [])
 
   useEffect(() => {
     const receive = (event: MessageEvent) => {

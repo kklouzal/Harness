@@ -1550,6 +1550,91 @@ fn a57a_the_limit_on_a_move_is_well_inside_the_overlap() {
     assert_eq!(plan_address_move(true, 8 * day), AddressMove::Reconnect, "and not long after, whatever is running");
 }
 
+const CONVERSATION: &str = "0b9d6c1e-3f52-4a77-9f6b-5a5f0c2f8b11";
+
+fn turn(event_id: i64, kind: &str) -> Frame {
+    Frame::Notification(wire::NotificationFrame {
+        event_id,
+        kind: kind.into(),
+        conversation_id: CONVERSATION.into(),
+        conversation_title: "Fix the build".into(),
+        agent_name: "Nova".into(),
+        heartbeat: None,
+        approval: None,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_is_told_as_it_happens_and_what_was_missed_is_one_notice() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, session) = connected(&harness).await;
+    assert!(session.hello.capabilities.iter().any(|c| c == wire::NOTIFICATIONS_CAPABILITY));
+    assert_eq!(session.hello.last_notification_id, None, "a new computer missed nothing");
+    session.send(&Frame::MissedNotifications(wire::MissedNotificationsFrame { last_event_id: 4, needs_input: 0, turn_completed: 0, turn_failed: 0 }));
+    session.send(&turn(5, "turn_completed"));
+    wait_for("the first notice", || !bed.toaster.titles().is_empty()).await;
+    {
+        let shown = bed.toaster.0.lock().unwrap();
+        assert_eq!((shown[0].title.as_str(), shown[0].body.as_str(), shown[0].conversation.as_deref()), ("Turn complete", "Fix the build", Some(CONVERSATION)));
+    }
+
+    // A kind the person switched off is known, but not shown. The one after it proves that it was read.
+    app.set_notifications_off(harness_companion_ui::NotificationsOff { completed: true, ..Default::default() });
+    session.send(&turn(6, "turn_completed"));
+    session.send(&turn(7, "needs_input"));
+    wait_for("the second notice", || bed.toaster.titles().len() > 1).await;
+    assert_eq!(bed.toaster.titles(), ["Turn complete", "Nova needs input"]);
+    app.set_notifications_off(Default::default());
+
+    drop(session);
+    let session = harness.next_session().await;
+    assert_eq!(session.hello.last_notification_id, Some(7), "so that Harness counts from there");
+    session.send(&Frame::MissedNotifications(wire::MissedNotificationsFrame { last_event_id: 40, needs_input: 1, turn_completed: 32, turn_failed: 0 }));
+    wait_for("the summary", || bed.toaster.titles().len() > 2).await;
+    assert_eq!(bed.toaster.0.lock().unwrap()[2].body, "1 question waits for you, 32 turns are complete.");
+
+    drop(session);
+    assert_eq!(harness.next_session().await.hello.last_notification_id, Some(40), "and never tells them twice");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_window_shows_the_browser_address_and_tells_of_a_turn_itself_while_a_person_looks_at_it() {
+    let harness = FakeHarness::start().await;
+    harness.script(|s| s.browser_url = Some("https://harness.example".into()));
+    let (bed, _fake, app, session) = connected(&harness).await;
+    wait_for("the browser address", || app.settings_snapshot().harness_url == "https://harness.example").await;
+
+    app.open_harness(None, None);
+    wait_for("the window", || bed.window_lines().len() == 1).await;
+    let start: serde_json::Value = serde_json::from_str(&bed.window_lines()[0]).unwrap();
+    assert_eq!((start["origin"].as_str(), start["conversation"].as_str()), (Some("https://harness.example"), None));
+    assert_eq!(start["profile"].as_str(), bed.paths.data.join("chat").join(INSTANCE).to_str());
+    // The window's own word that it is in front is on its way.
+    let mut event = 0;
+    loop {
+        event += 1;
+        let before = bed.toaster.titles().len();
+        session.send(&turn(event, "turn_completed"));
+        let known = format!("last_notification: {event}");
+        wait_for("the event", || app.diagnostics_text().contains(&known)).await;
+        // The notice follows the record of it at once, if it comes.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if bed.toaster.titles().len() == before {
+            break;
+        }
+        assert!(event < 100, "a person looking at Harness is told by the page alone");
+    }
+
+    app.open_harness(Some(CONVERSATION.into()), Some("proof".into()));
+    wait_for("the order", || bed.window_lines().len() == 2).await;
+    assert_eq!(bed.window_lines()[1], format!(r#"{{"order":"open","conversation":"{CONVERSATION}","token":"proof"}}"#), "the same window goes there");
+    app.begin_exit();
+    wait_for("the end of the companion", || app.exit_finished()).await;
+    assert_eq!(bed.window_lines()[2], r#"{"order":"close"}"#, "the window ends with the companion");
+    assert!(app.diagnostics_text().contains("harness_window: closed"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a42_an_offered_update_downloads_resumably_verifies_and_is_ready() {
     let harness = FakeHarness::start().await;
@@ -1588,6 +1673,30 @@ async fn a42_an_offered_update_downloads_resumably_verifies_and_is_ready() {
     assert_eq!(harness_companion::update::UpdateRecord::load(&bed.paths).unwrap().ready, None);
     assert!(!app.settings_snapshot().update_state.contains("ready"));
     app.begin_exit();
+}
+
+/// An open window holds an update for up to a day. Refusing an agent's work for that long would bring the update no nearer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_opened_while_an_update_waits_for_work_lets_agents_work_again() {
+    use harness_companion::update::{ReadyVersion, UpdateRecord};
+    let harness = FakeHarness::start().await;
+    harness.script(|s| s.browser_url = Some("https://harness.example".into()));
+    let (bed, _fake, app, mut session) = connected(&harness).await;
+    settle_first_update_check(&harness).await;
+    start_long_job(&mut session).await;
+    let ready = ReadyVersion { version: "2.0.0".into(), ready_at: now() - 3 * 3600, replace_launcher: false };
+    UpdateRecord { current: Some("1.0.0".into()), ready: Some(ready), ..Default::default() }.save(&bed.paths).unwrap();
+    let state = |wanted: &'static str| move |frame: &wire::DeviceStateFrame| frame.update.as_ref().is_some_and(|update| update.state == wanted);
+    app.maintenance_pass().await;
+    session.device_state(state("draining")).await;
+    assert_eq!(session.call_err("process.start", sh("true"), None).await.error.unwrap().code, codes::DEVICE_UPDATING);
+
+    app.open_harness(None, None);
+    app.maintenance_pass().await;
+    session.device_state(state("ready")).await;
+    session.call_ok("process.start", sh("true"), None).await;
+    app.begin_exit();
+    wait_for("the end of the companion", || app.exit_finished()).await;
 }
 
 /// The real run's defect: an app started under test kept the record as it read it, then wrote it back

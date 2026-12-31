@@ -1,4 +1,4 @@
-//! State icons, drawn in code so there is nothing to ship or look up. Each state has its own color and
+//! State icons and Harness's logo, drawn in code so there is nothing to ship or look up. Each state has its own color and
 //! shape, so they differ without relying on color vision.
 use crate::TrayState;
 
@@ -14,26 +14,38 @@ pub fn render_icon(state: TrayState, size: u32) -> Vec<u8> {
         TrayState::Stopped => [207, 34, 46],
         TrayState::Disconnected => [110, 118, 129],
     };
+    draw(size, fill, [255; 3], |u, v| (u * u + v * v <= 0.92 * 0.92).then(|| in_mark(state, u, v)))
+}
+
+/// Harness's logo, as `web/public/favicon.svg` has it: for the program itself, where a state would be out of date.
+pub fn render_logo(size: u32) -> Vec<u8> {
+    draw(size, [0x09, 0x10, 0x0f], [0x5d, 0xd7, 0xc1], |u, v| {
+        let (u, v) = (u.abs(), v.abs());
+        let inside = (u - 0.5625).max(0.0).hypot((v - 0.5625).max(0.0)) <= 0.4375;
+        inside.then_some(if u < 0.1875 { v <= 0.125 } else { u <= 0.4375 && v <= 0.53125 })
+    })
+}
+
+/// A picture of two colors. `at` says for a point whether it is in the shape, and then whether it is in the mark on it.
+fn draw(size: u32, fill: [u8; 3], ink: [u8; 3], at: impl Fn(f64, f64) -> Option<bool>) -> Vec<u8> {
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
         for x in 0..size {
-            let (mut disc, mut mark) = (0u32, 0u32);
+            let (mut shape, mut mark) = (0u32, 0u32);
             for sub_y in 0..SAMPLES {
                 for sub_x in 0..SAMPLES {
                     // Unit coordinates with the origin at the center, each axis -1 to 1.
                     let u = ((f64::from(x) + (f64::from(sub_x) + 0.5) / f64::from(SAMPLES)) / f64::from(size)).mul_add(2.0, -1.0);
                     let v = ((f64::from(y) + (f64::from(sub_y) + 0.5) / f64::from(SAMPLES)) / f64::from(size)).mul_add(2.0, -1.0);
-                    if u * u + v * v <= 0.92 * 0.92 {
-                        disc += 1;
-                        if in_mark(state, u, v) {
-                            mark += 1;
-                        }
+                    if let Some(marked) = at(u, v) {
+                        shape += 1;
+                        mark += u32::from(marked);
                     }
                 }
             }
             let total = SAMPLES * SAMPLES;
-            let blend = |channel: u8| ((u32::from(channel) * (disc - mark) + 255 * mark) / disc.max(1)) as u8;
-            rgba.extend_from_slice(&[blend(fill[0]), blend(fill[1]), blend(fill[2]), (disc * 255 / total) as u8]);
+            let blend = |channel: usize| ((u32::from(fill[channel]) * (shape - mark) + u32::from(ink[channel]) * mark) / shape.max(1)) as u8;
+            rgba.extend_from_slice(&[blend(0), blend(1), blend(2), (shape * 255 / total) as u8]);
         }
     }
     rgba
@@ -115,5 +127,7 @@ mod tests {
         let icon = render_icon(TrayState::Stopped, 32);
         assert_eq!(icon[3], 0);
         assert_eq!(icon[(16 * 32 + 16) * 4 + 3], 255);
+        let logo = render_logo(32);
+        assert_eq!((logo[3], &logo[(16 * 32 + 16) * 4..][..4]), (0, &[0x5d, 0xd7, 0xc1, 255][..]), "the bar of the H");
     }
 }

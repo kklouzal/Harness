@@ -24,7 +24,8 @@ const BUSY_WAIT: Duration = Duration::from_secs(5);
 const CANNOT_RUN_HINT: &str = "Antivirus or Smart App Control may have blocked it.";
 #[cfg(not(windows))]
 const CANNOT_RUN_HINT: &str = "This computer's system libraries may be too old for it: update the system, then run a new setup file.";
-pub const LAUNCHER_CONTRACT: i64 = 1;
+/// 2: the launcher takes `--open` and passes it on.
+pub const LAUNCHER_CONTRACT: i64 = 2;
 
 /// Frozen permanently with its routes (spec 18.1).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,8 +110,15 @@ pub enum ApplyAction {
     Apply,
 }
 
+/// How long an open Harness window holds an update. It closes with the update and opens again after it, but an unsent message in it
+/// would be lost, so a person gets the day to close it first.
+pub const WINDOW_HOLD: Duration = Duration::from_secs(24 * 3600);
+
 /// Step 4 of the update sequence: idle for a minute, or draining two hours after download.
-pub fn plan_apply(busy: bool, idle_for: Duration, since_ready: Duration) -> ApplyAction {
+pub fn plan_apply(busy: bool, window_open: bool, idle_for: Duration, since_ready: Duration) -> ApplyAction {
+    if window_open && since_ready < WINDOW_HOLD {
+        return ApplyAction::Wait;
+    }
     let drain_after = Duration::from_secs(UPDATE_DRAIN_AFTER_SECONDS as u64);
     if !busy && (idle_for >= Duration::from_secs(UPDATE_IDLE_SECONDS as u64) || since_ready >= drain_after) {
         return ApplyAction::Apply;
@@ -318,11 +326,27 @@ pub enum LauncherOutcome {
     NothingInstalled,
 }
 
-fn spawn_detached(slot: &Path) -> std::io::Result<std::process::Child> {
+/// What a launch is to show: nothing beside the tray, or Harness, at a conversation if one is named.
+pub type Opening = Option<Option<String>>;
+
+/// The arguments that carry it from the launcher to the app, and from one version to the next.
+pub fn opening_arguments(opening: &Opening) -> Vec<&str> {
+    opening.iter().flat_map(|conversation| std::iter::once("--open").chain(conversation.as_deref())).collect()
+}
+
+/// Reads `--open [conversation]`. On Windows a clicked notification passes the whole link (`OPEN_SCHEME`). Any other word is no
+/// conversation: a page can open such a link too, and then Harness opens and nothing else happens.
+pub fn read_opening(arguments: &[String]) -> Opening {
+    let at = arguments.iter().position(|argument| argument == "--open")?;
+    let word = arguments.get(at + 1).map(|word| word.strip_prefix(harness_companion_ui::OPEN_SCHEME).unwrap_or(word));
+    Some(word.filter(|word| harness_companion_chat::is_conversation(word)).map(str::to_owned))
+}
+
+fn spawn_detached(slot: &Path, opening: &Opening) -> std::io::Result<std::process::Child> {
     #[cfg(windows)]
     let _no_dialogs = NoSystemDialogs::new();
     let mut command = std::process::Command::new(slot);
-    command.arg("app").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.arg("app").args(opening_arguments(opening)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -331,16 +355,26 @@ fn spawn_detached(slot: &Path) -> std::io::Result<std::process::Child> {
     start(&mut command)
 }
 
+/// Held for as long as one launcher works; the next one waits here.
+pub fn launcher_turn(paths: &Paths) -> Result<std::fs::File, Failure> {
+    let open = || {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths.data.join("launcher.lock"))?;
+        file.lock().map(|()| file)
+    };
+    ensure_private_dir(&paths.data)?;
+    open().map_err(|e| Failure::io("launcher lock", e))
+}
+
 /// The launcher's whole job (spec 18.1): start the current version, check a pending one, then exit.
 /// It never monitors the running app and never restarts it, so an intentional Exit stays stopped.
-pub fn run_launcher(paths: &Paths, health_deadline: Duration) -> Result<LauncherOutcome, Failure> {
+pub fn run_launcher(paths: &Paths, health_deadline: Duration, opening: &Opening) -> Result<LauncherOutcome, Failure> {
     let mut record = UpdateRecord::load(paths)?;
     remove_aside(paths);
     if let Some(version) = record.pending.clone() {
-        return check_pending(paths, &mut record, &version, health_deadline);
+        return check_pending(paths, &mut record, &version, health_deadline, opening);
     }
     let Some(current) = record.current.clone() else { return Ok(LauncherOutcome::NothingInstalled) };
-    spawn_detached(&paths.slot(&current)).map_err(|e| Failure::new(codes::UPDATE_BLOCKED, format!("Version {current} could not start: {e}")))?;
+    spawn_detached(&paths.slot(&current), opening).map_err(|e| Failure::new(codes::UPDATE_BLOCKED, format!("Version {current} could not start: {e}")))?;
     Ok(LauncherOutcome::Started(current))
 }
 
@@ -348,9 +382,9 @@ pub fn default_health_deadline() -> Duration {
     Duration::from_secs(UPDATE_HEALTH_SECONDS as u64)
 }
 
-fn check_pending(paths: &Paths, record: &mut UpdateRecord, version: &str, deadline: Duration) -> Result<LauncherOutcome, Failure> {
+fn check_pending(paths: &Paths, record: &mut UpdateRecord, version: &str, deadline: Duration, opening: &Opening) -> Result<LauncherOutcome, Failure> {
     let _ = std::fs::remove_file(paths.health_report());
-    let outcome = watch_candidate(paths, version, deadline);
+    let outcome = watch_candidate(paths, version, deadline, opening);
     match outcome {
         Ok(()) => {
             let old = record.current.take();
@@ -383,7 +417,7 @@ fn check_pending(paths: &Paths, record: &mut UpdateRecord, version: &str, deadli
             let _ = std::fs::remove_file(paths.health_report());
             let restored = record.current.clone();
             if let Some(current) = &restored {
-                spawn_detached(&paths.slot(current)).map_err(|e| Failure::new(codes::UPDATE_BLOCKED, format!("Version {current} could not start: {e}")))?;
+                spawn_detached(&paths.slot(current), opening).map_err(|e| Failure::new(codes::UPDATE_BLOCKED, format!("Version {current} could not start: {e}")))?;
             }
             Ok(LauncherOutcome::RolledBack { version: version.to_string(), reason, restored })
         }
@@ -391,8 +425,8 @@ fn check_pending(paths: &Paths, record: &mut UpdateRecord, version: &str, deadli
 }
 
 /// Healthy, or the reason it is bad: a crash, a failure to start, no report in time, or a rejection.
-fn watch_candidate(paths: &Paths, version: &str, deadline: Duration) -> Result<(), String> {
-    let mut child = spawn_detached(&paths.slot(version)).map_err(|e| format!("It could not start: {e}"))?;
+fn watch_candidate(paths: &Paths, version: &str, deadline: Duration, opening: &Opening) -> Result<(), String> {
+    let mut child = spawn_detached(&paths.slot(version), opening).map_err(|e| format!("It could not start: {e}"))?;
     let until = Instant::now() + deadline;
     loop {
         if let Ok(bytes) = std::fs::read(paths.health_report())
@@ -486,7 +520,7 @@ mod windows_tests {
         let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
         std::fs::write(&path, bytes).unwrap();
         let (first, second) = (path.clone(), path.clone());
-        fails_in_time(move || spawn_detached(&first).is_err());
+        fails_in_time(move || spawn_detached(&first, &None).is_err());
         fails_in_time(move || !proves_version(&second, "1.0.0"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -549,11 +583,32 @@ mod tests {
     fn a54_apply_waits_for_idle_then_drains() {
         let minute = Duration::from_secs(60);
         let two_hours = Duration::from_secs(7200);
-        assert_eq!(plan_apply(true, Duration::ZERO, minute), ApplyAction::Wait, "a running job finishes first");
-        assert_eq!(plan_apply(false, Duration::from_secs(59), minute), ApplyAction::Wait, "not idle for a minute yet");
-        assert_eq!(plan_apply(false, minute, Duration::ZERO), ApplyAction::Apply);
-        assert_eq!(plan_apply(true, Duration::ZERO, two_hours), ApplyAction::BeginDraining);
-        assert_eq!(plan_apply(false, Duration::ZERO, two_hours), ApplyAction::Apply, "draining finishes as soon as work does");
+        assert_eq!(plan_apply(true, false, Duration::ZERO, minute), ApplyAction::Wait, "a running job finishes first");
+        assert_eq!(plan_apply(false, false, Duration::from_secs(59), minute), ApplyAction::Wait, "not idle for a minute yet");
+        assert_eq!(plan_apply(false, false, minute, Duration::ZERO), ApplyAction::Apply);
+        assert_eq!(plan_apply(true, false, Duration::ZERO, two_hours), ApplyAction::BeginDraining);
+        assert_eq!(plan_apply(false, false, Duration::ZERO, two_hours), ApplyAction::Apply, "draining finishes as soon as work does");
+        let almost = WINDOW_HOLD - minute;
+        assert_eq!(plan_apply(false, true, almost, almost), ApplyAction::Wait, "an open window may hold an unsent message");
+        assert_eq!(plan_apply(true, true, Duration::ZERO, almost), ApplyAction::Wait, "refusing work would not bring the update nearer");
+        assert_eq!(plan_apply(false, true, minute, WINDOW_HOLD), ApplyAction::Apply, "but not for longer than a day");
+    }
+
+    #[test]
+    fn a_launch_opens_harness_and_at_most_a_conversation() {
+        let id = "0b9d6c1e-3f52-4a77-9f6b-5a5f0c2f8b11";
+        let read = |words: &[&str]| read_opening(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>());
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&["--handoff"]), None);
+        assert_eq!(read(&["--open"]), Some(None));
+        assert_eq!(read(&["--open", id]), Some(Some(id.into())));
+        assert_eq!(read(&["--open", &format!("harness-companion:{id}")]), Some(Some(id.into())), "a clicked notification");
+        for word in ["harness-companion:open", "harness-companion:../x", "--handoff", "file:///x"] {
+            assert_eq!(read(&["--open", word]), Some(None), "{word}");
+        }
+        for opening in [None, Some(None), Some(Some(id.to_string()))] {
+            assert_eq!(read(&opening_arguments(&opening)), opening);
+        }
     }
 
     /// A shell-script slot standing in for a payload: it answers `print-version`, and under `app`
@@ -583,7 +638,7 @@ mod tests {
         install_script(&paths, "0.9.0", "exit 0");
         install_script(&paths, "2.0.0", &healthy_body(&paths, "2.0.0", "connected"));
         UpdateRecord { current: Some("1.0.0".into()), previous: Some("0.9.0".into()), pending: Some("2.0.0".into()), ..Default::default() }.save(&paths).unwrap();
-        let outcome = run_launcher(&paths, Duration::from_secs(20)).unwrap();
+        let outcome = run_launcher(&paths, Duration::from_secs(20), &None).unwrap();
         assert_eq!(outcome, LauncherOutcome::Promoted("2.0.0".into()));
         let record = UpdateRecord::load(&paths).unwrap();
         assert_eq!((record.current.as_deref(), record.previous.as_deref(), record.pending.as_deref()), (Some("2.0.0"), Some("1.0.0"), None));
@@ -599,7 +654,7 @@ mod tests {
         install_script(&paths, "1.0.0", "exit 0");
         install_script(&paths, "2.0.0", &healthy_body(&paths, "2.0.0", "server_unreachable"));
         UpdateRecord { current: Some("1.0.0".into()), pending: Some("2.0.0".into()), ..Default::default() }.save(&paths).unwrap();
-        assert_eq!(run_launcher(&paths, Duration::from_secs(20)).unwrap(), LauncherOutcome::Promoted("2.0.0".into()));
+        assert_eq!(run_launcher(&paths, Duration::from_secs(20), &None).unwrap(), LauncherOutcome::Promoted("2.0.0".into()));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -618,7 +673,7 @@ mod tests {
             install_script(&paths, "1.0.0", &format!("touch {}", marker.display()));
             install_script(&paths, "2.0.0", &body(&paths));
             UpdateRecord { current: Some("1.0.0".into()), pending: Some("2.0.0".into()), ..Default::default() }.save(&paths).unwrap();
-            let outcome = run_launcher(&paths, deadline).unwrap();
+            let outcome = run_launcher(&paths, deadline, &None).unwrap();
             let LauncherOutcome::RolledBack { version, restored, .. } = outcome else { panic!("{name}: {outcome:?}") };
             assert_eq!((version.as_str(), restored.as_deref()), ("2.0.0", Some("1.0.0")), "{name}");
             let record = UpdateRecord::load(&paths).unwrap();
@@ -642,11 +697,15 @@ mod tests {
     fn launcher_without_a_pending_version_only_starts_current_and_exits() {
         let (paths, root) = paths();
         let marker = root.join("ran");
-        install_script(&paths, "1.0.0", &format!("touch {}\nsleep 5", marker.display()));
+        install_script(&paths, "1.0.0", &format!("echo \"$*\" > {marker}.t && mv {marker}.t {marker}\nsleep 5", marker = marker.display()));
         UpdateRecord { current: Some("1.0.0".into()), ..Default::default() }.save(&paths).unwrap();
         let started = Instant::now();
-        assert_eq!(run_launcher(&paths, Duration::from_secs(60)).unwrap(), LauncherOutcome::Started("1.0.0".into()));
+        assert_eq!(run_launcher(&paths, Duration::from_secs(60), &Some(None)).unwrap(), LauncherOutcome::Started("1.0.0".into()));
         assert!(started.elapsed() < Duration::from_secs(2), "the launcher does not wait on the running app");
+        while !marker.exists() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "app --open\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 

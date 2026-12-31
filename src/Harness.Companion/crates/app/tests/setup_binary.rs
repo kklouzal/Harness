@@ -5,6 +5,7 @@ mod common;
 
 use common::{DEVICE, FakeHarness, INSTANCE, now, secret};
 use harness_companion::registration::append_trailer;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -12,6 +13,15 @@ const BIN: &str = env!("CARGO_BIN_EXE_harness-companion");
 
 struct Env {
     root: PathBuf,
+}
+
+/// Another process copies it into place. A file this process wrote cannot run while a program another test is starting still
+/// holds it open ("Text file busy").
+fn write_program(path: &Path, bytes: &[u8]) {
+    let part = path.with_extension("part");
+    std::fs::write(&part, bytes).unwrap();
+    assert!(Command::new("install").args(["-m", "755"]).args([&part, path]).status().unwrap().success());
+    std::fs::remove_file(&part).unwrap();
 }
 
 impl Env {
@@ -39,12 +49,20 @@ impl Env {
         self.root.join("data/harness-companion")
     }
 
+    fn paths(&self) -> harness_companion::paths::Paths {
+        harness_companion::paths::Paths {
+            install_root: self.install_root(),
+            data: self.install_root().join("state"),
+            runtime: self.root.join("run/harness-companion"),
+            autostart: self.root.join("config/autostart"),
+            menu: self.root.join("data/applications"),
+        }
+    }
+
     fn setup_file(&self, name: &str, registration_json: &[u8]) -> PathBuf {
         let bytes = append_trailer(&std::fs::read(BIN).unwrap(), registration_json);
         let path = self.root.join("downloads").join(name);
-        std::fs::write(&path, bytes).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, &bytes);
         path
     }
 
@@ -89,9 +107,7 @@ async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_surv
     let at = tampered.len() - json.len() - 40;
     tampered[at] ^= 1;
     let corrupt = env.root.join("downloads/corrupt");
-    std::fs::write(&corrupt, tampered).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_program(&corrupt, &tampered);
     let output = env.run_setup(&corrupt, &[]);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("setup_invalid"), "{}", stderr(&output));
@@ -119,9 +135,9 @@ async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_surv
     let autostart = std::fs::read_to_string(env.root.join("config/autostart/harness-companion.desktop")).unwrap();
     assert!(autostart.contains("launcher"));
     assert!(autostart.contains(launcher.to_str().unwrap()));
-    // The way to start it again after Exit: it runs the launcher, shows in the menu, and its icon is a real file.
+    // The way to open Harness, and to start it again after Exit: it runs the launcher, shows in the menu, and its icon is a real file.
     let menu = std::fs::read_to_string(env.root.join("data/applications/harness-companion.desktop")).unwrap();
-    assert!(menu.contains(&format!("Exec=\"{}\" launcher\n", launcher.to_str().unwrap())), "{menu}");
+    assert!(menu.contains(&format!("Exec=\"{}\" launcher --open\n", launcher.to_str().unwrap())), "{menu}");
     assert!(!menu.contains("NoDisplay") && !menu.contains("Hidden") && !menu.contains("Autostart"), "{menu}");
     let icon = menu.lines().find_map(|line| line.strip_prefix("Icon=")).expect("an icon");
     assert_eq!(&std::fs::read(icon).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
@@ -253,7 +269,7 @@ async fn a02_the_generic_installer_takes_a_registration_file() {
     let harness = FakeHarness::start().await;
     let env = Env::new();
     let generic = env.root.join("downloads/generic");
-    std::fs::copy(BIN, &generic).unwrap();
+    write_program(&generic, &std::fs::read(BIN).unwrap());
 
     // Without a file and with nobody to ask, it says what it needs.
     let output = env.command(&generic).args(["setup", "--no-launch", "--no-trust-prompt"]).output().unwrap();
@@ -286,7 +302,7 @@ async fn a07_a_repair_from_a_file_proves_its_origin_and_takes_no_unconfirmed_roo
     std::fs::write(env.install_root().join("state/config.json"), serde_json::to_vec(&bound).unwrap()).unwrap();
     let before = env.config();
     let generic = env.root.join("downloads/generic");
-    std::fs::copy(BIN, &generic).unwrap();
+    write_program(&generic, &std::fs::read(BIN).unwrap());
     // The platform store: this Harness's root, and the stranger's standing in for a public CA.
     let platform_roots = env.root.join("platform-roots.pem");
     std::fs::write(&platform_roots, harness.root_ca().cert.pem() + &stranger.root_ca().cert.pem()).unwrap();
@@ -374,33 +390,64 @@ async fn a48_uninstall_works_offline_and_preserves_user_files() {
 }
 
 #[tokio::test]
-async fn a46_a_second_launch_opens_the_running_instances_settings() {
+async fn a46_a_second_launch_opens_harness_in_the_running_instance() {
     let env = Env::new();
-    let paths = harness_companion::paths::Paths {
-        install_root: env.install_root(),
-        data: env.install_root().join("state"),
-        runtime: env.root.join("run/harness-companion"),
-        autostart: env.root.join("config/autostart"),
-        menu: env.root.join("data/applications"),
-    };
+    let paths = env.paths();
     let _instance = harness_companion::ipc::try_acquire(&paths).unwrap().expect("the instance lock");
     let (seen, verbs) = std::sync::mpsc::channel();
     let seen = std::sync::Mutex::new(seen);
-    harness_companion::ipc::serve(&paths, std::sync::Arc::new(move |verb| seen.lock().unwrap().send(verb).unwrap())).unwrap();
+    harness_companion::ipc::serve(&paths, std::sync::Arc::new(move |verb| seen.lock().unwrap().send(verb).is_ok())).unwrap();
     // This process's session is the instance's.
     let session = harness_companion::platform::session_id();
-    let output = env.command(Path::new(BIN)).arg("launcher").env("XDG_SESSION_ID", &session).output().unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(verbs.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), harness_companion::ipc::Verb::ShowSettings);
-    // The app role sees the same instance and does not start a second one.
-    let output = env.command(Path::new(BIN)).arg("app").env("XDG_SESSION_ID", &session).output().unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(verbs.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), harness_companion::ipc::Verb::ShowSettings);
+    let conversation = "0b9d6c1e-3f52-4a77-9f6b-5a5f0c2f8b11".to_string();
+    // The app role sees the same instance too, and does not start a second one.
+    for (args, shown) in [(vec!["launcher"], None), (vec!["launcher", "--open", &conversation], Some(conversation.clone())), (vec!["app"], None)] {
+        let output = env.command(Path::new(BIN)).args(&args).env("XDG_SESSION_ID", &session).env("XDG_ACTIVATION_TOKEN", "proof").output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        let opened = harness_companion::ipc::Verb::Open { conversation: shown, token: Some("proof".into()) };
+        assert_eq!(verbs.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), opened, "{args:?}");
+    }
     // Without a session in common, the instance says so and shows nothing here.
     let output = env.command(Path::new(BIN)).arg("launcher").env("XDG_SESSION_ID", "another-session").output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stderr(&output).contains("another session"), "{}", stderr(&output));
     assert!(verbs.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+}
+
+/// A click on a notification can come just as an update starts. Its launcher must not start the version under test a second time,
+/// whose copy ends at once and looks like a version that cannot run.
+#[test]
+fn a_start_while_an_update_is_tried_waits_for_it_and_then_opens_harness() {
+    use harness_companion::update::UpdateRecord;
+    use std::time::Duration;
+    let env = Env::new();
+    let paths = env.paths();
+    harness_companion::paths::ensure_private_dir(&paths.data).unwrap();
+    let (slot, started) = (paths.slot("2.0.0"), env.root.join("started"));
+    std::fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    // It takes a moment to become the instance and another to say that it is well, as a program an antivirus looks at first.
+    let app = format!(
+        "#!/bin/sh\ntouch {started}\nsleep 1\nexec 9>>{lock}\nflock -n 9 || exit 0\nprintf '{{\"version\":\"2.0.0\",\"pid\":%s,\"state\":\"connected\"}}' $$ > {report}.t && mv {report}.t {report}\nsleep 5\n",
+        started = started.display(),
+        lock = paths.instance_lock().display(),
+        report = paths.health_report().display()
+    );
+    write_program(&slot, app.as_bytes());
+    UpdateRecord { current: Some("1.0.0".into()), pending: Some("2.0.0".into()), ..Default::default() }.save(&paths).unwrap();
+    let (seen, verbs) = std::sync::mpsc::channel();
+    let seen = std::sync::Mutex::new(seen);
+    harness_companion::ipc::serve(&paths, std::sync::Arc::new(move |verb| seen.lock().unwrap().send(verb).is_ok())).unwrap();
+
+    let mut update = env.command(Path::new(BIN)).args(["launcher", "--handoff"]).spawn().unwrap();
+    while !started.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let click = env.command(Path::new(BIN)).args(["launcher", "--open"]).env("XDG_SESSION_ID", harness_companion::platform::session_id()).output().unwrap();
+    assert!(click.status.success(), "{}", stderr(&click));
+    assert_eq!(verbs.recv_timeout(Duration::from_secs(5)).unwrap(), harness_companion::ipc::Verb::Open { conversation: None, token: None });
+    assert!(update.wait().unwrap().success());
+    let record = UpdateRecord::load(&paths).unwrap();
+    assert_eq!((record.current.as_deref(), record.pending, record.bad), (Some("2.0.0"), None, vec![]));
 }
 
 #[tokio::test]
