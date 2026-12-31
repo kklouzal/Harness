@@ -97,6 +97,50 @@ public sealed class ConversationWakePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AVoiceDeviceTurnTakesItsReplyWhenTheRunsEndIsAnnounced()
+    {
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
+        var config = PostgresTestSupport.Configuration(cs, $"voice-reply-{Guid.NewGuid():N}", "Voice reply owner");
+        var owner = await TestDatabase.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        using var cancellation = new RunCancellationCoordinator();
+        using var deltas = new AssistantDeltaBroadcaster();
+        // Only an announcement moves the wait on: its poll is far beyond the test.
+        var voice = new EsphomeVoiceTurns(config, null!, null!, cancellation, deltas, null!) { ReplyPoll = TimeSpan.FromHours(1) };
+        var (run, tool, conversation, agent, device, revision) =
+            (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        await InsertRunningToolAsync(cs, owner.Id, agent, conversation, run, tool);
+        await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs, """
+            INSERT INTO esphome_voice_devices (id,owner_user_id,agent_id,conversation_id,name,host,port,
+                enabled,disabled_tools,active_memory,active_memory_summarize,stop_phrases,encryption_key,revision)
+            VALUES (@device,@owner,@agent,@conversation,'Echo','192.168.241.202',6053,TRUE,
+                ARRAY['exec'],FALSE,'off',ARRAY['stop'],'\x00',@revision);
+            UPDATE runs SET esphome_voice_device_id=@device,esphome_voice_revision=@revision,
+                esphome_voice_active_memory=FALSE,esphome_voice_active_memory_summarize='off',
+                disabled_tools=ARRAY['exec'] WHERE id=@run;
+            """, ("device", device), ("owner", owner.Id), ("agent", agent), ("conversation", conversation),
+            ("revision", revision), ("run", run));
+        var registration = new EsphomeVoiceRegistration(device, owner.Id, "Echo", "192.168.241.202", 6053, agent,
+            conversation, true, ["exec"], false, "off", ["stop"], [0], revision);
+
+        var reply = voice.WaitForReplyAsync(registration, run, token);
+        // A tool's end is announced too: the run goes on, and so does the wait.
+        deltas.NotifyDurableStateChanged(owner.Id, conversation);
+        await Task.Delay(200, token);
+        Assert.False(reply.IsCompleted);
+
+        await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs, """
+            INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+            VALUES (gen_random_uuid(),@owner,@conversation,@run,2,'assistant','The lamp is on.');
+            UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
+            """, ("owner", owner.Id), ("conversation", conversation), ("run", run));
+        deltas.NotifyDurableStateChanged(owner.Id, conversation);
+        Assert.Equal("The lamp is on.", await reply.WaitAsync(TimeSpan.FromSeconds(10), token));
+    }
+
+    [PostgreSqlFact]
     public async Task SubagentReportPreservesLongSummaryAndIsDeliveredOnceAtBoundary()
     {
         await using var schema = new PrivatePostgresSchema();
