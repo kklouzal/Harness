@@ -124,6 +124,38 @@ public sealed class PromptTokenBoundsTests
         Assert.Null(bounds.UpperBound(Same, Tools, longer));
     }
 
+    // The provider's report stands for a count only after it was the count, and only where the bound leaves the reply its allowance.
+    [Fact]
+    public void AReportStandsForACountOnceItWasTheSame()
+    {
+        var bounds = new PromptTokenBounds();
+        List<HarnessMessage> counted = [HarnessMessage.Instruction("System."), HarnessMessage.User("One.")];
+        List<HarnessMessage> longer = [.. counted, HarnessMessage.Assistant("Two."), HarnessMessage.User(new string('x', 4_000))];
+        Assert.Null(bounds.Reported(Same, Tools, counted, 100));
+        bounds.Record(Same, Tools, counted, 100);
+        Assert.Null(bounds.Uncounted(Same, Tools, longer, 100_000, 1_000));
+        Assert.Null(bounds.Reported(Same, Tools, counted, 100));
+
+        var (most, about) = Assert.NotNull(bounds.Uncounted(Same, Tools, longer, 100_000, 1_000));
+        Assert.Equal(bounds.UpperBound(Same, Tools, longer), most);
+        Assert.InRange(about, 1_300, 1_700);
+        // Another conversation, other settings, or a window in which the bound would take more than a tenth of the reply's room.
+        Assert.Null(bounds.Uncounted(Identity(scope: Guid.NewGuid()), Tools, longer, 100_000, 1_000));
+        Assert.Null(bounds.Uncounted(Identity(effort: "high"), Tools, longer, 100_000, 1_000));
+        Assert.Null(bounds.Uncounted(Same, Tools, longer, 1_100 + 10 * (most - 100) - 10, 1_000));
+        Assert.NotNull(bounds.Uncounted(Same, Tools, longer, 1_100 + 10 * (most - 100), 1_000));
+
+        Assert.Equal(1_100, bounds.Reported(Same, Tools, longer, 1_100));
+        Assert.Equal(1_100, bounds.Counted(Same, Tools, longer));
+        List<HarnessMessage> longest = [.. longer, HarnessMessage.User("Three.")];
+        Assert.NotNull(bounds.Uncounted(Same, Tools, longest, 100_000, 1_000));
+        // More than one token for every byte, or no report: from here only a count tells, and the last one still bounds.
+        Assert.Null(bounds.Reported(Same, Tools, longest, 5_000));
+        Assert.Null(bounds.Uncounted(Same, Tools, longest, 100_000, 1_000));
+        Assert.NotNull(bounds.UpperBound(Same, Tools, longest));
+        Assert.Null(bounds.Reported(Same, Tools, longest, 1_110));
+    }
+
     [Fact]
     public async Task MetadataIsReadAgainAfterAFailureAChangedSettingAModelChangeOrItsLifetime()
     {

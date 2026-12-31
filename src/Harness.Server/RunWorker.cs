@@ -1282,7 +1282,7 @@ internal sealed class RunWorker(
                 provider.Type, nameof(IProviderPromptMetricsCapability));
         var bounds = new RunPromptBounds(promptBounds ?? new(),
             PromptTokenBounds.Identity.From(context.ScopeId, provider, claim.ProviderReasoningEffort, replayPolicy),
-            () => toolCatalog.Tools, conversationCompactionMaintenance is null ? null : conversationCompactionMaintenance.IsUnderPressure);
+            () => toolCatalog.Tools, conversationCompactionMaintenance is null ? null : conversationCompactionMaintenance.IsUnderPressure, claim.Id);
         var guidanceSystemRole = await GuidanceSystemRoleAsync(provider, runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken);
         // A run that resumes in the middle has sent its input message already: a skill chosen now comes after its latest work.
         if (skillSession is not null)
@@ -1469,7 +1469,7 @@ internal sealed class RunWorker(
                 context = context with { Frames = [.. context.Frames, ToolResultNotes.Frame(claim.Id, receipt, kind, text)] };
                 if (noted.Admission is { } admission)
                 {
-                    bounds.Record(messages, admission.PromptTokens);
+                    bounds.Sends(messages, admission.PromptTokens, admission.MaximumTokens);
                     contextTools.RecordMeasurement(admission.PromptTokens, admission.MaximumTokens, admission.ReservedTokens);
                 }
                 return noted;
@@ -1874,6 +1874,9 @@ internal sealed class RunWorker(
                 allowDeferredToolCalls: true,
                 allowNativeIds: false,
                 allowOrderedOutput: false);
+            // A continued reply's prompt held its partial text too.
+            if (continuationMessage is null && bounds.Reported(messages, turn.Usage.PromptTokens) is var (reported, maximum, reserved))
+                contextTools.RecordMeasurement(reported, maximum, reserved);
             await AccumulateAndPersistUsageAsync(
                 connectionString, claim, usageAccumulator, turn.Usage,
                 turn.ProviderMetrics, providerLabel, cancellationToken);
@@ -5710,6 +5713,12 @@ internal sealed class RunWorker(
         var roomy = bounds is not null && bounds.HasRoom(messages, contextMaximum, reservedHeadroom)
             && SkillForms.FitsUncounted(messages, skillAllowance, attachedAllowance)
             && (!statusDue || await AddStatusAsync(null));
+        // The provider reports the size of what is sent with its reply, and that then is the count.
+        if (roomy && bounds!.SendsUncounted(messages, contextMaximum, reservedHeadroom) is { } most)
+        {
+            if (prepareReasoning is not null) await prepareReasoning(messages, cancellationToken);
+            return new PreparedPrompt(messages, CalculateCompletionAdmission(contextMaximum, most, reservedHeadroom));
+        }
         int? maintenanceTokens = null;
         long? baseTokens = null;
         if (!roomy && messages.Any(message => message.OptionalSkill))
@@ -5741,7 +5750,7 @@ internal sealed class RunWorker(
         if (!roomy && statusDue && await AddStatusAsync(promptTokenCount))
             maxCompletionTokens = CalculateCompletionAdmission(contextMaximum, promptTokenCount, reservedHeadroom);
 
-        bounds?.Record(messages, promptTokenCount);
+        bounds?.Sends(messages, promptTokenCount, contextMaximum);
         recordMeasurement?.Invoke(promptTokenCount, contextMaximum, reservedHeadroom);
         return new PreparedPrompt(messages, maxCompletionTokens);
 
@@ -5891,6 +5900,13 @@ internal sealed class RunWorker(
         var reservedHeadroom = (await (runtimeSettingsAccessor
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
+        // With plenty of room nothing below compacts or refuses the prompt, and the provider reports its size with the reply.
+        if (bounds is not null && await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken) is var maximum
+            && bounds.SendsUncounted(messages, maximum, reservedHeadroom) is { } most)
+        {
+            if (prepareReasoning is not null) await prepareReasoning(messages, cancellationToken);
+            return CalculateCompletionAdmission(maximum, most, reservedHeadroom);
+        }
         var maintenanceMessages = messages;
         int? maintenanceTokens = null;
         if (maintainContext is not null && messages.Any(message => message.OptionalSkill)
@@ -5909,7 +5925,7 @@ internal sealed class RunWorker(
             && await maintainContext(maintenanceMessages, new ContextRequestMeasurement(0, default,
                 maintenanceTokens ?? promptTokenCount, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
             return compacted.MaxCompletionTokens;
-        bounds?.Record(messages, promptTokenCount);
+        bounds?.Sends(messages, promptTokenCount, contextMaximum);
         var admitted = CalculateCompletionAdmission(contextMaximum, promptTokenCount, reservedHeadroom);
         recordMeasurement?.Invoke(promptTokenCount, contextMaximum, reservedHeadroom);
         return admitted;

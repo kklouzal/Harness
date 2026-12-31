@@ -39,13 +39,15 @@ A provider keeps what it has read and written of a conversation (its prompt cach
 
 ## Counts per step
 
-Counting a prompt exactly means sending all of it to the provider's tokenizer. A provider reuses that work only for the very same prompt, so each count of another version is a delay before the next request that grows with the conversation. A step of a run (one chat request) therefore counts once, on the prompt it then sends, retained frames, skill guidance and the note on the last tool result included. That count alone sets the reply's allowance, starts compaction, refuses a prompt that does not fit, and is the usage that `context_status` and the browser show.
+Counting a prompt exactly means sending all of it to the provider's tokenizer. A provider reuses that work only for the very same prompt, so each count of another version is a delay before the next request that grows with the conversation. A step of a run (one chat request) therefore counts at most once, on the prompt it then sends, retained frames, skill guidance and the note on the last tool result included. That count alone sets the reply's allowance, starts compaction, refuses a prompt that does not fit, and is the usage that `context_status` and the browser show.
 
-Everything before it only asks whether there is plenty of room, and uses a bound (`PromptTokenBounds`): the conversation's last exact count, plus the bytes added since. A token never stands for less than one byte of the text a tokenizer is given, so the bound is never too low:
+**Most steps do not count at all.** A provider also says with its reply how many tokens the prompt had. Once it was seen to report exactly what it had counted for a prompt of this conversation, a request with plenty of room is sent at once, and that report is its count, before the reply's tools run. The step still counts first when there is no such report yet (a conversation's first request, or the first after a restart), when the last one was missing or impossible, and whenever only a count can tell: near the compaction trigger, with media, or where the bound below would take more than a tenth of the room the reply has. The reply's allowance is then what the bound leaves, not what the exact count would.
+
+Everything before the request only asks whether there is plenty of room, and uses a bound (`PromptTokenBounds`): the conversation's last exact count, plus the bytes added since. A token never stands for less than one byte of the text a tokenizer is given, so the bound is never too low:
 
 - Bytes are those of the largest form a template can give the text: written as it is, composed (NFC, which can turn one 3-byte character into 6 bytes) or escaped in JSON (`\n`, `\"`, `\u00e9`). A fixed margin covers the template's own text around the prompt's end, each message, tool call and argument.
 - The bound holds only for the counted prompt with messages added: the same conversation scope, provider, settings, model, reasoning effort and tools, every counted message still there unchanged, no media, and a count less than an hour old.
-- The model's reply counts by its text, like any addition. Its reported token count is not used: the next prompt has the reply as Harness read it, which can be more or fewer tokens.
+- The model's reply counts by its text, like any addition. The reported length of a reply is not used: the next prompt has the reply as Harness read it, which can be more or fewer tokens.
 
 | Check | With room by the bound | Otherwise |
 |---|---|---|
@@ -56,9 +58,9 @@ Everything before it only asks whether there is plenty of room, and uses a bound
 
 "With room" means that the bound is below the compaction trigger and leaves the reply its reserve. For ordinary text it is about four times the tokens really added, so close to the trigger a step counts as before and nothing starts earlier or later than it would. A conversation's first request, and the first after a restart, a compaction, a released image or a changed setting, has no earlier count and counts exactly.
 
-The browser's context estimate stays exact. While a run works, it is mostly asked for the prompt that the run has just counted, and then takes that count if it is at most 30 seconds old; the same goes for its own last count, so that typing a draft counts only the draft's prompt.
+The browser's context estimate asks the provider nothing while a run works: it shows the size of that run's latest request, with `about` until the provider has reported it, and a draft's size from its bytes. At any other time it is an exact count of what the next request would hold. Its last count is used again for 30 seconds, so that typing a draft counts only the draft's prompt.
 
-**Provider metadata.** The served context window is needed with every count. It is read again after 30 seconds, after any failed call to that provider, and when the provider's settings or model change (`ProviderMetadataCache`). TensorFold names its window with every count, so a server that comes back with another one is noticed before the request is admitted. The settings pages and status checks always read it fresh; a provider's capability check (`GET /api/providers/{id}/capabilities`) may use the kept one.
+**Provider metadata.** The served context window is needed with every count. It is read again after 30 seconds, after any failed call to that provider, and when the provider's settings or model change (`ProviderMetadataCache`). TensorFold also names its window with every count, so a server that comes back with another one is noticed before a counted request is admitted. The settings pages and status checks always read it fresh; a provider's capability check (`GET /api/providers/{id}/capabilities`) may use the kept one.
 
 ## `context_status`
 

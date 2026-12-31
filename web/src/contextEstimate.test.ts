@@ -78,6 +78,7 @@ test('context estimate percentage formats boundary values without hiding over-ca
 test('current context formatting uses the durable total rather than the draft-inclusive total', () => {
   const estimate = { contextMaximum: 8192, promptTokens: 1234, currentPromptTokens: 1200, candidateMessageTokens: 34, availableTokens: 6958 }
   assert.equal(formatCurrentContextEstimate(estimate), 'Context snapshot 1,200 / 8,192 tokens (14.6%)')
+  assert.equal(formatCurrentContextEstimate({ ...estimate, estimated: true }), 'Context snapshot about 1,200 / 8,192 tokens (14.6%)')
 })
 
 test('composer status combines readiness, durable occupancy, queue exclusion, and estimate states', () => {
@@ -110,6 +111,7 @@ test('composer status combines readiness, durable occupancy, queue exclusion, an
 test('draft token label appears only for an accepted estimate of the current nonblank draft', () => {
   const estimate = { contextMaximum: 8192, promptTokens: 1234, currentPromptTokens: 1200, candidateMessageTokens: 34, availableTokens: 6958 }
   assert.equal(candidateMessageLabel(true, true, estimate), 'New user message (34 tokens)')
+  assert.equal(candidateMessageLabel(true, true, { ...estimate, estimated: true }), 'New user message (about 34 tokens)')
   assert.equal(candidateMessageLabel(true, true, estimate, 'Edit sent message'), 'Edit sent message (34 tokens)')
   assert.equal(candidateMessageLabel(true, false, estimate, 'Edit queued message'), 'Edit queued message')
   assert.equal(candidateMessageLabel(true, false, estimate), 'New user message')
@@ -200,8 +202,9 @@ test('identical fresh objects preserve source identity and do not require new co
 
 test('context estimate boundary preserves exact consistent counts and rejects coercion', () => {
   const valid = { contextMaximum: 100, promptTokens: 120, currentPromptTokens: 110, candidateMessageTokens: 10, availableTokens: 0 }
-  assert.deepEqual(decodeContextEstimate(valid), valid)
-  for (const invalid of [null, [], {}, { ...valid, promptTokens: '120' }, { ...valid, currentPromptTokens: 1.5 },
+  assert.deepEqual(decodeContextEstimate({ ...valid, estimated: false }), valid)
+  assert.deepEqual(decodeContextEstimate({ ...valid, estimated: true }), { ...valid, estimated: true })
+  for (const invalid of [null, [], {}, { ...valid, estimated: 'yes' }, { ...valid, promptTokens: '120' }, { ...valid, currentPromptTokens: 1.5 },
     { ...valid, availableTokens: 1 }, { ...valid, candidateMessageTokens: 11 }, { ...valid, contextMaximum: 0 },
     { ...valid, promptTokens: Number.MAX_SAFE_INTEGER + 1 },
     { ...valid, contextMaximum: 2_147_483_648, availableTokens: 2_147_483_528 }]) assert.throws(() => decodeContextEstimate(invalid))
