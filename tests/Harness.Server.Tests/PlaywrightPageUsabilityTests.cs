@@ -399,8 +399,78 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
         Assert.StartsWith("Earlier page changes", guidance, StringComparison.Ordinal);
     }
 
+    // The CLI waits less after an action than it does by default (docs/browser.md); a call of the same response must not see less.
+    [Theory]
+    [InlineData("""{"action":"click","target":"e1"}""", true)]
+    [InlineData("""{"action":"evaluate","code":"1"}""", true)]
+    [InlineData("""{"action":"run_code","code":"async page => 1"}""", true)]
+    [InlineData("""{"action":"dialog_accept"}""", true)]
+    [InlineData("""{"action":"fill","target":"e1","text":"a","submit":true}""", true)]
+    [InlineData("""{"action":"fill","target":"e1","text":"a"}""", false)]
+    [InlineData("""{"action":"press","key":"Enter"}""", true)]
+    [InlineData("""{"action":"press","key":"Tab"}""", false)]
+    [InlineData("""{"action":"snapshot"}""", false)]
+    public async Task ACallDirectlyAfterAnActionWaitsForWhatTheActionStillCauses(string action, bool waits)
+    {
+        var calls = new List<PlaywrightPageTool.Arguments>();
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        await using var manager = Manager(calls, _ => "succeeded", clock);
+        var (agent, conversation) = (Guid.NewGuid(), Guid.NewGuid());
+        Task<PlaywrightPageResult> Act(string json) => manager.ExecuteAsync(agent, conversation, Parse(json), TestContext.Current.CancellationToken);
+        await Act("""{"action":"open"}""");
+        await Act(action);
+
+        var look = Act("""{"action":"console"}""");
+        Assert.Equal(waits ? 1 : 0, clock.PendingTimers);
+        if (waits)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(599));
+            Assert.Equal(2, calls.Count);
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+        }
+        Assert.Equal("succeeded", (await look).Status);
+        // The wait belongs to the action, not to every later call.
+        Assert.True(Act("""{"action":"snapshot"}""").IsCompleted);
+        Assert.Equal(4, calls.Count);
+    }
+
+    [Fact]
+    public async Task OnlyACallOfTheSameSessionThatComesTooEarlyAndMeetsThePageWaits()
+    {
+        var calls = new List<PlaywrightPageTool.Arguments>();
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        await using var manager = Manager(calls, _ => "succeeded", clock);
+        var (agent, conversation) = (Guid.NewGuid(), Guid.NewGuid());
+        Task<PlaywrightPageResult> Act(string json, Guid? other = null, CancellationToken token = default) =>
+            manager.ExecuteAsync(agent, other ?? conversation, Parse(json), token);
+        const string click = """{"action":"click","target":"e1"}""", look = """{"action":"snapshot"}""";
+        var elsewhere = Guid.NewGuid();
+        await Act("""{"action":"open"}""");
+        await Act("""{"action":"open","session":"second"}""");
+        await Act("""{"action":"open"}""", elsewhere);
+
+        await Act(click);
+        Assert.True(Act("""{"action":"snapshot","session":"second"}""").IsCompleted);
+        Assert.True(Act(look, elsewhere).IsCompleted);
+        Assert.True(Act("""{"action":"routes"}""").IsCompleted);
+        // Time that has passed counts, and a wait that is cancelled sends nothing and leaves the session usable.
+        clock.Advance(TimeSpan.FromMilliseconds(400));
+        var sent = calls.Count;
+        using var cancellation = new CancellationTokenSource();
+        var cancelled = Act(look, token: cancellation.Token);
+        Assert.True(clock.HasTimerDueAt(clock.GetUtcNow() + TimeSpan.FromMilliseconds(200)));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        Assert.Equal((sent, 0), (calls.Count, clock.PendingTimers));
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+        Assert.True(Act(look).IsCompleted);
+
+        await Act(click);
+        Assert.True(Act("""{"action":"close"}""").IsCompleted);
+    }
+
     private PlaywrightSessionManager Manager(
-        List<PlaywrightPageTool.Arguments> calls, Func<string, string> status)
+        List<PlaywrightPageTool.Arguments> calls, Func<string, string> status, TimeProvider? clock = null)
     {
         Task<PlaywrightPageResult> Run(
             string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___)
@@ -412,7 +482,7 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
                 outcome == "succeeded" ? null : "Error: net::ERR_CONNECTION_REFUSED"));
         }
         return new PlaywrightSessionManager(
-            new OwnerWorkspace(_workspaceRoot), startSweeper: false, runner: Run);
+            new OwnerWorkspace(_workspaceRoot), clock, startSweeper: false, runner: Run);
     }
 
     private static PlaywrightPageTool.Arguments Parse(string json)

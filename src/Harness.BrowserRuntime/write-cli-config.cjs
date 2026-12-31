@@ -9,8 +9,9 @@
 //
 // timeouts.settle: after a click, a script or a submit the CLI waits this long for requests the action causes, waits for
 // those (up to 5 s), and then waits this long again. Its default of 500 ms was half or more of most actions. The agent
-// mostly looks at the page in its next response, a second or more later, and then sees the same with either value. A look
-// asked for in the same response as the action comes right after it, so it misses what the page changes later than this.
+// mostly looks at the page in its next response, a second or more later, and then sees the same with either value. A call
+// asked for in the same response comes right after it, so Harness holds that one back for the difference
+// (PlaywrightPageTool.SettledAfterAction): change the two together.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');

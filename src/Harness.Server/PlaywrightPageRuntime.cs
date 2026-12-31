@@ -518,6 +518,10 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             // SemaphoreSlim can grant a queued waiter whose token was cancelled while the
             // previous holder released; cancelled queued work must not start.
             cancellationToken.ThrowIfCancellationRequested();
+            // Every call but these two shows the page or acts on it.
+            if (entry.SettlingSince is { } since && arguments.Action is not ("close" or "routes")
+                && PlaywrightPageTool.SettledAfterAction - _timeProvider.GetElapsedTime(since) is { Ticks: > 0 } rest)
+                await Task.Delay(rest, _timeProvider, cancellationToken);
             lock (_sync)
             {
                 RequireAdmissionFenceLocked(fence, agentId, runId);
@@ -565,6 +569,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             }
             else
                 result = await RunAsync(entry, workspace, conversationId, arguments, cancellationToken, browserOperation);
+            if (PlaywrightPageTool.Settles(arguments)) entry.SettlingSince = _timeProvider.GetTimestamp();
             var opening = arguments.Action == "open" || navigatingClosedSession;
             var oversizedOpen = opening
                                 && result.Status == "output_limit_exceeded";
@@ -1480,6 +1485,9 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         internal ulong ActivityRevision { get; set; }
         internal SemaphoreSlim Gate { get; } = new(1, 1);
         internal DateTimeOffset LastUsed { get; set; } = lastUsed;
+        /// <summary>Timestamp of the end of the last action whose effects may still come (<see cref="PlaywrightPageTool.Settles"/>);
+        /// belongs to the holder of <see cref="Gate"/>.</summary>
+        internal long? SettlingSince { get; set; }
         internal TimeSpan IdleLifetime { get; set; } = IdleTimeout;
         internal int Users { get; set; }
         internal bool Open { get; set; }
