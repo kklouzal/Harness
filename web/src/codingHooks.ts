@@ -243,12 +243,12 @@ export function useCodingProjects(enabled: boolean) {
     return { status: 'loaded', value: current.value.map(item => item === project ? { ...item, lastActivityAt: at } : item) }
   }), [])
 
-  /** A turn of the listed conversation started just now: its row says Working, without a read, and a question it had is answered. */
+  /** A turn of the listed conversation started just now: its row says Working, without a read. */
   const markWorking = useCallback((projectId: string, conversationId: string) => setConversations(current => {
     const list = current[projectId]
     const row = list?.status === 'loaded' ? list.value.find(item => item.conversationId === conversationId) : undefined
-    if (list?.status !== 'loaded' || !row || row.running && !row.needsInput) return current
-    return { ...current, [projectId]: { status: 'loaded', value: list.value.map(item => item === row ? { ...item, running: true, needsInput: false } : item) } }
+    if (list?.status !== 'loaded' || !row || row.running) return current
+    return { ...current, [projectId]: { status: 'loaded', value: list.value.map(item => item === row ? { ...item, running: true } : item) } }
   }), [])
 
   const removeProject = useCallback((projectId: string) => {

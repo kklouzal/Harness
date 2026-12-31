@@ -58,16 +58,15 @@ const file = (id, fileName, kind, mediaType, sourceToolExecutionId) => ({ id, fi
 const tool = (status, completedAt = at, id = 'clip-tool', runSequence = 2) => ({ id, ownerUserId: 'owner', agentId: 'agent',
   conversationId: conversation, runId: run, sequence: 1, runSequence, providerCallId: 'call-' + id, providerTurnId: 'turn-' + id,
   providerToolName: 'generate_audio', command: null, status, error: null, exitCode: status === 'succeeded' ? 0 : null, requestedAt: at,
-  startedAt: at, completedAt: status === 'succeeded' ? completedAt : null, question: null, stdout: '', stderr: '' })
+  startedAt: at, completedAt: status === 'succeeded' ? completedAt : null, stdout: '', stderr: '' })
 const before = message('before', 1, 'The bard lifts her lute.')
 const after = message('after', 3, 'The tavern falls silent.', [file('clip', 'music.ogg', 'audio', 'audio/ogg', 'clip-tool'),
   file('notes', 'notes.txt', 'file', 'text/plain', 'other-tool')])
-const none = new Set(), noop = () => false
+const none = new Set()
 const root = createRoot(document.getElementById('root'))
 const transcript = (key, rows) => root.render(createElement(ChatTranscript, { key, rows, runs: [],
-  questionByTerminalMessageId: new Map(), activeQuestionId: null, queuedQuestionIds: none, deferredQuestionIds: none,
-  presentedQuestionIds: none, expandReasoningBlocks: false, reasoningContent: null, toolOutput: null, answerQuestion: noop,
-  dismissQuestion: () => {}, questionAction: null, assistantName: 'Nova', editTurn: null, subagentLinks: null, mcpResourceLinks: null }))
+  questionByTerminalMessageId: new Map(), openQuestionIds: none, deferredQuestionIds: none,
+  presentedQuestionIds: none, expandReasoningBlocks: false, reasoningContent: null, toolOutput: null, assistantName: 'Nova', editTurn: null, subagentLinks: null, mcpResourceLinks: null }))
 window.show = (status, withTool = true, key = 'a', completedAt = at) =>
   transcript(key, prepareTranscript(withTool ? [before, after] : [after], withTool ? [tool(status, completedAt)] : []))
 // Two clips of one turn whose calls finish together.

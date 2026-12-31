@@ -38,6 +38,8 @@ type ChatLiveTailProps = {
   serverClockOffset: number | null
   /** Messages for the active run that the agent has not got yet. */
   waitingSteering: WaitingMessages
+  /** Whether Harness hands them over between the run's steps (pendingSteering.ts); false for Codex and Claude Code runs. */
+  stepwise?: boolean
   /** Puts one of them back in the queue; null where that is not offered. */
   takeBackSteering: ((entryId: string) => Promise<void>) | null
 }
@@ -48,7 +50,7 @@ type ChatLiveTailProps = {
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, expandTools, toolCallStarts, pendingCompaction,
   latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, pausedRun, assistantName,
-  serverClockOffset, waitingSteering, takeBackSteering,
+  serverClockOffset, waitingSteering, stepwise = true, takeBackSteering,
 }: ChatLiveTailProps) {
   const workingName = assistantName ?? 'Assistant'
   return <>
@@ -75,14 +77,15 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     <McpUnhostedElicitations />
     <DeviceUnhostedConfirmations />
     {waitingSteering.unlisted > 0 && <p className="muted" role="status">{waitingSteering.unlisted} earlier {waitingSteering.unlisted === 1 ? 'message waits' : 'messages wait'} for the agent too.</p>}
-    {waitingSteering.items.map((message) => <WaitingSteering key={message.requestId} message={message} paused={pausedRun !== null} takeBack={takeBackSteering} />)}
+    {waitingSteering.items.map((message) => <WaitingSteering key={message.requestId} message={message} paused={pausedRun !== null} stepwise={stepwise} takeBack={takeBackSteering} />)}
   </>
 })
 
 /** A message for the working agent, at the end of the transcript until the agent has it. */
-const WaitingSteering = memo(function WaitingSteering({ message, paused, takeBack }: {
+const WaitingSteering = memo(function WaitingSteering({ message, paused, stepwise, takeBack }: {
   message: WaitingMessage
   paused: boolean
+  stepwise: boolean
   takeBack: ((entryId: string) => Promise<void>) | null
 }) {
   const [busy, setBusy] = useState(false)
@@ -99,7 +102,7 @@ const WaitingSteering = memo(function WaitingSteering({ message, paused, takeBac
       </div>
       <MessageBody content={message.shortened ? `${message.content}…` : message.content} kind="plain" />
       <MessageSkills skills={message.skills} />
-      <p className="waiting-note" role="status">{waitingText(paused)}</p>
+      <p className="waiting-note" role="status">{waitingText(paused, stepwise)}</p>
     </article>
   )
 })

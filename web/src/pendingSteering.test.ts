@@ -16,8 +16,9 @@ test('what waits comes from the live state, so a reload or another tab shows it,
   const channel = { runId: 'run', count: 1, requests: [{ ...request('c', 'From the channel'), channel: true, sender: 'Ada' }] }
   assert.deepEqual(waitingMessages(channel, null, 'run').items.map(({ entryId, channel, sender }) => ({ entryId, channel, sender })),
     [{ entryId: null, channel: true, sender: 'Ada' }])
-  assert.match(waitingText(false), /after its current step.*starts the next turn/)
-  assert.match(waitingText(true), /provider answers again/)
+  assert.match(waitingText(false, true), /after its current step.*starts the next turn/)
+  assert.match(waitingText(false, false), /as its next turn when it finishes/)
+  assert.match(waitingText(true, true), /provider answers again/)
 })
 
 test('the tab that sent a message shows it until the live state lists it, and nothing shows for another run', () => {

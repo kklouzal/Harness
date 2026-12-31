@@ -25,10 +25,12 @@ import { sessionTransport } from '/src/sessionTransport.ts'
 sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
 import { createElement as h } from 'react'
 import { createRoot } from 'react-dom/client'
+import { AccountSessionContext } from '/src/AccountSessionContext.ts'
 import { SubagentTranscript } from '/src/SubagentViews.tsx'
+const session = { session: { scope: { instanceId: 'fixture', userId: 'fixture-user' }, user: { id: 'fixture-user', role: 'Administrator' } }, controller: {} }
 const conversationId = new URLSearchParams(location.search).get('child')
-createRoot(document.getElementById('root')).render(h(SubagentTranscript, { conversationId, coding: false, back() {}, assistantName: 'Fixture agent',
-  details: { title: 'Child', status: null, error: null }, expandReasoningBlocks: false, showInjections: false, active: true }))
+createRoot(document.getElementById('root')).render(h(AccountSessionContext, { value: session }, h(SubagentTranscript, { conversationId, coding: false, back() {}, assistantName: 'Fixture agent',
+  details: { title: 'Child', status: null, error: null }, expandReasoningBlocks: false, showInjections: false, active: true })))
 window.ready = true
 </script></body></html>`
 
@@ -50,7 +52,7 @@ function history(conversationId, prefix, runCount, { failed = [] } = {}) {
     for (let k = 1; k <= 3; k++) tools.push({ id: id(prefix + '3', 3 * n + k), ownerUserId: owner, agentId, conversationId, runId, sequence: k,
       runSequence: k, providerCallId: `call-${n}-${k}`, providerTurnId: `turn-${n}`, providerToolName: 'exec', providerArgumentsJson: '{"command":"ls"}',
       command: 'ls', status: 'succeeded', stdout: `listing ${n}.${k}`, stderr: '', error: null, exitCode: 0, requestedAt: at(n, 1 + k),
-      startedAt: at(n, 1 + k), completedAt: at(n, 1 + k), question: null })
+      startedAt: at(n, 1 + k), completedAt: at(n, 1 + k) })
     messages.push({ id: id(prefix + '2', 2 * n + 1), conversationId, runId, runSequence: 4, role: 'assistant', content: `Reply ${n}`, createdAt: at(n, 20) })
   }
   return { conversationId, runs, messages, tools }
@@ -76,7 +78,7 @@ function longRun(conversationId, prefix, turns) {
         sequence: 2 * t + k, runSequence: sequence + k, providerCallId: `call-${t}-${k}`, providerTurnId: `turn-${t}`, providerToolName: 'exec',
         providerArgumentsJson: '{"command":"ls"}', command: 'ls', status: 'succeeded', stdout: `listing ${t}.${k}`, stderr: '', error: null,
         exitCode: 0, requestedAt: new Date(Date.parse(at(1, 0)) + sequence + k).toISOString(),
-        startedAt: at(1, 0), completedAt: at(1, 0), question: null })
+        startedAt: at(1, 0), completedAt: at(1, 0) })
     }
     return data
   }

@@ -35,14 +35,11 @@ export type QueuedTurnDispatchEnvironment = {
   /** The conversation has history older than the loaded window, whose ended runs `runs` does not list. */
   olderRunsOmitted?: boolean
   queuedTurns: QueuedTurn[]
-  /** The server holds the conversation's queue for an open question (serverQueue.ts): a plain message joins that
-   * queue instead of becoming a turn, which would remove the question it was not written to answer. */
-  queueHeldForQuestion?: boolean
   /** A compaction of the conversation is pending: admission refuses turns until it ends. */
   pendingCompaction?: boolean
   /** The server queue accepted a message behind the active run: it is listed from the server from now on. */
   onQueued?: (conversationId: string, entry: ServerQueuedTurn) => void
-  /** An answer to this question was admitted: its card must not offer Submit again while attention state catches up. */
+  /** An answer to this question was accepted: its card must not be offered again while attention state catches up. */
   onQuestionAnswered?: (questionExecutionId: string) => void
   /** Conversations with a dispatch in flight, including conflict recovery. */
   dispatchingConversationIdsRef: { readonly current: Set<string> }
@@ -99,11 +96,11 @@ export function applyAcceptedTurn(environment: AcceptedTurnEnvironment, conversa
  * recovery, so a re-run of this check during that interval cannot send twice.
  * Run on each change of the selected conversation's queue or run observation.
  *
- * With no run active the head is sent as a turn (POST /turns). While one is active, a plain message goes to the
- * server queue at once (POST /queue): the server keeps it and sends it when that run ends (or, if the run ended
- * meanwhile, admits it there and then); so does a plain message while the server holds the queue for an open
- * question. A message bound to a question or to a chosen context waits here for the run to end. Either request carries the turn's id as its request ID, so a repeated one, on either route, resolves to the
- * entry or turn the first one made.
+ * With no run active the head is sent as a turn (POST /turns). While one is active, it goes to POST /queue at once: the
+ * server keeps a message and sends it when that run ends (or, if the run ended meanwhile, admits it there and then), and
+ * gives an answer to a question to the working agent. A message bound to a chosen context waits here for the run to
+ * end. Either request carries the turn's id as its request ID, so a repeated one, on either route, resolves to the entry,
+ * answer or turn the first one made.
  */
 export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): void {
   const {
@@ -142,7 +139,8 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
     }))
     if (turn.answerToQuestionId) environment.onQuestionAnswered?.(turn.answerToQuestionId)
     if (queued?.disposition === 'queued') environment.onQueued?.(conversationId, queued.entry)
-    else if (selectedConversationIdRef.current === conversationId)
+    // The live state lists an answer for the working agent until the agent has it (`pendingSteering`).
+    else if (queued?.disposition !== 'answered' && selectedConversationIdRef.current === conversationId)
       applyAcceptedTurn(environment, conversationId, queued ? queued.turn : value)
   }).catch((reason: unknown) => {
     // queue_unavailable: the work that is running is not the ordinary conversation's (a scheduled occurrence), so the
@@ -187,7 +185,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
                   disposition.wait ? disposition.retryAfterRunId : undefined,
                   disposition.wait || (observedLatest?.id ?? null) !== conflictedRunId
                     ? undefined
-                    // A full queue with nothing running is held (a question, a stopped run): only the person can make room.
+                    // A full queue with nothing running is held (behind a stopped run): only the person can make room.
                     : queueFull ? reason.message
                       : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
                 ),
@@ -232,7 +230,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
     }
     return undefined
   })
-  void send(queueable && (Boolean(activeRun) || Boolean(environment.queueHeldForQuestion))).finally(() => {
+  void send(queueable && Boolean(activeRun)).finally(() => {
     if (!dispatchingConversationIdsRef.current.has(conversationId)) return
     dispatchingConversationIdsRef.current.delete(conversationId)
   })

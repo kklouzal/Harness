@@ -803,7 +803,7 @@ try {
     providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }
   const buildCall = (id, sequence, command) => ({ id, ownerUserId: owner, agentId, conversationId, runId: buildRun.id, sequence, runSequence: sequence,
     providerCallId: 'call-' + sequence, providerTurnId: 'build-turn', providerToolName: 'exec', command, status: 'running', stdout: '', stderr: '',
-    error: null, exitCode: null, requestedAt: buildRun.startedAt, startedAt: buildRun.startedAt, completedAt: null, question: null })
+    error: null, exitCode: null, requestedAt: buildRun.startedAt, startedAt: buildRun.startedAt, completedAt: null })
   // A command on a device that has not started there yet, an MCP call, and a tool that never moves.
   const building = buildCall('build-call', 1, 'make all'), onDevice = buildCall('device-call', 2, 'device command'),
     exporting = { ...buildCall('mcp-call', 3, 'files__export'), providerToolName: 'files__export' },

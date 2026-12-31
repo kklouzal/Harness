@@ -42,6 +42,12 @@ export function appendQueuedTurn(queue: QueuedTurn[], turn: QueuedTurn): QueuedT
   return [...queue, turn]
 }
 
+/** An answer to an open question goes ahead of the messages this tab still holds: the agent waits for it, they do not. */
+export function insertAnswer(queue: QueuedTurn[], answer: QueuedTurn): QueuedTurn[] {
+  const index = queue.findIndex((turn) => turn.phase !== 'dispatching')
+  return index < 0 ? [...queue, answer] : [...queue.slice(0, index), answer, ...queue.slice(index)]
+}
+
 export function updateQueuedTurn(
   queue: QueuedTurn[],
   turnId: string,
@@ -108,8 +114,9 @@ export function dispatchableHead(
 ): QueuedTurn | null {
   const head = queue[0]
   if (!head || head.queueVersion || head.steerRunId) return null
-  // The server queue takes a plain message while a run is active (serverQueue.ts); a bound one waits for its end.
-  if (head.phase === 'pending' && !head.answerToQuestionId && !head.resumeRunId) return head
+  // The server takes a message or an answer while a run is active (serverQueue.ts); one that continues a chosen
+  // context waits for its end.
+  if (head.phase === 'pending' && !head.resumeRunId) return head
   if (observation.activeRun) return null
   if (head.phase === 'pending') return head
   if (head.phase !== 'waiting-for-terminal') return null

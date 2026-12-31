@@ -1,4 +1,4 @@
-import { createContext, Fragment, memo, type FormEvent, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Fragment, memo, type MouseEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -7,7 +7,8 @@ import {
   type LiveToolCallStart,
 } from './appState.ts'
 import { KeyboardScrollable, MessageBody } from './messageBody.ts'
-import { userQuestionAnswer } from './askUser.ts'
+import type { QuestionTool } from './askUser.ts'
+import { QuestionRecord } from './QuestionRecord.tsx'
 import { MediaThumbnail } from './mediaThumbnail.ts'
 import { ToolMediaPreview } from './toolMediaPreview.ts'
 import { GeneratedToolAudio } from './generatedToolImage.ts'
@@ -832,203 +833,36 @@ function ToolProgress({ progress }: { progress: McpToolProgress }) {
   </div>
 }
 
-type QuestionInteractionState = 'active' | 'queued' | 'closed'
-
-// A question can be rendered in a memoized tool group, a terminal message or
-// above the composer. Update the card without rebuilding the transcript cache.
-export const QuestionWaitingForSelection = createContext<string | null>(null)
-/** The agent or subagent whose questions are shown, named on their cards; null when it is not known. */
-export const QuestionAgentName = createContext<string | null>(null)
-
-/**
- * A one-step answer a surface offers for one question, beside its choices: a coding conversation's
- * "Switch to Build" for a Plan-mode request (`ask_user` intent `request_build_mode`).
- */
-export type QuestionAction = { questionId: string; label: string; detail: string; busy: boolean; run: () => void }
-
-export function UserQuestionCard({
-  tool,
-  interaction,
-  onAnswer,
-  onDismiss,
-  contextLabel,
-  timestamp,
-  action,
-}: {
-  tool: ToolExecution & { question: NonNullable<ToolExecution['question']> }
-  interaction: QuestionInteractionState
-  /** Shown while the question is active when it is meant for this question. */
-  action?: QuestionAction | null | undefined
-  onAnswer?: ((executionId: string, content: string) => boolean) | undefined
-  onDismiss?: ((executionId: string) => Promise<void>) | undefined
-  contextLabel?: string | null | undefined
-  timestamp?: string | undefined
-}) {
-  const question = tool.question
-  const [selectedIds, setSelectedIds] = useState<string[]>([])
-  const [customResponse, setCustomResponse] = useState('')
-  const [submitted, setSubmitted] = useState(false)
-  const [dismissing, setDismissing] = useState(false)
-  const custom = useRef<HTMLTextAreaElement>(null)
-  const card = useRef<HTMLElement>(null)
-  const promptId = useId()
-  const state = submitted ? 'queued' : interaction
-  const waitingForSelection = useContext(QuestionWaitingForSelection) === tool.id
-  const agentName = useContext(QuestionAgentName)
-  const heading = agentName ? `Question from ${agentName}` : 'Assistant question'
-  const switchingMode = action?.questionId === tool.id && action.busy
-  const busy = dismissing || waitingForSelection || switchingMode
-  // Choosing an option replaces what would be sent, but does not erase a typed answer.
-  const heldResponse = selectedIds.length > 0 && customResponse.trim().length > 0
-  const answer = userQuestionAnswer(question, selectedIds, selectedIds.length ? '' : customResponse)
-
-  useEffect(() => setSubmitted(false), [interaction])
-
-  const submit = (event: FormEvent) => {
-    event.preventDefault()
-    if (state !== 'active' || busy || !answer || !onAnswer) return
-    if (onAnswer(tool.id, answer)) {
-      setSubmitted(true)
-      // The focused submit control is removed once the response is queued.
-      card.current?.focus()
-    }
-  }
-
-  const selectChoice = (choiceId: string, checked: boolean) => {
-    setSelectedIds((current) => question.allowMultiple
-      ? checked ? [...current, choiceId] : current.filter((id) => id !== choiceId)
-      : checked ? [choiceId] : [])
-  }
-
-  async function dismiss() {
-    if (!onDismiss || busy || state !== 'active') return
-    setDismissing(true)
-    card.current?.focus()
-    try { await onDismiss(tool.id) } finally { setDismissing(false) }
-  }
-
-  return (
-    <article
-      aria-label={heading}
-      className={`ask-user-card ask-user-${state}`}
-      ref={card}
-      tabIndex={-1}
-    >
-      <form onSubmit={submit}>
-        <div className="ask-user-header">
-          <strong>{heading}</strong>
-          <span>
-            <span role="status">{state === 'closed' ? 'Closed' : state === 'queued' ? 'Response queued'
-              : dismissing ? 'Dismissing…' : switchingMode ? 'Switching to Build…'
-                : waitingForSelection ? 'Waiting for conversation settings…' : 'Awaiting your response'}</span>
-            {contextLabel && <> · {contextLabel}</>}
-            {timestamp && <> · <time dateTime={timestamp}>{formatDateTime(timestamp)}</time></>}
-          </span>
-        </div>
-        <p className="ask-user-prompt" id={promptId}>{question.prompt}</p>
-        <fieldset aria-describedby={promptId} disabled={state !== 'active' || busy}>
-          <legend>{question.allowMultiple ? 'Select one or more options' : 'Select one option'}</legend>
-          <div className="ask-user-choices">
-            {question.choices.map((choice) => (
-              <label className="ask-user-choice" key={choice.id}>
-                <input
-                  checked={selectedIds.includes(choice.id)}
-                  name={`ask-user-${question.id}`}
-                  onChange={(event) => selectChoice(choice.id, event.target.checked)}
-                  type={question.allowMultiple ? 'checkbox' : 'radio'}
-                  value={choice.id}
-                />
-                <span>
-                  <strong>{choice.label}</strong>
-                  {choice.description && <small>{choice.description}</small>}
-                </span>
-              </label>
-            ))}
-          </div>
-          {question.allowCustomResponse && heldResponse && state === 'active' && (
-            <button className="link-button" type="button" onClick={() => {
-              setSelectedIds([])
-              requestAnimationFrame(() => custom.current?.focus())
-            }}>Use my typed response</button>
-          )}
-          {question.allowCustomResponse && !heldResponse && (
-            <label className="ask-user-custom">
-              <span>Or enter a custom response</span>
-              <textarea
-                maxLength={20_000}
-                onChange={(event) => {
-                  setSelectedIds([])
-                  setCustomResponse(event.target.value)
-                }}
-                placeholder="Type your response…"
-                ref={custom}
-                rows={2}
-                value={customResponse}
-              />
-            </label>
-          )}
-        </fieldset>
-        {state === 'active' && action?.questionId === tool.id && (
-          <div className="ask-user-actions ask-user-quick-action">
-            {customResponse.trim()
-              ? <ConfirmButton className="primary-button" confirmLabel="Confirm approval" disabled={busy}
-                message="Approve the plan and switch to Build without sending your typed response?" onConfirm={action.run}>{action.label}</ConfirmButton>
-              : <button className="primary-button" disabled={busy} onClick={action.run} type="button">
-                {action.busy ? 'Switching…' : action.label}
-              </button>}
-            <small>{action.detail}</small>
-          </div>
-        )}
-        {state === 'active' && (
-          <div className="ask-user-actions">
-            <button className="ask-user-submit" disabled={busy || !answer || !onAnswer} type="submit">
-              Submit response
-            </button>
-            {onDismiss && (customResponse.trim()
-              ? <ConfirmButton confirmLabel="Confirm dismissal" disabled={busy} message="Dismiss this question without sending your typed response? Queued messages can resume."
-                onConfirm={() => void dismiss()}>Dismiss</ConfirmButton>
-              : <button className="secondary-button" disabled={busy} onClick={() => void dismiss()} title="Close without answering and allow queued messages to continue" type="button">Dismiss</button>)}
-          </div>
-        )}
-      </form>
-    </article>
-  )
-}
-
 /** Memoized: revealing older history re-renders the transcript window, whose existing
- * groups keep the same tools array and question state, so they skip re-rendering. */
+ * groups keep the same tools array and open questions, so they skip re-rendering. */
 export const ToolGroupBubble = memo(function ToolGroupBubble({
   tools,
   expandTools = false,
   presentedQuestionIds = new Set<string>(),
-  activeQuestionId = null,
-  queuedQuestionIds = new Set<string>(),
+  openQuestionIds = new Set<string>(),
   deferredQuestionIds = new Set<string>(),
-  onQuestionAnswer,
+  assistantName = null,
   outputLoader,
-  questionAction = null,
   subagentLinks = null,
   mcpResourceLinks = null,
 }: {
   tools: ToolExecution[]
   expandTools?: boolean
   presentedQuestionIds?: ReadonlySet<string>
-  activeQuestionId?: string | null
-  queuedQuestionIds?: ReadonlySet<string>
+  /** The calls that still wait for an answer, given below the transcript (QuestionPicker.tsx). */
+  openQuestionIds?: ReadonlySet<string>
   deferredQuestionIds?: ReadonlySet<string>
-  onQuestionAnswer?: (executionId: string, content: string) => boolean
+  /** The conversation's agent, named on its questions. */
+  assistantName?: string | null
   /** Reads output of rows listed without it; stable for the conversation's lifetime. */
   outputLoader?: ContentLoader<ToolOutput> | null
-  questionAction?: QuestionAction | null
   /** "Open subagent" for the group's succeeded subagent controls (a parent transcript only). */
   subagentLinks?: SubagentLinks | null
   /** "Attach" on resource links of MCP tool receipts (the selected conversation's transcript only). */
   mcpResourceLinks?: McpResourceLinkActions | null
 }) {
-  const questions = tools.filter((tool): tool is ToolExecution & {
-    question: NonNullable<ToolExecution['question']>
-  } => presentedQuestionIds.has(tool.id) && !deferredQuestionIds.has(tool.id) &&
-    tool.question !== null)
+  const questions = tools.filter((tool): tool is QuestionTool => presentedQuestionIds.has(tool.id) && !deferredQuestionIds.has(tool.id) &&
+    tool.questions !== undefined)
   const regularTools = tools.filter((tool) => !presentedQuestionIds.has(tool.id))
   const presentation = toolGroupPresentation(regularTools)
   const [open, setOpen] = useToolGroupDisclosure(expandTools)
@@ -1059,17 +893,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
       {/* MCP requests for input and device approvals sit right after the tool call that asked, outside its collapsible group. */}
       {tools.map(tool => <McpToolElicitations key={tool.id} toolExecutionId={tool.id} />)}
       {tools.map(tool => <DeviceToolConfirmations key={tool.id} toolExecutionId={tool.id} />)}
-      {questions.map((tool) => (
-        <UserQuestionCard
-          interaction={tool.id === activeQuestionId
-            ? 'active'
-            : queuedQuestionIds.has(tool.id) ? 'queued' : 'closed'}
-          action={questionAction}
-          key={tool.id}
-          onAnswer={onQuestionAnswer}
-          tool={tool}
-        />
-      ))}
+      {questions.map((tool) => <QuestionRecord agentName={assistantName} key={tool.id} open={openQuestionIds.has(tool.id)} tool={tool} />)}
     </Fragment>
   )
 })

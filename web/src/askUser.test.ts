@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import {
-  activeQuestionExecutionId,
-  earlierPendingQuestion,
+  answerMessage,
+  composeAnswers,
+  EMPTY_ENTRY,
+  openQuestionTools,
   projectedQuestionExecutionIds,
+  questionAnswer,
   questionTerminalMessageIds,
-  userQuestionAnswer,
 } from './askUser.ts'
+import { COMPOSER_MAX_LENGTH } from './appState.ts'
 import type { Run, ToolExecution, UserQuestion } from './appTypes.ts'
+import { readQuestionDraft, removeQuestionDraft, writeQuestionDraft } from './questionDrafts.ts'
 
 const question: UserQuestion = {
   id: 'question-a',
@@ -27,7 +32,7 @@ const tool = (overrides: Partial<ToolExecution> = {}): ToolExecution => ({
   providerCallId: 'call-a', providerTurnId: 'turn-a', providerToolName: 'ask_user',
   command: null, status: 'succeeded', stdout: '', stderr: '', error: null, exitCode: null,
   requestedAt: '2026-01-01T00:00:01Z', startedAt: '2026-01-01T00:00:01Z',
-  completedAt: '2026-01-01T00:00:02Z', question,
+  completedAt: '2026-01-01T00:00:02Z', questions: [question],
   ...overrides,
 })
 
@@ -46,11 +51,11 @@ test('only the latest successful tool may project an ask_user question', () => {
   assert.deepEqual([...projectedQuestionExecutionIds([asked], [run()])], ['tool-a'])
   assert.deepEqual([...projectedQuestionExecutionIds([
     asked,
-    tool({ id: 'tool-b', providerToolName: 'exec', question: null, runSequence: 2 }),
+    tool({ id: 'tool-b', providerToolName: 'exec', questions: undefined, runSequence: 2 }),
   ], [run()])], [])
   assert.deepEqual([...projectedQuestionExecutionIds([
     asked,
-    tool({ id: 'tool-b', status: 'malformed_arguments', question: null, runSequence: 2 }),
+    tool({ id: 'tool-b', status: 'malformed_arguments', questions: undefined, runSequence: 2 }),
   ], [run()])], ['tool-a'])
   assert.deepEqual([...projectedQuestionExecutionIds([
     tool({ status: 'execution_failed' }),
@@ -58,40 +63,79 @@ test('only the latest successful tool may project an ask_user question', () => {
   assert.deepEqual([...projectedQuestionExecutionIds([asked], [run({ status: 'running' })])], [])
 })
 
-test('durable pending state keeps a question active across later runs', () => {
-  assert.equal(activeQuestionExecutionId([tool()], 'tool-a'), 'tool-a')
-  assert.equal(activeQuestionExecutionId([tool()], null), null)
-  assert.equal(activeQuestionExecutionId([tool({ status: 'running' })], 'tool-a'), null)
-  assert.equal(activeQuestionExecutionId([
-    tool(),
-    tool({ id: 'tool-b', runId: 'run-b', question: null }),
-  ], 'tool-a'), 'tool-a')
-  assert.equal(activeQuestionExecutionId([tool()], 'missing'), null)
+test('every open call is shown, oldest first, from the loaded history or its receipt', () => {
+  const old = tool({ id: 'tool-old', runId: 'run-old' }), shown = tool()
+  const loaded = [shown, tool({ id: 'tool-b', runId: 'run-b', questions: undefined })]
+  assert.deepEqual(openQuestionTools(['tool-old', 'tool-a'], loaded, [old]), [old, shown])
+  // One that is neither loaded nor received yet is left out, as is a call that did not succeed.
+  assert.deepEqual(openQuestionTools(['tool-old', 'tool-a'], loaded, []), [shown])
+  assert.deepEqual(openQuestionTools(['tool-a'], [tool({ status: 'running' })], []), [])
+  assert.deepEqual(openQuestionTools([], loaded, [old]), [])
 })
 
-test('a pending question outside the loaded history comes from its exact receipt', () => {
-  const earlier = tool({ id: 'tool-old', runId: 'run-old' })
-  const loaded = [tool({ id: 'tool-b', runId: 'run-b', question: null })]
-  assert.equal(earlierPendingQuestion(loaded, 'tool-old', earlier), earlier)
-  // The loaded transcript shows it itself; another or no receipt shows nothing.
-  assert.equal(earlierPendingQuestion([...loaded, earlier], 'tool-old', earlier), null)
-  assert.equal(earlierPendingQuestion(loaded, 'tool-other', earlier), null)
-  assert.equal(earlierPendingQuestion(loaded, 'tool-old', null), null)
-  assert.equal(earlierPendingQuestion(loaded, null, earlier), null)
-  assert.equal(earlierPendingQuestion(loaded, 'tool-old', tool({ id: 'tool-old', question: null })), null)
-  // Answering works through the same active-question rule once the receipt is included.
-  assert.equal(activeQuestionExecutionId([...loaded, earlier], 'tool-old'), 'tool-old')
-})
-
-test('question answers are readable ordinary user messages', () => {
-  assert.equal(userQuestionAnswer(question, ['2'], ''), 'Production')
-  assert.equal(userQuestionAnswer(question, [], '  A canary environment  '), 'A canary environment')
-  assert.equal(userQuestionAnswer(question, ['missing'], ''), null)
-  assert.equal(userQuestionAnswer(question, ['1'], 'custom'), null)
+test('an answer is a choice, the own words, or several choices with words added', () => {
+  const chosen = (...choices: string[]) => ({ ...EMPTY_ENTRY, choices })
+  assert.equal(questionAnswer(question, EMPTY_ENTRY), null)
+  assert.equal(questionAnswer(question, chosen('2')), 'Production')
+  assert.equal(questionAnswer(question, chosen('missing')), null)
+  // Where one choice is allowed, words are the answer only when they were chosen as such.
+  assert.equal(questionAnswer(question, { choices: ['2'], text: 'elsewhere', own: false }), 'Production')
+  assert.equal(questionAnswer(question, { choices: [], text: '  A canary environment  ', own: true }), 'A canary environment')
+  assert.equal(questionAnswer(question, { choices: [], text: ' ', own: true }), null)
 
   const multiple = { ...question, allowMultiple: true }
-  assert.equal(userQuestionAnswer(multiple, ['1', '2'], ''), 'Selected options: Staging; Production')
-  assert.equal(userQuestionAnswer(multiple, ['1', '1'], ''), 'Selected options: Staging')
+  assert.equal(questionAnswer(multiple, chosen('3', '1')), 'Staging; Both')
+  assert.equal(questionAnswer(multiple, { ...chosen('1'), text: 'after lunch' }), 'Staging; also: after lunch')
+  assert.equal(questionAnswer(multiple, { ...EMPTY_ENTRY, text: 'none of them' }), 'none of them')
+  assert.equal(questionAnswer({ ...question, choices: [] }, { ...EMPTY_ENTRY, text: 'Ada' }), 'Ada')
+})
+
+test('one question answered at once is answered in the bare words; otherwise the message names the questions', () => {
+  const entry = { ...EMPTY_ENTRY, choices: ['1'] }
+  const multiple = { ...question, allowMultiple: true }
+  assert.equal(answerMessage([question], [entry], true), 'Staging')
+  assert.equal(answerMessage([multiple], [{ ...entry, choices: ['1', '2'], text: 'soon' }], true), 'Selected options: Staging; Production; also: soon')
+  assert.equal(answerMessage([multiple], [{ ...EMPTY_ENTRY, text: 'neither' }], true), 'neither')
+  assert.equal(answerMessage([question], [entry], false), 'Q: Where should this deploy?\nA: Staging')
+  assert.equal(answerMessage([question, { ...question, prompt: 'And then?' }], [entry, EMPTY_ENTRY], true),
+    'Q1: Where should this deploy?\nA1: Staging\nQ2: And then?\nA2: (skipped)')
+  // Nothing answered is no message, and one that is too long is refused rather than cut.
+  assert.equal(answerMessage([question], [EMPTY_ENTRY], true), null)
+  const long = { choices: [], text: 'x'.repeat(COMPOSER_MAX_LENGTH), own: true }
+  assert.equal(answerMessage([question], [long], true)?.length, COMPOSER_MAX_LENGTH)
+  assert.equal(answerMessage([question, question], [long, entry], true), null)
+})
+
+test('the web and the server compose the same answers', () => {
+  const cases = JSON.parse(readFileSync(new URL('../../tests/Harness.Server.Tests/Fixtures/user-question-answers.json', import.meta.url), 'utf8')) as
+    { name: string; prompts: string[]; answers: (string | null)[]; text: string | null; maximum?: number }[]
+  assert.ok(cases.length > 0)
+  for (const { name, prompts, answers, text, maximum } of cases) assert.equal(composeAnswers(prompts, answers, maximum), text, name)
+})
+
+test('what was entered is kept per call, limited to what the questions allow, and the oldest calls are let go', () => {
+  const values = new Map<string, string>()
+  const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value) },
+    removeItem: (key: string) => { values.delete(key) } }
+  const questions = [question, { ...question, id: 'question-b', allowMultiple: true }]
+  const empty = { step: 0, entries: [EMPTY_ENTRY, EMPTY_ENTRY] }
+  assert.deepEqual(readQuestionDraft(storage, 'call', questions), empty)
+  const draft = { step: 2, entries: [{ choices: [], text: 'mine', own: true }, { choices: ['1', '3'], text: '', own: false }] }
+  writeQuestionDraft(storage, 'call', draft)
+  assert.deepEqual(readQuestionDraft(storage, 'call', questions), draft)
+  assert.deepEqual(readQuestionDraft(storage, 'other', questions), empty)
+  // Something else in its place: only what fits is used.
+  writeQuestionDraft(storage, 'call', { step: 9, entries: [{ choices: ['1', '2', 'gone'], text: 3, own: 'yes' }] } as unknown as typeof draft)
+  assert.deepEqual(readQuestionDraft(storage, 'call', questions), { step: 0, entries: [{ choices: ['1'], text: '', own: false }, EMPTY_ENTRY] })
+  removeQuestionDraft(storage, 'call')
+  assert.deepEqual(readQuestionDraft(storage, 'call', questions), empty)
+  for (let index = 0; index < 45; index += 1) writeQuestionDraft(storage, `call-${index}`, draft)
+  assert.deepEqual(readQuestionDraft(storage, 'call-4', questions), empty)
+  assert.deepEqual(readQuestionDraft(storage, 'call-5', questions), draft)
+  // Blocked storage keeps nothing and breaks nothing.
+  const blocked = { ...storage, getItem: () => { throw new Error('blocked') }, setItem: () => { throw new Error('blocked') } }
+  writeQuestionDraft(blocked, 'call', draft)
+  assert.deepEqual(readQuestionDraft(blocked, 'call', questions), empty)
 })
 
 test('question cards follow the terminal assistant message for their run', () => {

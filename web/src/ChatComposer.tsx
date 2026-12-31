@@ -5,7 +5,7 @@ import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, sh
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
-import { QUEUE_EXPLANATION, STEER_EXPLANATION, idleContextActionBlocked, queueHoldExplanation, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
+import { QUEUE_EXPLANATION, STEER_EXPLANATION, QUEUE_HOLD_EXPLANATION, idleContextActionBlocked, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 import { focusIfDropped } from './focusRestore.ts'
 import { AttachmentInlineMedia, ConfirmButton, Dialog, attachmentKindLabel } from './AppPrimitives.tsx'
@@ -44,7 +44,7 @@ type ChatComposerProps = {
   sendingTurnEdit: boolean
   cancelTurnEdit: () => void
   queuedTurns: QueuedTurn[]
-  /** The server's queue is held with nothing working: for an open question, or behind a stopped run. */
+  /** The server's queue is held with nothing working: behind a stopped run. */
   queueHold: QueueHold | null
   /** Messages are about to be sent (not a held queue): Clear and Compact wait for them. */
   queueBlocksIdleActions: boolean
@@ -487,7 +487,7 @@ export const ChatComposer = memo(function ChatComposer({
         </details>
       )}
       {queuedTurns.length > 0 && !activeRun && queueHold && (
-        <p className="queue-explanation" id="queue-explanation" role="status">{queueHoldExplanation(queueHold)}</p>
+        <p className="queue-explanation" id="queue-explanation" role="status">{QUEUE_HOLD_EXPLANATION}</p>
       )}
       {queuedTurns.length > 0 && (
         <ol aria-describedby={activeRun || queueHold ? 'queue-explanation' : undefined} aria-label="Queued turns" className="queued-turn-list">

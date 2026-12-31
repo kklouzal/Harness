@@ -65,24 +65,18 @@ test('a plain message sent during a run is posted to the server queue at once an
   assert.deepEqual(listed, [[conversationId, 'entry-1']])
 })
 
-test('while the server holds the queue for an open question, a plain message joins it and an answer is sent as a turn', async () => {
-  // Nothing is working: without the hold this message would be a turn, and that turn would remove the question.
-  const plain = environment([{ id: 'queued-held', content: 'typed before the question', phase: 'pending' }],
-    async () => ({ disposition: 'queued', entry: entry('entry-held', 'queued-held', 'typed before the question') }),
-    { queueHeldForQuestion: true })
-  dispatchQueuedHead(plain.value)
-  await settled()
-  assert.deepEqual(plain.requests.map((request) => request.path), [`/api/conversations/${conversationId}/queue`])
-  assert.deepEqual(plain.queue(), [])
+test('an answer given while the agent works goes to it at once and leaves this tab', async () => {
   const answered: string[] = []
   const answer = environment([{ id: 'queued-answer', content: 'Option A', answerToQuestionId: 'question-1', phase: 'pending' }],
-    async () => ({ message: { id: 'message-1' }, run: { id: 'run-1' } }),
-    { queueHeldForQuestion: true, onQuestionAnswered: (question) => answered.push(question) })
+    async () => ({ disposition: 'answered' }), { activeRun, latestRun: activeRun, runs: [activeRun],
+      onQueued: () => assert.fail('an answer is not queued'), onQuestionAnswered: (question) => answered.push(question),
+      setMessages: () => assert.fail('no turn began') })
   dispatchQueuedHead(answer.value)
   await settled()
-  assert.deepEqual(answer.requests, [{ path: `/api/conversations/${conversationId}/turns`,
+  assert.deepEqual(answer.requests, [{ path: `/api/conversations/${conversationId}/queue`,
     body: { content: 'Option A', requestId: 'queued-answer', answerToQuestionId: 'question-1' } }])
   assert.deepEqual(answered, ['question-1'])
+  assert.deepEqual(answer.queue(), [])
 })
 
 const runRow = (status: string) => ({ id: 'run-active', conversationId, ownerUserId: 'user', status, createdAt: '2026-11-11T10:00:00.000Z',
@@ -107,7 +101,7 @@ test('with no run active a message is sent as a turn; the queue answers with a t
   assert.deepEqual(ended.requests.map((request) => request.path), [`/api/conversations/${conversationId}/queue`])
   assert.deepEqual(ended.queue(), [])
   assert.deepEqual(published, ['turn'])
-  // A message bound to a question is a turn.
+  // So is the answer to a question.
   const answer = environment([{ id: 'queued-6', content: 'Yes', answerToQuestionId: 'question-1', phase: 'pending' }], async () => turn)
   dispatchQueuedHead(answer.value)
   await settled()

@@ -37,7 +37,9 @@ import { EbaySettings } from '/src/EbaySettings.tsx'
 import { LanguagePackSettings } from '/src/LanguagePackSettings.tsx'
 import { RulesSettings } from '/src/RulesSettings.tsx'
 import { CommandTemplateSettings } from '/src/CommandTemplateSettings.tsx'
-import { ConversationCompactionBubble, ToolGroupBubble, UserQuestionCard } from '/src/AppPrimitives.tsx'
+import { ConversationCompactionBubble, ToolGroupBubble } from '/src/AppPrimitives.tsx'
+import { AccountSessionContext } from '/src/AccountSessionContext.ts'
+import { OpenQuestions } from '/src/QuestionPicker.tsx'
 import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
 import { McpResourcePicker } from '/src/McpResourcePicker.tsx'
 import { useContextInjections } from '/src/contextInjections.ts'
@@ -85,7 +87,25 @@ function CronHost() {
       h('button', { type: 'button', onClick: () => setAgent((value) => value.id === fixture.agent.id ? fixture.otherAgent : fixture.agent) }, 'Switch agent')),
     shown && h(CronJobsView, { keptCronDrafts, administrator: true, agent, createRequested: creating, onCreateHandled: () => setCreating(false), providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {}, openSetup(target) { window.setupTarget = target } }))
 }
+// The open questions above the message box, as ChatWorkspace shows them. The scenario adds calls and settles answers.
+const noneSent = new Set()
+function Questions() {
+  const [tools, setTools] = useState(fixture.questions)
+  const [sent, setSent] = useState(noneSent)
+  window.ask = (tool) => setTools((current) => [...current, tool])
+  window.settle = (id) => setTools((current) => current.filter((tool) => tool.id !== id))
+  window.refuse = () => setSent(noneSent)
+  return h('section', { className: 'chat-pane', style: { display: 'flex', flexDirection: 'column', height: '100dvh' } },
+    h('div', { className: 'messages', style: { flex: '1 1 0', minHeight: 0 } }, h('p', null, 'The transcript stays in view.')),
+    h(OpenQuestions, { tools, agentName: 'Planner', directId: fixture.directId ?? null, sentIds: sent, locked: null, note: fixture.note ?? null, action: null,
+      onAnswer(id, content) { window.answers.push([id, content]); setSent(new Set([id])); return true },
+      onDismiss: async (id) => { window.dismissed.push(id); window.settle(id) } }),
+    h('form', { className: 'composer' }, h('textarea', { id: 'message', 'aria-label': 'Message', placeholder: 'Message Planner' })))
+}
+const session = { session: { scope: { instanceId: 'fixture', userId: 'fixture-user' }, user: { id: 'fixture-user', role: 'Administrator' } }, controller: {} }
+window.dismissed = []
 const views = {
+  questions: () => h(Questions),
   'cron-host': () => h(CronHost),
   wiki: () => h(Wiki),
   channels: () => h(Channels),
@@ -101,13 +121,12 @@ const views = {
   'command-templates': () => h(CommandTemplateSettings),
   'mcp-resource-picker': () => h(ResourcePicker),
   injections: () => h(Injections),
-  question: () => h('div', { className: 'messages' }, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
-    h(MaintenanceFailureNotices, { failures: fixture.failures }),
+  notices: () => h('div', { className: 'messages' }, h(MaintenanceFailureNotices, { failures: fixture.failures }),
     fixture.compactions.map((compaction) => h(ConversationCompactionBubble, { key: compaction.id, compaction })),
     h(ToolGroupBubble, { tools: fixture.tools })),
 }
 window.answers = []
-createRoot(document.getElementById('root')).render(h(StrictMode, null, views[fixture.view]()))
+createRoot(document.getElementById('root')).render(h(StrictMode, null, h(AccountSessionContext, { value: session }, views[fixture.view]())))
 window.ready = true
 </script></body></html>`
 
@@ -1388,15 +1407,15 @@ try {
   const cronQuestionTool = { id: '77777777-7777-4777-8777-777777777701', ownerUserId: 'fixture-user', agentId, conversationId: cronConversation, runId: cronRunId,
     sequence: 1, runSequence: 1, providerCallId: 'call-ask', providerTurnId: null, providerToolName: 'ask_user', command: 'ask_user', status: 'succeeded',
     stdout: '', stderr: '', error: null, exitCode: 0, requestedAt: '2026-10-01T16:02:00Z', startedAt: '2026-10-01T16:02:00Z', completedAt: '2026-10-01T16:02:01Z',
-    question: { id: 'question-cron', prompt: 'The build is red. Open an issue?', allowMultiple: false, allowCustomResponse: false,
-      choices: [{ id: 'yes', label: 'Open an issue', description: null }, { id: 'no', label: 'Leave it', description: null }] } }
+    questions: [{ id: 'question-cron', prompt: 'The build is red. Open an issue?', allowMultiple: false, allowCustomResponse: true,
+      choices: [{ id: 'yes', label: 'Open an issue', description: null }, { id: 'no', label: 'Leave it', description: null }] }] }
   const cronQuestionSnapshot = { ...cronSnapshot, toolExecutions: [cronQuestionTool],
     messages: [cronSnapshot.messages[0], { ...cronSnapshot.messages[1], runSequence: 2, content: 'The build is red. Open an issue?' }] }
   const cronRunsRoutes = async (request, raw) => {
     if (request.path === `/api/agents/${agentId}/cron-jobs`) return { json: cronRuns.jobs }
     if (request.path === `/api/agents/${agentId}/cron-delivery-channels`) return { json: { items: cronRuns.channels } }
     if (request.path === `/api/conversations/${cronConversation}/pending-question`) {
-      return { json: { question: cronRuns.question ?? null } }
+      return { json: { questions: cronRuns.question ? [cronRuns.question] : [] } }
     }
     if (request.method === 'DELETE' && request.path === `/api/conversations/${cronConversation}/pending-question/${cronQuestionTool.id}`) {
       cronRuns.posts.push('dismissed'); cronRuns.question = null
@@ -1410,7 +1429,7 @@ try {
       return { status: 202, json: {} }
     }
     if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
-    if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(request.path)) return { json: { question: null } }
+    if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(request.path)) return { json: { questions: [] } }
     if (/^\/api\/cron-jobs\/[^/]+\/runs$/.test(request.path)) return { json: { items: request.path.includes(cronRuns.jobs[4]?.id) ? cronRunList : [] } }
     if (request.method === 'POST' && /\/(pause|resume)$/.test(request.path)) {
       cronRuns.posts.push(request.path)
@@ -1574,22 +1593,23 @@ try {
         await page.getByRole('button', { name: 'Run history', exact: true }).click()
         await page.getByRole('region', { name: 'Run history' }).waitFor()
         await page.waitForFunction((snapshot) => window.__streams.emit('conversation-state', snapshot) === 1, cronQuestionSnapshot)
-        const transcript = page.getByRole('region', { name: 'Scheduled job transcript' })
-        const card = transcript.getByRole('article', { name: /^Question from / })
+        await page.getByRole('region', { name: 'Scheduled job transcript' }).getByRole('article', { name: /^Question from / }).getByText('Waiting for your answer below').waitFor()
+        const card = page.getByRole('region', { name: /^Question from / })
         const choice = card.getByRole('radio', { name: /Open an issue/ })
-        await card.getByRole('status').filter({ hasText: 'Awaiting your response' }).waitFor()
+        await card.getByRole('status').filter({ hasText: 'Waiting for your answer' }).waitFor()
         await shot('cron-desktop-question')
         cronRuns.refuseAnswer = true
         await choice.check()
-        await card.getByRole('button', { name: 'Submit response', exact: true }).click()
+        await card.getByRole('button', { name: 'Send answer', exact: true }).click()
         await page.getByRole('alert').filter({ hasText: 'The job is busy; try again.' }).waitFor()
-        await card.getByRole('status').filter({ hasText: 'Awaiting your response' }).waitFor()
-        await choice.check()
-        await card.getByRole('button', { name: 'Submit response', exact: true }).click()
-        await card.getByRole('status').filter({ hasText: 'Response queued' }).waitFor()
+        await card.getByRole('status').filter({ hasText: 'Waiting for your answer' }).waitFor()
+        // The choice is still made.
+        assert.equal(await choice.isChecked(), true)
+        await card.getByRole('button', { name: 'Send answer', exact: true }).click()
+        await card.waitFor({ state: 'detached' })
         assert.equal(cronRuns.posts.length, 2)
-        assert.deepEqual([cronRuns.posts[1].answerToQuestionId, typeof cronRuns.posts[1].requestId, cronRuns.posts[1].content.includes('Open an issue')],
-          [cronQuestionTool.id, 'string', true])
+        assert.deepEqual([cronRuns.posts[1].answerToQuestionId, typeof cronRuns.posts[1].requestId, cronRuns.posts[1].content],
+          [cronQuestionTool.id, 'string', 'Open an issue'])
         assert.notEqual(cronRuns.posts[0].requestId, cronRuns.posts[1].requestId)
         assert.equal(await page.getByRole('alert').count(), 0)
         await page.getByRole('button', { name: 'Back to schedule', exact: true }).click()
@@ -2452,8 +2472,175 @@ try {
     })
   })
 
-  const question = { id: 'question-1', prompt: 'Which fixture should run?', allowMultiple: false, allowCustomResponse: true,
-    choices: [{ id: 'a', label: 'Alpha', description: 'First fixture' }, { id: 'b', label: 'Beta', description: null }] }
+  // The open questions of a conversation (QuestionPicker.tsx).
+  const ask = (id, questions) => ({ id, requestedAt: stamp, completedAt: stamp, questions: questions.map((item, index) => ({ id: `${id}-${index}`,
+    allowMultiple: false, allowCustomResponse: true, ...item, choices: (item.choices ?? []).map((choice, at) => typeof choice === 'string'
+      ? { id: String(at + 1), label: choice, description: null } : { id: String(at + 1), ...choice }) })) })
+  const release = { prompt: 'How should the release go out?', choices: [{ label: 'In stages', description: 'A tenth of the users first, everyone after a day.' },
+    { label: 'All at once', description: 'Everyone gets it today.' }, { label: 'Not this week', description: null }] }
+  const threeQuestions = [release, { prompt: 'Which checks must pass before it does?', allowMultiple: true, choices: ['Unit tests', 'Browser tests', 'A manual look'] },
+    { prompt: 'Who should be told when it is done?' }]
+  const answers = (page) => page.evaluate(() => window.answers)
+  const panel = (page) => page.getByRole('region', { name: /(Question|questions) from Planner/ })
+  const focused = (page) => page.evaluate(() => { const at = document.activeElement
+    return at.getAttribute('aria-label') ?? (at.labels?.[0]?.textContent || at.textContent).trim() })
+  const fits = async (page) => {
+    // The panel leaves room for the transcript, and nothing in it is wider than it.
+    const sizes = await page.evaluate(() => { const box = document.querySelector('.open-questions'), forms = box.querySelector('.open-questions-forms')
+      return { share: box.getBoundingClientRect().height / innerHeight, wide: [box, forms, ...forms.querySelectorAll('*')].filter((item) => item.scrollWidth > item.clientWidth + 1 && getComputedStyle(item).overflowX !== 'visible').map((item) => item.className),
+        page: document.documentElement.scrollWidth - innerWidth, submit: box.querySelector('[type=submit]').getBoundingClientRect().bottom <= box.getBoundingClientRect().bottom + 1 } })
+    assert.ok(sizes.share <= 0.56, `the panel takes ${sizes.share} of the window`)
+    assert.deepEqual([sizes.wide, sizes.page > 0, sizes.submit], [[], false, true])
+  }
+  const looks = [['desktop-dark', { width: 1280, height: 900 }, null], ['desktop-light', { width: 1280, height: 900 }, 'light'],
+    ['phone-dark', { width: 390, height: 844 }, null], ['phone-light', { width: 390, height: 844 }, 'light'], ['narrow-dark', { width: 320, height: 640 }, null]]
+  const dress = (page, theme) => page.evaluate((value) => { if (value) document.documentElement.dataset.theme = value }, theme)
+
+  await scenario('One open question', 'questions', { questions: [ask('call-1', [release])], directId: 'call-1' }, () => null, async ({ page, check }) => {
+    const card = panel(page)
+    await check('the choices are described by the question, and typing is always one of them', async () => {
+      const group = card.getByRole('group', { name: 'How should the release go out?' })
+      assert.deepEqual(await group.getByRole('radio').evaluateAll((radios) => radios.map((radio) => radio.closest('label').querySelector('strong').textContent)),
+        ['In stages', 'All at once', 'Not this week', 'My own answer'])
+      assert.equal(await card.getByRole('button', { name: 'Send answer' }).isDisabled(), true)
+    })
+    await check('typed words choose themselves, and are kept when a choice is made instead', async () => {
+      const box = card.getByRole('textbox', { name: 'My own answer' })
+      await box.fill('Friday, in stages')
+      assert.equal(await card.getByRole('radio', { name: 'My own answer' }).isChecked(), true)
+      await card.getByRole('radio', { name: 'All at once' }).check()
+      await card.getByText('Kept, but not sent while another answer is chosen.').waitFor()
+      assert.equal(await box.inputValue(), 'Friday, in stages')
+      // Dismissing asks first, now that something was entered.
+      await card.getByRole('button', { name: 'Dismiss', exact: true }).click()
+      await card.getByText('Dismiss this question without sending what you entered?').waitFor()
+      await card.getByRole('button', { name: 'Cancel', exact: true }).click()
+    })
+    await check('what was entered survives a reload', async () => {
+      await page.reload()
+      await page.waitForFunction(() => window.ready)
+      assert.equal(await card.getByRole('radio', { name: 'All at once' }).isChecked(), true)
+      assert.equal(await card.getByRole('textbox', { name: 'My own answer' }).inputValue(), 'Friday, in stages')
+    })
+    await check('hiding the panel keeps it, and another question opens it again', async () => {
+      await card.getByRole('button', { name: /^Question from Planner/ }).click()
+      await card.getByRole('radio').first().waitFor({ state: 'hidden' })
+      await page.evaluate((tool) => window.ask(tool), ask('call-2', [{ prompt: 'And who writes the note?' }]))
+      await page.getByRole('region', { name: '2 questions from Planner' }).waitFor()
+      const forms = card.locator('form')
+      // The oldest comes first; each is answered on its own.
+      assert.deepEqual(await forms.locator('legend').allTextContents(), ['How should the release go out?', 'And who writes the note?'])
+      assert.equal(await forms.first().getByRole('radio', { name: 'All at once' }).isChecked(), true)
+      await forms.nth(1).getByRole('textbox', { name: 'Your answer' }).fill('Ada')
+      await forms.nth(1).getByRole('button', { name: 'Send answer' }).click()
+      // Not the turn's last question: the message names it.
+      assert.deepEqual(await answers(page), [['call-2', 'Q: And who writes the note?\nA: Ada']])
+      await page.evaluate(() => window.settle('call-2'))
+    })
+    await check('a question answered by keyboard in its own words is sent bare, and the message box follows', async () => {
+      await card.getByRole('radio', { name: 'All at once' }).focus()
+      await page.keyboard.press('ArrowDown'); await page.keyboard.press('ArrowDown')
+      assert.equal(await card.getByRole('radio', { name: 'My own answer' }).isChecked(), true)
+      await page.keyboard.press('Tab')
+      assert.equal(await focused(page), 'My own answer')
+      await page.keyboard.press('End'); await page.keyboard.type(' please')
+      await page.keyboard.press('Shift+Enter'); await page.keyboard.type('and tell me')
+      await page.keyboard.press('Enter')
+      assert.deepEqual((await answers(page)).at(-1), ['call-1', 'Friday, in stages please\nand tell me'])
+      await card.getByRole('status').filter({ hasText: 'Sending your answer…' }).waitFor()
+      assert.equal(await focused(page), 'Message')
+      // Refused: the same answer is still there to send again.
+      await page.evaluate(() => window.refuse())
+      await card.getByRole('status').filter({ hasText: 'Waiting for your answer' }).waitFor()
+      assert.equal(await card.getByRole('textbox', { name: 'My own answer' }).inputValue(), 'Friday, in stages please\nand tell me')
+    })
+  })
+
+  await scenario('Several open questions', 'questions', { questions: [ask('call-3', threeQuestions)], directId: 'call-3',
+    note: 'The agent is working. It gets your answer after its current step.' }, () => null, async ({ page, check, shot }) => {
+    const card = panel(page)
+    await check('a call is answered with the keyboard alone, one question after the other, and checked before it is sent', async () => {
+      await card.getByRole('radio', { name: 'In stages' }).focus()
+      await page.keyboard.press('Space'); await page.keyboard.press('Enter')
+      await card.getByRole('group', { name: 'Question 2 of 3 Which checks must pass before it does?' }).waitFor()
+      assert.equal(await focused(page), 'Unit tests')
+      await page.keyboard.press('Space'); await page.keyboard.press('Tab'); await page.keyboard.press('Space')
+      await page.keyboard.press('Tab'); await page.keyboard.press('Tab')
+      assert.equal(await focused(page), 'In your own words')
+      await page.keyboard.type('the import by hand')
+      await page.keyboard.press('Enter')
+      await card.getByText('Question 3 of 3').waitFor()
+      assert.equal(await focused(page), 'Your answer')
+      await shot('questions-3-text-desktop-dark')
+      // Nothing typed: the button says what happens.
+      await page.keyboard.press('Tab')
+      assert.equal(await focused(page), 'Skip')
+      await page.keyboard.press('Enter')
+      await card.getByText('Check your answers. 1 skipped').waitFor()
+      assert.equal(await focused(page), 'Send answers')
+      await shot('questions-3-overview-desktop-dark')
+    })
+    await check('an answer opened from the overview leads back to it', async () => {
+      await card.getByRole('button', { name: /^3\. Who should be told/ }).click()
+      await card.getByRole('textbox', { name: 'Your answer' }).fill('Ada and the support desk')
+      await card.getByRole('button', { name: 'Back to overview' }).click()
+      await card.getByText('Check your answers', { exact: true }).waitFor()
+      await card.getByText('3 of 3 answered').waitFor()
+    })
+    await check('a reload opens it at the same place', async () => {
+      await page.reload()
+      await page.waitForFunction(() => window.ready)
+      await card.getByRole('button', { name: 'Send answers' }).click()
+      assert.deepEqual(await answers(page), [['call-3', [
+        'Q1: How should the release go out?', 'A1: In stages', 'Q2: Which checks must pass before it does?',
+        'A2: Unit tests; Browser tests; also: the import by hand', 'Q3: Who should be told when it is done?', 'A3: Ada and the support desk'].join('\n')]])
+      await page.evaluate(() => window.refuse())
+    })
+    await check('dismissing closes the call without an answer', async () => {
+      await card.getByRole('button', { name: 'Dismiss', exact: true }).click()
+      await card.getByRole('button', { name: 'Confirm dismissal' }).click()
+      await card.waitFor({ state: 'detached' })
+      assert.deepEqual(await page.evaluate(() => window.dismissed), ['call-3'])
+    })
+  })
+
+  for (const [look, viewport, theme] of looks) await scenario(`Questions, ${look}`, 'questions', { questions: [ask('call-1', [release])], directId: 'call-1' }, () => null, async ({ page, check, shot }) => {
+    await dress(page, theme)
+    await check('1, 3 and 96 questions fit', async () => {
+      await panel(page).waitFor()
+      await fits(page); await shot(`questions-1-${look}`)
+      await panel(page).getByRole('textbox', { name: 'My own answer' }).fill('In stages, but start with the test group')
+      await fits(page); await shot(`questions-1-typed-${look}`)
+      await page.evaluate((tool) => { window.settle('call-1'); window.ask(tool) }, ask('call-3', threeQuestions))
+      await panel(page).getByText('Question 1 of 3').waitFor()
+      await panel(page).getByRole('radio', { name: 'In stages' }).check()
+      await panel(page).getByRole('button', { name: 'Next' }).click()
+      await panel(page).getByRole('checkbox', { name: 'Unit tests' }).check()
+      await fits(page); await shot(`questions-3-${look}`)
+      await panel(page).getByRole('button', { name: 'Overview' }).click()
+      await fits(page); await shot(`questions-3-overview-${look}`)
+      const many = Array.from({ length: 96 }, (_, index) => index % 3 === 2 ? { prompt: `What should section ${index + 1} of the handbook say about holidays?` }
+        : { ...threeQuestions[index % 3], prompt: `Section ${index + 1}: ${threeQuestions[index % 3].prompt}` })
+      await page.evaluate((tool) => { window.settle('call-3'); window.ask(tool) }, ask('call-96', many))
+      await panel(page).getByText('Question 1 of 96').waitFor()
+      for (let index = 0; index < 48; index++) {
+        const form = panel(page).locator('form')
+        if (index % 3 === 2) await form.getByRole('textbox').fill('Ask the office first')
+        else if (index % 5) await form.locator('input').first().check()
+        await form.locator('[type=submit]').click()
+      }
+      await panel(page).getByText('Question 49 of 96').waitFor()
+      await fits(page); await shot(`questions-96-${look}`)
+      await panel(page).getByRole('button', { name: 'Overview' }).click()
+      await panel(page).getByText(/^Check your answers\. \d+ skipped$/).waitFor()
+      await fits(page); await shot(`questions-96-overview-${look}`)
+      await panel(page).getByRole('button', { name: 'Send answers' }).click()
+      const [[id, content]] = await answers(page)
+      assert.deepEqual([id, content.split('\n').length], ['call-96', 192])
+      assert.match(content, /\nQ96: What should section 96 of the handbook say about holidays\?\nA96: \(skipped\)$/)
+    })
+  }, { viewport })
+
   const failure = { executionScopeId: 'scope-1', kind: 'toolPair', state: 'failed', phase: 'measurement', providerId: null, providerName: null, providerModel: null,
     diagnostic: 'Fixture measurement failed.', firstFailedAt: stamp, lastFailedAt: stamp, failureCount: 1, resolvedAt: null }
   const compaction = (id, status, usage = {}) => ({ id, conversationId: 'conversation-1', parentCompactionId: null, triggerRunId: null, status, cutoffKind: 'run', cutoffSourceId: 'run-1',
@@ -2468,8 +2655,8 @@ try {
   const cleared = compaction('c-5', 'succeeded', { sourceUsage: 0, contextUsageBefore: null, contextUsageMaximum: null, summaryBytes: 0 })
   const toolRun = { id: 'tool-2', ownerUserId: 'fixture-user', agentId, conversationId: 'conversation-1', runId: 'run-1', sequence: 1, runSequence: 1, providerCallId: 'call-1',
     providerTurnId: null, providerToolName: 'exec', command: 'ls', status: 'failed', stdout: Array.from({ length: 40 }, (_, line) => `output line ${line}`).join('\n'),
-    stderr: 'fixture failure', error: null, exitCode: 1, requestedAt: stamp, startedAt: stamp, completedAt: stamp, question: null }
-  await scenario('Transcript notices', 'question', { tool: { id: 'tool-1', question }, failures: [failure], compactions: [compaction('c-1', 'pending'), compaction('c-2', 'failed'), byteCompaction, resultsPass, cleared], tools: [toolRun] },
+    stderr: 'fixture failure', error: null, exitCode: 1, requestedAt: stamp, startedAt: stamp, completedAt: stamp }
+  await scenario('Transcript notices', 'notices', { failures: [failure], compactions: [compaction('c-1', 'pending'), compaction('c-2', 'failed'), byteCompaction, resultsPass, cleared], tools: [toolRun] },
     () => null, async ({ page, check }) => {
     await check('live-region roles wrap article content instead of replacing the article role', async () => {
       assert.equal(await page.locator('article[role]').count(), 0)
@@ -2493,18 +2680,6 @@ try {
         const poll = () => element.scrollTop > 0 ? resolve() : performance.now() > deadline ? reject(new Error('End did not scroll the focused output')) : requestAnimationFrame(poll)
         poll()
       }))
-    })
-    await check('the answer group is described by its question', async () => {
-      const group = page.getByRole('group', { name: 'Select one option' })
-      assert.equal(await group.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent), 'Which fixture should run?')
-    })
-    await check('a keyboard submission keeps focus on the question and announces the queued state', async () => {
-      await page.getByRole('radio', { name: /Alpha/ }).check()
-      await page.getByRole('button', { name: 'Submit response', exact: true }).focus()
-      await page.keyboard.press('Enter')
-      await page.getByRole('status').filter({ hasText: 'Response queued' }).waitFor()
-      assert.deepEqual(await page.evaluate(() => window.answers), [['tool-1', 'Alpha']])
-      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Assistant question')
     })
     await check('a divider says how much smaller the context became, in tokens or bytes, and what it was', async () => {
       assert.match(await page.getByRole('article', { name: 'Context summarized', exact: true }).locator('summary').textContent(),

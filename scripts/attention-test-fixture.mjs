@@ -9,9 +9,9 @@ export function attentionPage(url, questions = [], approvals = [], memoryRequest
   return {
     protocol: 'attention-pages-v1', totalCount: questions.length, pendingQuestions: questions,
     previousCursor: null, nextCursor: null,
-    pendingConversationIds: questions.map((question) => question.conversationId),
+    pendingConversationIds: [...new Set(questions.map((question) => question.conversationId))],
     selected: conversationId === null ? null : {
-      conversationId, pendingQuestion: questions.find((question) => question.conversationId === conversationId) ?? null,
+      conversationId, pendingQuestions: questions.filter((question) => question.conversationId === conversationId),
     },
     deviceConfirmations: { totalCount: approvals.reduce((sum, item) => sum + item.count, 0), conversations: approvals },
     memoryRequests: { totalCount: memoryRequests.length, requests: memoryRequests },

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { QueuedTurn } from './composerQueue.ts'
 import { decodeQueueDeletion, decodeQueueResponse, decodeServerQueuedTurn, isConversationState } from './appState.ts'
-import { applyQueueEdit, serverQueuePath, composeQueueList, idleContextActionBlocked, queueHoldExplanation, queueableTurn, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
+import { applyQueueEdit, serverQueuePath, composeQueueList, idleContextActionBlocked, QUEUE_HOLD_EXPLANATION, queueableTurn, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
 
 const file = (id: string) => ({ id, fileName: `${id}.txt`, kind: 'file', mediaType: 'text/plain', previewable: false, byteLength: 5,
   sha256: 'a'.repeat(64), workspacePath: `inbox/${id}/${id}.txt`, createdAt: '2026-11-11T10:00:00.000Z' })
@@ -49,9 +49,8 @@ test('an accepted or changed entry is merged in sending order until the next liv
   assert.equal(serverQueuedAttachmentCount([entry('a', 'ra', 1, [file('f1'), file('f2')]), entry('b', 'rb', 2, [file('f3')])]), 3)
 })
 
-test('only plain messages are queueable', () => {
+test('the server takes messages and answers during a run, but not one that continues a chosen context', () => {
   assert.equal(queueableTurn({}), true)
-  assert.equal(queueableTurn({ answerToQuestionId: 'question-1' }), false)
   assert.equal(queueableTurn({ resumeRunId: 'run-old' }), false)
 })
 
@@ -67,13 +66,13 @@ test('the live state\'s queue and the queue routes\' answers are validated', () 
     [{ ...waiting, runId: undefined }], [{ ...waiting, createdAt: 'yesterday' }]])
     assert.equal(isConversationState(state(invalid), 'conversation-1'), false, JSON.stringify(invalid).slice(0, 80))
   // A held queue names why it is held, and only a queue can be held.
-  assert.equal(isConversationState({ ...state([waiting]), queueHold: 'question' }, 'conversation-1'), true)
   assert.equal(isConversationState({ ...state([waiting]), queueHold: 'stopped' }, 'conversation-1'), true)
   assert.equal(isConversationState({ ...state([waiting]), queueHold: 'paused' }, 'conversation-1'), false)
-  assert.equal(isConversationState({ ...without, queueHold: 'question' }, 'conversation-1'), false)
+  assert.equal(isConversationState({ ...without, queueHold: 'stopped' }, 'conversation-1'), false)
 
   assert.deepEqual(decodeQueueResponse({ disposition: 'queued', entry: waiting }), { disposition: 'queued', entry: waiting })
   assert.deepEqual(decodeQueueResponse({ disposition: 'turn', turn: { message: {}, run: {} } }), { disposition: 'turn', turn: { message: {}, run: {} } })
+  assert.deepEqual(decodeQueueResponse({ disposition: 'answered' }), { disposition: 'answered' })
   assert.throws(() => decodeQueueResponse({ disposition: 'queued' }))
   assert.throws(() => decodeQueueResponse({ disposition: 'steered' }))
   assert.equal(decodeServerQueuedTurn(waiting), waiting)
@@ -87,11 +86,9 @@ test('the live state\'s queue and the queue routes\' answers are validated', () 
   assert.equal(isConversationState(state([waiting, { ...waiting, id: 'other' }]), 'conversation-1'), false)
 })
 
-test('a held queue says what it waits for and what sends it', () => {
-  assert.match(queueHoldExplanation('question'), /^Queued messages wait for your answer/)
-  assert.match(queueHoldExplanation('question'), /Answer or dismiss the question, and they are sent in order/)
-  assert.match(queueHoldExplanation('stopped'), /the work before them was stopped/)
-  assert.match(queueHoldExplanation('stopped'), /sent in order after the next message you send/)
+test('a held queue says why it waits and what sends it', () => {
+  assert.match(QUEUE_HOLD_EXPLANATION, /the work before them was stopped/)
+  assert.match(QUEUE_HOLD_EXPLANATION, /sent in order after the next message you send/)
 })
 
 test('Clear context and Compact say why they wait, and a held queue is no reason', () => {
@@ -101,7 +98,7 @@ test('Clear context and Compact say why they wait, and a held queue is no reason
   assert.match(idleContextActionBlocked({ ...idle, compacting: true })!, /being compacted/)
   assert.match(idleContextActionBlocked({ ...idle, queued: true })!, /wait to be sent/)
   // The hold text names what still works while the queue is held.
-  assert.match(queueHoldExplanation('stopped'), /edit and send again counts.*Clear context and Compact leave them queued/)
+  assert.match(QUEUE_HOLD_EXPLANATION, /edit and send again counts.*Clear context and Compact leave them queued/)
 })
 
 test('conditional changes identify the observed row and a late save cannot undo a later snapshot', () => {

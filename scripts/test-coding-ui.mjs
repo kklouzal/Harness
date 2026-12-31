@@ -221,12 +221,12 @@ function planQuestion(state, conversationId, agentId) {
   const tool = { id: questionTool, ownerUserId: 'fixture-user', agentId, conversationId, runId: runQ, sequence: 1, runSequence: 1,
     providerCallId: 'call-plan-ready', providerTurnId: null, providerToolName: 'ask_user', command: null, status: 'succeeded', stdout: '',
     stderr: '', error: null, exitCode: null, requestedAt: stamp(11), startedAt: stamp(11), completedAt: stamp(11),
-    question: { id: questionTool.replaceAll('-', ''), prompt: 'The plan is ready in .harness/plans. Switch to Build mode so I can make the change?',
+    questions: [{ id: questionTool.replaceAll('-', ''), prompt: 'The plan is ready in .harness/plans. Switch to Build mode so I can make the change?',
       allowMultiple: false, allowCustomResponse: true, choices: [{ id: '1', label: 'Switch to Build', description: null },
-        { id: '2', label: 'Keep planning', description: null }] } }
+        { id: '2', label: 'Keep planning', description: null }] }] }
   state.transcripts[conversationId] = {
     messages: [{ id: uuid(801), conversationId, runId: runQ, runSequence: 0, role: 'user', content: 'Plan the parser change.', createdAt: stamp(10) },
-      { id: questionMessage, conversationId, runId: runQ, runSequence: 2, role: 'assistant', content: tool.question.prompt, createdAt: stamp(12) }],
+      { id: questionMessage, conversationId, runId: runQ, runSequence: 2, role: 'assistant', content: tool.questions[0].prompt, createdAt: stamp(12) }],
     runs: [run], toolExecutions: [tool] }
   state.buildRequests[conversationId] = questionTool
   state.pendingQuestions = [{ conversationId, agentId, runId: runQ, executionId: questionTool, conversationTitle: 'Explore the parser',
@@ -262,7 +262,7 @@ function addSubagents(state, conversationId, agentId) {
     runs: [runOf(parentRun, conversationId, 'running', 20, 55.5)],
     toolExecutions: [{ id: creationTool, ownerUserId: 'fixture-user', agentId, conversationId, runId: parentRun, sequence: 1, runSequence: 1,
       providerCallId: 'call-delegate', providerTurnId: uuid(636), providerToolName: 'subagent', command: 'subagent', status: 'succeeded',
-      stdout: '', stderr: '', error: null, exitCode: 0, requestedAt: stamp(21), startedAt: stamp(21), completedAt: stamp(21), question: null }] }
+      stdout: '', stderr: '', error: null, exitCode: 0, requestedAt: stamp(21), startedAt: stamp(21), completedAt: stamp(21) }] }
   state.subagents[conversationId] = { items: [listed('queued', 'Docs sweep', 'queued', 24, null),
     listed('running', 'Parser audit', 'running', 23, 42.3), listed('finished', 'Lexer tests', 'finished', 21, 61)], truncated: false }
   // Every child, listed or not, for the transcript links (GET .../subagents); the agent list names each child's parent.
@@ -278,8 +278,7 @@ function addSubagents(state, conversationId, agentId) {
     runs: [runOf(childRun, child, 'running', 23, 42.3)],
     toolExecutions: [{ id: uuid(642), ownerUserId: 'fixture-user', agentId, conversationId: child, runId: childRun, sequence: 1, runSequence: 1,
       providerCallId: 'call-read-parser', providerTurnId: null, providerToolName: 'file_read', command: 'file_read src/parser.ts', status: 'succeeded',
-      stdout: 'export function parse() {}', stderr: '', error: null, exitCode: 0, requestedAt: stamp(23), startedAt: stamp(23), completedAt: stamp(23),
-      question: null }] }
+      stdout: 'export function parse() {}', stderr: '', error: null, exitCode: 0, requestedAt: stamp(23), startedAt: stamp(23), completedAt: stamp(23) }] }
 }
 
 // A nested team on top of addSubagents: parser-audit-1 created grammar-check-4 (waiting for its own subagents), which
@@ -474,7 +473,7 @@ async function route(state, request) {
   const mover = /^\/api\/conversations\/[^/]+\/tool-executions\/([^/]+)\/background$/.exec(p)
   if (mover) return method === 'POST' ? json({ jobId: mover[1] }) : json({ available: state.movable?.includes(mover[1]) ?? false })
   if (/^\/api\/conversations\/[^/]+\/exec-jobs\/[^/]+\/cancel$/.test(p) && state.movable) return json({ error: 'The fixture could not cancel it.' }, 503)
-  if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(p)) return json({ question: null })
+  if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(p)) return json({ questions: [] })
   // The timer a conversation waits on after yield_until (Chat's "Paused until …" notice): none here.
   if (/^\/api\/conversations\/[^/]+\/pending-wake$/.test(p)) return json({ wake: null })
 
@@ -1269,7 +1268,10 @@ try {
       await page.waitForFunction(() => !document.querySelector('.coding-bar .mode-toggle button')?.disabled)
       assert.equal(await stopJobs.count(), 0)
       assert.equal(state.bodies.some(item => item.path.endsWith('/coding/mode') && item.body.cancelRunning), false)
-
+      // The end re-reads the rows once more; answered later, that read would take back what the next check shows.
+      for (let attempt = 0; attempt < 50 && listReads() === before + 1; attempt++) await page.waitForTimeout(50)
+      await page.waitForTimeout(100)
+      assert.equal(listReads(), before + 2)
     })
     await check('the row of another conversation says Working when its turn starts, without a read, and follows its end with one', async () => {
       const emit = (type, data) => page.evaluate(([kind, value]) => window.__emit('/notifications/events/v2', kind, value), [type, data])
@@ -1279,11 +1281,12 @@ try {
       for (const id of [c2, c3]) await emit('conversations-changed', { change: 'activity', conversationId: id, at: stamp(20) })
       await row('Old spike').getByText('Working', { exact: true }).waitFor()
       await row('Explore the parser').getByText('Working', { exact: true }).waitFor()
-      assert.equal(await row('Explore the parser').getByText('Needs input', { exact: true }).count(), 0, 'the turn answers its question')
+      await row('Explore the parser').getByText('Needs input', { exact: true }).waitFor()
       assert.equal(listReads(), before)
       state.activity = { [c2]: { running: false, needsInput: true } }
       await ended(810, c3)
       await row('Old spike').getByText('Working', { exact: true }).waitFor({ state: 'detached' })
+      await row('Explore the parser').getByText('Working', { exact: true }).waitFor({ state: 'detached' })
       await row('Explore the parser').getByText('Needs input', { exact: true }).waitFor()
       // The selected conversation's own end and one no project lists here read nothing.
       await ended(811, c1)
@@ -1985,7 +1988,7 @@ try {
         await hold.promise
         await route.fulfill({ json: { mode: 'build', revision: 3 } })
       })
-      const card = page.getByRole('article', { name: 'Question from Reviewer' })
+      const card = page.getByRole('region', { name: 'Question from Reviewer' })
       const approve = card.getByRole('button', { name: 'Switch to Build and approve' })
       const dismiss = card.getByRole('button', { name: 'Dismiss', exact: true })
       try {
@@ -2033,7 +2036,7 @@ try {
       await page.locator('.rewind-notice', { hasText: /^Files rewound to checkpoint #3/ }).getByRole('button', { name: 'Redo' }).waitFor()
     })
     await check('reloading the conversation finds its pending question in the reloaded history, without reading its receipt', async () => {
-      const card = page.getByRole('article', { name: 'Question from Reviewer' })
+      const card = page.getByRole('region', { name: 'Question from Reviewer' })
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
       // An invalid live response offers the reload; the reload clears the rows and reads the history again.
       assert.ok(await page.evaluate((match) => window.__emit(match, 'conversation-state', null), `/conversations/${c2}/events`))
@@ -2043,15 +2046,15 @@ try {
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
       assert.deepEqual(state.requests.filter((request) => request.path.endsWith('/pending-question')), [])
     })
-    await check('choosing a suggested answer preserves a typed response until submission', async () => {
-      const card = page.getByRole('article', { name: 'Question from Reviewer' })
-      const typed = card.getByRole('textbox', { name: 'Or enter a custom response' })
+    await check('choosing an offered answer keeps the typed one until it is sent', async () => {
+      const card = page.getByRole('region', { name: 'Question from Reviewer' })
+      const typed = card.getByRole('textbox', { name: 'My own answer' })
       const choice = card.getByRole('radio', { name: 'Keep planning' })
       await typed.fill('Please explain the final step.')
       await choice.check()
-      assert.equal(await typed.count(), 0)
-      await card.getByRole('button', { name: 'Use my typed response' }).click()
-      await page.waitForFunction(() => document.activeElement?.matches('.ask-user-custom textarea'))
+      await card.getByText('Kept, but not sent while another answer is chosen.').waitFor()
+      await card.getByText('My own answer', { exact: true }).click()
+      await page.waitForFunction(() => document.activeElement?.matches('.ask-user-own textarea'))
       assert.equal(await typed.inputValue(), 'Please explain the final step.')
       assert.equal(await choice.isChecked(), false)
       await card.getByRole('button', { name: 'Switch to Build and approve', exact: true }).click()
@@ -2066,7 +2069,7 @@ try {
       await typed.fill('')
     })
     await check('Switch to Build on the Plan-mode question switches the mode and answers the question', async () => {
-      const card = page.getByRole('article', { name: 'Question from Reviewer' })
+      const card = page.getByRole('region', { name: 'Question from Reviewer' })
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
       await shot('desktop-switch-to-build')
       await card.getByRole('button', { name: 'Switch to Build' }).click()
