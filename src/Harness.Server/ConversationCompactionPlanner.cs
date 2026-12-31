@@ -289,6 +289,16 @@ internal static class ConversationCompactionPlanner
         return Math.Max(1, contextMaximumTokens / 4);
     }
 
+    // The same cap for a compaction whose other parts (system prompt, tools, summaries) are known: the history it keeps takes at
+    // most half of the room they leave below the trigger. On a small window it would fill that room, and nearly every message
+    // would start the next compaction, after each of which the provider reads the conversation again. At least a sixteenth stays.
+    internal static int ProtectedSuffixCap(int contextMaximumTokens, int triggerPercentage, long fixedTokens)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(fixedTokens);
+        var cap = ProtectedSuffixCap(contextMaximumTokens);
+        return (int)Math.Clamp((TriggerTokens(contextMaximumTokens, triggerPercentage) - fixedTokens) / 2, Math.Max(1, cap / 4), cap);
+    }
+
     private static List<ContextUnit> BuildOrdinaryTurnUnits(IEnumerable<ContextSourceMessage> source)
     {
         var ordered = source.OrderBy(message => message.CreatedAt).ThenBy(message => message.Id).ToArray();
