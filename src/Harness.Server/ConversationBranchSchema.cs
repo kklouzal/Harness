@@ -7,6 +7,9 @@ using NpgsqlTypes;
 /// </summary>
 internal static class ConversationBranchSchema
 {
+    /// <summary>For deleting conversations: a branch takes the bytes of its original's files over, some hundred MB in a long chat.</summary>
+    internal const int DeleteTimeoutSeconds = 300;
+
     internal const string Sql = """
         -- The original goes on by itself: its deletion only ends the link.
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS branched_from_conversation_id uuid
@@ -69,12 +72,14 @@ internal static class ConversationBranchSchema
             END IF;
         END $content_holder$;
 
-        -- The bytes stay as long as a row needs them: when their holder is deleted, one of the others takes them over.
-        -- AFTER the statement, so that rows deleted by the same statement (an agent's or an account's) are not chosen.
+        -- The bytes stay as long as a row needs them: when their holder is deleted, one of the others takes them over, but
+        -- none whose conversation is deleted with it (an agent's or an account's), which would only write them again.
         CREATE OR REPLACE FUNCTION harness_hand_over_attachment_content() RETURNS trigger LANGUAGE plpgsql AS $hand_over$
         DECLARE heir uuid;
         BEGIN
-            SELECT id INTO heir FROM message_attachments WHERE content_of=OLD.id ORDER BY created_at, id LIMIT 1 FOR UPDATE;
+            SELECT file.id INTO heir FROM message_attachments file WHERE file.content_of=OLD.id
+                AND EXISTS (SELECT 1 FROM conversations kept WHERE kept.id=file.conversation_id)
+                ORDER BY file.created_at, file.id LIMIT 1 FOR UPDATE;
             IF FOUND THEN
                 UPDATE message_attachments SET content=OLD.content, content_of=NULL WHERE id=heir;
                 UPDATE message_attachments SET content_of=heir WHERE content_of=OLD.id;
@@ -84,8 +89,10 @@ internal static class ConversationBranchSchema
         CREATE OR REPLACE FUNCTION harness_hand_over_preview_content() RETURNS trigger LANGUAGE plpgsql AS $hand_over$
         DECLARE heir uuid;
         BEGIN
-            SELECT tool_execution_id INTO heir FROM tool_media_previews WHERE content_of=OLD.tool_execution_id
-                ORDER BY tool_execution_id LIMIT 1 FOR UPDATE;
+            SELECT preview.tool_execution_id INTO heir FROM tool_media_previews preview WHERE preview.content_of=OLD.tool_execution_id
+                AND EXISTS (SELECT 1 FROM tool_executions tool JOIN conversations kept ON kept.id=tool.conversation_id
+                    WHERE tool.id=preview.tool_execution_id)
+                ORDER BY preview.tool_execution_id LIMIT 1 FOR UPDATE;
             IF FOUND THEN
                 UPDATE tool_media_previews SET content=OLD.content, content_of=NULL WHERE tool_execution_id=heir;
                 UPDATE tool_media_previews SET content_of=heir WHERE content_of=OLD.tool_execution_id;

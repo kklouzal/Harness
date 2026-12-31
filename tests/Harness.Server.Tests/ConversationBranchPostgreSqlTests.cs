@@ -42,6 +42,12 @@ public sealed class ConversationBranchPostgreSqlTests
         await fixture.ExecuteAsync("UPDATE runs SET transcript_hidden_by=gen_random_uuid() WHERE id=@run", ("run", hidden.Run));
         var second = await fixture.TurnAsync("To the sea", "Then pack light.", tools: 2);
         var third = await fixture.TurnAsync("And the mountains?", "Take boots.");
+        // Tool outputs that the original sends as summaries: one since that turn, one only later.
+        await fixture.ExecuteAsync("""
+            UPDATE tool_executions SET provider_pair_summary='Short ' || sequence, provider_pair_summarized_at=made.at, provider_pair_compacted_at=made.at
+            FROM (SELECT id, CASE sequence WHEN 1 THEN completed_at ELSE clock_timestamp() END AS at FROM tool_executions WHERE run_id=@run) made
+            WHERE made.id=tool_executions.id;
+            """, ("run", second.Run));
         var before = await fixture.TranscriptAsync(fixture.Conversation);
 
         // At a reply: everything up to the end of its turn.
@@ -55,6 +61,7 @@ public sealed class ConversationBranchPostgreSqlTests
         var branch = made.GetProperty("id").GetGuid();
         Assert.Equal(["user Plan a trip", "assistant Where to?", "user To the sea", "assistant Then pack light."], await fixture.TextsAsync(branch));
         Assert.Equal(2, (await fixture.GetAsync($"/api/conversations/{branch}/tool-executions")).Length);
+        Assert.Equal("Short 1", await fixture.ScalarAsync<string>("SELECT string_agg(provider_pair_summary, ', ') FROM tool_executions WHERE conversation_id=@branch", ("branch", branch)));
         Assert.All(await fixture.GetAsync($"/api/conversations/{branch}/runs"), run => Assert.Equal("succeeded", run.GetProperty("status").GetString()));
 
         // At a person's message: everything before it, and the message itself as a draft that is not sent.
@@ -221,15 +228,22 @@ public sealed class ConversationBranchPostgreSqlTests
         Assert.Equal(0L, await fixture.CountAsync("SELECT count(*) FROM message_attachments WHERE owner_user_id=@owner"));
     }
 
-    // One statement deletes the original, its branches and the files they share.
+    // One statement deletes several of them with the files they share; one that stays keeps its own.
     [PostgreSqlFact]
     public async Task AnAgentIsDeletedWithItsBranches()
     {
         await using var fixture = await Fixture.CreateAsync("branch-agent", workspace: true);
         var file = await fixture.UploadAsync(fixture.Conversation, "a map"u8.ToArray());
         var turn = await fixture.TurnAsync("Look at the map", "I see.", attachment: file, tools: 1, preview: true);
-        foreach (var point in new[] { turn.Reply, turn.Input, turn.Reply })
-            Assert.Equal(HttpStatusCode.Created, (await fixture.BranchAsync(fixture.Conversation, point)).Status);
+        var branches = new List<Guid>();
+        foreach (var point in new[] { turn.Reply, turn.Input, turn.Reply, turn.Reply })
+            branches.Add((await fixture.BranchAsync(fixture.Conversation, point)).Body.GetProperty("conversation").GetProperty("id").GetGuid());
+        await fixture.ExecuteAsync("DELETE FROM conversations WHERE id=ANY(@gone)", ("gone", new[] { fixture.Conversation, branches[0], branches[1] }));
+        var kept = (await fixture.GetAsync($"/api/conversations/{branches[2]}/messages"))[0].GetProperty("attachments")[0].GetProperty("id").GetGuid();
+        Assert.Equal("a map"u8.ToArray(), await fixture.Client.GetByteArrayAsync($"/api/attachments/{kept}/content"));
+        var tool = (await fixture.GetAsync($"/api/conversations/{branches[2]}/tool-executions"))[0].GetProperty("id").GetGuid();
+        Assert.Equal("preview"u8.ToArray(), await fixture.Client.GetByteArrayAsync($"/api/tool-executions/{tool}/media/content"));
+        Assert.Equal((long)"a map".Length, await fixture.CountAsync("SELECT sum(octet_length(content)) FROM message_attachments WHERE owner_user_id=@owner"));
         using (var delete = await fixture.Client.DeleteAsync($"/api/agents/{fixture.Agent}"))
             Assert.True(delete.IsSuccessStatusCode, await delete.Content.ReadAsStringAsync());
         Assert.Equal(0L, await fixture.CountAsync("SELECT (SELECT count(*) FROM conversations WHERE owner_user_id=@owner)+(SELECT count(*) FROM message_attachments WHERE owner_user_id=@owner)"));

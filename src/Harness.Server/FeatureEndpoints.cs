@@ -2685,7 +2685,8 @@ internal static class FeatureEndpoints
         }
         await ChannelOutboxStore.LockConversationDeliveryAsync(connection, transaction, currentIdentity.User.Id, [conversationId], cancellationToken);
         await ConversationWakeStore.LockConversationRunsAndWakesAsync(connection, transaction, currentIdentity.User.Id, [conversationId], cancellationToken);
-        await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
+        await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction)
+            { CommandTimeout = ConversationBranchSchema.DeleteTimeoutSeconds })
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
