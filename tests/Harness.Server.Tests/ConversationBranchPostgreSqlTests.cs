@@ -172,7 +172,7 @@ public sealed class ConversationBranchPostgreSqlTests
     [PostgreSqlFact]
     public async Task NeitherOfTheTwoChangesTheOther()
     {
-        await using var fixture = await Fixture.CreateAsync("branch-apart", workspace: true);
+        await using var fixture = await Fixture.CreateAsync("branch-apart");
         await fixture.TurnAsync("One", "First.");
         var second = await fixture.TurnAsync("Two", "Second.");
         var branch = (await fixture.BranchAsync(fixture.Conversation, second.Reply)).Body.GetProperty("conversation").GetProperty("id").GetGuid();
@@ -204,7 +204,7 @@ public sealed class ConversationBranchPostgreSqlTests
     [InlineData(true)]
     public async Task AFileIsSharedAndOutlivesWhicheverConversationIsDeletedFirst(bool originalFirst)
     {
-        await using var fixture = await Fixture.CreateAsync("branch-files", workspace: true);
+        await using var fixture = await Fixture.CreateAsync("branch-files");
         var bytes = "teal kettle, 1.7 l"u8.ToArray();
         var file = await fixture.UploadAsync(fixture.Conversation, bytes);
         var turn = await fixture.TurnAsync("What is this?", "A kettle.", attachment: file, tools: 1, preview: true);
@@ -232,7 +232,7 @@ public sealed class ConversationBranchPostgreSqlTests
     [PostgreSqlFact]
     public async Task AnAgentIsDeletedWithItsBranches()
     {
-        await using var fixture = await Fixture.CreateAsync("branch-agent", workspace: true);
+        await using var fixture = await Fixture.CreateAsync("branch-agent");
         var file = await fixture.UploadAsync(fixture.Conversation, "a map"u8.ToArray());
         var turn = await fixture.TurnAsync("Look at the map", "I see.", attachment: file, tools: 1, preview: true);
         var branches = new List<Guid>();
@@ -253,7 +253,7 @@ public sealed class ConversationBranchPostgreSqlTests
     [PostgreSqlFact]
     public async Task ADraftsFilesAreStagedAgain()
     {
-        await using var fixture = await Fixture.CreateAsync("branch-draft-files", workspace: true);
+        await using var fixture = await Fixture.CreateAsync("branch-draft-files");
         var bytes = "a map"u8.ToArray();
         var file = await fixture.UploadAsync(fixture.Conversation, bytes);
         var turn = await fixture.TurnAsync("Look at the map", "I see.", attachment: file);
@@ -287,9 +287,9 @@ public sealed class ConversationBranchPostgreSqlTests
     {
         private readonly string _connectionString = PostgreSqlFactAttribute.ConnectionString!;
         private readonly DatabaseApplicationFactory _factory;
-        private readonly string? _workspace;
+        private readonly string _workspace;
 
-        private Fixture(DatabaseApplicationFactory factory, HttpClient client, Guid owner, ConversationResponse conversation, string? workspace) =>
+        private Fixture(DatabaseApplicationFactory factory, HttpClient client, Guid owner, ConversationResponse conversation, string workspace) =>
             (_factory, Client, Owner, Conversation, Agent, _workspace) = (factory, client, owner, conversation.Id, conversation.AgentId, workspace);
 
         internal HttpClient Client { get; }
@@ -297,11 +297,11 @@ public sealed class ConversationBranchPostgreSqlTests
         internal Guid Conversation { get; }
         internal Guid Owner { get; }
 
-        internal static async Task<Fixture> CreateAsync(string name, bool workspace = false)
+        internal static async Task<Fixture> CreateAsync(string name)
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
             var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{name}-{Guid.NewGuid():N}", "Branches"));
-            var root = workspace ? Directory.CreateTempSubdirectory("harness-branch-").FullName : null;
+            var root = Directory.CreateTempSubdirectory("harness-branch-").FullName;
             var factory = new DatabaseApplicationFactory(cs, owner, root);
             var client = factory.CreateClient();
             return new(factory, client, owner.Id, await PostgresTestSupport.CreateConversation(client), root);
@@ -392,7 +392,7 @@ public sealed class ConversationBranchPostgreSqlTests
             Client.Dispose();
             await _factory.DisposeAsync();
             await PostgresTestSupport.DeleteUsers(_connectionString, Owner);
-            if (_workspace is not null) Directory.Delete(_workspace, recursive: true);
+            Directory.Delete(_workspace, recursive: true);
         }
     }
 }

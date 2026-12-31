@@ -168,7 +168,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var copied = await rig.CheckpointsAsync(now.ConversationId);
             var own = await rig.CheckpointsAsync(original);
             Assert.Equal(CodingService.BranchedLabel, copied[0].Label);
-            Assert.Equal((2, CodingCheckpointKind.Turn), (copied[0].FilesChanged, copied[0].Kind));
+            Assert.Equal((2, CodingCheckpointKind.Turn, true), (copied[0].FilesChanged, copied[0].Kind, copied[0].IsBranchStart));
             Assert.Equal(own.Select(point => (point.Sequence, point.Kind, point.CommitSha, (Guid?)point.Id)),
                 copied.Skip(1).Select(point => (point.Sequence, point.Kind, point.CommitSha, point.CopiedFromId)));
             Assert.All(copied, point => Assert.False(point.RefDeleted));
@@ -262,6 +262,27 @@ public sealed partial class RunWorkerPostgreSqlTests
             var second = await rig.BranchAsync(atTurn.ConversationId, (await rig.TurnsAsync(atTurn.ConversationId))[0].Reply);
             Assert.Equal(turn.Id, (await rig.CheckpointsAsync(second.ConversationId)).Single(point => point.Label == "Second user").CopiedFromId);
             Assert.Equal("first\n", await rig.ReadAsync(second.ConversationId, "parser.txt"));
+
+            // A message that reached the agent between the two tool calls: what it had by then, and that message as the draft.
+            var input = (await rig.TurnsAsync(original))[1].Asked;
+            await rig.ExecuteAsync("""
+                SELECT set_config('harness.input_origin','user_steering',true), set_config('harness.input_receipt','receipt-1',true);
+                UPDATE messages SET content=content || E'\n\nUse tabs' WHERE id=@id;
+                UPDATE conversation_input_appends part SET after_sequence=first.run_sequence, delivered_at=first.completed_at + interval '1 microsecond'
+                FROM (SELECT t.run_sequence, t.completed_at FROM tool_executions t JOIN messages m ON m.run_id=t.run_id WHERE m.id=@id
+                    ORDER BY t.run_sequence LIMIT 1) first WHERE part.message_id=@id;
+                UPDATE messages m SET delivered_inputs=jsonb_set(m.delivered_inputs, '{0,0}', to_jsonb(part.after_sequence))
+                FROM conversation_input_appends part WHERE part.message_id=m.id AND m.id=@id;
+                """, ("id", input));
+            await using (var connection = await rig.OpenAsync())
+            await using (var part = new NpgsqlCommand("SELECT id FROM conversation_input_appends WHERE message_id=@id", connection))
+            {
+                part.Parameters.AddWithValue("id", input);
+                var steered = await rig.TryAsync(original, (Guid)(await part.ExecuteScalarAsync(Token))!);
+                Assert.Equal("Use tabs", steered.Draft!.Content.Trim());
+                var cut = await rig.MadeAsync(steered);
+                Assert.Equal(("second\n", null), (await rig.ReadAsync(cut.ConversationId, "parser.txt"), await rig.ReadAsync(cut.ConversationId, "lexer.txt")));
+            }
 
             // The branch's start has no messages before it.
             var start = checkpoints.Single(point => point.Kind == CodingCheckpointKind.Base);

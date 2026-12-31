@@ -240,7 +240,7 @@ internal sealed partial class CodingService
         if (!await CodingStore.TryInsertCodingRowsAsync(connection, transaction, ownerUserId, start.ProjectId, conversation, start.AgentId, title,
                 start.Commit, start.Checkpoint?.Id, cancellationToken)) return false;
         await using var command = new NpgsqlCommand("""
-            -- Not the note of a fork without messages: this one has them (CodingOverlay.PendingBranchNoteAsync).
+            -- Not the note of a fork without messages: this one has them (BranchNoteAsync).
             UPDATE coding_conversations branch SET mode = @mode, fork_noted_at = clock_timestamp(), moved_from_chat_at = original.moved_from_chat_at,
                 moved_root = original.moved_root, chat_files_carried_at = original.chat_files_carried_at
             FROM coding_conversations original WHERE branch.conversation_id = @conversation AND original.conversation_id = @source;

@@ -291,6 +291,19 @@ public sealed class CodingContractTests
     }
 
     [Fact]
+    public void ABranchedConversationIsToldItsOwnWorktreeAndWhereThePlanIs()
+    {
+        const string Rest = "Absolute paths, branch names and running processes in earlier messages are the original's; use the same relative paths " +
+            "here. Files that git ignores (installed dependencies, build output, local settings) were not copied.";
+        string? Note(bool exact, string? plan) => CodingOverlay.FrameContent(CodingMode.Build, "build", Conversation, [],
+            branched: new("/workspaces/projects/p/worktrees/w", "harness/parser-1", exact, plan));
+        Assert.Equal("[Harness coding notice]\nThis branched conversation has a git worktree of its own, /workspaces/projects/p/worktrees/w, on branch " +
+            $"harness/parser-1, with the files as they were at this point. {Rest}\n[/Harness coding notice]", Note(true, null));
+        Assert.Contains($"harness/parser-1. Not all files are as they were at this point: read them again before relying on what earlier messages say " +
+            $"about them. {Rest} The plan so far is at .harness/plans/p.md.\n", Note(false, ".harness/plans/p.md"));
+    }
+
+    [Fact]
     public void TheUsersOwnSyncAndMilestoneAreNotedInOrderWithWhatMoved()
     {
         var at = new DateTime(2026, 11, 11, 9, 0, 0, DateTimeKind.Utc);

@@ -725,7 +725,7 @@ internal static class CodingEndpoints
         checkpoint.Deletions,
         checkpoint.OmittedFiles,
         available = !checkpoint.RefDeleted,
-        branchStart = checkpoint.Label is { } label && CodingService.BranchedLabels.Contains(label, StringComparer.Ordinal),
+        branchStart = checkpoint.IsBranchStart,
         checkpoint.CreatedAt
     };
 
@@ -781,7 +781,8 @@ internal static class CodingEndpoints
                              ?? throw new KeyNotFoundException("The from checkpoint was not found in this conversation.");
             @base = "checkpoint";
         }
-        else if (checkpoint.Kind is CodingCheckpointKind.Turn or CodingCheckpointKind.Milestone)
+        // Where a branch started is counted from the last checkpoint that came with its history.
+        else if (checkpoint.Kind is CodingCheckpointKind.Turn or CodingCheckpointKind.Milestone && !checkpoint.IsBranchStart)
         {
             fromCommit = await service.Engine.ResolveAsync(root, checkpoint.CommitSha + "^1", cancellationToken)
                          ?? throw new CodingConflictException("The commit before this checkpoint is no longer available.");

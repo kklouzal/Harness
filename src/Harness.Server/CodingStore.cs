@@ -424,6 +424,9 @@ internal sealed record CodingCheckpoint(
     /// <summary>The ID that the earlier messages of a branched conversation, and the trailer of its commit, give this checkpoint.</summary>
     internal Guid OriginalId => CopiedFromId ?? Id;
 
+    /// <summary>Where a branched conversation started; the checkpoints before it came with its history.</summary>
+    internal bool IsBranchStart => Label is { } label && CodingService.BranchedLabels.Contains(label, StringComparer.Ordinal);
+
     internal static string KindName(CodingCheckpointKind kind) => kind switch
     {
         CodingCheckpointKind.Base => "base",
