@@ -114,8 +114,11 @@ public sealed class CloakToolsTests
             var rejected = RunWorker.AdmitToolCall(new("call", definition.Name, json), "test", unbound);
             Assert.Contains("not currently bound", rejected.Error);
         }
-        Assert.Null(TextualToolCall.Detect("<tool_call>{\"name\":\"cloak_streams\",\"arguments\":{}}</tool_call>", unbound));
-        Assert.NotNull(TextualToolCall.Detect("<tool_call>{\"name\":\"cloak_streams\",\"arguments\":{}}</tool_call>", bound));
+        const string written = "<tool_call>{\"name\":\"cloak_streams\",\"arguments\":{}}</tool_call>";
+        var unavailable = TextualToolCall.Detect(written, unbound)!;
+        Assert.Equal((0, "cloak_streams"), (unavailable.ToolNames.Count, unavailable.UnknownTool));
+        Assert.Contains("not currently bound", TextualToolCall.Correction(unavailable, unbound), StringComparison.Ordinal);
+        Assert.Equal(["cloak_streams"], TextualToolCall.Detect(written, bound)!.ToolNames);
     }
 
     [Theory]
