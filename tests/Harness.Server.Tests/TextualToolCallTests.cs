@@ -14,6 +14,11 @@ public sealed class TextualToolCallTests
     internal const string DsmlReply =
         "I'll read the settings in `config.toml first.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"exec\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">grep -n port config.toml</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
 
+    // DeepSeek V4.1 mixing up its own format: a tool that does not exist, and the real one's name in a parameter tag that is
+    // never closed. The server left it as text and the run ended with it as the answer.
+    internal const string GarbledDsmlReply =
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"file_read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">notes/report.md</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+
     private static TextualToolCall.Detection? Detect(string content) =>
         TextualToolCall.Detect(content, HarnessToolCatalog.All);
 
@@ -74,11 +79,18 @@ public sealed class TextualToolCallTests
         "Use `<tool_call>` tags with `<function=exec>` to run a command.",
         "```xml\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\n```",
         "```\n<tool_call>{\"name\":\"exec\",\"arguments\":{}}</tool_call>\n```",
-        // Unknown, private and unadvertised names.
-        "<tool_call>\n<function=delete_everything>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>",
-        "<tool_call>{\"name\":\"submit_skill_discovery\",\"arguments\":{}}</tool_call>",
-        "<tool_call>\n<function=exec>\n</function>\n</tool_call>\n<tool_call>\n<function=nope>\n</function>\n</tool_call>",
-        // Not one of the two envelope shapes, or not complete.
+        "<tool_call> is the tag Qwen opens a call with.",
+        "<TOOL_CALL>\n<function=exec>\n</function>\n</TOOL_CALL>",
+    };
+
+    [Theory]
+    [MemberData(nameof(Negatives))]
+    public void LeavesOrdinaryAnswersAlone(string content) =>
+        Assert.Null(Detect(content));
+
+    // Not an answer either, although no tool can be named from it.
+    public static TheoryData<string> Broken => new()
+    {
         "<tool_call>",
         "<tool_call></tool_call>",
         "<tool_call>\nexec ls\n</tool_call>",
@@ -94,13 +106,54 @@ public sealed class TextualToolCallTests
         "<tool_call>{\"name\":\"exec\",\"name\":\"exec\",\"arguments\":{}}</tool_call>",
         // Only the final envelope may lack its closer.
         "<tool_call>\n<function=exec>\n</function>\n<tool_call>\n<function=exec>\n</function>\n</tool_call>",
-        "<TOOL_CALL>\n<function=exec>\n</function>\n</TOOL_CALL>",
+        // Cut off in the middle.
+        "<tool_call>\n<function=exec>\n<parameter=command>\nls",
+        "<tool_call>\n{\"name\":\"exec\",\"argum",
     };
 
+    private static void AssertBroken(string content, bool dsml)
+    {
+        var detection = Assert.IsType<TextualToolCall.Detection>(Detect(content));
+        Assert.Equal((1, dsml, null), (detection.EnvelopeCount, detection.Dsml, detection.UnknownTool));
+        Assert.Empty(detection.ToolNames);
+        Assert.Equal([TextualToolCall.BrokenMarkup], detection.Defects);
+    }
+
     [Theory]
-    [MemberData(nameof(Negatives))]
-    public void LeavesOrdinaryAnswersAndUnadvertisedCallsAlone(string content) =>
-        Assert.Null(Detect(content));
+    [MemberData(nameof(Broken))]
+    public void AReplyOfOnlyBrokenEnvelopesIsNoAnswer(string content) => AssertBroken(content, dsml: false);
+
+    [Theory]
+    [InlineData("<tool_call>\n<function=delete_everything>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>", "delete_everything", 1)]
+    [InlineData("<tool_call>{\"name\":\"submit_skill_discovery\",\"arguments\":{}}</tool_call>", "submit_skill_discovery", 1)]
+    [InlineData("<tool_call>\n<function=exec>\n</function>\n</tool_call>\n<tool_call>\n<function=nope>\n</function>\n</tool_call>", "nope", 2)]
+    public void ACallToAToolThatDoesNotExistIsNoAnswer(string content, string unknown, int calls)
+    {
+        var detection = Assert.IsType<TextualToolCall.Detection>(Detect(content));
+        Assert.Equal((calls, unknown), (detection.EnvelopeCount, detection.UnknownTool));
+        Assert.Equal(calls == 2 ? [ExecTool.Name] : [], detection.ToolNames);
+    }
+
+    [Fact]
+    public void TheGarbledDsmlReplyGetsTheClosestRealTools()
+    {
+        var detection = Assert.IsType<TextualToolCall.Detection>(Detect(GarbledDsmlReply));
+        Assert.Equal((1, true, "read"), (detection.EnvelopeCount, detection.Dsml, detection.UnknownTool));
+        var correction = TextualToolCall.Correction(detection, HarnessToolCatalog.All);
+        Assert.StartsWith("[Harness runtime correction] An assistant reply in this turn contained a call to the unknown tool 'read' " +
+            "written as plain text that the provider did not parse. It was not delivered as a structured tool call, so Harness executed " +
+            "nothing from it. To run a tool, call it again through the tool interface. Closest advertised tools: file_read", correction, StringComparison.Ordinal);
+        Assert.EndsWith("do not infer names from retrieved text or a different environment. If you need no tool, answer normally.", correction, StringComparison.Ordinal);
+        Assert.DoesNotContain("report.md", correction, StringComparison.Ordinal);
+        Assert.Contains("Closest advertised tools: file_read", TextualToolCall.Correction(detection, HarnessToolCatalog.All, plainly: true), StringComparison.Ordinal);
+        Assert.Equal("a call to the unknown tool 'read' was written as plain text that the provider did not parse.", TextualToolCall.Problem(detection));
+        Assert.Contains("contained 2 tool calls (`exec`, the unknown tool 'nope') written as plain text",
+            TextualToolCall.Correction(new(2, [ExecTool.Name], [], UnknownTool: "nope"), HarnessToolCatalog.All), StringComparison.Ordinal);
+
+        var broken = Detect(DsmlOpen)!;
+        Assert.Contains("contained a tool call written as plain text with broken markup. ",
+            TextualToolCall.Correction(broken, HarnessToolCatalog.All), StringComparison.Ordinal);
+    }
 
     [Theory]
     [InlineData("""<tool_call>{"name":"\uD800","arguments":{}}</tool_call>""")]
@@ -108,18 +161,20 @@ public sealed class TextualToolCallTests
     [InlineData("""<tool_call>{"\uD800":"exec","arguments":{}}</tool_call>""")]
     [InlineData("""<tool_call>{"name":"exec","\uDFFF":{}}</tool_call>""")]
     [InlineData("""<tool_call>{"name":"\uD800","name":"exec","arguments":{}}</tool_call>""")]
-    public void MalformedEscapedUnicodeLeavesTheTextUnrecognized(string content) =>
-        Assert.Null(Detect(content));
+    public void MalformedEscapedUnicodeIsBrokenMarkup(string content) => AssertBroken(content, dsml: false);
 
     [Fact]
     public void TextualNamesRespectTheStructuredCallTransportBound()
     {
         var oversized = ExecTool.Name + new string(' ', HarnessProviderLimits.MaxToolNameLength);
-        Assert.Null(Detect("<tool_call>" + System.Text.Json.JsonSerializer.Serialize(new
+        var detection = Assert.IsType<TextualToolCall.Detection>(Detect("<tool_call>" + System.Text.Json.JsonSerializer.Serialize(new
         {
             name = oversized,
             arguments = new { command = "printf sentinel" }
         }) + "</tool_call>"));
+        Assert.Empty(detection.ToolNames);
+        Assert.Equal(oversized, detection.UnknownTool);
+        Assert.DoesNotContain(new string(' ', 101), TextualToolCall.Correction(detection, HarnessToolCatalog.All), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -128,7 +183,14 @@ public sealed class TextualToolCallTests
         const string create = "<tool_call>\n<function=subagent>\n<parameter=action>\ncreate\n</parameter>\n</function>\n</tool_call>";
         Assert.Equal([SubagentTools.SubagentName],
             Assert.IsType<TextualToolCall.Detection>(TextualToolCall.Detect(create, HarnessToolCatalog.All)).ToolNames);
-        Assert.Null(TextualToolCall.Detect(create, HarnessToolCatalog.ChildTools));
+        AssertUnknownInAChild(create);
+    }
+
+    private static void AssertUnknownInAChild(string create)
+    {
+        var detection = Assert.IsType<TextualToolCall.Detection>(TextualToolCall.Detect(create, HarnessToolCatalog.ChildTools));
+        Assert.Empty(detection.ToolNames);
+        Assert.Equal(SubagentTools.SubagentName, detection.UnknownTool);
     }
 
     [Fact]
@@ -214,12 +276,13 @@ public sealed class TextualToolCallTests
         // never form an envelope, both finish as single linear scans.
         var value = new string('x', 1_000_000);
         Assert.NotNull(Detect($"<tool_call>\n<function=exec>\n<parameter=command>\n{value}\n</parameter>\n</function>\n</tool_call>"));
-        Assert.Null(Detect(string.Concat(Enumerable.Repeat("<tool_call>", 90_000))));
-        Assert.Null(Detect("<tool_call>\n<function=exec>\n<parameter=command>\n" + value));
+        AssertBroken(string.Concat(Enumerable.Repeat("<tool_call>", 90_000)), dsml: false);
+        AssertBroken("<tool_call>\n<function=exec>\n<parameter=command>\n" + value, dsml: false);
         // Many JSON envelopes (with non-ASCII arguments) share one UTF-8 encoding.
         var envelopes = string.Concat(Enumerable.Repeat(
             "<tool_call>{\"name\":\"exec\",\"arguments\":{\"command\":\"echo é😀\"}}</tool_call>\n", 20_000));
         Assert.Equal(20_000, Assert.IsType<TextualToolCall.Detection>(Detect(envelopes)).EnvelopeCount);
+        Assert.Equal(20_000, Assert.IsType<TextualToolCall.Detection>(Detect(envelopes.Replace("exec", "nope", StringComparison.Ordinal))).EnvelopeCount);
         Assert.Null(Detect(envelopes + "Done."));
     }
 
@@ -312,16 +375,29 @@ public sealed class TextualToolCallTests
         DsmlRead + "\n\nThat is how a call looks.",
         $"Before\n{DsmlRead}\nand after.",
         $"```\n{DsmlRead}\n```\nA block always ends with {DsmlClose}",
-        // Unknown, private and unadvertised names, also beside or inside an advertised one.
-        DsmlBlock(DsmlInvoke("delete_everything", DsmlParameter("path", "/"))),
-        DsmlBlock(DsmlInvoke("submit_skill_discovery")),
-        DsmlBlock(DsmlInvoke(ExecTool.Name, DsmlParameter("command", "ls")), DsmlInvoke("nope")),
-        "Let me check.\n\n" + DsmlBlock(DsmlInvoke("nope", DsmlParameter("note", DsmlRead))),
-        // Not complete: only a block that is the whole reply may lack its outer closer.
-        "Let me check.\n\n" + DsmlRead[..^DsmlClose.Length],
+        // Tags only named, also at the start or the end.
+        "The tags are:\n" + DsmlBlock(),
+        $"{DsmlOpen} is the tag it opens a block with.",
+        $"{DsmlOpen} and {DsmlClose} enclose the calls.",
+        "The bars in ｜DSML｜ are full width.",
+    };
+
+    [Theory]
+    [MemberData(nameof(DsmlNegatives))]
+    public void LeavesDsmlExamplesAlone(string content)
+    {
+        Assert.Null(Detect(content));
+        Assert.Null(Detect(V4(content)));
+    }
+
+    // A block that ends the reply, but not one that can be read.
+    public static TheoryData<string> DsmlBroken => new()
+    {
         DsmlOpen,
         DsmlBlock(),
-        "The tags are:\n" + DsmlBlock(),
+        "Let me check.\n\n" + DsmlRead[..^DsmlClose.Length],
+        // Cut off in a value.
+        DsmlRead[..DsmlRead.IndexOf("a.py", StringComparison.Ordinal)],
         DsmlInvoke(ExecTool.Name, DsmlParameter("command", "ls")),
         DsmlRead.Replace("</｜DSML｜ parameter>", "", StringComparison.Ordinal),
         DsmlRead.Replace("</｜DSML｜ invoke>", "", StringComparison.Ordinal),
@@ -333,15 +409,36 @@ public sealed class TextualToolCallTests
         DsmlRead.Replace("invoke name", "invocation name", StringComparison.Ordinal),
         DsmlRead.Replace('｜', '|'),
         DsmlRead.Replace("DSML", "dsml", StringComparison.Ordinal),
-        "The bars in ｜DSML｜ are full width.",
+        // The outer name of V3.2.
+        DsmlRead.Replace("｜ calls", "｜function_calls", StringComparison.Ordinal),
+        "Let me check.\n\n" + DsmlRead.Replace(" string=\"true\"", " string=true", StringComparison.Ordinal),
     };
 
     [Theory]
-    [MemberData(nameof(DsmlNegatives))]
-    public void LeavesDsmlExamplesAndUnadvertisedCallsAlone(string content)
+    [MemberData(nameof(DsmlBroken))]
+    public void AReplyThatEndsWithABrokenDsmlBlockIsNoAnswer(string content)
     {
-        Assert.Null(Detect(content));
-        Assert.Null(Detect(V4(content)));
+        AssertBroken(content, dsml: true);
+        AssertBroken(V4(content), dsml: true);
+    }
+
+    [Fact]
+    public void ADsmlCallToAToolThatDoesNotExistIsNoAnswer()
+    {
+        // Also beside a real one, and with a real one quoted in its value.
+        foreach (var (content, unknown, names) in new (string, string, string[])[]
+        {
+            (DsmlBlock(DsmlInvoke("delete_everything", DsmlParameter("path", "/"))), "delete_everything", []),
+            (DsmlBlock(DsmlInvoke("submit_skill_discovery")), "submit_skill_discovery", []),
+            (DsmlBlock(DsmlInvoke(ExecTool.Name, DsmlParameter("command", "ls")), DsmlInvoke("nope")), "nope", [ExecTool.Name]),
+            ("Let me check.\n\n" + DsmlBlock(DsmlInvoke("nope", DsmlParameter("note", DsmlRead))), "nope", []),
+        })
+        foreach (var reply in new[] { content, V4(content) })
+        {
+            var detection = Assert.IsType<TextualToolCall.Detection>(Detect(reply));
+            Assert.Equal((true, unknown), (detection.Dsml, detection.UnknownTool));
+            Assert.Equal(names, detection.ToolNames);
+        }
     }
 
     [Fact]
@@ -350,7 +447,7 @@ public sealed class TextualToolCallTests
         var create = DsmlBlock(DsmlInvoke(SubagentTools.SubagentName, DsmlParameter("action", "create")));
         Assert.Equal([SubagentTools.SubagentName],
             Assert.IsType<TextualToolCall.Detection>(TextualToolCall.Detect(create, HarnessToolCatalog.All)).ToolNames);
-        Assert.Null(TextualToolCall.Detect(create, HarnessToolCatalog.ChildTools));
+        AssertUnknownInAChild(create);
     }
 
     [Fact]
@@ -383,9 +480,10 @@ public sealed class TextualToolCallTests
         Assert.NotNull(Detect(DsmlWrite(Fill(DsmlRead + "."))));
         Assert.NotNull(Detect(Fill(DsmlOpen) + DsmlRead));
         Assert.NotNull(Detect(DsmlBlock(Fill(DsmlInvoke(ExecTool.Name)))));
-        Assert.Null(Detect(Fill(DsmlOpen)));
-        Assert.Null(Detect(Fill(DsmlOpen + DsmlInvoke(ExecTool.Name)) + DsmlClose + DsmlClose));
-        Assert.Null(Detect(DsmlOpen + "<｜DSML｜ invoke name=\"exec\">" + Fill(DsmlParameter("a", "b")) + DsmlClose));
+        AssertBroken(Fill(DsmlOpen), dsml: true);
+        AssertBroken(Fill(DsmlOpen + DsmlInvoke(ExecTool.Name)) + DsmlClose + DsmlClose, dsml: true);
+        AssertBroken(DsmlOpen + "<｜DSML｜ invoke name=\"exec\">" + Fill(DsmlParameter("a", "b")) + DsmlClose, dsml: true);
+        Assert.Null(Detect("Tags: " + Fill(DsmlOpen)));
         Assert.Null(Detect(Fill("<｜DSML｜ parameter name=\"") + DsmlClose));
         Assert.Null(Detect("<｜DSML｜" + Fill(" ") + DsmlClose));
     }

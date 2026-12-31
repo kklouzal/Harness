@@ -253,6 +253,26 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        // A call to a tool that does not exist, one with its tags mixed up, and one that is cut off.
+        [PostgreSqlFact]
+        public async Task CallsWrittenAsTextThatNameNoRealToolAreCorrectedToo()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                string[] bad = [TextualToolCallTests.GarbledDsmlReply, "Let me look.\n\n<｜DSML｜ invoke name=file_read>\n</｜DSML｜ invoke>",
+                    "<tool_call>\n<function=no_such_tool>\n</function>\n</tool_call>", "<tool_call>\n<function=exec>\n<parameter=command>\nls"];
+                var script = await RunAsync(fixture, ProviderTypes.LlamaCpp, [.. bad.Select(reply => TextStream(reply)), Exec("real"), TextStream("Done.")]);
+                Assert.Null(script.Failure);
+                Assert.Equal(bad.Select((reply, index) => TextualToolCall.Correction(TextualToolCall.Detect(reply, HarnessToolCatalog.All)!,
+                    HarnessToolCatalog.All, plainly: index >= BadToolCalls.PlainFrom - 1)), script.Requests[1..5].Select(Last));
+                Assert.Equal(1, script.Runtime.CallCount);
+                var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+                Assert.Equal(("succeeded", "Done."), (state.Status, state.Messages[^1]));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         [PostgreSqlTheory]
         [InlineData(false)]
         [InlineData(true)]
@@ -355,6 +375,23 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task ACallWrittenAsTextAndCutAtTheOutputLimitIsToldToWriteLess()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var script = await RunAsync(fixture, ProviderTypes.LlamaCpp,
+                    LengthStream("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"file_create\">\n<｜DSML｜ parameter name=\"content\" string=\"true\">abc"),
+                    Exec("real"), TextStream("Done."));
+                Assert.Null(script.Failure);
+                Assert.Contains("written as plain text with broken markup.", Last(script.Requests[1]), StringComparison.Ordinal);
+                Assert.Contains("The reply was cut off at the output token limit. Write much less in one call: ", Last(script.Requests[1]), StringComparison.Ordinal);
+                Assert.Equal(1, script.Runtime.CallCount);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
         public async Task CorrectionWithoutRoomInTheRunInputKeepsTheReplyAndFailsExplicitly()
         {
             var fixture = await CreateFixture();
@@ -395,14 +432,12 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task ToolCallMarkupThatIsNotAnAdvertisedCallRemainsTheAnswer()
+        public async Task AnExampleOfToolCallMarkupRemainsTheAnswer()
         {
             string[] answers =
             [
-                "<tool_call>\n<function=delete_everything>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>",
                 "The provider expects:\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
                 "```xml\n<tool_call>\n<function=exec>\n</function>\n</tool_call>\n```",
-                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"delete_everything\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
                 "A call looks so:\n```\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"exec\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n```",
                 "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"exec\">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\nThat is how a call looks."
             ];

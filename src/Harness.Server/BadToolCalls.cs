@@ -9,6 +9,8 @@ internal static class BadToolCalls
 {
     internal const int PlainFrom = 3;
     internal const int Limit = 10;
+    // For a call cut at the output limit.
+    internal const string WriteLess = "Write much less in one call: create a long file with its first part only, and add the rest in further calls.";
     private const int MaxExampleLength = 600;
     private const int MaxExampleDepth = 4;
 
@@ -16,7 +18,7 @@ internal static class BadToolCalls
     internal static string Plainly(string error, HarnessToolCall call, HarnessToolDefinition? tool)
     {
         var advice = call.CutByOutputLimit || call.OversizedArgumentBytes is not null
-            ? " None of your last tool calls could run. Write much less in one call: create a long file with its first part only, and add the rest in further calls."
+            ? " None of your last tool calls could run. " + WriteLess
             : tool is null
                 ? " None of your last tool calls could run. Do not guess a tool's name: take one from your list of tools, or answer without a tool."
                 : " None of your last tool calls could run, so do not send the same call again." +
