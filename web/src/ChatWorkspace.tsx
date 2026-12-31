@@ -3618,7 +3618,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     focusComposerFor.current = null
     if (!active || selectedConversationId !== created) return
     const focused = document.activeElement
-    if (!focused || focused === document.body || focused.id === 'workspace' || focused.closest('.workspace-pane-switch, .conversation-start'))
+    if (!focused || focused === document.body || focused.id === 'workspace' || focused.closest('.workspace-pane-switch, .conversation-start, .message-branch'))
       document.getElementById('message')?.focus()
   }, [active, contentRevision, selectedConversationId])
 
@@ -3995,8 +3995,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             open: showHeaderControls, setOpen: setShowHeaderControls } : undefined}
           meta={selectedChannelConversation ? <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
             <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>
-            : selectedConversation?.branchedFrom && <span className="channel-conversation-note">Branched from{' '}
-              <button className="link-button" onClick={() => openConversation(selectedConversation.branchedFrom!.id)} type="button">{selectedConversation.branchedFrom.title}</button></span>}
+            : selectedConversation?.branchedFrom && <span className="branch-origin">Branched from{' '}
+              <button className="link-button" onClick={() => openConversation(selectedConversation.branchedFrom!.id)} title={selectedConversation.branchedFrom.title} type="button">{selectedConversation.branchedFrom.title}</button></span>}
           actions={selectedConversation ? (<>
             {/* Where the header has no room for every selection control (styles.css), those left out are in a sheet
                 behind this one button; else the button is hidden and the wrapper below lays them all out in the toolbar. */}
@@ -4181,7 +4181,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               activeQuestionId={activeQuestionId}
               answerQuestion={stableAnswerQuestion}
               assistantName={conversationAgentName}
-              branchFrom={creatingConversation || !selectedConversation || !isBranchableConversation(selectedConversation) ? null : branchFrom}
+              branchFrom={!selectedConversation || !isBranchableConversation(selectedConversation) ? null : branchFrom}
               unsettledRunId={activeRun?.id ?? null}
               deferredQuestionIds={deferredQuestionIds}
               dismissQuestion={stableDismissQuestion}

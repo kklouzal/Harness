@@ -65,8 +65,8 @@ type ChatTranscriptProps = {
   assistantName: string | null
   /** Edit and resend a turn's user message; null while editing is not possible (active work). */
   editTurn: ((message: Message) => void) | null
-  /** Branch from a settled message into a new chat; null while one is being made or where it is not possible. */
-  branchFrom: ((message: Message) => void) | null
+  /** Branch from a settled message into a new chat, done when that is open or refused; null where it is not possible. */
+  branchFrom: ((message: Message) => Promise<void>) | null
   /** The turn that still runs or waits: its messages offer no Branch. */
   unsettledRunId?: string | null
   /** "Open subagent" on subagent controls and reports; null where none can be opened (a child's own transcript). */
@@ -231,6 +231,19 @@ function LongInputBody({ content }: { content: string }) {
   </>
 }
 
+/** Copying a long history takes seconds. The button says so and stays, so the keyboard keeps its place when that fails. */
+function BranchButton({ message, onBranch }: { message: Message; onBranch: (message: Message) => Promise<void> }) {
+  const [branching, setBranching] = useState(false)
+  const reply = message.role === 'assistant'
+  return <button aria-disabled={branching || undefined} aria-label={branching ? undefined : reply ? 'Branch from this reply' : 'Branch from this message'}
+    className="message-branch" type="button" onClick={async () => {
+      if (branching) return
+      setBranching(true)
+      try { await onBranch(message) } finally { setBranching(false) }
+    }} title={reply ? 'Continue from the end of this turn in a new chat. This one stays as it is.'
+      : 'Go on from just before this message in a new chat, with its text ready to change. This one stays as it is.'}>{branching ? 'Branching…' : 'Branch'}</button>
+}
+
 /**
  * One durable message. SSE snapshots replace message objects with equal
  * decoded copies, so equality is by rendered value rather than identity; an
@@ -246,7 +259,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
   usage: string | null
   assistantName: string | null
   onEdit: ((message: Message) => void) | null
-  onBranch: ((message: Message) => void) | null
+  onBranch: ((message: Message) => Promise<void>) | null
   subagentLinks: SubagentLinks | null
 }) {
   // A wake turn's input carries the reports of the subagents it resumes the parent for.
@@ -269,10 +282,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
         {message.content && <CopyButton className="message-copy" label={message.role === 'assistant' ? 'Copy reply as Markdown' : 'Copy message'} text={() => message.content} />}
         {onEdit && !notice && <button className="message-edit" onClick={() => onEdit(message)} type="button"
           title="Edit this message and send it again; it and everything after it are hidden.">Edit</button>}
-        {onBranch && !notice && <button aria-label={message.role === 'assistant' ? 'Branch from this reply' : 'Branch from this message'}
-          className="message-branch" onClick={() => onBranch(message)} type="button" title={message.role === 'assistant'
-            ? 'Continue from the end of this turn in a new chat. This one stays as it is.'
-            : 'Go on from just before this message in a new chat, with its text ready to change. This one stays as it is.'}>Branch</button>}
+        {onBranch && !notice && <BranchButton message={message} onBranch={onBranch} />}
         </span>
         <time dateTime={message.createdAt}>{time}</time>
       </div>

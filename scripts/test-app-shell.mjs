@@ -1167,11 +1167,15 @@ try {
       await button.nth(1).focus()
       await page.keyboard.press('Enter')
       await page.getByRole('alert').filter({ hasText: 'Branch fixture rejects' }).waitFor()
+      assert.equal(await button.nth(1).evaluate((element) => element === document.activeElement), true)
       const hold = gate(/\/branch$/)
       try {
-        await button.nth(1).click()
-        // One at a time: the buttons are gone while the branch is made.
-        await button.first().waitFor({ state: 'detached' })
+        await page.keyboard.press('Enter')
+        // One at a time: neither this button nor another asks again while the branch is made.
+        const busy = page.getByRole('button', { name: 'Branching…', exact: true })
+        await busy.waitFor()
+        await page.keyboard.press('Enter')
+        await button.first().click()
       } finally { hold() }
       await title('Alpha conversation \\(branch\\)')
       assert.deepEqual(requests.map((request) => [request.id, request.messageId]), [[alpha, uuid(102)], [alpha, uuid(102)]])
@@ -1197,6 +1201,7 @@ try {
       await title('Alpha conversation \\(branch 2\\)')
       assert.equal(requests[2].messageId, uuid(103))
       assert.equal(await page.getByLabel('New user message').inputValue(), '')
+      assert.equal(await page.getByLabel('New user message').evaluate((element) => element === document.activeElement), true)
       await page.waitForFunction(() => document.querySelectorAll('[data-transcript-key]').length === 4)
     })
     await check('no page errors in the branch session', async () => assert.deepEqual(state.errors, []))

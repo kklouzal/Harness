@@ -1671,7 +1671,10 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 /* A channel's conversation keeps its note on a line of its own. */
 [data-view="chat"] .workspace-content > .workspace-header > .workspace-heading-copy:has(> .workspace-header-meta) { flex-wrap: wrap; }
 [data-view="chat"] .workspace-content > .workspace-header > .workspace-heading-copy:has(> .workspace-header-meta) > .eyebrow { max-width: 40%; }
-[data-view="chat"] .workspace-content > .workspace-header .workspace-header-meta { flex: 1 0 100%; margin: 0; }
+[data-view="chat"] .workspace-content > .workspace-header .workspace-header-meta { flex: 1 0 100%; min-width: 0; margin: 0; }
+/* One line, however long the original's title is. */
+.branch-origin { display: flex; gap: 0.35em; white-space: nowrap; }
+.branch-origin > .link-button { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar { flex: 0 1 auto; flex-wrap: nowrap; }
 .workspace-toolbar > .run-button { flex: none; }
 /* Put away: one row with the agent, the title, the timer, Stop while a run works, and the MCP control while a server needs
