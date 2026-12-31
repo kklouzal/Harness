@@ -12,4 +12,8 @@ internal static class TensorFoldEndpoint
         builder.Path = path + "/";
         return builder.Uri;
     }
+
+    // The server was called TensorFold until 2026-12-31 and is called ProviderOne since. It reports its own name in /health,
+    // in its statistics and in the block a reply carries: both names are the same server and the same provider type.
+    internal static bool IsServerName(string? name) => name is "providerone" or "tensorfold";
 }
