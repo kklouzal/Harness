@@ -203,6 +203,7 @@ public sealed class EndpointClassificationTests
         "GET /api/usage",
         "GET /api/tool-executions/{toolExecutionId}/call",
         "GET /api/tool-executions/{toolExecutionId}/image",
+        "GET /api/tool-executions/{toolExecutionId}/video",
         "GET /api/tool-executions/{toolExecutionId}/audio",
         "GET /api/tool-executions/{toolExecutionId}/media",
         "GET /api/tool-executions/{toolExecutionId}/media/content",

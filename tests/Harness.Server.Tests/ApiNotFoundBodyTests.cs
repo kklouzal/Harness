@@ -35,6 +35,7 @@ public sealed partial class ApiNotFoundBodyTests
         "GET /api/tool-executions/{toolExecutionId}/audio",
         "GET /api/tool-executions/{toolExecutionId}/image",
         "GET /api/tool-executions/{toolExecutionId}/media/content",
+        "GET /api/tool-executions/{toolExecutionId}/video",
     ];
 
     [PostgreSqlFact]

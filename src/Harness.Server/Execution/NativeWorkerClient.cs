@@ -6,7 +6,7 @@ using System.Text.Json;
 /// <summary>The authenticated, typed bridge to one generation's native-provider worker over its Unix socket.</summary>
 internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
 {
-    internal const int ProtocolVersion = 4;
+    internal const int ProtocolVersion = 5;
     private readonly HttpClient _client;
     private readonly string _tokenPath;
     private string? _token;

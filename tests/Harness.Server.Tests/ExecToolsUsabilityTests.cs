@@ -20,7 +20,7 @@ public sealed class ExecToolsUsabilityTests : IDisposable
     {
         Assert.False(ExecTool.TryParseArguments(json, out _, out var error));
         Assert.Contains("unsupported property", error, StringComparison.Ordinal);
-        Assert.Contains("command, background, parallel, steer_on_complete, timeout_seconds", error,
+        Assert.Contains("command, background, yield, parallel, steer_on_complete, timeout_seconds", error,
             StringComparison.Ordinal);
     }
 
