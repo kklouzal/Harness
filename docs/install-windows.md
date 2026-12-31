@@ -2,7 +2,7 @@
 
 On a Windows 11 computer, one double click installs Harness. You need no other computer and no experience with Linux or servers. Afterwards you open Harness in a browser, on this computer and on every phone, tablet and computer in your home network.
 
-> **How far this is tested.** @@TESTED@@
+> **How far this is tested.** The way Harness runs here was tried step by step on Windows 11 Enterprise in a virtual machine: an account of its own, a restart with nobody signed in, and opening it from another device. This installer as a whole has not run on a real computer yet, and nobody has tried Windows Home, Wi-Fi or sleep. If something goes wrong, please [open an issue](https://github.com/kklouzal/Harness/issues) with what the window said.
 
 ## What you need
 
@@ -16,7 +16,7 @@ On a Windows 11 computer, one double click installs Harness. You need no other c
 1. Open [Install-Harness.bat](https://github.com/kklouzal/Harness/blob/master/deploy/windows/Install-Harness.bat) and click the **Download raw file** button (an arrow pointing down, at the top right of the file). If the browser warns about the file, choose *Keep*.
 2. Double-click the downloaded file. Windows asks up to two questions: whether to open a file from the internet (**Run**, or *More info* → *Run anyway*), and whether it may change your computer (**Yes**).
 3. A window opens that checks your computer and says what it will do. If something is missing, it says what, and changes nothing. Answer its few questions; pressing Enter takes the suggestion.
-4. Most computers have to **restart** once. Save your work, let it restart, and sign in as usual: the window comes back and goes on by itself.
+4. Most computers have to **restart** once. Save your work, type `yes` when it asks, and sign in as usual afterwards: the window comes back and goes on by itself.
 5. Wait until the window says **Harness is ready**, then let it open Harness. Choose a password there, and [connect a model](install.md#models).
 
 If anything interrupts it (a lost connection, a closed window, a restart), double-click the file again. It goes on where it stopped, and running it again on a finished installation only checks and repairs.
@@ -96,6 +96,6 @@ Harness runs on Linux. Windows can run Linux beside itself (the *Windows Subsyst
 
 That Linux belongs to a Windows account called *HarnessLinux*, which exists only to run it. Nobody can sign in with it: its password is random and was never kept. So your own Linux systems, if you have any, and Harness do not get in each other's way.
 
-Everything is in `C:\Program Files\Harness` (Linux's files in `linux`, or in the folder you chose) and in the profile folder of that account. The installer also adds: two background tasks, *Harness* and *Harness name*; a firewall rule that lets devices on private and work networks reach ports 80, 443 and 8443, and one for finding the name; the forwarding of these ports; a Start menu entry; and, if you agreed, Harness's certificate among those Windows trusts. That certificate was made on your computer. Whoever gets hold of Harness's keys could use it to pretend to be another web site to a device that trusts it, which is one more reason to keep backups safe.
+Everything is in `C:\Program Files\Harness` (Linux's files in `linux`, or in the folder you chose) and in the profile folder of that account. The installer also adds: two background tasks, *Harness* and *Harness name*; a firewall rule that lets devices on private and work networks reach ports 80, 443 and 8443, and one for finding the name; the forwarding of these ports; a Start menu entry; the `harness` command for every terminal (its folder, in *Path*); and, if you agreed, Harness's certificate among those Windows trusts. That certificate was made on your computer. Whoever gets hold of Harness's keys could use it to pretend to be another web site to a device that trusts it, which is one more reason to keep backups safe.
 
 Linux's files grow as you use Harness and do not shrink by themselves.
