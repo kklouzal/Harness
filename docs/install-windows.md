@@ -1,102 +1,101 @@
 # Installing Harness on Windows
 
-On Windows 11 Pro or Enterprise, one script installs Harness and one command looks after it. Harness itself runs on Linux, so the script makes a small Ubuntu computer inside yours (a *virtual machine*, with Hyper-V, which is part of Windows) and installs Harness in it exactly as [on Linux](install.md). It has its own address on your network, so phones and other computers open it like any other device.
+On a Windows 11 computer, one double click installs Harness. You need no other computer and no experience with Linux or servers. Afterwards you open Harness in a browser, on this computer and on every phone, tablet and computer in your home network.
 
-> **How far this is tested.** The Ubuntu side was run from start to finish on a Linux host (QEMU/KVM) with the same disk and the same setup: install, restart, checks, backup, restore and uninstall. The script's own decisions have automated tests in Microsoft's PowerShell container. **It has not yet been run on a real Windows computer**, so Hyper-V, the shared network adapter and the start with Windows are untested. If something goes wrong there, please [report it](https://github.com/kklouzal/Harness/issues).
+> **How far this is tested.** The installer ran from the double click to the uninstall on Windows 11 Enterprise, in English, in a virtual machine: as an administrator and as an ordinary user, with the restart, the first sign-in, opening Harness from another device, a start with nobody signed in, stop and start, backup and restore, and a changed network address. It has not run on a real computer yet. Nobody has tried Windows Home or Pro, Windows in another language, Wi-Fi, a real phone, waking up from sleep, another drive, or an upgrade to a newer release. If something goes wrong, please [open an issue](https://github.com/kklouzal/Harness/issues) with what the window said.
 
 ## What you need
 
-- **Windows 11 Pro, Enterprise or Education**, on an Intel or AMD computer that stays on. Windows Home has no Hyper-V, and Windows on Arm is not supported.
-- **16 GB of memory** or more. Harness uses half of it: 8 GB at least, 16 GB at most.
-- **60 GB of free space**. The virtual machine's disk grows as needed, to at most 100 GB.
-- **A network cable** to your router. Over Wi-Fi the virtual machine may not get an address of its own; you can try it with `-NetworkAdapter "Wi-Fi"`, but that is not tested.
+- **Windows 11**, Home or Pro, on a computer with an Intel or AMD processor. (Windows 10 22H2 is let through, but nobody has tried it. Windows on Arm does not work.)
+- **A computer with 16 GB of memory** or more. Harness uses up to half of it.
+- **60 GB of free space**.
+- An **internet connection** for about 5 GB of downloads, and half an hour to an hour, most of it without you.
 
 ## Install
 
-1. Right-click the Start button and choose **Terminal (Admin)**.
-2. Paste these two lines:
+1. Open [Install-Harness.bat](https://github.com/kklouzal/Harness/blob/master/deploy/windows/Install-Harness.bat) and click the **Download raw file** button (an arrow pointing down, at the top right of the file). If the browser warns about the file, choose *Keep*.
+2. Double-click the downloaded file. Windows asks up to two questions: whether to open a file from the internet (**Run**, or *More info* → *Run anyway*), and whether it may change your computer (**Yes**). If your account is not an administrator's, it also wants an administrator's password, and once more after the restart.
+3. A window opens that checks your computer and says what it will do. If something is missing, it says what, and changes nothing. Answer its few questions; pressing Enter takes the suggestion.
+4. Most computers have to **restart** once. Save your work, type `yes` when it asks, and sign in as usual afterwards: the window comes back and goes on by itself.
+5. Wait until the window says **Harness is ready**, then let it open Harness. Choose a password there, and [connect a model](install.md#models).
 
-   ```powershell
-   irm https://raw.githubusercontent.com/kklouzal/Harness/master/deploy/windows/harness.ps1 -OutFile $HOME\harness.ps1
-   powershell -ExecutionPolicy Bypass -File $HOME\harness.ps1 install
-   ```
+If anything interrupts it (a lost connection, a closed window, a restart), double-click the file again. It goes on where it stopped, and running it again on a finished installation only checks and repairs.
 
-The script first checks your computer and changes nothing if something is missing; it tells you what to do instead. If Hyper-V is turned off, it offers to turn it on. Windows then has to restart, and you run the second line again.
+From then on, open Harness from the Start menu or at **https://harness.local/**.
 
-It asks for a username for your Administrator account, shows what it will make, and starts when you agree. Your network drops for a few seconds once. The whole install takes about 20 to 45 minutes, most of it downloading, and needs no attention. If it is interrupted (a lost connection, a closed window, a restart), run the second line again: it goes on where it stopped.
+### Phones and other computers
 
-At the end it prints the address to open, `https://harness.local/`, and a one-time sign-in link. Three things are left to do:
-
-1. **Trust the certificate** on each device that opens Harness, this computer included: [how](install.md#trust).
-2. **Reserve the address.** Your router gives the virtual machine its address and may change it one day. In your router's settings, find *DHCP reservation* (also *static lease* or *always use the same address*), and reserve the address the script printed for the device it named (`00-15-5D-...`). A later reinstall on the same computer keeps that device number.
-3. **Connect a model** after you sign in: [how](install.md#models). For a model server on this same computer, use the computer's own network address, not `localhost`, which means the virtual machine itself.
+Each one has to trust Harness's certificate once: open `http://harness.local/api/https/ca-certificate` on it and follow [these steps](install.md#trust). Then open `https://harness.local/`.
 
 ### Keep the computer awake
 
-Harness sleeps when the computer does. In *Settings → System → Power*, set *Sleep* to *Never* while plugged in. The virtual machine starts with Windows, before anyone signs in, and shuts down cleanly with it.
-
-If Harness is not back after you shut the computer down and turn it on again (but is after a *Restart*), turn off *fast startup*: *Control Panel → Power Options → Choose what the power buttons do*.
+Harness sleeps when the computer does. To keep it available: *Settings → System → Power → Sleep → Never* while plugged in. Harness starts with Windows, before anyone signs in.
 
 ### Choices
 
-Add these to the `install` line if the usual choice does not suit you:
+If the usual choice does not suit you, right-click the Start button, choose **Terminal (Admin)** and start the installer from there with one of these at the end:
+
+```powershell
+& "$HOME\Downloads\Install-Harness.bat" -Name study
+```
 
 | Option | What it does |
 |---|---|
 | `-Name study` | opens Harness at `https://study.local/`. Needed when another device is already called `harness` |
-| `-Admin alex` | the username of your Administrator account, without being asked |
-| `-MemoryGB 12` | memory for the virtual machine. To change it later: `harness stop`, then `harness install -MemoryGB 12` |
-| `-DiskGB 200` | how large its disk may grow |
-| `-DiskFolder D:\Harness` | puts its disk on another drive, in a new or empty folder |
-| `-NetworkAdapter "Ethernet 2"` | the network adapter to share, if there are several |
+| `-DiskFolder D:\Harness` | puts Harness's files on another drive, in a new or empty folder. Only the first time |
+| `-MemoryGB 12` | the most memory it may use |
+| `-Admin alex` | your username, without being asked |
 | `-Yes` | asks nothing |
 
-The disk and the network adapter are chosen once, when the virtual machine is made. With another choice later, `harness install` says that it has no effect. To change them, use *Hyper-V Manager*, or uninstall and install again with a [backup](#backups).
+The name and the memory can be changed later in the same way.
 
 ## Everyday commands
 
-After the install, open a new **Terminal (Admin)** and use `harness`:
+You rarely need them. Open a **Terminal** and type:
 
 | Command | What it does |
 |---|---|
 | `harness status` | what is running, and where to open it |
 | `harness doctor` | checks everything; `--fix` repairs what is safe to repair |
-| `harness upgrade` | moves to the newest release, with a backup first; `--to <release>` picks one |
-| `harness backup` | backs up the database and its keys, and copies the backup to this computer |
+| `harness upgrade` | moves to the newest release, with a backup first |
+| `harness backup` | backs up everything Harness knows, and says where |
 | `harness restore <file>` | puts a backup back. Without a file it lists the ones on this computer |
-| `harness logs [server\|web\|postgres\|companion]` | the last lines of a part's log |
-| `harness start`, `harness stop` | starts the virtual machine and waits until Harness answers, or shuts it down. A stopped one starts again with Windows |
-| `harness admin <name>`, `harness recover <username>` | sign-in links, [as on Linux](install.md#everyday-commands) |
-| `harness shell` | a command line inside the virtual machine |
+| `harness stop` | stops Harness and frees its memory. It stays off, also after a restart, until `harness start` |
+| `harness recover <username>` | a new sign-in link, when a password is lost |
 | `harness uninstall` | see [below](#uninstall) |
 
-Messages from inside the virtual machine are written for Linux. Where one says `sudo harness doctor --fix`, type `harness doctor --fix` here. Any other command it suggests belongs in `harness shell`.
+`harness help` lists the rest. Windows asks for an administrator's permission each time and shows the answer in a new window.
+
+Messages from Harness's Linux say `sudo harness ...`; type them here without `sudo`. Any other command they suggest belongs in `harness shell`, a command line in that Linux.
 
 ## Backups
 
-`harness backup` keeps the newest seven backups in `C:\Program Files\Harness\backups`, which only Administrators can open. A backup holds the keys to every saved password and sign-in in Harness. Copy the newest one somewhere safe now and then, and only where you would keep passwords.
+`harness backup` keeps the newest seven backups in `C:\Program Files\Harness\backups`, which only administrators can open. A backup holds the keys to every saved password and sign-in in Harness. Copy the newest one somewhere safe now and then, and only where you would keep passwords.
 
-[Going back to a backup](install.md#going-back-to-a-backup) explains what restoring does. A file made by `uninstall` can be restored with `--as-is`, because nothing ran after it.
-
-To move to a new computer: `harness uninstall` on the old one, copy the backup file, install on the new one, then `harness restore --as-is <file>`.
+[Going back to a backup](install.md#going-back-to-a-backup) explains what restoring does. To move to a new computer: `harness uninstall` on the old one, copy the backup file, install on the new one, then `harness restore --as-is <file>`.
 
 ## Uninstall
 
-`harness uninstall` stops Harness, saves a last backup on this computer, and tells you where it is. Then it asks you to type `delete`; only after that does it remove the virtual machine and its disk. With any other answer, nothing is removed and Harness starts again. Your backups stay, and Hyper-V stays turned on.
+`harness uninstall` stops Harness, saves a last backup and says where it is. Then it asks you to type `delete`; only after that does it remove everything it added to Windows. (One folder, `C:\Users\HarnessLinux`, goes when Windows restarts the next time.) Your backups stay, and so does the Windows Subsystem for Linux with any other Linux you have there.
 
 ## When something is wrong
 
 - **Anything at all:** start with `harness doctor`.
-- **`harness.local` does not open, but the address does:** the device cannot look up `.local` names. See [Trust](install.md#trust).
-- **The address has changed:** reserve it in your router, then run `harness install` once. It sets Harness to the new address and keeps everything else.
-- **"The virtual machine did not start"**, with a message about memory: close some programs and run `harness start`.
-- **The virtual machine gets no address:** check the cable. Some company networks and routers allow only one device per socket. You can watch its screen in *Hyper-V Manager* (double-click *Harness*); nobody can sign in there, on purpose.
-- **Downloads fail with `lookup ghcr.io: Try again`:** your router's name server has a fault that [the Linux guide](install.md#when-something-is-wrong) describes. Run `harness shell` and apply its fix there.
-- **The clock shows the wrong time zone:** Harness takes the time zone Windows has at install. To change it: `harness shell`, then `sudo timedatectl set-timezone Europe/Paris`, then `exit`, `harness stop` and `harness start`.
-- **To update the `harness` command on Windows itself**, repeat the two lines under [Install](#install). `harness upgrade` updates Harness, not this command.
+- **"Virtualization is turned off":** the window says where to turn it on. The exact words differ by computer; searching the web for your computer's model and "enable virtualization" shows pictures.
+- **The browser warns about the certificate on this computer:** double-click the installer again and let this computer trust it. Then close all windows of the browser and open it again.
+- **Phones and other computers cannot open it, this computer can:** `harness doctor` says whether Windows treats your network as a public one. If it is your own: *Settings → Network & internet → your network → Private network*. Some security programs have a firewall of their own that has to allow it too.
+- **A device cannot find `harness.local`:** some Android versions and some networks do not know such names. See [Trust](install.md#trust) for a name in your router.
+- **"Port 80 is already used by ...":** another program on your computer serves web pages. Close or uninstall it.
+- **Windows will not run the downloaded file at all** (*Smart App Control*): right-click it → *Properties* → tick *Unblock* → *OK*, then double-click it again.
+- **A model on this same computer:** give Harness the computer's own network address, not `localhost`, which means Harness's Linux itself.
+- **To update the `harness` command itself,** double-click the installer again. `harness upgrade` updates Harness, not this command.
 
 ## What is on your computer
 
-Everything is in `C:\Program Files\Harness`: the command, the virtual machine's disk (`vm`) and your backups (`backups`). Only Administrators can open the last two. The script also adds the virtual machine and a virtual switch, both called *Harness*, to Hyper-V.
+Harness runs on Linux. Windows can run Linux beside itself (the *Windows Subsystem for Linux*, WSL), and the installer adds that part of Windows from Microsoft if it is missing. In it, Harness gets a Linux of its own, set up exactly as [on a Linux computer](install.md).
 
-The disk is made on your computer from [Ubuntu's own release image](https://cloud-images.ubuntu.com/releases/noble/); its checksum is fixed in the script, and so is that of the finished disk. The virtual machine accepts sign-ins only with an SSH key made on your computer, never with a password. The small disc that sets it up is taken out and deleted after its first start.
+That Linux belongs to a Windows account called *HarnessLinux*, which exists only to run it. Nobody can sign in with it: its password is random and was never kept. So your own Linux systems, if you have any, and Harness do not get in each other's way.
+
+Everything is in `C:\Program Files\Harness` (Linux's files in `linux`, or in the folder you chose) and in the profile folder of that account. The installer also adds: two background tasks, *Harness* and *Harness name*; a firewall rule that lets devices on private and work networks reach ports 80, 443 and 8443, and one for finding the name; the forwarding of these ports; a Start menu entry; the `harness` command for every terminal (its folder, in *Path*); and, if you agreed, Harness's certificate among those Windows trusts. That certificate was made on your computer. Whoever gets hold of Harness's keys could use it to pretend to be another web site to a device that trusts it, which is one more reason to keep backups safe.
+
+Linux's files grow as you use Harness and do not shrink by themselves.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks the Windows installer (deploy/windows/harness.ps1) in Microsoft's PowerShell container: PSScriptAnalyzer with no
-# findings, including the rules that hold it to Windows PowerShell 5.1, then its Pester tests. Hyper-V is replaced by
-# functions there, so this proves the script's own decisions, not Hyper-V. Needs Docker; the two modules are kept in artifacts/.
+# findings, including the rules that hold it to Windows PowerShell 5.1, then its Pester tests. Windows is replaced by
+# functions there, so this proves the script's own decisions, nothing about Windows. Needs Docker; the two modules are kept in artifacts/.
 set -Eeuo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly IMAGE=mcr.microsoft.com/powershell:7.5-ubuntu-24.04@sha256:042240d57ec9e47e511033b92625a8d95875ee5860af3015992c248b58a8be81

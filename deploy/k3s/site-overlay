@@ -13,6 +13,7 @@ address=$(value ADDRESS)
 hostname=$(value HOSTNAME)
 node=$(value NODE)
 lan=$(value LAN)
+outside=$(grep -E '^OUTSIDE=' "$site" | tail -n 1 | cut -d= -f2- || true)
 model_url=$(grep -E '^MODEL_URL=' "$site" | tail -n 1 | cut -d= -f2- || true)
 model=$(grep -E '^MODEL=' "$site" | tail -n 1 | cut -d= -f2- || true)
 image() { printf '%s/harness-%s:%s' "$registry" "$1" "$release"; }
@@ -39,7 +40,7 @@ ROTATOR_API_ADDRESS=$address
 API_BASE_URL=https://$address:6443/
 WEB_ADDRESS=$address
 COMPANION_ADDRESS=$address
-ALLOWED_HOSTS=$address
+ALLOWED_HOSTS=$address${outside:+,${outside%/*}}
 PUBLIC_ORIGIN=https://$hostname
 VOICE_ALLOWED_NETWORKS=$lan
 VOICE_PLAYBACK_BASE_URL=https://$hostname/

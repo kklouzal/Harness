@@ -161,7 +161,7 @@ stack refuses to start without it.
 
 `scripts/test-harness-cli` runs the backup, restore, upgrade, repair and naming steps of the single-machine command (`deploy/k3s/harness`) with the machine and the cluster replaced by shell functions: a failed step must not lose a backup, leave the server stopped or be reported as done. It needs only bash and coreutils, and installs nothing.
 
-`scripts/test-harness-windows` checks the Windows installer (`deploy/windows/harness.ps1`) in Microsoft's PowerShell container: PSScriptAnalyzer without findings, including the rules that hold it to Windows PowerShell 5.1, and Pester tests with Hyper-V replaced by functions. It needs Docker. It does not prove anything about Hyper-V itself.
+`scripts/test-harness-windows` checks the Windows installer (`deploy/windows/harness.ps1`) in Microsoft's PowerShell container: PSScriptAnalyzer without findings, including the rules that hold it to Windows PowerShell 5.1, and Pester tests with Windows, WSL and Linux replaced by functions. It needs Docker. It does not prove anything about Windows itself.
 
 The server's companion stages build with `docker build --target companion-payloads -f src/Harness.Server/Dockerfile .`.
 

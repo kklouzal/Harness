@@ -58,7 +58,7 @@ sudo harness backup          # back up the database and its keys
 sudo harness restore <dir>   # put a backup back
 ```
 
-**On Windows 11 Pro or Enterprise**, one PowerShell script does the same in a virtual machine: see [Installing on Windows](docs/install-windows.md).
+**On Windows 11**, a double click does the same: see [Installing on Windows](docs/install-windows.md).
 
 The [installation guide](docs/install.md) covers trusting the certificate on each device, every command, and troubleshooting. Already running a Kubernetes cluster? Harness's manifests are plain Kustomize: see [Deploying to a cluster](deploy/kubernetes/README.md).
 

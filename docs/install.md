@@ -6,6 +6,7 @@ One Linux computer runs all of Harness: its own small Kubernetes (k3s), its data
 
 - A 64-bit x86 (amd64) computer running Ubuntu 22.04 or later, or Debian 12 or 13, that stays on: 8 GiB of memory or more (16 GiB is comfortable), and 40 GiB free under `/srv`. Harness keeps everything in `/srv/harness`; put a big disk there if you have one.
 - Nothing else using ports 80, 443, 6443 or 8443, and no other Kubernetes on it.
+- In a WSL 2 you set up yourself it works too, with WSL's usual networking (`networkingMode=nat`) and no other Linux running beside it. Opening it from other devices is then up to you; put the address and network they use in front: `sudo HARNESS_LAN=192.168.1.20/24 bash harness install`. [The Windows installer](install-windows.md) does all of this.
 - A fixed address on your network for the machine is best: set a DHCP reservation in your router.
 
 ## Install

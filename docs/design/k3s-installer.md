@@ -72,26 +72,38 @@ there. The companion is published on port 8443, and its URLs carry the port (`Ht
 
 ## Windows
 
-`deploy/windows/harness.ps1` puts the same single machine inside Windows 11 Pro, Enterprise or Education: a Hyper-V virtual machine with Ubuntu 24.04, in which the unchanged Linux installer runs over SSH. The script owns only what Windows has to do: the checks, the virtual machine, its network, its address and the copies of the backups. The guide is [Installing on Windows](../install-windows.md).
+`deploy/windows/harness.ps1` puts the same single machine inside Windows 11, in the Windows Subsystem for Linux (WSL 2): an Ubuntu 24.04 of its own, in which the unchanged Linux installer runs over SSH. `Install-Harness.bat` is the file people double-click; it downloads `harness.ps1`, except in a copy of the repository, where it takes the one beside it. The guide is [Installing on Windows](../install-windows.md).
 
-**Status.** The guest side ran from start to finish under QEMU/KVM, with the Hyper-V commands replaced by QEMU ones. Hyper-V itself, the external switch and the start with Windows have not been tried on a Windows computer.
+A Hyper-V virtual machine came first and was replaced before anyone used it: it needs Windows Pro and, for an address of its own, a network cable. Docker Desktop was not considered as a base, because Harness has no Docker execution backend.
 
-**Disk image.** The official cloud image (qcow2), from a dated release directory that Ubuntu keeps, is downloaded, checked against a pinned SHA-256 and unpacked by PowerShell itself: version 3, zlib, no backing file, anything else is refused. The unpacked disk has a pinned checksum too. A 512-byte VHD footer makes it a fixed VHD, which `Convert-VHD` and `Resize-VHD` turn into a growing VHDX. What was not chosen:
+**An account of its own.** WSL runs all distributions of one Windows account in one virtual machine with one network. A second Ubuntu there sets `net.ipv4.conf.all.rp_filter=2`, which breaks Cilium, and `wsl --shutdown` or a setting in the user's `.wslconfig` would stop or change Harness. So the distribution belongs to the local account `HarnessLinux`: random password that is not kept, hidden from the sign-in screen, the right to run batch jobs, and denied interactive, Remote Desktop and network sign-ins. The rights are set one by one through `LsaAddAccountRights`, never by importing a policy file, which would replace other accounts' entries.
+
+**Always on.** The task *Harness* runs `harness.ps1 run-linux` as that account (S4U, so without a stored password) when Windows starts and every minute unless it still runs. It writes the account's `.wslconfig`, starts the distribution and stays in it, because WSL stops a distribution that nothing uses, services or not. The every-minute trigger is what brings Harness back when WSL was updated or killed; Task Scheduler's own "restart on failure" does not. `harness stop` disables the task, so stopped means stopped.
+
+**Between the two.** An administrator cannot enter another account's distribution with `wsl.exe`, so every command goes over SSH, with a key made at install. The task writes the distribution's address and SSH host key to a file only Administrators and the account can write; the host key is checked from the first connection. Windows drives and Windows programs are switched off inside. That is tidiness, not a wall: root in that Linux can mount the drives again, with what the account may do in Windows, which is what any ordinary user may. The host name is fixed, because Kubernetes knows its node by it and the computer may be renamed.
+
+**Network.** WSL's NAT mode, with Windows forwarding ports 80, 443 and 8443 (`netsh interface portproxy`) and a firewall rule for private and domain networks. Mirrored mode does not work: `127.0.0.1` there depends on a routing rule that Cilium removes whenever its agent starts, and the Linux installer refuses it. The distribution's address stays the same over restarts; `harness doctor` notices if it does not. NAT has three consequences:
+
+- *Names.* Avahi in the distribution is heard only by this computer. The task *Harness name* answers mDNS on the real network, as `LOCAL SERVICE`, with the computer's present address, so a new DHCP address needs nothing. It says that there is no IPv6 address (NSEC), without which Apple devices wait, and answers one-shot queries directly, as Android sends them.
+- *Addresses.* `HARNESS_LAN` tells the Linux installer the address and network other devices use. It becomes an allowed host and the network of voice devices (`VOICE_ALLOWED_NETWORKS`). It is a variable, not an option, so that an installed older `harness` ignores it.
+- *One client address.* All devices look to Harness like one. Only the sign-in limits look at it: 60 attempts a minute for one address, 20 for one username. A household does not reach that, and it does not end anyone's session.
+
+**Shared mounts.** WSL leaves `/` mounted private, and containers with bidirectional mounts then do not start. The Linux installer adds `harness-shared-mounts.service` wherever `/` is not shared, so it also works in a WSL someone set up by hand.
+
+**WSL's version.** A WSL at least as new as the pinned one is used as it is. An older one is updated after a question, and a missing one is installed, both from Microsoft's package with a pinned SHA-256 (`msiexec`; no Store, no `wsl --install`, which behaves differently from version to version and wants a console). Only the optional feature *Virtual Machine Platform* is turned on; it is what needs the restart. Windows calls it enabled before that restart, so a registry key that Windows itself forgets at a restart remembers that one is due. A task that runs once at the next sign-in goes on with the install.
+
+**First start.** The Ubuntu image is Canonical's own for WSL, also pinned. `ubuntu.wsl` is deleted when the first start is complete and before Harness is installed; while it is there, the next start makes the distribution anew, so an interruption at any point is continued by running `install` again, and a distribution with data in it is never replaced.
+
+**Uninstall.** Everything goes at once except the profile folder of `HarnessLinux`: Windows keeps the profile of an account that worked in the background open until it restarts, with none of its programs left. A task that runs once as SYSTEM at the next start deletes it.
+
+To move to a newer WSL or Ubuntu, change the URL and checksum at the top of `harness.ps1` and repeat a real installation.
 
 | Alternative | Why not |
 |---|---|
-| Publishing a disk image of our own | About 600 MB to host, sign and rebuild for every Ubuntu fix |
-| Ubuntu's Azure VHD | Larger to download, 30 GiB unpacked, and set up for Azure (its kernel and agent) |
-| Ubuntu's OVA or VMDK | `Convert-VHD` does not read them |
-| qemu-img, or WSL | More software to install |
-
-To move to a newer image: take a newer dated directory under `https://cloud-images.ubuntu.com/releases/noble/`, check the signature of its `SHA256SUMS`, and set `$ImageUrl`, `$ImageBytes` and `$ImageSha256`. For `$DiskSha256`, use `qemu-img convert -O raw <image> disk.raw && sha256sum disk.raw`. A newer image is optional, because the first start installs all updates.
-
-**First start.** The script writes a small ISO 9660 disc named `CIDATA` with cloud-init's files. It is ejected and deleted afterwards, because it carries the machine's SSH host key. A systemd service in the guest updates Ubuntu, installs `linux-cloud-tools-virtual` (which reports the address to Windows and has to match the running kernel), restarts if needed, and then switches cloud-init off. That last file is also the sign that the first start is done, so an interruption at any point is continued by running `install` again.
-
-**Access.** Both SSH keys, the user's and the guest's host key, are made on the Windows computer; the host key is known before the first connection. There is no password. `vm` and `backups` under `C:\Program Files\Harness` are open to Administrators and SYSTEM only. Secure Boot is on, with Microsoft's UEFI certificate authority.
-
-**Address.** The guest is on the LAN through an external switch, because phones and other computers must reach it. Its MAC address is derived from the Windows installation, so a DHCP reservation survives a reinstall. Wired adapters are chosen on their own; Wi-Fi only by name.
+| Mirrored networking | See above; and hostPorts were reachable neither from the LAN nor from Windows without a second listener |
+| The user's own WSL account | See *An account of its own* |
+| SYSTEM instead of an account | WSL refuses to run for it |
+| Publishing a WSL image of our own | About a gigabyte to host, sign and rebuild for every fix |
 
 ## Out of scope
 

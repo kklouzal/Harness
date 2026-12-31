@@ -29,7 +29,8 @@ readonly SITE=$ETC/site.env
 readonly RELEASES=$LIB/releases
 readonly BACKUPS=$LIB/backups
 readonly KUBECONFIG_PATH=/etc/rancher/k3s/k3s.yaml
-readonly K3S_SETTINGS=${HARNESS_SYSTEMD:-/etc/systemd/system}/k3s.service.d/harness.conf
+readonly SYSTEMD=${HARNESS_SYSTEMD:-/etc/systemd/system}
+readonly K3S_SETTINGS=$SYSTEMD/k3s.service.d/harness.conf
 readonly MIN_MEMORY_MIB=7500
 readonly MIN_DISK_GIB=40
 readonly KEEP_BACKUPS=7
@@ -78,6 +79,7 @@ handoff() { # release command [arguments]
 }
 
 converge_platform() {
+  share_mounts
   install_k3s
   install_cilium
   install_cert_manager
@@ -150,6 +152,7 @@ preflight() {
     *) die "supported systems are Ubuntu 22.04 or later and Debian 12 or 13; this is $id $version" ;;
   esac
   command -v systemctl >/dev/null || die "systemd is required"
+  ! mirrored_networking || die "$MIRRORED"
   local memory; memory=$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)
   (( memory >= MIN_MEMORY_MIB )) || die "at least 8 GiB of memory is required; this machine has $memory MiB"
   ok "memory: $memory MiB"
@@ -179,6 +182,35 @@ preflight() {
 }
 
 # --- platform: k3s, Cilium, cert-manager ----------------------------------------------------------------------------
+
+# In WSL's mirrored mode, 127.0.0.1 depends on a routing rule that Cilium removes at each start, so k3s loses its API server.
+readonly MIRRORED="Harness does not work with WSL's mirrored networking. In .wslconfig in your Windows user folder, set networkingMode=nat, \
+run 'wsl --shutdown' on Windows, and start again"
+mirrored_networking() { grep -qi microsoft /proc/sys/kernel/osrelease && [[ -e /sys/class/net/loopback0 ]]; }
+
+# Containers see folders that are mounted after they started only when "/" is a shared mount. systemd makes it one, except in
+# WSL, where it stays private and the storage helper and every account's container fail to start.
+mounts_shared() { [[ $(findmnt -no PROPAGATION /) == shared* ]]; }
+share_mounts() {
+  ! mounts_shared || return 0
+  cat >"$SYSTEMD/harness-shared-mounts.service" <<'UNIT'
+[Unit]
+Description=Let containers see folders mounted later (Harness)
+DefaultDependencies=no
+Before=k3s.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mount --make-rshared /
+
+[Install]
+WantedBy=sysinit.target
+UNIT
+  systemctl daemon-reload
+  if ! { systemctl enable -q harness-shared-mounts && systemctl restart harness-shared-mounts; }; then die "the mounts of this machine could not be shared"; fi
+  ok "containers can use this machine's mounts"
+}
 
 download() { # url sha256 destination
   curl -fsSL --retry 3 -o "$3" "$1" || die "download failed: $1"
@@ -610,9 +642,9 @@ ask() { # prompt default -> answer
 
 # The private network the address is on: voice satellites may be anywhere on it.
 lan_of() {
-  ip -o -4 addr show | awk -v address="$1" '{ split($4, part, "/"); if (part[1] == address) print $4 }' | head -n 1 \
-    | python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.stdin.read().strip()).network)'
+  network_of "$(ip -o -4 addr show | awk -v address="$1" '{ split($4, part, "/"); if (part[1] == address) print $4 }' | head -n 1)"
 }
+network_of() { python3 -c 'import ipaddress, sys; print(ipaddress.IPv4Interface(sys.argv[1]).network)' "$1" 2>/dev/null; } # address/prefix
 
 default_address() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1) }'; }
 
@@ -634,7 +666,7 @@ cmd_install() {
   [[ -z $installed || $version == "$installed" ]] \
     || die "release $installed is installed; to move to another, with a backup: sudo harness upgrade --to $version"
   preflight
-  step "A few questions (Enter keeps the suggestion)"
+  if [[ ${HARNESS_YES:-} != 1 ]]; then step "A few questions (Enter keeps the suggestion)"; fi
   [[ -n $address ]] || address=$(ask "This machine's LAN address" "$(site_get ADDRESS || default_address)")
   [[ -n $hostname ]] || hostname=$(ask "Name to open Harness at" "$(site_get HOSTNAME || echo "$(machine_name).local")")
   [[ $hostname =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || die "not a DNS name: $hostname"
@@ -657,6 +689,13 @@ cmd_install() {
     model=$(ask "Its model name" "$(site_get MODEL || true)")
   fi
   local lan; lan=$(lan_of "$address") || die "$address is not an address of this machine"
+  # Where other devices reach this machine when that is not its own address, as in WSL. In the environment, because the
+  # installed command may be older than the script that calls it (deploy/windows/harness.ps1).
+  local outside; outside=${HARNESS_LAN:-$(site_get OUTSIDE || true)}
+  if [[ -n $outside ]]; then
+    if [[ $outside != */* ]] || ! lan=$(network_of "$outside"); then die "HARNESS_LAN is an address with its network, for example 192.168.1.20/24"; fi
+    site_set OUTSIDE "$outside"
+  fi
   site_set REGISTRY "$REGISTRY"
   site_set ADDRESS "$address"; site_set HOSTNAME "$hostname"; site_set NODE "$(node_name)"; site_set LAN "$lan"
   site_set MODEL_URL "$model_url"; site_set MODEL "${model:-}"
@@ -709,7 +748,8 @@ cmd_status() {
   local kubectl_limit=20 release; release=$(current_release)
   [[ -n $release ]] || die "Harness is not installed (sudo harness install)"
   echo "Release:  $release"
-  echo "Open:     https://$(site_get HOSTNAME)/   (address $(site_get ADDRESS))"
+  local outside; outside=$(site_get OUTSIDE || true)
+  echo "Open:     https://$(site_get HOSTNAME)/   (address ${outside:+${outside%/*}, on this machine }$(site_get ADDRESS))"
   kc -n harness get deploy,statefulset -o custom-columns='NAME:.metadata.name,READY:.status.readyReplicas,WANTED:.spec.replicas' 2>/dev/null
   echo "Backups:  $(list_backups | wc -l) (latest: $(list_backups | tail -n 1 | xargs -r basename))"
 }
@@ -722,6 +762,9 @@ cmd_doctor() {
   check() { if "$@" >/dev/null 2>&1; then return 0; else return 1; fi; }
   wait_for_start
   step "Platform"
+  if mirrored_networking; then bad "$MIRRORED"; failures=$((failures+1)); fi
+  if ! mounts_shared; then bad "containers cannot use this machine's mounts"; failures=$((failures+1))
+    if (( fix )); then share_mounts; else info "fix: sudo harness doctor --fix"; fi; fi
   if systemctl is-active -q k3s; then ok "k3s is running"; else bad "k3s is not running"; failures=$((failures+1))
     if (( fix )); then systemctl restart k3s && info "restarted k3s" && wait_for_start; else info "fix: sudo systemctl restart k3s"; fi; fi
   if [[ $(kc get node "$(node_name)" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True ]]; then ok "node is ready"
@@ -1054,7 +1097,8 @@ cmd_uninstall() {
   [[ ! -e /usr/local/bin/k3s ]] || die "k3s could not be removed; run: sudo /usr/local/bin/k3s-uninstall.sh"
   rm -rf "$RELEASES" /usr/local/bin/cilium
   retire_mdns
-  rm -f /etc/systemd/system/harness-mdns@.service; systemctl daemon-reload
+  systemctl disable -q harness-shared-mounts 2>/dev/null || true
+  rm -f "$SYSTEMD/harness-mdns@.service" "$SYSTEMD/harness-shared-mounts.service"; systemctl daemon-reload
   if (( purge )); then rm -rf "$DATA" "$LIB" "$ETC"; ok "removed Harness, k3s and all data"
   else ok "removed Harness and k3s; data kept in $DATA, backups in $BACKUPS"; fi
   rm -f /usr/local/bin/harness

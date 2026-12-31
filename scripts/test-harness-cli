@@ -55,6 +55,8 @@ fakes() {
   fetch_release() { printf '%s' "$NEW"; }
   hostname() { echo box; }
   timedatectl() { echo Europe/Paris; }
+  findmnt() { echo shared; }
+  mirrored_networking() { false; }
   sleep() { printf 'sleep %s\n' "$*" >>"$HARNESS_LIB/calls"; }
   curl() { printf 'curl %s\n' "$*" >>"$HARNESS_LIB/calls"; }
   install() { if [[ ${*: -1} == /usr/local/bin/harness ]]; then return 0; fi; command install "$@"; }
@@ -413,6 +415,48 @@ an_api_server_that_says_nothing() {
   expect "with a limit" called 'limit 20'
 }
 
+containers_that_cannot_use_mounts() {
+  a_running_machine
+  share_mounts
+  expect "an ordinary machine is left as it is" test ! -e "$HARNESS_SYSTEMD/harness-shared-mounts.service"
+  mkdir -p "$HARNESS_SYSTEMD"
+  findmnt() { if called 'systemctl restart harness-shared-mounts'; then echo shared; else echo private; fi; }
+  attempt cmd_doctor
+  expect "it is a problem" test "$result" != 0
+  expect "with what repairs it" said "containers cannot use this machine's mounts"
+  expect "which it does not do unasked" refute called 'harness-shared-mounts'
+  attempt cmd_doctor --fix
+  expect "the repair stays after a restart: $(cat "$HARNESS_LIB/output")" called 'systemctl enable -q harness-shared-mounts'
+  expect "and comes before k3s" grep -qx 'Before=k3s.service' "$HARNESS_SYSTEMD/harness-shared-mounts.service"
+  attempt cmd_doctor
+  expect "after it the mounts are in order" refute said "containers cannot use this machine's mounts"
+  mirrored_networking() { :; }
+  attempt cmd_doctor
+  expect "networking that Cilium breaks is named" said 'set networkingMode=nat'
+}
+
+a_machine_behind_another_address() {
+  preflight() { :; }
+  check_registry_login() { :; }
+  install_release() { :; }
+  ip() { echo '2: eth0    inet 172.20.0.5/20 brd 172.20.15.255 scope global eth0'; }
+  hosts() {
+    rm -rf "$HARNESS_LIB/overlay"; mkdir -p "$HARNESS_LIB/overlay"; echo "$NEW" >"$HARNESS_LIB/RELEASE"; echo commit >"$HARNESS_LIB/COMMIT"
+    "$root/deploy/k3s/site-overlay" "$SITE" "$HARNESS_LIB" registry.example "$HARNESS_LIB/overlay"
+    grep -E "^$1=" "$HARNESS_LIB/overlay/site.env" | cut -d= -f2-
+  }
+  attempt cmd_install --yes --address 172.20.0.5 --hostname box.local
+  expect "by itself the machine's own network counts: $(cat "$HARNESS_LIB/output")" test "$(hosts VOICE_ALLOWED_NETWORKS)" = 172.20.0.0/20
+  expect "and its own address" test "$(hosts ALLOWED_HOSTS)" = 172.20.0.5
+  HARNESS_LAN=192.168.1.20/24 attempt cmd_install --yes --address 172.20.0.5
+  expect "with HARNESS_LAN the other network does" test "$(hosts VOICE_ALLOWED_NETWORKS)" = 192.168.1.0/24
+  expect "and Harness opens at both addresses" test "$(hosts ALLOWED_HOSTS)" = 172.20.0.5,192.168.1.20
+  attempt cmd_install --yes --address 172.20.0.5
+  expect "a later install keeps it" test "$(hosts ALLOWED_HOSTS)" = 172.20.0.5,192.168.1.20
+  HARNESS_LAN=192.168.1.20 attempt cmd_install --yes --address 172.20.0.5
+  expect "an address without its network is refused" said '192.168.1.20/24'
+}
+
 a_sign_in_link_by_name() {
   local id=11111111-2222-3333-4444-555555555555
   kc() {
@@ -454,5 +498,7 @@ test_case 'doctor asks Harness over HTTPS' asking_harness_over_https
 test_case 'doctor waits for parts that are still starting' repairing_right_after_a_boot
 test_case 'doctor checks that accounts can run commands' checking_that_accounts_can_run_commands
 test_case 'doctor and status end when the cluster does not answer' an_api_server_that_says_nothing
+test_case 'mounts are shared with containers where they are not' containers_that_cannot_use_mounts
+test_case 'a machine behind another address' a_machine_behind_another_address
 test_case 'a new sign-in link takes the username' a_sign_in_link_by_name
 exit "$failed"
