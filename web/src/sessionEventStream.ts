@@ -147,13 +147,14 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
     })
     let silentChecks = 0
     let heardAt = Date.now()
+    let pieces = 0
     let checkedAt = heardAt
     let returnCheck: ReturnType<typeof setTimeout> | undefined
     const checkReturn = () => {
       clearTimeout(returnCheck)
-      const heard = heardAt
-      returnCheck = setTimeout(() => { if (heardAt === heard) interrupt() },
-        Math.max(0, heard + silence.checkMilliseconds - Date.now()) + silence.returnMilliseconds)
+      const before = pieces
+      returnCheck = setTimeout(() => { if (pieces === before) interrupt() },
+        Math.max(0, heardAt + silence.checkMilliseconds - Date.now()) + silence.returnMilliseconds)
     }
     const watch = setInterval(() => {
       if (++silentChecks >= silence.checks) { interrupt(); return }
@@ -172,6 +173,7 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
         if (done || this.abort.signal.aborted) return
         silentChecks = 0
         heardAt = Date.now()
+        pieces++
         feed(decoder.decode(value, { stream: true }))
       }
     } finally {
