@@ -314,13 +314,11 @@ internal sealed class RunWorker(
         finally { _search.Release(); }
     }
 
-    // paused: the run waits for its provider. Its interactive sessions close and its owner-Pod lease is released (a pause
-    // can last hours, and neither survives a restart), but it has not ended: no turn commit and no subagent settlement.
-    // The tools whose work runs in the owner's execution environment.
+    // The tools whose work runs in the owner's execution environment, or for ssh goes out from it.
     private static readonly string[] RuntimeTools =
     [
         ExecTool.Name, ExecInteractiveTool.Name, PlaywrightPageTool.Name, PlaywrightPageTool.ActName, PlaywrightPageTool.InspectName,
-        GitTools.InspectName, GitTools.CheckpointName, GitTools.SyncName
+        GitTools.InspectName, GitTools.CheckpointName, GitTools.SyncName, SshTool.Name, LanguageTools.DiagnosticsName, LanguageTools.NavigateName
     ];
 
     // A stopped environment takes seconds to start. A turn that will most likely need it has it started beside its own preparation:
@@ -359,6 +357,8 @@ internal sealed class RunWorker(
         return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
+    // paused: the run waits for its provider. Its interactive sessions close and its owner-Pod lease is released (a pause
+    // can last hours, and neither survives a restart), but it has not ended: no turn commit and no subagent settlement.
     // Server shutdown (stoppingToken cancelled) closes the run's scope too, within ShutdownScopeCloseBudget, and leaves the
     // rest to the next start: the turn commit and a subagent's settlement would only fail on the cancelled token (the resumed
     // turn commits the worktree, and startup recovery settles subagents), and a failure here would record a cleanup failure.

@@ -1774,12 +1774,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.Equal(0, owners.StartsAhead);
                     await request.ToolCallStartedCallback!(new("command", ExecTool.Name));
                     Assert.Equal(1, owners.StartsAhead);
+                    // Its connection goes out from the environment.
+                    await request.ToolCallStartedCallback!(new("remote", SshTool.Name));
+                    Assert.Equal(2, owners.StartsAhead);
                     return new HarnessTurnResult(null, null, "done", null, [], new HarnessTurnUsage(100, 3, null), HarnessFinishReason.Completed);
                 });
                 await RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString, Workspace(fixture), claim, executor,
                     new RuntimeStatusPromptMetrics(), ProviderCapabilities.Chat | ProviderCapabilities.DeferredToolExecution,
                     runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(10), ownerRuntimes: owners);
-                Assert.Equal(1, owners.StartsAhead);
+                Assert.Equal(2, owners.StartsAhead);
                 Assert.Equal(0, owners.AcquireAttempts);
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }

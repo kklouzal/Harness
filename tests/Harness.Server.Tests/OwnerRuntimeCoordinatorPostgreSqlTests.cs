@@ -1062,8 +1062,52 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         Assert.Null(fixture.Coordinator.TryRunning(owner));
     }
 
+    // A model that writes several calls asks for it with each, in every run of the owner.
     [PostgreSqlFact]
-    public async Task AStartAheadLeavesTheLastSlotToWorkThatWaitsAndItsFailureToTheWork()
+    public async Task StartsAheadBesideAStartTakeNoPlaceOfTheWorkThatWaits()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        fixture.Pods.CreateGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ahead = Enumerable.Range(0, OwnerRuntimeCoordinator.MaximumWaitersPerOwner)
+            .Select(_ => fixture.Coordinator.StartAheadAsync(owner)).ToArray();
+        var work = fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        fixture.Pods.CreateGate.TrySetResult();
+        await Task.WhenAll(ahead);
+        await (await work).DisposeAsync();
+        Assert.Equal(1, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task AFailedStartAheadTellsItsWorkWhyInsteadOfThatItsRemainsBlock()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        fixture.Pods.AllRunningOnCreate = false;
+        fixture.Pods.ExitOneComponentOnCreate = true;
+        fixture.Pods.DeletesLinger = true;
+        await fixture.Coordinator.StartAheadAsync(owner);
+        // A second one finds the first one's remains and has nobody to tell either.
+        await fixture.Coordinator.StartAheadAsync(owner);
+        Assert.Equal(1, fixture.Pods.Creates);
+
+        // "Quarantined" tells a model not to retry (RunWorker.RuntimeUnavailableNextStep), which a failed start does not deserve.
+        async Task<OwnerRuntimeUnavailableException> RefusedAsync() => await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        var refused = await RefusedAsync();
+        Assert.Equal(OwnerRuntimeUnavailableException.StartFailed, refused.Code);
+        Assert.Contains("exited during startup", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(OwnerRuntimeUnavailableException.Quarantined, (await RefusedAsync()).Code);
+
+        fixture.Pods.AllRunningOnCreate = true;
+        fixture.Pods.ExitOneComponentOnCreate = false;
+        fixture.Pods.DeletesLinger = false;
+        await (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        Assert.Equal(2, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task AStartAheadLeavesTheLastSlotToWorkThatWaits()
     {
         await using var fixture = await StartAsync(maximumActivePods: 2);
         var first = await fixture.OwnerAsync();
