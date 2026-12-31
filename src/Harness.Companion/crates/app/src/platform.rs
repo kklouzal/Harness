@@ -534,27 +534,32 @@ mod windows {
     /// notifications carry, and what a click on one starts.
     pub fn register(paths: &crate::paths::Paths, version: &str) -> Result<(), Failure> {
         let launcher = paths.launcher();
+        let (picture, icon) = (paths.install_root.join("harness-companion.png"), icon_file(paths));
+        if !picture.exists() || !icon.exists() {
+            let logo = logo_png()?;
+            for (file, bytes) in [(&picture, &logo), (&icon, &ico_from_png(&logo))] {
+                harness_companion_trust::write_atomic(file, bytes, 0o644).map_err(|e| Failure::io("logo", e))?;
+            }
+        }
         let key = create_key(UNINSTALL_KEY)?;
         let command = format!("\"{}\" uninstall", launcher.display());
         let result = set_string(key, "DisplayName", "Harness Companion")
             .and_then(|()| set_string(key, "DisplayVersion", version))
             .and_then(|()| set_string(key, "Publisher", "Unsigned (your Harness)"))
+            .and_then(|()| set_string(key, "DisplayIcon", &icon.display().to_string()))
             .and_then(|()| set_string(key, "UninstallString", &command))
             .and_then(|()| set_dword(key, "NoModify", 1))
             .and_then(|()| set_dword(key, "NoRepair", 1));
         // SAFETY: the key came from RegCreateKeyExW and is closed once.
         unsafe { RegCloseKey(key) };
         result?;
-        let picture = paths.install_root.join("harness-companion.png");
-        if !picture.exists() {
-            harness_companion_trust::write_atomic(&picture, &logo_png()?, 0o644).map_err(|e| Failure::io("notification icon", e))?;
-        }
         set_strings(IDENTITY_KEY, &[("DisplayName", "Harness"), ("IconUri", &picture.display().to_string())])?;
         set_strings(SCHEME_KEY, &[("", "URL:Harness"), ("URL Protocol", "")])?;
         set_strings(&format!(r"{SCHEME_KEY}\shell\open\command"), &[("", &format!("\"{}\" launcher --open \"%1\"", launcher.display()))])
     }
 
     pub fn unregister() {
+        harness_companion_ui::clear_notices();
         for subkey in [UNINSTALL_KEY, IDENTITY_KEY, SCHEME_KEY] {
             let subkey = wide(subkey);
             // SAFETY: the string is NUL-terminated; a missing key is simply nothing to do.
@@ -635,7 +640,8 @@ mod windows {
         }
     }
 
-    /// The picture of the Start menu entry and the Harness window. It lives in the install root, so it goes with the uninstall.
+    /// The picture of the Start menu entry and the Harness window, which `register` writes. It lives in the install root, so it goes with
+    /// the uninstall.
     pub fn icon_file(paths: &crate::paths::Paths) -> std::path::PathBuf {
         paths.install_root.join("harness-companion.ico")
     }
@@ -648,9 +654,7 @@ mod windows {
     /// The Start menu entry, the way to open Harness, and to start the companion again after Exit (spec 12.4).
     pub fn add_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
         let shortcut = programs_folder()?.join(SHORTCUT_FILE);
-        let icon = icon_file(paths);
-        harness_companion_trust::write_atomic(&icon, &ico_from_png(&logo_png()?), 0o644).map_err(|e| Failure::io("menu icon", e))?;
-        let (launcher, working) = (paths.launcher(), paths.install_root.clone());
+        let (icon, launcher, working) = (icon_file(paths), paths.launcher(), paths.install_root.clone());
         // Its own thread, because COM's apartment belongs to a thread and setup's other work is not to inherit one.
         std::thread::spawn(move || write_shortcut(&shortcut, &launcher, &icon, &working))
             .join()

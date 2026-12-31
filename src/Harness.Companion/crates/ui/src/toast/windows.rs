@@ -22,3 +22,7 @@ fn show(notice: &Notice) -> Result<()> {
     toast.SetTag(&HSTRING::from(notice.conversation.as_deref().unwrap_or("harness")))?;
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)
 }
+
+pub(super) fn clear() -> Result<()> {
+    ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(APP_ID))
+}

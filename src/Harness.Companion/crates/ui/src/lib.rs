@@ -11,6 +11,8 @@ mod windows;
 
 pub use icons::{render_icon, render_logo};
 pub use setup::{SetupEvent, SetupIntro, SetupOutcome, SetupSummary, run_setup_wizard};
+#[cfg(windows)]
+pub use toast::clear_notices;
 pub use toast::{APP_ID, Notice, OPEN_SCHEME, Toaster, toaster};
 
 /// Which notifications a person at this computer switched off. Without any choice all are shown.

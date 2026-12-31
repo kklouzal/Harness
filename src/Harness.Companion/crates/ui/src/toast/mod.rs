@@ -37,6 +37,12 @@ pub fn toaster(icon: PathBuf, open: impl Fn(Option<String>, Option<String>) + Se
     }
 }
 
+/// Takes the companion's notifications out of Windows's list, where a click on one would find nothing to start after an uninstall.
+#[cfg(windows)]
+pub fn clear_notices() {
+    let _ = windows::clear();
+}
+
 /// The name Windows shows notifications and groups windows under. The app registers its title and icon.
 pub const APP_ID: &str = "Harness.Companion";
 /// The scheme a clicked Windows notification opens; the app registers the launcher for it. The conversation follows the colon.
