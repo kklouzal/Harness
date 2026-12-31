@@ -53,6 +53,28 @@ public sealed class CommandRegistryTests : IDisposable
         ], native);
     }
 
+    // Six commands ask whether this is a coding conversation; each answer is a read of the database.
+    [Fact]
+    public async Task CommandsThatShareAnAvailabilityCheckHaveItAskedOncePerListing()
+    {
+        var asked = new List<string>();
+        ValueTask<bool> Yes(CommandRoute route, CommandSurface surface, CancellationToken token) { asked.Add("yes"); return new(true); }
+        ValueTask<bool> No(CommandRoute route, CommandSurface surface, CancellationToken token) { asked.Add("no"); return new(false); }
+        var registry = Registry(new Module(
+            new("alpha", "A", CommandKind.Control, Reply, Availability: Yes), new("beta", "B", CommandKind.Control, Reply, Availability: No),
+            new("gamma", "C", CommandKind.Control, Reply, Availability: Yes), new("delta", "D", CommandKind.Control, Reply, Availability: No),
+            new("omega", "E", CommandKind.Control, Reply)));
+        // A subagent's conversation has no templates, which would need a workspace.
+        var child = new CommandRoute(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "Nova", "Garden", null!, "test-model", null, IsSubagentChild: true);
+        for (var listing = 1; listing <= 2; listing++)
+        {
+            var listed = await registry.ListAsync(child, CommandSurface.Web, TestContext.Current.CancellationToken);
+            Assert.Equal(["alpha", "gamma", "omega"], listed.Commands.Select(command => command.Name));
+            Assert.Equal(2 * listing, asked.Count);
+        }
+        Assert.Equal(["yes", "no", "yes", "no"], asked);
+    }
+
     // A failure is never shown as plain information, whatever its disposition is called.
     [Fact]
     public void AFailureWithoutANamedToneIsAWarning()

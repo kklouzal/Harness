@@ -1,7 +1,7 @@
 /// <summary>
 /// The narrow definer functions behind instance-wide decisions (spec 8.2, 8.3). Row-level security binds
 /// the serving role to one owner, but a shared limit or a journal's owners have to be read with none set. Each
-/// function returns only what its name says: counts or an account id, never a private row.
+/// function returns only what its name says: counts, an account id, or that work waits, never a private row.
 /// </summary>
 internal static class SystemProjections
 {
@@ -112,6 +112,45 @@ internal static class SystemProjections
               AND ((p_starting AND r.request_id LIKE 'esphome:%') OR
                    NOT harness_esphome_voice_current(r.owner_user_id,r.esphome_voice_device_id,r.esphome_voice_revision))
             $fn$;
+        -- The active accounts the slower workers visit: a project on remote storage (ProjectStorageMonitor), due upstream work
+        -- (UpstreamWorker), and an ended scheduled run whose delivery is undecided (CronDeliveryWorker).
+        CREATE OR REPLACE FUNCTION harness_owners_with_remote_projects() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE account.state='active' AND account.id IN (SELECT owner_user_id FROM projects WHERE storage_kind <> 'local')
+            ORDER BY account.id
+            $fn$;
+        CREATE OR REPLACE FUNCTION harness_owners_with_due_upstream_work() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE account.state='active'
+              AND (account.id IN (SELECT owner_user_id FROM project_pull_requests WHERE next_poll_at <= clock_timestamp())
+                OR account.id IN (SELECT owner_user_id FROM project_pull_requests WHERE next_push_at <= clock_timestamp())
+                OR account.id IN (SELECT owner_user_id FROM project_upstreams WHERE next_fetch_at <= clock_timestamp()))
+            ORDER BY account.id
+            $fn$;
+        -- Accounts in any state that own a scheduled job: retirement is deletion cleanup, and the schedule reads the active ones.
+        CREATE OR REPLACE FUNCTION harness_owners_with_cron_jobs() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE EXISTS (SELECT 1 FROM cron_jobs j WHERE j.owner_user_id=account.id)
+            ORDER BY account.id
+            $fn$;
+        CREATE OR REPLACE FUNCTION harness_owners_with_undecided_cron_runs() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE account.state='active' AND account.id IN (
+                SELECT j.owner_user_id FROM cron_job_runs cr
+                JOIN cron_jobs j ON j.id=cr.cron_job_id AND ({{CronDelivery.DeliversSql("j")}} OR j.kind='heartbeat')
+                JOIN runs r ON r.id=cr.run_id AND r.status IN ('succeeded','failed','cancelled')
+                WHERE cr.delivery IS NULL)
+            ORDER BY account.id
+            $fn$;
+        {{BackgroundWorkWatch.FunctionSql}}
         DO $definers$
         DECLARE definer regprocedure;
         BEGIN
@@ -120,7 +159,9 @@ internal static class SystemProjections
                   AND p.proname IN ('harness_exec_capacity', 'harness_retirement_journal_owners',
                       'harness_reject_retired_attachment_identity', 'harness_owners_with_queued_runs',
                       'harness_owners_with_queued_exec_jobs', 'harness_owners_with_pending_wakes',
-                      'harness_owners_with_memory_index_jobs',
+                      'harness_owners_with_memory_index_jobs', 'harness_background_work',
+                      'harness_owners_with_remote_projects', 'harness_owners_with_due_upstream_work',
+                      'harness_owners_with_undecided_cron_runs', 'harness_owners_with_cron_jobs',
                       'harness_owners_with_subagent_work', 'harness_owners_with_device_jobs',
                       'harness_owners_with_paused_runs', 'harness_owners_with_provider_wait_notices',
                       'harness_owners_with_wiki_passage_jobs', 'harness_owners_with_active_memory',

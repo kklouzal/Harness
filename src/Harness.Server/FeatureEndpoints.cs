@@ -1735,12 +1735,6 @@ internal static class FeatureEndpoints
               AND attachment.message_id IS NOT NULL
               {(narrowed ? "AND attachment.message_id = ANY(@page_ids)" : "")}
             ORDER BY attachment.message_id, attachment.ordinal;
-
-            {MessageSkillChips.MessagesSql(id => narrowed ? $"{id} = ANY(@page_ids)"
-                : $"""
-                  {id} IN (SELECT id FROM messages WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id
-                      UNION ALL SELECT id FROM conversation_input_appends WHERE conversation_id=@conversation_id)
-                  """)}
             """;
 
         var messages = new List<MessageResponse>();
@@ -1763,32 +1757,30 @@ internal static class FeatureEndpoints
             messages.Add(MessageResponse.Read(reader));
         }
 
+        var ids = messages.Select(message => message.Id).ToArray();
         Dictionary<Guid, List<AttachmentMetadata>> attachments;
-        Dictionary<Guid, List<MessageSkillChip>> skills;
         if (narrowed)
         {
             await reader.DisposeAsync();
             await using var pageAttachments = new NpgsqlCommand(attachmentsSql, connection);
             pageAttachments.Parameters.AddWithValue("conversation_id", conversationId);
             pageAttachments.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-            pageAttachments.Parameters.AddWithValue("page_ids", messages.Select(message => message.Id).ToArray());
+            pageAttachments.Parameters.AddWithValue("page_ids", ids);
             await using var attachmentReader = await pageAttachments.ExecuteReaderAsync(cancellationToken);
             attachments = await AttachmentMetadata.ReadByMessageAsync(attachmentReader, cancellationToken);
-            await attachmentReader.NextResultAsync(cancellationToken);
-            skills = await MessageSkillChips.ReadAsync(attachmentReader, cancellationToken);
         }
         else
         {
             await reader.NextResultAsync(cancellationToken);
             attachments = await AttachmentMetadata.ReadByMessageAsync(reader, cancellationToken);
-            await reader.NextResultAsync(cancellationToken);
-            skills = await MessageSkillChips.ReadAsync(reader, cancellationToken);
+            await reader.DisposeAsync();
         }
+        var skills = await MessageSkillChips.ReadForMessagesAsync(connection, currentIdentity.User.Id, conversationId, ids, cancellationToken);
 
         return Results.Ok(messages.Select(message => message with
         {
             Attachments = attachments.GetValueOrDefault(message.Id) ?? [],
-            Skills = skills.GetValueOrDefault(message.Id)
+            Skills = skills?.GetValueOrDefault(message.Id)
         }));
     }
 
@@ -3007,13 +2999,11 @@ internal static class FeatureEndpoints
         var run = RunResponse.Read(reader, 7);
         await reader.DisposeAsync();
         message = message with { Attachments = await ReadMessageAttachmentsAsync(connection, ownerUserId, message.Id, cancellationToken) };
-        await using (var chips = new NpgsqlCommand(MessageSkillChips.MessagesSql(id => $"{id}=@message_id"), connection))
+        message = message with
         {
-            chips.Parameters.AddWithValue("owner_user_id", ownerUserId);
-            chips.Parameters.AddWithValue("message_id", outcome.MessageId.Value);
-            await using var chipReader = await chips.ExecuteReaderAsync(cancellationToken);
-            message = message with { Skills = (await MessageSkillChips.ReadAsync(chipReader, cancellationToken)).GetValueOrDefault(outcome.MessageId.Value) };
-        }
+            Skills = (await MessageSkillChips.ReadForMessagesAsync(connection, ownerUserId, message.ConversationId, [message.Id], cancellationToken))
+                ?.GetValueOrDefault(message.Id)
+        };
         return new TurnResponse(message, run);
     }
 

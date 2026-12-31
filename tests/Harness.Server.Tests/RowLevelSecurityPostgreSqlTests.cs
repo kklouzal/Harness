@@ -771,6 +771,146 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
         }
     }
 
+    // Whatever one use of a pooled connection did or suffered, the next must find it as a new one: no owner, transaction,
+    // setting, lock, temporary table, cursor or subscription. The last use leaves them for the whole session, as no code of the
+    // server does: only the reset between two uses ends them.
+    [PostgreSqlFact]
+    public async Task HoweverAPooledConnectionWasUsedTheNextUseFindsItAsNew()
+    {
+        await MigrateAsync();
+        var (alice, bob, agent) = await TwoOwnersAsync();
+        // One physical connection: each use gets the one the use before it had.
+        var pooled = Runtime + ";Maximum Pool Size=1;Timeout=10";
+        const string read = "SELECT count(*) FROM agents WHERE id=@id";
+        const string write = "UPDATE agents SET name=name WHERE id=@id";
+        (string How, Func<Task> Use)[] uses =
+        [
+            ("a scope", async () => await InScopeAsync(alice, scope => RunAsync(scope, read))),
+            ("a rolled back transaction", async () =>
+            {
+                await using var scope = await OwnerDb.BeginAsync(pooled, alice, CancellationToken.None);
+                Assert.Equal(1, await RunAsync(scope, write));
+            }),
+            ("a failed statement", async () =>
+            {
+                await using var scope = await OwnerDb.ScopeAsync(pooled, alice, CancellationToken.None);
+                await Assert.ThrowsAsync<PostgresException>(() => RunAsync(scope, "SELECT 1/0, @id"));
+            }),
+            ("a statement cancelled while it runs", async () =>
+            {
+                await using var scope = await OwnerDb.BeginAsync(pooled, alice, CancellationToken.None);
+                using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => RunAsync(scope, "SELECT pg_sleep(30), @id", stop.Token));
+            }),
+            ("begins cancelled at any moment", async () =>
+            {
+                for (var tick = 0; tick < 40; tick++)
+                {
+                    using var stop = new CancellationTokenSource();
+                    var opening = OwnerDb.BeginAsync(pooled, alice, stop.Token);
+                    Thread.SpinWait(tick * 500);
+                    await stop.CancelAsync();
+                    try { await (await opening).DisposeAsync(); }
+                    catch (OperationCanceledException) { }
+                }
+            }),
+            ("a savepoint", async () =>
+            {
+                await using var scope = await OwnerDb.BeginAsync(pooled, alice, CancellationToken.None);
+                await scope.Transaction.SaveAsync("half_way", CancellationToken.None);
+                await Assert.ThrowsAsync<PostgresException>(() => RunAsync(scope, "SELECT 1/0, @id"));
+                await scope.Transaction.RollbackAsync("half_way", CancellationToken.None);
+                Assert.Equal(1, await RunAsync(scope, write));
+            }),
+            ("transaction locks and settings", async () => await InScopeAsync(alice, scope => RunAsync(scope,
+                "SELECT pg_advisory_xact_lock(4711), set_config('work_mem', '1MB', TRUE), set_config('statement_timeout', '9s', TRUE), @id"))),
+            ("the instance context", async () => await InScopeAsync(alice, async scope =>
+            {
+                await scope.UseInstanceContextAsync(CancellationToken.None);
+                return 0;
+            })),
+            ("a connection closed with its transaction open", async () =>
+            {
+                await using var scope = await OwnerDb.ScopeAsync(pooled, alice, CancellationToken.None);
+                Assert.Equal(1, await RunAsync(scope, write));
+                await scope.Connection.CloseAsync();
+            }),
+            ("a reader left open", async () =>
+            {
+                await using var scope = await OwnerDb.BeginAsync(pooled, alice, CancellationToken.None);
+                await using var command = new NpgsqlCommand("SELECT n, repeat('x', 1000) FROM generate_series(1, 2000) n", scope.Connection);
+                Assert.True(await (await command.ExecuteReaderAsync()).ReadAsync());
+                await scope.Connection.CloseAsync();
+            }),
+            ("a use that left everything behind", async () =>
+            {
+                await using var connection = await SystemDb.OpenAsync(pooled, CancellationToken.None);
+                await using var command = new NpgsqlCommand($"""
+                    SELECT set_config('harness.owner_user_id', '{alice:D}', FALSE), set_config('work_mem', '1MB', FALSE), pg_advisory_lock(4711);
+                    CREATE TEMP TABLE left_behind AS SELECT id FROM agents;
+                    DECLARE left_open CURSOR WITH HOLD FOR SELECT id FROM agents;
+                    LISTEN left_listening;
+                    """, connection);
+                await command.ExecuteNonQueryAsync();
+            }),
+            ("a broken connection", async () =>
+            {
+                await using var scope = await OwnerDb.ScopeAsync(pooled, alice, CancellationToken.None);
+                await Assert.ThrowsAnyAsync<NpgsqlException>(() => RunAsync(scope, "SELECT pg_terminate_backend(pg_backend_pid()), @id"));
+            }),
+        ];
+        try
+        {
+            foreach (var (how, use) in uses)
+            {
+                await use();
+                await using (var next = await SystemDb.OpenAsync(pooled, CancellationToken.None))
+                {
+                    await using var state = new NpgsqlCommand("""
+                        SELECT concat_ws('; ',
+                            'owner=' || nullif(current_setting('harness.owner_user_id', TRUE), ''),
+                            (SELECT 'settings=' || string_agg(name, ',') FROM pg_settings WHERE source='session'),
+                            (SELECT 'locks=' || count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' HAVING count(*)>0),
+                            (SELECT 'temporary=' || count(*) FROM pg_class WHERE relnamespace=pg_my_temp_schema() HAVING count(*)>0),
+                            (SELECT 'cursors=' || count(*) FROM pg_cursors WHERE name<>'' HAVING count(*)>0),
+                            (SELECT 'channels=' || count(*) FROM pg_listening_channels() HAVING count(*)>0),
+                            CASE WHEN EXISTS (SELECT 1 FROM agents) THEN 'rows of an account' END)
+                        """, next);
+                    Assert.Equal($"after {how}: ", $"after {how}: {await state.ExecuteScalarAsync()}");
+                    // An open transaction shows from outside.
+                    await using var observer = new NpgsqlConnection(Owner);
+                    await observer.OpenAsync();
+                    await using var activity = new NpgsqlCommand("SELECT state FROM pg_stat_activity WHERE pid=@pid", observer);
+                    activity.Parameters.AddWithValue("pid", next.ProcessID);
+                    Assert.Equal($"after {how}: idle", $"after {how}: {await activity.ExecuteScalarAsync()}");
+                }
+                // The same statements, prepared by now for one account, for the other.
+                Assert.Equal(0, await InScopeAsync(bob, scope => RunAsync(scope, read)));
+                Assert.Equal(0, await InScopeAsync(bob, scope => RunAsync(scope, write)));
+                Assert.Equal(1, await InScopeAsync(alice, scope => RunAsync(scope, read)));
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(Owner, alice, bob);
+        }
+
+        async Task<int> InScopeAsync(Guid owner, Func<OwnerTransaction, Task<int>> work)
+        {
+            await using var scope = await OwnerDb.ScopeAsync(pooled, owner, CancellationToken.None);
+            return await work(scope);
+        }
+
+        // The rows a statement changed, or the number a query counted.
+        async Task<int> RunAsync(OwnerTransaction scope, string sql, CancellationToken token = default)
+        {
+            await using var command = new NpgsqlCommand(sql, scope.Connection, scope.Transaction);
+            command.Parameters.AddWithValue("id", agent);
+            if (!sql.StartsWith("SELECT count", StringComparison.Ordinal)) return await command.ExecuteNonQueryAsync(token);
+            return (int)(long)(await command.ExecuteScalarAsync(token))!;
+        }
+    }
+
     [PostgreSqlFact]
     public async Task ASiblingTableFollowsItsParentsOwner()
     {

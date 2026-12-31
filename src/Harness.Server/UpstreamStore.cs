@@ -590,8 +590,9 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     }
 
     /// <summary>Claims due pull-request work: a queued push, a due poll, or an unsettled merge.</summary>
-    internal Task<IReadOnlyList<UpstreamLease>> ClaimPullRequestsAsync(int limit, CancellationToken cancellationToken) =>
-        _pullRequestRotation.ClaimUpToAsync(_connectionString, limit, ClaimPullRequestsAsync, cancellationToken);
+    internal async Task<IReadOnlyList<UpstreamLease>> ClaimPullRequestsAsync(int limit, CancellationToken cancellationToken) =>
+        await _pullRequestRotation.ClaimUpToAsync(await AccountDirectory.OwnersWithDueUpstreamWorkAsync(_connectionString, cancellationToken),
+            limit, ClaimPullRequestsAsync, cancellationToken);
 
     private async Task<IReadOnlyList<UpstreamLease>> ClaimPullRequestsAsync(Guid ownerUserId, int limit, CancellationToken cancellationToken)
     {
@@ -613,8 +614,9 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         return await ReadLeasesAsync(command, cancellationToken);
     }
 
-    internal Task<IReadOnlyList<UpstreamLease>> ClaimFetchesAsync(int limit, CancellationToken cancellationToken) =>
-        _fetchRotation.ClaimUpToAsync(_connectionString, limit, ClaimFetchesAsync, cancellationToken);
+    internal async Task<IReadOnlyList<UpstreamLease>> ClaimFetchesAsync(int limit, CancellationToken cancellationToken) =>
+        await _fetchRotation.ClaimUpToAsync(await AccountDirectory.OwnersWithDueUpstreamWorkAsync(_connectionString, cancellationToken),
+            limit, ClaimFetchesAsync, cancellationToken);
 
     private async Task<IReadOnlyList<UpstreamLease>> ClaimFetchesAsync(Guid ownerUserId, int limit, CancellationToken cancellationToken)
     {

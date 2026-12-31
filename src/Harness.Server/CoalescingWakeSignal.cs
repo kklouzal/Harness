@@ -1,6 +1,13 @@
 internal abstract class CoalescingWakeSignal : IDisposable
 {
     private readonly SemaphoreSlim _pending = new(0, 1);
+    private volatile bool _watched;
+
+    /// <summary>True while <see cref="BackgroundWorkWatch"/> looks for this worker's work every second and signals it.</summary>
+    internal bool Watched { set => _watched = value; }
+
+    /// <summary>How long a worker with nothing to do waits for a signal: its own poll, or the slow one while it is watched.</summary>
+    internal TimeSpan Idle(TimeSpan poll) => _watched ? BackgroundWorkWatch.FallbackInterval : poll;
 
     internal void Signal()
     {

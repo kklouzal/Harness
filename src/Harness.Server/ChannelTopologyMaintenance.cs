@@ -233,7 +233,7 @@ internal sealed class ChannelTopologyWorker(
                 }
                 if (item is null)
                 {
-                    await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken);
+                    await wakeSignal.WaitAsync(wakeSignal.Idle(TimeSpan.FromSeconds(2)), stoppingToken);
                     continue;
                 }
                 try { await store.ApplyAsync(item, stoppingToken); }

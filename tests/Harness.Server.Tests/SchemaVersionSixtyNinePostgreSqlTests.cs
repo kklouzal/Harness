@@ -3,10 +3,10 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-68 catalog from schema 72: what came after (71 and 72), and schema 69, which only added the two functions of the search by words.
+// Restores the schema-68 catalog from schema 72: what came after (70 to 72), and schema 69, which only added the two functions of the search by words.
 public static class MessageWordSearchSchemaRollback
 {
-    internal const string Sql = BranchedCheckpointsSchemaRollback.Sql + """
+    internal const string Sql = BackgroundWorkSchemaRollback.Sql + """
         DO $restore68$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 69 THEN RETURN; END IF;
             DROP FUNCTION harness_find_messages(text[], uuid[], integer);

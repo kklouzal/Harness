@@ -44,6 +44,10 @@ internal sealed class ExecJobWorker(
             if (serverRecoveryReadiness is not null)
                 await serverRecoveryReadiness.WaitAsync(stoppingToken);
             lock (_adopted) _jobsLifetime = jobsLifetime.Token;
+            // Runtime reports keep the interval of this loop. The queue is read when a job can be there: after a signal,
+            // while jobs run (their slots become free), and on the slow pass.
+            var claimDue = true;
+            var claimedAt = 0L;
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ObserveRuntimeAsync(stoppingToken);
@@ -54,7 +58,9 @@ internal sealed class ExecJobWorker(
                     await completed;
                     active.Remove(completed);
                 }
-                while (active.Count < _scheduling.TotalConcurrency)
+                var claiming = claimDue || System.Diagnostics.Stopwatch.GetElapsedTime(claimedAt) >= wakeSignal.Idle(TimeSpan.Zero);
+                if (claiming) claimedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                while (claiming && active.Count < _scheduling.TotalConcurrency)
                 {
                     JobClaim? claim;
                     try { claim = await ClaimAsync(stoppingToken); }
@@ -80,12 +86,13 @@ internal sealed class ExecJobWorker(
                         if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Background job evidence capture is unavailable; eligible observations remain pending.");
                     }
                 }
+                claimDue = active.Count > 0;
                 // Kept across passes until it ends: an abandoned wait would take the signal of a job queued later.
                 woken ??= wakeSignal.WaitAsync(PollInterval, stoppingToken);
                 await Task.WhenAny(active.Append(woken));
                 if (woken.IsCompleted)
                 {
-                    await woken;
+                    claimDue |= await woken;
                     woken = null;
                 }
             }

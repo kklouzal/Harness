@@ -3,15 +3,15 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-69 catalog from schema 72: the learning triggers (72), and schema 71, which only added a column.
+// Restores the schema-70 catalog from schema 72: the learning triggers (72), and schema 71, which only added a column.
 public static class BranchedCheckpointsSchemaRollback
 {
     internal const string Sql = SkillSourceTriggerSchemaRollback.Sql + """
-        DO $restore69$ BEGIN
+        DO $restore70$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 71 THEN RETURN; END IF;
             ALTER TABLE coding_checkpoints DROP COLUMN copied_from_id;
-            UPDATE harness_schema_version SET version=69;
-        END $restore69$;
+            UPDATE harness_schema_version SET version=70;
+        END $restore70$;
 
         """;
 }
@@ -30,7 +30,7 @@ public sealed class SchemaVersionSeventyOnePostgreSqlTests
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var freshCatalog = await CatalogAsync(cs);
         await ExecuteAsync(cs, BranchedCheckpointsSchemaRollback.Sql);
-        Assert.Equal(69, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal(70, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         var (agent, conversation, project, checkpoint) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """
             INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Nova', 'Prompt');

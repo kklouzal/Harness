@@ -1,4 +1,5 @@
 using System.Data.Common;
+using Npgsql;
 
 /// <summary>A skill attached to a user message or a queued message, as the transcript and the queue show it.</summary>
 // Attachable: the skill can still be attached (active or shadow); false once it was retired. A deleted skill has no chip.
@@ -12,14 +13,14 @@ internal static class MessageSkillChips
             ORDER BY r.revision DESC LIMIT 1),'Skill')
         """;
 
-    /// <summary>Rows (message id, skill id, title, origin, attachable) of the messages <paramref name="messageFilter"/> selects
-    /// (a condition on the id it is given), in each message's order. A message delivered during a run
+    /// <summary>Rows (message id, skill id, title, origin, attachable) of the messages in <c>@messages</c>, in each message's
+    /// order. A message delivered during a run
     /// (<see cref="DeliveredMessages"/>) has the skills it was sent with. They are attached to the run's input message, which
     /// shows only its own.</summary>
-    internal static string MessagesSql(Func<string, string> messageFilter) => $"""
+    private static readonly string MessagesSql = $"""
         SELECT a.message_id, k.id, {TitleSql("k")}, k.origin, k.status IN ('active','shadow'), a.ordinal AS position
         FROM message_skill_attachments a JOIN skills k ON k.id=a.skill_id AND k.owner_user_id=a.owner_user_id
-        WHERE a.owner_user_id=@owner_user_id AND {messageFilter("a.message_id")}
+        WHERE a.owner_user_id=@owner_user_id AND a.message_id=ANY(@messages)
           AND NOT EXISTS (
             SELECT 1 FROM conversation_input_appends part JOIN messages input ON input.id=part.message_id
             JOIN runs run ON run.id=input.run_id
@@ -36,8 +37,17 @@ internal static class MessageSkillChips
         JOIN run_steering_requests request ON {DeliveredRequestSql}
         CROSS JOIN LATERAL unnest(request.skill_ids) WITH ORDINALITY listed(id, position)
         JOIN skills k ON k.id=listed.id AND k.owner_user_id=request.owner_user_id
-        WHERE input.owner_user_id=@owner_user_id AND {messageFilter("part.id")}
+        WHERE input.owner_user_id=@owner_user_id AND part.id=ANY(@messages)
         ORDER BY 1, position;
+        """;
+
+    /// <summary>
+    /// Whether <see cref="MessagesSql"/> can find anything for the messages in <c>@messages</c> of <c>@conversation_id</c>. Most
+    /// conversations have no skill on any message, and planning that statement costs more than reading the messages does.
+    /// </summary>
+    internal const string AnySql = """
+        (EXISTS (SELECT 1 FROM message_skill_attachments WHERE message_id=ANY(@messages))
+            OR EXISTS (SELECT 1 FROM run_steering_requests WHERE conversation_id=@conversation_id AND skill_ids<>'{}'))
         """;
 
     // The steering request a delivered part came from: of the part's run, or of the run before when it became this turn.
@@ -56,6 +66,30 @@ internal static class MessageSkillChips
         {where}
         ORDER BY s.id, listed.position;
         """;
+
+    /// <summary>The chips of the given messages of one conversation; null when none has any (<see cref="AnySql"/>).</summary>
+    internal static async Task<Dictionary<Guid, List<MessageSkillChip>>?> ReadForMessagesAsync(NpgsqlConnection connection, Guid owner,
+        Guid conversation, Guid[] messages, CancellationToken cancellationToken)
+    {
+        await using (var any = new NpgsqlCommand($"SELECT {AnySql}", connection))
+        {
+            any.Parameters.AddWithValue("conversation_id", conversation);
+            any.Parameters.AddWithValue("messages", messages);
+            if (await any.ExecuteScalarAsync(cancellationToken) is not true) return null;
+        }
+        return await ReadPresentAsync(connection, owner, messages, cancellationToken);
+    }
+
+    /// <summary>The same, once <see cref="AnySql"/> said that there are some.</summary>
+    internal static async Task<Dictionary<Guid, List<MessageSkillChip>>> ReadPresentAsync(NpgsqlConnection connection, Guid owner,
+        Guid[] messages, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(MessagesSql, connection);
+        command.Parameters.AddWithValue("owner_user_id", owner);
+        command.Parameters.AddWithValue("messages", messages);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await ReadAsync(reader, cancellationToken);
+    }
 
     internal static async Task<Dictionary<Guid, List<MessageSkillChip>>> ReadAsync(DbDataReader reader, CancellationToken cancellationToken)
     {

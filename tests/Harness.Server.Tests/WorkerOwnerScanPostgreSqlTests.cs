@@ -166,6 +166,67 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         Assert.Equal(new[] { disabled }, await fixture.ScalarAsync<Guid[]>("SELECT array_agg(id) FROM harness_owners_with_device_jobs() AS id"));
     }
 
+    // Schema 70's listers: remote storage, upstream work, the delivery of scheduled runs, and their schedule. An idle server
+    // asks one of these instead of opening every account.
+    [PostgreSqlFact]
+    public async Task SlowWorkersVisitOnlyTheOwnersTheirWorkBelongsTo()
+    {
+        await using var fixture = await Scan.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        var remote = await fixture.OwnerAsync("remote");
+        var fetching = await fixture.OwnerAsync("fetching");
+        var pushing = await fixture.OwnerAsync("pushing");
+        var scheduled = await fixture.OwnerAsync("scheduled");
+        var disabled = await fixture.OwnerAsync("disabled");
+        await fixture.OwnerAsync("idle");
+        var cs = fixture.ConnectionString;
+        // Rows as the listers read them; what they refer to does not matter here.
+        await fixture.SqlAsync(remote, PostgresTestSupport.WithoutReferencesSql);
+        const string Project = """
+            INSERT INTO projects (id, owner_user_id, name, default_branch, state, main_commit, storage_kind, storage_settings)
+                VALUES (@conversation, @owner, 'Kiln', 'main', 'ready', repeat('a', 40), 'nfs', '{}');
+            """;
+        const string Upstream = """
+            INSERT INTO project_upstreams (project_id, owner_user_id, repository_owner, repository_name, default_branch, branch_prefix, next_fetch_at)
+                VALUES (@conversation, @owner, 'example', 'kiln', 'main', 'harness/', clock_timestamp() + @in);
+            """;
+        const string Cron = """
+            INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, next_run_at, deliver_to_origin)
+                VALUES (@job, @owner, @agent, @conversation, 'Check the kiln.', 3600, 600, clock_timestamp() + interval '1 hour', TRUE);
+            """;
+        async Task ScheduledRunAsync(Guid owner, bool ended)
+        {
+            await fixture.SqlAsync(owner, Cron + """
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, created_at, started_at, completed_at, provider_id, provider_name,
+                        provider_type, provider_model, provider_request_timeout_seconds, execution_scope_id)
+                    VALUES (@run, @owner, @conversation, CASE WHEN @ended THEN 'succeeded' ELSE 'running' END, clock_timestamp(), clock_timestamp(),
+                        CASE WHEN @ended THEN clock_timestamp() END, gen_random_uuid(), 'Stub', 'llama.cpp', 'test-model', 120, gen_random_uuid());
+                INSERT INTO cron_job_runs (cron_job_id, run_id, owner_user_id, agent_id, conversation_id, scheduled_for)
+                    VALUES (@job, @run, @owner, @agent, @conversation, clock_timestamp());
+                """, ("job", Guid.NewGuid()), ("run", Guid.NewGuid()), ("ended", ended));
+        }
+
+        await fixture.SqlAsync(remote, Project);
+        await fixture.SqlAsync(fetching, Upstream, ("in", TimeSpan.FromMinutes(-1)));
+        await fixture.SqlAsync(scheduled, Upstream, ("in", TimeSpan.FromHours(1)));
+        await fixture.SqlAsync(pushing, """
+            INSERT INTO project_pull_requests (conversation_id, project_id, owner_user_id, remote_branch, pending_commit, next_push_at)
+                VALUES (@conversation, gen_random_uuid(), @owner, 'harness/kiln', repeat('b', 40), clock_timestamp());
+            """);
+        await ScheduledRunAsync(scheduled, ended: true);
+        await ScheduledRunAsync(remote, ended: false);
+        await ScheduledRunAsync(disabled, ended: true);
+        await fixture.SqlAsync(disabled, Project);
+        await fixture.DisableAsync(disabled);
+
+        Assert.Equal([remote], await AccountDirectory.OwnersWithRemoteProjectsAsync(cs, token));
+        Assert.Equal(new[] { fetching, pushing }.Order(), (await AccountDirectory.OwnersWithDueUpstreamWorkAsync(cs, token)).Order());
+        Assert.Equal([scheduled], await AccountDirectory.OwnersWithUndecidedCronRunsAsync(cs, token));
+        Assert.Equal(new[] { remote, scheduled }.Order(), (await AccountDirectory.OwnersWithCronJobsAsync(cs, active: true, token)).Order());
+        // Retirement cleans up in every account state.
+        Assert.Equal(new[] { remote, scheduled, disabled }.Order(), (await AccountDirectory.OwnersWithCronJobsAsync(cs, active: false, token)).Order());
+    }
+
     // The cron and wake schedule reads, which every idle pass runs for each owner, plan once per pooled connection and run on
     // that generic plan for every owner: PostgreSQL's own choice kept planning them
     // again for each owner with few rows, and planning cost more than running them.
@@ -180,6 +241,7 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         {
             owners.Add(await fixture.OwnerAsync(name));
             await fixture.WakeAsync(owners[^1], later);
+            await fixture.CronJobAsync(owners[^1], later);
         }
         // One physical connection, so the reads' prepared statements are the ones this test inspects.
         var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString + ";Maximum Pool Size=1", "scan-plan", "plan");
@@ -293,6 +355,14 @@ public sealed class WorkerOwnerScanPostgreSqlTests
                 INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
                 VALUES(gen_random_uuid(),@owner,@conversation,'runtime',@run,@content,@at);
                 """, ("run", run), ("owner", owner), ("conversation", conversation), ("content", $"Wake {++_sequence}"), ("at", wakeAt));
+        }
+
+        internal async Task CronJobAsync(Guid owner, DateTime nextRunAt)
+        {
+            await ExecuteAsync("""
+                INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, next_run_at)
+                VALUES (gen_random_uuid(), @owner, @agent, @conversation, 'Check the kiln.', 3600, 600, @at)
+                """, ("owner", owner), ("agent", _owners[owner].Agent), ("conversation", await ConversationAsync(owner)), ("at", nextRunAt));
         }
 
         // Runs in the owner's newest conversation, with @owner, @agent and @conversation bound.

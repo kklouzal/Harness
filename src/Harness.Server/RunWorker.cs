@@ -308,7 +308,7 @@ internal sealed class RunWorker(
                     await Task.Delay(IdlePollInterval, stoppingToken);
                     continue;
                 }
-                await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
+                await wakeSignal.WaitAsync(wakeSignal.Idle(IdlePollInterval), stoppingToken);
             }
         }
         finally { _search.Release(); }

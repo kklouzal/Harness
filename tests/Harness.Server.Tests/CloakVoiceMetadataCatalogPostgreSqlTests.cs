@@ -110,6 +110,23 @@ public sealed partial class ChannelManagementPostgreSqlTests
             }, new JsonSerializerOptions
             { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull }));
 
+        internal Task VisibilityAsync(bool available, DateTime observedAt) => HandleAsync(Account, 1, JsonSerializer.SerializeToElement(new
+        {
+            type = "binding_visibility",
+            observations = new[]
+            {
+                new
+                {
+                    scopeId = Target.ScopeId,
+                    conversationId = Target.ConversationId,
+                    threadId = (string?)null,
+                    available,
+                    reason = available ? null : "view_permission_missing"
+                }
+            },
+            observedAt
+        }));
+
         private Task HandleAsync(ChannelAccountContext account, long revision, JsonElement value) =>
             Assert.IsAssignableFrom<Task>(Invoke("HandleEventAsync", account, revision, value));
 
@@ -229,6 +246,69 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Assert.Null(fixture.Read());
                 await fixture.SnapshotAsync();
                 Assert.Null(fixture.Read());
+            });
+        }
+
+        // The bridge repeats every server's permissions about once a second. Written each time, that rewrote the permission, every
+        // text binding of the server and the runtime's warning.
+        [PostgreSqlFact]
+        public async Task RepeatedPermissionsAreWrittenOnceAndStillOutrankAnOlderDenial()
+        {
+            await WithVoiceMetadataCatalogFixtureAsync(async fixture =>
+            {
+                fixture.RegisterRuntime();
+                await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+                await connection.OpenAsync();
+                await using (var text = new NpgsqlCommand("UPDATE channel_bindings SET channel_mode='text', voice_coalescing=FALSE WHERE id=@id", connection))
+                {
+                    text.Parameters.AddWithValue("id", fixture.Binding);
+                    Assert.Equal(1, await text.ExecuteNonQueryAsync());
+                }
+                // Whole microseconds, as PostgreSQL keeps them.
+                var start = new DateTime(DateTime.UtcNow.Ticks / 10_000_000 * 10_000_000, DateTimeKind.Utc);
+                await fixture.PermissionAsync(viewText: true, listen: false, observedAt: start);
+                var written = await RowsAsync();
+                Assert.Equal((true, start), await FactAsync());
+
+                for (var second = 1; second <= 5; second++)
+                    await fixture.PermissionAsync(viewText: true, listen: false, observedAt: start.AddSeconds(second));
+                Assert.Equal(written, await RowsAsync());
+
+                // A denial from before the last repeat arrives late: the repeat wins, although it was not written when it came.
+                await fixture.VisibilityAsync(available: false, observedAt: start.AddSeconds(4));
+                Assert.Equal((true, start.AddSeconds(5)), await FactAsync());
+
+                // A newer denial counts, and the next line that grants it again is a change.
+                await fixture.VisibilityAsync(available: false, observedAt: start.AddSeconds(6));
+                Assert.Equal((false, start.AddSeconds(6)), await FactAsync());
+                await fixture.PermissionAsync(viewText: true, listen: false, observedAt: start.AddSeconds(7));
+                Assert.Equal((true, start.AddSeconds(7)), await FactAsync());
+                await fixture.PermissionAsync(viewText: false, listen: false, observedAt: start.AddSeconds(8));
+                Assert.Equal((false, start.AddSeconds(8)), await FactAsync());
+                // An older line changes nothing.
+                await fixture.PermissionAsync(viewText: true, listen: false, observedAt: start.AddSeconds(7));
+                Assert.Equal((false, start.AddSeconds(8)), await FactAsync());
+
+                async Task<string> RowsAsync()
+                {
+                    await using var command = new NpgsqlCommand("""
+                        SELECT (SELECT xmin::text FROM channel_native_scope_permissions WHERE account_id=@account)
+                            || ',' || (SELECT xmin::text FROM channel_bindings WHERE id=@binding)
+                            || ',' || COALESCE((SELECT xmin::text FROM channel_account_runtime WHERE account_id=@account), 'none')
+                        """, connection);
+                    command.Parameters.AddWithValue("account", fixture.Account.Id);
+                    command.Parameters.AddWithValue("binding", fixture.Binding);
+                    return (string)(await command.ExecuteScalarAsync())!;
+                }
+
+                async Task<(bool ViewText, DateTime ObservedAt)> FactAsync()
+                {
+                    await using var command = new NpgsqlCommand("SELECT view_text, observed_at FROM channel_native_scope_permissions WHERE account_id=@account", connection);
+                    command.Parameters.AddWithValue("account", fixture.Account.Id);
+                    await using var reader = await command.ExecuteReaderAsync();
+                    Assert.True(await reader.ReadAsync());
+                    return (reader.GetBoolean(0), reader.GetDateTime(1));
+                }
             });
         }
 

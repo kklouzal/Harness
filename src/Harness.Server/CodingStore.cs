@@ -727,11 +727,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     // IRemoteProjectSource: remote projects for the storage monitor and the tree gate. Mount health is
-    // infrastructure with no owner of its own, so the monitor visits each active owner's projects.
+    // infrastructure with no owner of its own, so the monitor visits each active owner who has such a project.
     public async Task<IReadOnlyList<RemoteProject>> ListAsync(CancellationToken cancellationToken)
     {
         var projects = new List<RemoteProject>();
-        foreach (var owner in await AccountDirectory.ActiveOwnersAsync(ConnectionString, cancellationToken))
+        foreach (var owner in await AccountDirectory.OwnersWithRemoteProjectsAsync(ConnectionString, cancellationToken))
         {
             await using var ownerDb = await ScopeAsync(owner, cancellationToken);
             await using var command = new NpgsqlCommand(

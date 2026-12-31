@@ -34,6 +34,7 @@ internal sealed class EsphomeVoiceRuntime(
         {
             while (!stoppingToken.IsCancellationRequested)
             {
+                var failed = false;
                 try
                 {
                     if (audio.Configured) await ReconcileAsync(stoppingToken);
@@ -43,12 +44,22 @@ internal sealed class EsphomeVoiceRuntime(
                 {
                     logger.LogWarning("ESPHome voice reconciliation failed ({FailureType}).", e.GetType().Name);
                     await RetireAllAsync();
+                    failed = true;
                 }
-                await changes.WaitAsync(ReconcileInterval, stoppingToken);
+                await WaitForChangeAsync(failed, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         finally { await RetireAllAsync(); }
+    }
+
+    // A changed device or account signals. Otherwise a pass is due after one that failed, and for a session that ended.
+    private async Task WaitForChangeAsync(bool failed, CancellationToken token)
+    {
+        var since = Stopwatch.GetTimestamp();
+        while (!await changes.WaitAsync(ReconcileInterval, token))
+            if (failed || _sessions.Values.Any(session => session.Task.IsCompleted)
+                || Stopwatch.GetElapsedTime(since) >= changes.Idle(TimeSpan.Zero)) return;
     }
 
     private async Task ReconcileAsync(CancellationToken token)
