@@ -901,10 +901,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [answeredQuestionIds, setAnsweredQuestionIds] = useState<ReadonlySet<string>>(() => new Set())
   // A call whose row the history just let go stays as it was shown until its receipt is read: its form keeps the focus.
   const shownQuestionsRef = useRef<readonly ToolExecution[]>([])
+  const unansweredIds = useMemo(() => pendingQuestionIds.filter((id) => !answeredQuestionIds.has(id)), [answeredQuestionIds, pendingQuestionIds])
   const openQuestions = useMemo(
-    () => openQuestionTools(pendingQuestionIds.filter((id) => !answeredQuestionIds.has(id)), toolExecutions,
-      [...currentQuestionReceipts?.tools ?? [], ...shownQuestionsRef.current]),
-    [answeredQuestionIds, currentQuestionReceipts, pendingQuestionIds, toolExecutions],
+    () => openQuestionTools(unansweredIds, toolExecutions, [...currentQuestionReceipts?.tools ?? [], ...shownQuestionsRef.current]),
+    [currentQuestionReceipts, toolExecutions, unansweredIds],
   )
   useEffect(() => { shownQuestionsRef.current = openQuestions }, [openQuestions])
   const openQuestionIds = useMemo(() => new Set(openQuestions.map((tool) => tool.id)), [openQuestions])
@@ -917,7 +917,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const activeProviderType = activeRun ? providers.find((provider) => provider.id === activeRun.providerId)?.type : undefined
   const stepwiseRun = activeProviderType !== 'claude-code' && activeProviderType !== 'codex'
   // With another question open, even the newest one's answer names its question.
-  const directQuestionId = !activeRun && openQuestions.length === 1 && openQuestions[0]!.runId === latestRun?.id ? openQuestions[0]!.id : null
+  const directQuestionId = !activeRun && unansweredIds.length === 1 && openQuestions.find((tool) => tool.runId === latestRun?.id)?.id || null
   const terminalMessageIds = useMemo(
     () => questionTerminalMessageIds(toolExecutions, presentedQuestionIds, messages),
     [messages, presentedQuestionIds, toolExecutions],
