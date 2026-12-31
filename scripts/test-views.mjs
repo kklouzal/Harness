@@ -2499,7 +2499,7 @@ try {
     ['phone-dark', { width: 390, height: 844 }, null], ['phone-light', { width: 390, height: 844 }, 'light'], ['narrow-dark', { width: 320, height: 640 }, null]]
   const dress = (page, theme) => page.evaluate((value) => { if (value) document.documentElement.dataset.theme = value }, theme)
 
-  await scenario('One open question', 'questions', { questions: [ask('call-1', [release])], directId: 'call-1' }, () => null, async ({ page, check }) => {
+  await scenario('One open question', 'questions', { questions: [ask('call-1', [release])], directId: 'call-1' }, () => null, async ({ page, check, shot }) => {
     const card = panel(page)
     await check('the choices are described by the question, and typing is always one of them', async () => {
       const group = card.getByRole('group', { name: 'How should the release go out?' })
@@ -2555,6 +2555,7 @@ try {
       // Failed: it waits in the message queue below, and the panel says so.
       await page.evaluate(() => window.fail())
       await card.getByRole('status').filter({ hasText: 'Your answer was not sent.' }).waitFor()
+      await shot('questions-1-not-sent-desktop-dark')
       assert.equal(await card.getByRole('button', { name: 'Send answer' }).isDisabled(), true)
       // Dropped there: the same answer is still here to send again.
       await page.evaluate(() => window.refuse())
@@ -2608,6 +2609,7 @@ try {
       const box = card.getByRole('textbox', { name: 'Your answer' })
       await box.fill('x'.repeat(20_000))
       await card.getByRole('alert').filter({ hasText: /Your answers together are too long for one message \(20,000 characters\)\.\s+Shorten what you typed by \d+ or more\./ }).waitFor()
+      await shot('questions-3-too-long-desktop-dark')
       const excess = Number(/by (\d+) or more/.exec(await card.getByRole('alert').textContent())[1])
       await box.fill('x'.repeat(20_000 - excess))
       await card.getByRole('alert').waitFor({ state: 'detached' })
