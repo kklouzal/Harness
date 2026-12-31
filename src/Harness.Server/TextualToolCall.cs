@@ -42,7 +42,8 @@ internal static class TextualToolCall
     // ToolNames are canonical advertised names (never model text), in first-seen
     // order without duplicates; Defects are the fixed structural descriptions above.
     // EnvelopeCount is the number of calls: a DSML block has one per invoke.
-    // UnknownTool is the first name that is no advertised tool, as the model wrote it; the names after it are not read.
+    // UnknownTool is the first name that is no advertised tool, as the model wrote it but on one line and no longer than a
+    // tool's name can be; the names after it are not read.
     internal sealed record Detection(int EnvelopeCount, IReadOnlyList<string> ToolNames, IReadOnlyList<string> Defects,
         bool Dsml = false, string? UnknownTool = null);
 
@@ -63,7 +64,7 @@ internal static class TextualToolCall
 
     private static Detection? DetectEnvelopes(ReadOnlySpan<char> text, IReadOnlyList<HarnessToolDefinition> advertised)
     {
-        if (!text.StartsWith(Opener, StringComparison.Ordinal)) return null;
+        if (!text.StartsWith(Opener, StringComparison.Ordinal) && !text.StartsWith(FunctionOpener, StringComparison.Ordinal)) return null;
         var names = new List<string>();
         var defects = new List<string>();
         if (ReadEnvelopes(text, names, defects)) return Named(names, defects, advertised, dsml: false);
@@ -79,7 +80,7 @@ internal static class TextualToolCall
         {
             if (AdvertisedName(name, advertised) is not { } canonical)
             {
-                unknown = name;
+                unknown = TextBounds.BoundDiagnostic(name, HarnessProviderLimits.MaxToolNameLength).ReplaceLineEndings(" ");
                 break;
             }
             AddOnce(names, canonical);
@@ -91,6 +92,8 @@ internal static class TextualToolCall
     private static bool IsBrokenEnvelope(ReadOnlySpan<char> text)
     {
         if (text.EndsWith(Closer, StringComparison.Ordinal)) return true;
+        // Qwen's coder models can leave the opener out (vLLM's parser for them allows it). Then only a whole call counts.
+        if (!text.StartsWith(Opener, StringComparison.Ordinal)) return text.EndsWith(FunctionCloser, StringComparison.Ordinal);
         var position = 0;
         SkipRepeated(text, ref position, Opener);
         // "<tool_call> is the tag …" is a sentence.
@@ -163,7 +166,7 @@ internal static class TextualToolCall
     private static string Calls(Detection detection)
     {
         var names = detection.ToolNames.Select(name => $"`{name}`");
-        if (detection.UnknownTool is { } unknown) names = names.Append($"the unknown tool '{TextBounds.BoundDiagnostic(unknown, 100)}'");
+        if (detection.UnknownTool is { } unknown) names = names.Append($"the unknown tool '{unknown}'");
         var listed = string.Join(", ", names);
         return (detection.EnvelopeCount, listed.Length) switch
         {

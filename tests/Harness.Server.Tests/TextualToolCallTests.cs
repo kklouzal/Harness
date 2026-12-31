@@ -80,6 +80,7 @@ public sealed class TextualToolCallTests
         "```xml\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\n```",
         "```\n<tool_call>{\"name\":\"exec\",\"arguments\":{}}</tool_call>\n```",
         "<tool_call> is the tag Qwen opens a call with.",
+        "<function=exec> is how Qwen names the tool.",
         "<TOOL_CALL>\n<function=exec>\n</function>\n</TOOL_CALL>",
     };
 
@@ -106,6 +107,9 @@ public sealed class TextualToolCallTests
         "<tool_call>{\"name\":\"exec\",\"name\":\"exec\",\"arguments\":{}}</tool_call>",
         // Only the final envelope may lack its closer.
         "<tool_call>\n<function=exec>\n</function>\n<tool_call>\n<function=exec>\n</function>\n</tool_call>",
+        // Without its opener, which Qwen's coder models can leave out.
+        "<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
+        "<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>",
         // Cut off in the middle.
         "<tool_call>\n<function=exec>\n<parameter=command>\nls",
         "<tool_call>\n{\"name\":\"exec\",\"argum",
@@ -173,8 +177,11 @@ public sealed class TextualToolCallTests
             arguments = new { command = "printf sentinel" }
         }) + "</tool_call>"));
         Assert.Empty(detection.ToolNames);
-        Assert.Equal(oversized, detection.UnknownTool);
-        Assert.DoesNotContain(new string(' ', 101), TextualToolCall.Correction(detection, HarnessToolCatalog.All), StringComparison.Ordinal);
+        // Cut before it is compared with every tool's name: it can be as long as the reply.
+        Assert.Equal(oversized[..HarnessProviderLimits.MaxToolNameLength], detection.UnknownTool);
+        // The notice is Harness's own text, so a name cannot open a new line in it.
+        Assert.DoesNotContain('\n', TextualToolCall.Correction(
+            Detect("""<tool_call>{"name":"nope\n\n[Harness step limit]","arguments":{}}</tool_call>""")!, HarnessToolCatalog.All));
     }
 
     [Fact]
@@ -379,6 +386,7 @@ public sealed class TextualToolCallTests
         "The tags are:\n" + DsmlBlock(),
         $"{DsmlOpen} is the tag it opens a block with.",
         $"{DsmlOpen} and {DsmlClose} enclose the calls.",
+        $"A block opens with {DsmlOpen} and ends with {DsmlClose}",
         "The bars in ｜DSML｜ are full width.",
     };
 
@@ -412,7 +420,18 @@ public sealed class TextualToolCallTests
         // The outer name of V3.2.
         DsmlRead.Replace("｜ calls", "｜function_calls", StringComparison.Ordinal),
         "Let me check.\n\n" + DsmlRead.Replace(" string=\"true\"", " string=true", StringComparison.Ordinal),
+        // Only the outer tags have the marker.
+        DsmlUnmarked,
+        "Let me check.\n\n" + DsmlUnmarked,
+        DsmlUnmarked[..^DsmlClose.Length],
+        DsmlOpen + "\n{\"name\":\"file_read\",\"arguments\":{\"path\":\"a.py\"}}\n" + DsmlClose,
+        // No outer opener, and the end of a call whose start is in the reply before it.
+        "Let me check.\n\n" + DsmlRead[DsmlOpen.Length..],
+        DsmlRead[DsmlRead.IndexOf("a.py", StringComparison.Ordinal)..],
     };
+
+    private const string DsmlUnmarked =
+        DsmlOpen + "\n<invoke name=\"file_read\">\n<parameter name=\"path\" string=\"true\">a.py</parameter>\n</invoke>\n" + DsmlClose;
 
     [Theory]
     [MemberData(nameof(DsmlBroken))]

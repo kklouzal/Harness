@@ -74,7 +74,7 @@ An OpenAI-compatible server parses tool calls out of the model's text. When its 
 What the markup says does not decide whether it is a call:
 
 - **A tool that does not exist** (or is not advertised to this run) is a common reason for a server to leave a call as text. The correction then names it and the closest advertised tools, as the result of a structured call to an unknown tool does.
-- **Broken markup.** A reply that is only tool-call markup, but not readable (a mangled or missing tag, no name, cut off in the middle), is answered with "broken markup" and no tool name. For envelopes, the reply opens with `<tool_call>` and either ends with `</tool_call>` or has no closer at all; for DSML, see below.
+- **Broken markup.** A reply that is only tool-call markup, but not readable (a mangled or missing tag, no name, cut off in the middle), is answered with "broken markup" and no tool name. For envelopes, the reply opens with `<tool_call>` and either ends with `</tool_call>` or has no closer at all; without its opener, which Qwen's coder models can leave out, it is a whole `<function=…>…</function>`. For DSML, see below.
 
 It also recognizes DeepSeek's DSML block ([`DsmlToolCallBlock.cs`](../src/Harness.Server/DsmlToolCallBlock.cs)), in the V4.1 form shown here and in V4's, which has no space after the second bar and names the outer tag `tool_calls`:
 
@@ -89,7 +89,7 @@ It also recognizes DeepSeek's DSML block ([`DsmlToolCallBlock.cs`](../src/Harnes
 - **Spacing.** Any white space, or none, is accepted after the second bar and between tags, because wrong spacing is one reason a server rejects a block. A block can hold several invokes.
 - **Prose before it.** A complete block that ends the reply counts after ordinary prose too, also when that prose leaves a quote, a backtick or a code fence open: a server that skips quoted text can then take the real call for an example. The `<tool_call>` envelopes keep the stricter rule.
 - **Examples.** A block that anything follows is an ordinary answer. That covers one in a closed code fence (the closing fence follows it), in quotes, or in the middle of an explanation. So is a sentence that only names the tags.
-- **Broken blocks.** DeepSeek also mixes up its own format: in production (December 2026) it called a tool `read`, wrote `file_read` as the name of a parameter that it never closed, and the run ended with that text as its answer. Markup that ends the reply, or is the whole reply cut off, therefore counts even when it is no readable block, also with other bars, other letter case or another outer name (V3.2's `function_calls`).
+- **Broken blocks.** DeepSeek also mixes up its own format: in production (December 2026) it called a tool `read`, wrote `file_read` as the name of a parameter that it never closed, and the run ended with that text as its answer. Markup that ends the reply, or is the whole reply cut off, therefore counts even when it is no readable block, also with other bars, other letter case, another outer name (V3.2's `function_calls`), no outer opener, or inner tags without the marker.
 - **Missing closer.** The outer closing tag may be missing, reported as a defect, only when the block is the whole reply.
 - **Values.** A parameter value can itself hold DSML, even a whole block. A value ends at the first closing tag from which the rest of the reply still reads as the block. This is settled in one pass over the tags, so a large reply costs linear time.
 

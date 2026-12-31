@@ -148,13 +148,8 @@ internal static class ToolCallNormalizer
             && candidate.Zip(tokens).All(pair => EquivalentToken(pair.First, pair.Second))).ToArray();
     }
 
-    internal static string UnknownToolError(string providerLabel, string name, NameResolution resolution)
-    {
-        var builder = new StringBuilder()
-            .Append(providerLabel).Append(" requested unknown tool '")
-            .Append(TextBounds.BoundDiagnostic(name, 100)).Append("'. ").Append(UnknownToolAdvice(name, resolution));
-        return builder.ToString();
-    }
+    internal static string UnknownToolError(string providerLabel, string name, NameResolution resolution) =>
+        $"{providerLabel} requested unknown tool '{TextBounds.BoundDiagnostic(name, 100)}'. {UnknownToolAdvice(name, resolution)}";
 
     // What to call instead of a tool that does not exist.
     internal static string UnknownToolAdvice(string name, NameResolution resolution)

@@ -83,9 +83,9 @@ internal static class DsmlToolCallBlock
         var first = tags[0];
         var last = tags[^1];
         var ends = last.End == text.Length;
-        // The whole reply. "<｜DSML｜ calls> is the tag …" is a sentence.
-        if (first.Start == 0 && !first.Closer && (tags.Count == 1 ? ends : text[first.End..tags[1].Start].IsWhiteSpace())
-            && (ends || !tags.Exists(tag => tag.Closer && tag.Kind == first.Kind))) return true;
+        // The whole reply, also cut off.
+        if (first.Start == 0 && !first.Closer
+            && (ends || HoldsCall(text[first.End..]) && !tags.Exists(tag => tag.Closer && tag.Kind == first.Kind))) return true;
         if (!ends || !last.Closer) return false;
         // After prose: from the opener that pairs with the final closer, which must not be only named ("a block ends with …").
         var depth = 0;
@@ -94,11 +94,19 @@ internal static class DsmlToolCallBlock
             if (tags[index].Kind != last.Kind) continue;
             if (tags[index].Closer) depth++;
             else if (--depth == 0)
-                return last.Kind != MarkupKind.Outer
-                    || !tags[index + 1].Closer && text[tags[index].End..tags[index + 1].Start].IsWhiteSpace();
+            {
+                if (last.Kind != MarkupKind.Outer || HoldsCall(text[tags[index].End..last.Start])) return true;
+                break;
+            }
         }
-        return false;
+        // The opener is missing, or in the reply before this one (cut at the output limit). Two closers in a row are no
+        // sentence either.
+        return tags.Count > 1 && tags[^2].Closer && text[tags[^2].End..last.Start].IsWhiteSpace();
     }
+
+    // What follows an opener: other tags (a model can leave the marker out of them) or JSON, and not the words of a sentence
+    // ("<｜DSML｜ calls> is the tag …").
+    private static bool HoldsCall(ReadOnlySpan<char> text) => text.TrimStart() is ['<' or '{', ..];
 
     // Anything between angle brackets that opens with the marker, whatever the bars, the case and the rest of it.
     private static List<Markup> ReadMarkup(ReadOnlySpan<char> text)
