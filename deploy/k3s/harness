@@ -208,7 +208,7 @@ ExecStart=/usr/bin/mount --make-rshared /
 WantedBy=sysinit.target
 UNIT
   systemctl daemon-reload
-  systemctl enable -q harness-shared-mounts && systemctl restart harness-shared-mounts || die "the mounts of this machine could not be shared"
+  if ! { systemctl enable -q harness-shared-mounts && systemctl restart harness-shared-mounts; }; then die "the mounts of this machine could not be shared"; fi
   ok "containers can use this machine's mounts"
 }
 
@@ -693,7 +693,7 @@ cmd_install() {
   # installed command may be older than the script that calls it (deploy/windows/harness.ps1).
   local outside; outside=${HARNESS_LAN:-$(site_get OUTSIDE || true)}
   if [[ -n $outside ]]; then
-    [[ $outside == */* ]] && lan=$(network_of "$outside") || die "HARNESS_LAN is an address with its network, for example 192.168.1.20/24"
+    if [[ $outside != */* ]] || ! lan=$(network_of "$outside"); then die "HARNESS_LAN is an address with its network, for example 192.168.1.20/24"; fi
     site_set OUTSIDE "$outside"
   fi
   site_set REGISTRY "$REGISTRY"
