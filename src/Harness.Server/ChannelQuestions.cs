@@ -317,12 +317,13 @@ internal static partial class ChannelQuestions
     }
 
     /// <summary>
-    /// Whether the question's card is what a message directly follows: the card was there before it, and nobody, the agent
-    /// included, wrote anything at that address in between. Otherwise a "2" or "Yes" can be about something else: it was written
-    /// before the question and waited for the run that asked it, or it answers another person, or the agent's later words.
+    /// Whether a card is what a message directly follows: that of the question of a call, or of a request for input or approval
+    /// (<see cref="ChannelMcpElicitations"/>), by its id. The card was there before it, and nobody, the agent included, wrote
+    /// anything at that address in between. Otherwise a "2" or "Yes" can be about something else: it was written before the
+    /// question and waited for the run that asked it, or it answers another person, or the agent's later words.
     /// </summary>
-    private static async Task<bool> FollowsCardAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        ChannelInboundReceipt receipt, Guid question, CancellationToken token)
+    internal static async Task<bool> FollowsCardAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        ChannelInboundReceipt receipt, Guid asked, CancellationToken token)
     {
         static string SameAddress(string alias) => $"""
             {alias}.owner_user_id=current.owner_user_id AND {alias}.account_id=current.account_id
@@ -332,8 +333,9 @@ internal static partial class ChannelQuestions
             """;
         await using var command = new NpgsqlCommand($"""
             SELECT EXISTS (SELECT 1 FROM channel_inbound_events current
-                JOIN channel_outbox card ON {SameAddress("card")} AND card.source_elicitation_id IS NULL
-                    AND card.presentation->>'kind'='question' AND card.presentation->'question'->>'id'=@question
+                JOIN channel_outbox card ON {SameAddress("card")} AND card.presentation->>'kind'='question'
+                    AND (card.source_elicitation_id=@asked
+                        OR card.source_elicitation_id IS NULL AND card.presentation->'question'->>'id'=replace(@asked::text, '-', ''))
                     AND card.dispatched_at < current.created_at
                 WHERE current.id=@id AND current.owner_user_id=@owner
                   AND NOT EXISTS (SELECT 1 FROM channel_outbox later WHERE {SameAddress("later")} AND later.id<>card.id
@@ -341,7 +343,7 @@ internal static partial class ChannelQuestions
                   AND NOT EXISTS (SELECT 1 FROM channel_inbound_events said WHERE {SameAddress("said")} AND said.id<>current.id
                       AND said.kind='message' AND said.created_at >= card.dispatched_at AND said.created_at <= current.created_at));
             """, connection, transaction);
-        command.Parameters.AddWithValue("question", question.ToString("N"));
+        command.Parameters.AddWithValue("asked", asked);
         command.Parameters.AddWithValue("id", receipt.Id);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         return (bool)(await command.ExecuteScalarAsync(token))!;

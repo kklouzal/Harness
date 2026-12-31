@@ -22,7 +22,7 @@ internal static class ChannelDeviceConfirmations
     internal static IReadOnlyList<Choice> Choices(IReadOnlyList<DeviceConfirmationFinding> findings, bool onceOnly)
     {
         var (conversation, folders) = DeviceConfirmationFinding.Scopes(findings, onceOnly);
-        var choices = new List<Choice> { new("once", "Approve once", "Run this call once", "once", null) };
+        var choices = new List<Choice> { new("once", "Approve once", "Run this call once (or type \"yes\")", "once", null) };
         if (conversation)
         {
             // Name the folders the grant covers, as the web card does, when they fit a description.
@@ -31,7 +31,7 @@ internal static class ChannelDeviceConfirmations
                 granted.Length <= ChannelPresentationContract.MaxChoiceDescriptionCharacters ? granted : "Also run later deletes in the same folders here",
                 "conversation", null));
         }
-        var deny = new Choice("decline", "Deny", "Nothing is run", "decline", null);
+        var deny = new Choice("decline", "Deny", "Nothing is run (or type \"no\")", "decline", null);
         var labels = new HashSet<string>([.. choices.Select(choice => choice.Label), deny.Label], StringComparer.OrdinalIgnoreCase);
         foreach (var folder in folders)
         {
@@ -48,15 +48,19 @@ internal static class ChannelDeviceConfirmations
         return choices;
     }
 
-    /// <summary>The choice a reply names: its number or label typed, or a selected control's label (its id when Cloak lost the labels).</summary>
+    /// <summary>
+    /// The choice a reply names: its number or label typed, or a selected control's label (its id when Cloak lost the labels). A typed
+    /// "yes" is the smallest approval, for this call alone, and "no" denies it.
+    /// </summary>
     internal static Choice? Match(IReadOnlyList<Choice> choices, string? content, bool selected)
     {
         var text = content?.Trim();
         if (string.IsNullOrEmpty(text)) return null;
         if (!selected && int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var number))
             return number >= 1 && number <= choices.Count ? choices[number - 1] : null;
+        var id = selected ? text : text.ToLowerInvariant() switch { "yes" => "once", "no" => "decline", _ => null };
         return choices.FirstOrDefault(choice => string.Equals(choice.Label, text, StringComparison.OrdinalIgnoreCase))
-            ?? (selected ? choices.FirstOrDefault(choice => choice.Id == text) : null);
+            ?? choices.FirstOrDefault(choice => choice.Id == id);
     }
 
     /// <summary>
@@ -75,12 +79,12 @@ internal static class ChannelDeviceConfirmations
         var choices = Choices(request.Findings, request.OnceOnly);
         UserQuestion Ask(string prompt) => new(request.Id.ToString("D"), prompt,
             [.. choices.Select(choice => new UserQuestionChoice(choice.Id, choice.Label, choice.Description))]);
-        var budget = Math.Min(ChannelMcpElicitations.MaxQuestionTextCharacters - ChannelPresentationContract.QuestionFallback(Ask("")).Length,
+        var budget = Math.Min(ChannelMcpElicitations.MaxQuestionTextCharacters - ChannelPresentationContract.QuestionFallback(Ask(""), channelMessage: true).Length,
             ChannelPresentationContract.MaxQuestionPromptCharacters);
         var question = Ask(Prompt(budget));
         var footer = $"Declined if not answered by {deadline}";
         var asked = new ChannelOutboxStore.ChannelPresentationProjection(
-            $"{ChannelPresentationContract.QuestionFallback(question)}\n\nIf it is not answered by {deadline}, it is declined and nothing is run. You can also answer it in the Harness web UI.",
+            $"{ChannelPresentationContract.QuestionFallback(question, channelMessage: true)}\n\nIf it is not answered by {deadline}, it is declined and nothing is run. You can also answer it in the Harness web UI.",
             new(ChannelPresentationKind.Question, title,
                 TextBounds.Ellipsize($"Harness needs your confirmation before this runs on {node}", ChannelPresentationContract.MaxSummaryCharacters), [],
                 Tone: ChannelPresentationTone.Warning, Question: question, Footer: footer));

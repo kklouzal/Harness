@@ -337,7 +337,7 @@ public sealed class DeviceConfirmationTests
         var (question, notice) = ChannelDeviceConfirmations.Present(Created([Outside], false, new string('s', 5_000)));
         ChannelPresentationContract.Validate(question.Presentation!);
         ChannelPresentationContract.Validate(notice.Presentation!);
-        Assert.True(ChannelPresentationContract.QuestionFallback(question.Presentation!.Question!).Length <= ChannelMcpElicitations.MaxQuestionTextCharacters);
+        Assert.True(ChannelPresentationContract.QuestionFallback(question.Presentation!.Question!, channelMessage: true).Length <= ChannelMcpElicitations.MaxQuestionTextCharacters);
         Assert.Equal(5, question.Presentation!.Question!.Choices.Count);
         Assert.Contains("12:30 UTC", question.Content);
         Assert.Null(notice.Presentation!.Question);

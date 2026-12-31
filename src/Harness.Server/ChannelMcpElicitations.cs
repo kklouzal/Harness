@@ -101,12 +101,12 @@ internal static partial class ChannelMcpElicitations
             string Prompt(string message) => $"MCP server '{server}' asks: {message}{context}";
             UserQuestion Ask(string prompt) => new(request.Id.ToString("D"), prompt,
                 [.. simple.Choices.Select(choice => new UserQuestionChoice(choice.Id, choice.Label, choice.Description))]);
-            var budget = MaxQuestionTextCharacters - ChannelPresentationContract.QuestionFallback(Ask(Prompt(""))).Length;
+            var budget = MaxQuestionTextCharacters - ChannelPresentationContract.QuestionFallback(Ask(Prompt("")), channelMessage: true).Length;
             var prompt = TextBounds.Ellipsize(Prompt(TextBounds.Ellipsize(request.Message, Math.Max(budget, 100))),
                 ChannelPresentationContract.MaxQuestionPromptCharacters);
             var question = Ask(prompt);
             return new(
-                $"{ChannelPresentationContract.QuestionFallback(question)}\n\nIf it is not answered by {deadline}, it is declined. You can also answer it in the Harness web UI.",
+                $"{ChannelPresentationContract.QuestionFallback(question, channelMessage: true)}\n\nIf it is not answered by {deadline}, it is declined. You can also answer it in the Harness web UI.",
                 new(ChannelPresentationKind.Question, title,
                     TextBounds.Ellipsize(prompt.Split('\n', 2)[0].Trim(), ChannelPresentationContract.MaxSummaryCharacters), [],
                     Tone: ChannelPresentationTone.Informational, Question: question,
@@ -199,8 +199,8 @@ internal static partial class ChannelMcpElicitations
 
     /// <summary>
     /// Resolves an inbound text message of an authorized route (its conversation) that answers a
-    /// request presented in this channel: a control of the request's question, or a typed number
-    /// or label while exactly one question is pending at the address, or in a reply to the request's message. A device
+    /// request presented in this channel: a control of the request's question, a typed number or label in a reply to the
+    /// request's message, or one as the next message after it while exactly one question is pending at the address. A device
     /// confirmation is answered by <see cref="ChannelDeviceConfirmations.AnswerAsync"/>. An MCP
     /// answer is sent through <paramref name="service"/> in one transaction with the event's
     /// finish and its confirming reply (<see cref="AnswerOutcome.Finished"/>), after
@@ -308,6 +308,11 @@ internal static partial class ChannelMcpElicitations
                         choice = Match(question, receipt.Content, selected: false);
                     }
                 }
+                // Without a control or a reply only the very next message is unmistakable: a "yes" to somebody else, or to the
+                // agent's later words, must not approve a call.
+                if ((choice is not null || deviceChoice is not null) && named is null
+                    && !await ChannelQuestions.FollowsCardAsync(connection, ownerDb.Transaction, receipt, device?.Id ?? target!.Id, token))
+                    (choice, deviceChoice) = (null, null);
                 // Not an answer: it keeps its place behind the earlier messages of its address.
                 if (choice is null && deviceChoice is null) return earlierWaiting ? new(AnswerOutcome.Requeue) : Answer.None;
             }

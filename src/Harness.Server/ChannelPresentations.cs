@@ -156,7 +156,8 @@ internal static class ChannelPresentationContract
 
     /// <summary>
     /// A question as plain text. <paramref name="channelMessage"/>: it is sent as a message of a text channel, where words of
-    /// one's own are an answer only as a reply to that message (docs/channels.md#answering-a-question), so it says so.
+    /// one's own are an answer only as a reply to that message, and a choice only there or as the next message
+    /// (docs/channels.md#answering-a-question), so it says so.
     /// </summary>
     internal static string QuestionFallback(UserQuestion question, bool channelMessage = false)
     {
@@ -175,9 +176,9 @@ internal static class ChannelPresentationContract
         }
         lines.Add("");
         var numbers = question.AllowMultiple ? "one or more numbers separated by commas" : "one number";
-        lines.Add(!question.AllowCustomResponse ? $"Reply with {numbers}."
-            : channelMessage ? $"Answer with {numbers} as the next message here, or reply to this message in your own words.{SkipHint()}"
-            : $"Answer with {numbers}, or in your own words.");
+        lines.Add(!channelMessage ? $"Answer with {numbers}, or in your own words."
+            : $"Answer with {numbers} as the next message here, or " +
+              (question.AllowCustomResponse ? "reply to this message in your own words." : "as a reply to this message.") + SkipHint());
         return string.Join('\n', lines);
 
         string SkipHint() => question.AllowSkip ? $" Send \"{ChannelQuestions.Skip}\" to leave this question out." : "";

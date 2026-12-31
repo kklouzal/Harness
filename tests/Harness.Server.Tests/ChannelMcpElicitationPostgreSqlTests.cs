@@ -228,6 +228,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 answered = Ask(fixture, Form("Proceed with the rollout?",
                     """{"type":"object","properties":{"confirm":{"type":"boolean","title":"Proceed"}}}"""), token);
                 id = await PendingAsync(fixture, "Proceed with the rollout?");
+                await SentAsync(fixture, id, "card-proceed");
                 var numbered = await ReceiveAndProcessAsync(fixture, Envelope("yes", "allowed", "1"), token);
                 response = await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
                 Assert.Equal(("accept", JsonValueKind.True), (response.Action, response.Content!["confirm"].ValueKind));
@@ -236,6 +237,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 // Decline by its number, cancel by its label (ignoring case).
                 answered = Ask(fixture, Form("Which region?", EnumSchema), token);
                 id = await PendingAsync(fixture, "Which region?");
+                await SentAsync(fixture, id, "card-region");
                 var decline = await ReceiveAndProcessAsync(fixture, Envelope("decline", "allowed", "3"), token);
                 response = await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
                 Assert.Equal("decline", response.Action);
@@ -243,6 +245,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("Declined the request from MCP server 'deploy'.", await Reply(fixture, decline.Id));
                 answered = Ask(fixture, Form("Which region now?", EnumSchema), token);
                 id = await PendingAsync(fixture, "Which region now?");
+                await SentAsync(fixture, id, "card-region-now");
                 var cancel = await ReceiveAndProcessAsync(fixture, Envelope("cancel", "allowed", "cancel REQUEST"), token);
                 Assert.Equal("cancel", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
                 Assert.Equal("Cancelled the request from MCP server 'deploy'.", await Reply(fixture, cancel.Id));
@@ -308,6 +311,32 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", fixture.ConversationId));
                 Assert.Equal("Ship the release", await ScalarAsync<string>(cs, "SELECT string_agg(content, '|') FROM messages WHERE run_id=@id AND role='user'", fixture.RunId));
                 Assert.Equal("received", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
+            });
+
+        // A "yes" to somebody else, or one written before the request was shown, must not approve a call.
+        [PostgreSqlFact]
+        public async Task ATypedAnswerIsTheNextMessageAfterTheRequestOrAReplyToIt() =>
+            await RunElicitationFixtureAsync("next", async (fixture, token) =>
+            {
+                async Task OrdinaryAsync(string id, string text)
+                {
+                    var said = await ReceiveAndProcessAsync(fixture, Envelope(id, "allowed", text), token);
+                    Assert.StartsWith("received/waiting_for_", await Disposition(fixture, said.Id), StringComparison.Ordinal);
+                    await ExecuteAsync(fixture.ConnectionString, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
+                        said.Id, fixture.OwnerId);
+                }
+                var answered = Ask(fixture, Form("Proceed with the rollout?",
+                    """{"type":"object","properties":{"confirm":{"type":"boolean","title":"Proceed"}}}"""), token);
+                var request = await PendingAsync(fixture, "Proceed with the rollout?");
+                await OrdinaryAsync("before", "Yes");
+                await SentAsync(fixture, request, "card");
+                await OrdinaryAsync("between", "What does it change?");
+                await OrdinaryAsync("after", "yes");
+                await OrdinaryAsync("number", "1");
+                Assert.False(answered.IsCompleted);
+                var reply = await ReceiveAndProcessAsync(fixture, Envelope("reply", "allowed", "yes") with { RepliedTo = new("card", "bot", DateTime.UtcNow, "Question") }, token);
+                Assert.Equal(JsonValueKind.True, (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Content!["confirm"].ValueKind);
+                Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, reply.Id));
             });
 
         // A per-account MCP server on a multi-user channel (docs/mcp.md#per-account-credentials): the conversation runs as
