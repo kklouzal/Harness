@@ -406,7 +406,7 @@ function Register-Background([string]$TaskName, [string]$Internal, [string]$User
     $task.Settings.StopIfGoingOnBatteries = $false
     $action = $task.Actions.Create(0)
     $action.Path = $WindowsPowerShell
-    $action.Arguments = Join-Argument @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Root 'harness.ps1'), $Internal)
+    $action.Arguments = Join-Argument @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Root 'harness.ps1'), $Internal)
     if (-not $Once) {
         [void]$task.Triggers.Create(8) # when Windows starts
         $again = $task.Triggers.Create(1) # and every minute, in case it ended
@@ -472,7 +472,8 @@ printf '%s\n' "$KEY" >/root/.ssh/authorized_keys
 ready=/etc/ssh/sshd_config.d/10-harness.conf
 if [ ! -f $ready ]; then
   export DEBIAN_FRONTEND=noninteractive
-  { apt-get -q -o DPkg::Lock::Timeout=600 update && apt-get -qy -o DPkg::Lock::Timeout=600 install openssh-server; } </dev/null
+  apt-get -q -o DPkg::Lock::Timeout=600 update </dev/null # this script is bash's own input
+  apt-get -qy -o DPkg::Lock::Timeout=600 install openssh-server </dev/null
   printf 'PasswordAuthentication no\nPermitRootLogin prohibit-password\n' >$ready.new && mv $ready.new $ready
   systemctl enable ssh
   systemctl restart ssh
@@ -482,6 +483,7 @@ for second in $(seq 60); do
   [ -z "$address" ] || break
   sleep 1
 done
+[ -n "$address" ] || { echo 'WSL gave Linux no network address'; exit 1; }
 echo "$address $(cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
 '@
 
@@ -556,13 +558,15 @@ function Invoke-LinuxStart {
 
 # Shuts Linux down in order, and keeps it off until it is started again.
 function Invoke-LinuxStop {
-    if ((Get-TaskState $LinuxTask) -eq 'Running') {
-        try { Connect-Linux 1; [void](Invoke-Guest 'systemctl poweroff') } catch { Show-Info 'Linux does not answer, so it is turned off.' }
-        Disable-ScheduledTask -TaskName $LinuxTask | Out-Null
+    $running = (Get-TaskState $LinuxTask) -eq 'Running'
+    $answers = $false
+    if ($running) { try { Connect-Linux 1; $answers = $true } catch { Show-Info 'Linux does not answer, so it is turned off.' } }
+    Disable-ScheduledTask -TaskName $LinuxTask | Out-Null # before the shutdown: every minute the task starts a Linux that has ended
+    if ($answers) {
+        [void](Invoke-Guest 'systemctl poweroff')
         for ($second = 0; $second -lt 180 -and (Test-Path (Join-Path $script:Setting.Folder 'address')); $second += 2) { Start-Sleep -Seconds 2 }
-        Stop-ScheduledTask -TaskName $LinuxTask
     }
-    else { Disable-ScheduledTask -TaskName $LinuxTask | Out-Null }
+    if ($running) { Stop-ScheduledTask -TaskName $LinuxTask }
 }
 
 # Waits until Linux has said where it is, and answers there.
@@ -764,6 +768,15 @@ function Install-Command {
     Edit-MachinePath
 }
 
+# Two at once would spoil each other's downloads and tasks: the window that goes on after the restart, and another double click.
+function Enter-Setup {
+    $first = $false
+    $lock = New-Object Threading.Mutex $true, 'Global\Harness setup', ([ref]$first) # until it is disposed of, or this program ends
+    if ($first) { return $lock }
+    $lock.Dispose()
+    throw 'Harness is being set up or removed in another window already. Go on there.'
+}
+
 function Get-StartMenuEntry { Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Harness.url' }
 
 # The authority Harness made for its own HTTPS certificate. Nothing when it cannot be read.
@@ -933,7 +946,7 @@ function Invoke-Install($Option) {
     Connect-Linux 20
     Show-Good "Linux is running at $script:Address"
     Sync-Network
-    Show-Good 'this computer passes what your network asks of Harness on to it'
+    Show-Good 'what your network asks of Harness is passed on to it'
 
     Invoke-LinuxInstaller
     $link = Get-SignInLink
@@ -957,7 +970,7 @@ function Invoke-LinuxInstaller {
     $command = 'harness'
     if ((Invoke-Guest 'test -x /usr/local/bin/harness').ExitCode) {
         $installer = Join-Path $Private 'linux-installer'
-        if (Test-Path $installer) { Remove-Item $installer }
+        Remove-Item "$installer*" # also a part of an older one, which would be completed with the present one
         Save-Download -What 'the installer for Linux' -Url $InstallerUrl -Path $installer
         if (-not (Copy-Guest $installer 'harness:harness-installer')) { throw 'The installer could not be copied into Linux. Run this again.' }
         Remove-Item $installer
@@ -1191,8 +1204,10 @@ function Invoke-Main([string]$Name, [string[]]$With, $Option) {
         $strange = @($With | Where-Object { $_ -notmatch '^[A-Za-z0-9._-]+$' })
         if ($strange) { Show-Problem "not understood: $($strange -join ' ')"; return 64 }
     }
+    $setup = $null
     try {
         if (-not (Test-Elevated)) { Invoke-Elevated -Name $Name -With $With -Option $Option; return $Elsewhere }
+        if ($Name -in 'install', 'uninstall') { $setup = Enter-Setup }
         Read-Setting
         if ($Name -eq 'install') { if ($With) { throw "not understood: $($With -join ' ') (see: harness help)" } }
         elseif (-not $script:Setting) { throw 'Harness is not installed on this computer.' }
@@ -1219,6 +1234,7 @@ function Invoke-Main([string]$Name, [string[]]$With, $Option) {
         Write-Verbose $_.ScriptStackTrace
         1
     }
+    finally { if ($setup) { $setup.Dispose() } }
 }
 
 # Dot-sourcing (tests) defines the functions without running a command.
@@ -1226,6 +1242,6 @@ if ($MyInvocation.InvocationName -ne '.') {
     $code = Invoke-Main -Name $Command -With @($Argument) -Option @{
         Name = $Name; Admin = $Admin; MemoryGB = $MemoryGB; DiskFolder = $DiskFolder; Given = @($PSBoundParameters.Keys)
     }
-    if ($Window) { [void](Read-Host 'Press Enter to close this window') }
+    if ($Window -and $code -ne $Elsewhere) { [void](Read-Host 'Press Enter to close this window') }
     exit $code
 }

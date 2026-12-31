@@ -401,7 +401,8 @@ Describe 'the commands' {
         }
         It 'stops for good, says so, and starts again' {
             Invoke-Test 'stop' | Should -Be 0
-            $Pc.Tasks[$LinuxTask] | Should -Be 'Disabled'; $Pc.Guest[-1] | Should -Be 'systemctl poweroff'
+            $Pc.Tasks[$LinuxTask] | Should -Be 'Disabled'
+            Get-CallIndex 'disable Harness' | Should -BeLessThan (Get-CallIndex 'guest systemctl poweroff')
             foreach ($command in 'status', 'doctor', 'upgrade', 'logs', 'backup', 'shell') {
                 $script:Said = ''
                 Invoke-Test $command | Should -Be 1; $Said | Should -Match 'harness start'
