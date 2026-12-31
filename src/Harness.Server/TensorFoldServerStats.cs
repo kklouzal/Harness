@@ -263,7 +263,7 @@ internal sealed class TensorFoldServerStatsReader(
             string? name = null;
             try { if (kind.ValueKind == JsonValueKind.String) name = kind.GetString(); }
             catch (InvalidOperationException) { } // malformed escaped text is an invalid reading
-            if (name != "tensorfold.stats") throw new StatsFormatException("unexpected object type");
+            if (name is not ("providerone.stats" or "tensorfold.stats")) throw new StatsFormatException("unexpected object type");
         }
         if (Optional(root, "schema_version") is not { ValueKind: JsonValueKind.Number } version
             || !version.TryGetInt32(out var schema))

@@ -221,7 +221,7 @@ internal sealed class TensorFoldContextService(
     {
         if (!health.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True
             || !health.TryGetProperty("backend", out var backend) || backend.ValueKind != JsonValueKind.String
-            || ReadText(backend) != "tensorfold"
+            || !TensorFoldEndpoint.IsServerName(ReadText(backend))
             || !health.TryGetProperty("context_length", out var context)
             || context.ValueKind != JsonValueKind.Number || !context.TryGetInt32(out var maximum) || maximum <= 0)
             throw new ProviderContextDiagnosticException("TensorFold health metadata has no valid runtime context maximum.");

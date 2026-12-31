@@ -8,9 +8,11 @@ namespace Harness.Server.Tests;
 public sealed class TensorFoldContextServiceTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task MetadataRequiresExactTokenizerSupportWithoutOptionalThinkingDiscovery(bool tokenizerInstalled)
+    [InlineData(false, "tensorfold")]
+    [InlineData(true, "tensorfold")]
+    [InlineData(true, "providerone")]
+    public async Task MetadataRequiresExactTokenizerSupportWithoutOptionalThinkingDiscovery(
+        bool tokenizerInstalled, string backend)
     {
         var factory = new TensorFoldTestHttpClientFactory((request, _) => Task.FromResult(
             request.RequestUri!.AbsolutePath switch
@@ -18,7 +20,7 @@ public sealed class TensorFoldContextServiceTests
                 "/prefix/v1/models" => TensorFoldTestHttpClientFactory.Json(
                     "{\"data\":[{\"id\":\"selected-model\",\"n_ctx_train\":262144}]}"),
                 "/prefix/health" => TensorFoldTestHttpClientFactory.Json(
-                    "{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":8192}"),
+                    "{\"ok\":true,\"backend\":\"" + backend + "\",\"context_length\":8192}"),
                 "/prefix/v1/tokenize" when tokenizerInstalled => TensorFoldTestHttpClientFactory.TokenCount(12),
                 "/prefix/v1/tokenize" => new HttpResponseMessage(HttpStatusCode.NotFound),
                 _ => throw new InvalidOperationException("Metadata must not run optional thinking discovery.")
@@ -42,6 +44,7 @@ public sealed class TensorFoldContextServiceTests
 
     [Theory]
     [InlineData("{\"ok\":true,\"backend\":42,\"context_length\":8192}")]
+    [InlineData("{\"ok\":true,\"backend\":\"another-server\",\"context_length\":8192}")]
     [InlineData("{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":\"8192\"}")]
     [InlineData("{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":0}")]
     [InlineData("{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":-1}")]

@@ -220,6 +220,10 @@ separate provider type (`tensorfold`), with its own server contract. It can be s
 independently for chat, skill learning, compaction, and memory curation. Embeddings,
 speech, and image generation use their own providers.
 
+The server is called **ProviderOne** since 2026-12-31. This provider type serves both: a server names itself
+`tensorfold` or `providerone` in `/health`, in the `object` of its statistics (`….stats`) and in the block of each reply, and
+Harness reads either name. Nothing has to be set again after the server is updated.
+
 TensorFold supplies OpenAI chat/tool and structured-output APIs and supports image and video data
 URLs when launched with `--vision` and a suitable model. Optional `--vision-urls` permits
 server-side retrieval of public HTTP(S) image URLs; Harness's data URL input does not require it.
@@ -280,7 +284,7 @@ TensorFold's prefix cache is engine-owned. Its API has no per-request reuse togg
 background reuse switches do not disable it. Native
 `usage.prompt_tokens_details.cached_tokens` records cache reads. Cache-read tokens still occupy context.
 
-Harness reads these keys of the per-request `tensorfold` block, converting native seconds to
+Harness reads these keys of the per-request `tensorfold` (or `providerone`) block, converting native seconds to
 milliseconds for timing displays:
 
 | Key | Harness metric | TensorFold meaning |
