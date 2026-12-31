@@ -13,6 +13,7 @@ test('a moved command shows how it stands in the background and not that its cal
   const moved = toolBubblePresentation({ ...tool, background: running })
   assert.equal(moved.summary, 'exec · running in the background · make')
   assert.equal(moved.ariaLabel, 'exec tool running in the background')
+  assert.equal(toolBubblePresentation({ ...tool, background: { ...running, status: 'queued' } }).summary, 'exec · waiting to start in the background · make')
   const ended = toolBubblePresentation({ ...tool, background: failed })
   assert.match(ended.summary, /^exec · failed in the background · exit 2 · 5 min 00 s · make$/)
   assert.equal(toolGroupPresentation([{ status: 'succeeded', background: running }, { status: 'succeeded' }]).summary,
@@ -40,11 +41,11 @@ test('a call outside the live snapshot learns the end of its command from its jo
 })
 
 test('the server is asked only about running calls of a kind that can move', () => {
-  for (const name of ['exec', 'ssh', 'github__search']) {
+  for (const name of ['exec', 'ssh', 'image_generate', 'image_edit', 'video_generate', 'github__search']) {
     assert.equal(mayMoveToBackground({ providerToolName: name, status: 'running' }), true, name)
     assert.equal(mayMoveToBackground({ providerToolName: name, status: 'succeeded' }), false, name)
   }
-  for (const name of ['exec_interactive', 'playwright_page', 'image_generate', 'generate_audio', null])
+  for (const name of ['exec_interactive', 'playwright_page', 'generate_audio', null])
     assert.equal(mayMoveToBackground({ providerToolName: name, status: 'running' }), false, String(name))
 })
 

@@ -24,7 +24,8 @@ public sealed class ToolSchemaParityTests
         ["exec"] =
         [
             """{"command":"printf ok","timeout_seconds":60,"parallel":true,"max_output_bytes":2048,"max_output_tokens":512}""",
-            """{"command":"sleep 1","background":true,"steer_on_complete":true,"timeout_seconds":-1}"""
+            """{"command":"sleep 1","background":true,"steer_on_complete":true,"timeout_seconds":-1}""",
+            """{"command":"sleep 1","background":true,"yield":true}"""
         ],
         ["playwright_page"] =
         [
@@ -97,15 +98,20 @@ public sealed class ToolSchemaParityTests
         ["tts"] = ["""{"text":"Verified."}"""],
         ["image_generate"] =
         [
-            """{"prompt":"A cup","negative_prompt":"blur","size":"portrait"}"""
+            """{"prompt":"A cup","negative_prompt":"blur","size":"portrait","background":true,"yield":true}"""
         ],
         ["image_edit"] =
         [
             """{"source_image":"in.png","prompt":"A cup","negative_prompt":"blur","strength":0.5}""",
             """{"source_image":"in.png","prompt":"A cup","negative_prompt":"blur","areas":[{"left":10,"top":20,"right":45.5,"bottom":60}],"invert_mask":true}""",
-            """{"source_image":"in.png","prompt":"A cup","negative_prompt":"blur","mask_image":"mask.png"}"""
+            """{"source_image":"in.png","prompt":"A cup","negative_prompt":"blur","mask_image":"mask.png","background":true,"yield":true}"""
         ],
-        ["image_upscale"] = ["""{"source_image":"in.png","scale":4,"kind":"drawing"}"""],
+        ["image_upscale"] = ["""{"source_image":"in.png","scale":4,"kind":"drawing","background":true,"yield":true}"""],
+        ["video_generate"] =
+        [
+            """{"start_image":"in.png","prompt":"The cup steams"}""",
+            """{"start_image":"in.png","prompt":"The cup steams","sound":"A quiet kitchen","end_image":"end.png","duration_seconds":7.5,"size":"large","quality":"best","model":"ltx-2.5","background":true,"yield":true}"""
+        ],
         ["media_view"] = ["""{"path":"a.png"}"""],
         ["skill_lookup"] = ["""{"query":"PostgreSQL migration"}""", """{"id":"5b7c1f7e-6b0f-4a51-9d52-0c5f3a1c7e11","part":2}"""],
         ["skill_save"] = ["""{"note":"Restore a bundle's source and diff it."}"""],

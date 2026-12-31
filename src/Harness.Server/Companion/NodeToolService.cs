@@ -53,7 +53,9 @@ internal sealed record NodeToolRequest(
     MediaMemoryLeases? MediaLeases = null,
     int MaxOutputBytes = ExecTool.MaxOutputBytes,
     // A foreground command's way to the background.
-    IHeldCall? Held = null);
+    IHeldCall? Held = null,
+    // The turn ends to wait for a background command (BackgroundStart).
+    bool Yields = false);
 
 internal sealed record NodeToolOutcome(HarnessToolResult Result, string? Error)
 {

@@ -491,6 +491,87 @@ public sealed class MediaLimitsTests
         Assert.NotNull(result.Video);
     }
 
+    // As the video server makes them: H.264 with AAC sound, and the whole request in the metadata (docs/media.md#video-generation).
+    [Theory]
+    [InlineData("0")]
+    [InlineData("+faststart")]
+    public async Task AGeneratedVideoLosesItsMetadataAndIsShownWithItsSound(string flags)
+    {
+        const string request = "a secret harbour";
+        var made = await FfmpegAsync(".mp4", "-f", "lavfi", "-i", "testsrc2=s=320x192:r=24:d=3", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-metadata", $"prompt={request}",
+            "-movflags", "use_metadata_tags" + (flags == "0" ? "" : flags));
+        var stored = made.ToArray();
+        GeneratedVideoSanitizer.ClearMetadata(stored);
+
+        Assert.True(made.AsSpan().IndexOf("a secret harbour"u8) >= 0);
+        Assert.Equal((made.Length, -1), (stored.Length, stored.AsSpan().IndexOf("a secret harbour"u8)));
+        using var rig = new Rig();
+        MediaAdmissionRequest Request(byte[] bytes) => new(TestWorkspaces.Owner, "video.mp4", bytes, Limits(MiB), true, true, true, null, Guid.NewGuid());
+        var (before, after) = (await rig.Admission.AdmitAsync(Request(made), TestContext.Current.CancellationToken),
+            await rig.Admission.AdmitAsync(Request(stored), TestContext.Current.CancellationToken));
+        Assert.NotNull(after.Video);
+        Assert.Equal(before.Audio!.Data, after.Audio!.Data); // The same sound: every offset in the file is still right.
+        Assert.InRange((double)JsonNode.Parse(after.Content)!["duration_seconds"]!, 2.9, 3.2);
+        for (var length = 0; length < stored.Length; length += Math.Max(1, stored.Length / 97))
+        {
+            // Cut off anywhere, it is refused or still whole boxes; it never reads past its end.
+            try { GeneratedVideoSanitizer.ClearMetadata(made.AsSpan(0, length).ToArray()); }
+            catch (IOException) { }
+        }
+    }
+
+    // The lengths of the boxes are the file's own claim: none may lead past the end, back, or nowhere.
+    [Theory]
+    [InlineData("short size", true)]
+    [InlineData("long size", true)]
+    [InlineData("long size that leads back", false)]
+    [InlineData("long size below its own length", false)]
+    [InlineData("long size without room for it", false)]
+    [InlineData("size below its own length", false)]
+    [InlineData("size past the end", false)]
+    [InlineData("open end inside another box", false)]
+    [InlineData("no movie", false)]
+    public void AVideosBoxesAreReadOnlyWithinTheirBounds(string metadata, bool cleared)
+    {
+        byte[] secret = [.. "a secret harbour"u8];
+        byte[] Box(string type, uint size, params byte[] content)
+        {
+            var box = new byte[8 + content.Length];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(box, size);
+            System.Text.Encoding.ASCII.GetBytes(type, box.AsSpan(4));
+            content.CopyTo(box, 8);
+            return box;
+        }
+        byte[] Long(long size)
+        {
+            var content = new byte[8 + secret.Length];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(content, size);
+            secret.CopyTo(content, 8);
+            return Box("udta", 1, content);
+        }
+        var user = metadata switch
+        {
+            "long size" => Long(16 + secret.Length),
+            "long size that leads back" => Long(-32),
+            "long size below its own length" => Long(8),
+            "long size without room for it" => Box("udta", 1),
+            "size below its own length" => Box("udta", 7, secret),
+            "size past the end" => Box("udta", uint.MaxValue, secret),
+            "open end inside another box" => Box("udta", 0, secret),
+            _ => Box("udta", 8 + (uint)secret.Length, secret)
+        };
+        // The last box of a file may be open: it goes to the end.
+        byte[] file = [.. Box("ftyp", 12, [1, 2, 3, 4]), .. Box(metadata == "no movie" ? "skip" : "moov", 8 + (uint)user.Length, user), .. Box("mdat", 0, 7, 7, 7)];
+
+        if (cleared)
+        {
+            GeneratedVideoSanitizer.ClearMetadata(file);
+            Assert.Equal((-1, 7), (file.AsSpan().IndexOf(secret), file[^1]));
+        }
+        else Assert.Throws<IOException>(() => GeneratedVideoSanitizer.ClearMetadata(file));
+    }
+
     [Fact]
     public async Task AVideoOverTheDurationLimitIsRefusedWithoutAJob()
     {

@@ -60,6 +60,11 @@ internal sealed class ForegroundCommands(
         END $background_after$;
         """;
 
+    /// <summary>Schema 68: a job that its turn ended to wait for (<see cref="BackgroundStart"/>); such a job is <c>moved</c> too.</summary>
+    internal const string YieldSchemaSql = """
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS yielded boolean NOT NULL DEFAULT false;
+        """;
+
     private static readonly TimeSpan SettlementTimeout = TimeSpan.FromSeconds(25);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
@@ -69,8 +74,16 @@ internal sealed class ForegroundCommands(
 
     /// <param name="MoveAfter">The agent's setting: when the command moves by itself, or null.</param>
     /// <param name="DeviceId">The device it runs on, or null.</param>
+    /// <param name="Start">With <see cref="BackgroundStart.Requested"/> the call begins as a job (<see cref="HoldAsync"/>).</param>
+    /// <param name="MakesFile">Its result is a file for the user, a picture or video (<see cref="BackgroundFiles"/>).</param>
     internal sealed record Command(RunWorker.RunClaim Claim, Guid AgentId, ExecutionRoot Root, Guid ExecutionId, string Text,
-        TimeSpan Timeout, int MaximumOutputBytes, TimeSpan? MoveAfter = null, Guid? DeviceId = null);
+        TimeSpan Timeout, int MaximumOutputBytes, TimeSpan? MoveAfter = null, Guid? DeviceId = null, BackgroundStart Start = default, bool MakesFile = false)
+    {
+        internal string Noun => MakesFile ? "call" : "command";
+
+        // What did not go to the background, for the user or, when the model asked for it, for the model.
+        internal string Refused(string why) => (Start.Requested ? "Nothing was started: " : $"The {Noun} stays in the foreground: ") + why;
+    }
 
     /// <summary>What the run's model is told: the command's own result, or the saved receipt of its move.</summary>
     internal readonly record struct Outcome(ExecTool.ExecResult? Result, string? Receipt);
@@ -193,7 +206,8 @@ internal sealed class ForegroundCommands(
 
     /// <summary>
     /// Runs a call whose work this server follows itself, until it ends or moves to the background: a command on a device or on
-    /// SSH hosts, or an MCP call. The receipt is null when it ended as its run's.
+    /// SSH hosts, an MCP call, or a picture or video. The receipt is null when it ended as its run's. A call that the model starts
+    /// in the background (without streams) takes the same steps before anything of it runs, so it is a job from its first moment.
     /// </summary>
     /// <param name="runtime">The run's Pod for a call that needs one, which the call then keeps (<see cref="IHeldCall.Environment"/>).</param>
     /// <param name="streams">It can move from <see cref="IHeldCall.Begin"/> on, with the output it writes; otherwise at once.</param>
@@ -213,6 +227,19 @@ internal sealed class ForegroundCommands(
         // Known here before it starts, as it may start to offer its move at once.
         var start = new Task<Task<T>>(CallAsync);
         var execution = start.Unwrap();
+        if (command.Start.Requested)
+        {
+            held.Running = new(command, runtime, request, Task.CompletedTask, () =>
+            {
+                start.Start(TaskScheduler.Default);
+                return RecordAsync();
+            }) { Held = held };
+            var started = await Begin(held.Running, "Started in the background.");
+            if (started.State == MoveState.Moved) return (default, started.Receipt);
+            request.Dispose();
+            runToken.ThrowIfCancellationRequested();
+            throw new InvalidOperationException(started.Error);
+        }
         var running = held.Running = new(command, runtime, request, execution, streams ? async () => Settled(describe(await execution)) : RecordAsync) { Held = held };
         held.Started = () => Offer(running);
         start.RunSynchronously(TaskScheduler.Default);
@@ -333,7 +360,7 @@ internal sealed class ForegroundCommands(
         if (Find(ownerUserId, conversationId, executionId) is { } running)
         {
             // Once begun it goes on without its caller.
-            var move = await Begin(running, "The user moved this command to the background.").WaitAsync(token);
+            var move = await Begin(running, $"The user moved this {running.Command.Noun} to the background.").WaitAsync(token);
             if (move.State != MoveState.Finished) return move;
             ended = true; // Its result may not be saved yet.
         }
@@ -349,14 +376,14 @@ internal sealed class ForegroundCommands(
         if (!await reader.ReadAsync(token)) return new(MoveState.NotFound);
         if (reader.GetBoolean(1)) return new(MoveState.Moved);
         return !ended && reader.GetString(0) is "pending" or "running"
-            ? new(MoveState.Refused, "Only a running command, on Harness, a device or an SSH host, or a running MCP call can move to the background.")
+            ? new(MoveState.Refused, "Only a running command, on Harness, a device or an SSH host, a running MCP call or a picture or video in the making can move to the background.")
             : new(MoveState.Finished, "This command has already finished.");
     }
 
     // Tried once: what stands in the way of it is seldom gone soon, and the user's button still works.
     private async Task MoveAutomaticallyAsync(Running running, TimeSpan after)
     {
-        var move = await Begin(running, $"This command had run for {ExecTool.FormatTimeout(after)}, so Harness moved it to the background as this agent is set up.");
+        var move = await Begin(running, $"This {running.Command.Noun} had run for {ExecTool.FormatTimeout(after)}, so Harness moved it to the background as this agent is set up.");
         if (move.State == MoveState.Refused && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Command {ToolExecutionId} was not moved to the background automatically: {Reason}", running.Command.ExecutionId, move.Error);
     }
@@ -379,7 +406,7 @@ internal sealed class ForegroundCommands(
                 waits.Parameters.AddWithValue("run", claim.Id);
                 if (await waits.ExecuteScalarAsync(CancellationToken.None) is not true) return;
             }
-            var move = await Begin(running, "The user sent a message for this turn, so Harness moved this command to the background and the message reaches you now.");
+            var move = await Begin(running, $"The user sent a message for this turn, so Harness moved this {running.Command.Noun} to the background and the message reaches you now.");
             if (move.State == MoveState.Refused && logger.IsEnabled(LogLevel.Information))
                 logger.LogInformation("Command {ToolExecutionId} did not make way for a message: {Reason}", running.Command.ExecutionId, move.Error);
         }
@@ -399,7 +426,7 @@ internal sealed class ForegroundCommands(
             if (running.Move is { } begun) return begun;
             var decided = new TaskCompletionSource<Move>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!jobs.TryAdopt(host => MoveAndFollowAsync(running, reason, decided, host)))
-                return Task.FromResult(new Move(MoveState.Refused, "Harness is starting or stopping. The command stays in the foreground."));
+                return Task.FromResult(new Move(MoveState.Refused, running.Command.Refused("Harness is starting or stopping.")));
             running.Move = decided.Task;
             running.MoveBegan.TrySetResult();
             return decided.Task;
@@ -421,7 +448,7 @@ internal sealed class ForegroundCommands(
             // Every step after the change of hands answers for its own failure, so nothing has changed here.
             if (logger.IsEnabled(LogLevel.Warning) && !host.IsCancellationRequested)
                 logger.LogWarning(exception, "Command {ToolExecutionId} could not be moved to the background", command.ExecutionId);
-            move = new(MoveState.Refused, "The command stays in the foreground: " + TextBounds.BoundDiagnostic(exception.Message, 500));
+            move = new(MoveState.Refused, command.Refused(TextBounds.BoundDiagnostic(exception.Message, 500)));
         }
         if (move.State == MoveState.Moved)
         {
@@ -446,7 +473,7 @@ internal sealed class ForegroundCommands(
 
         async Task<Move> TryAsync()
         {
-            if (await RefusalAsync(claim.OwnerUserId, host) is { } refusal) return new(MoveState.Refused, refusal);
+            if (await RefusalAsync(claim.OwnerUserId, host) is { } refusal) return new(MoveState.Refused, command.Refused(refusal));
             var limitSeconds = (int)Math.Ceiling(command.Timeout.TotalSeconds);
             // The limit of a background command, and never less than this one already has. A held call keeps its own.
             if (running.Held is null) limitSeconds = Math.Max((await settings.GetAsync(host)).BackgroundExecTimeoutSeconds, limitSeconds);
@@ -457,7 +484,7 @@ internal sealed class ForegroundCommands(
                 dispatch.Lease = await owners.AcquireIfRunningAsync(claim.OwnerUserId, OwnerRuntimePurpose.Job, host);
                 fence = runtime.FileExecutionFence;
                 if (fence is null || dispatch.Lease.Runtime.FileExecutionFence != fence)
-                    return new(MoveState.Refused, "The command stays in the foreground: its execution environment is being replaced.");
+                    return new(MoveState.Refused, command.Refused("its execution environment is being replaced."));
             }
             job = cancellations.Register(command.ExecutionId, host);
             var (outcome, error) = running.Held is { } held
@@ -469,11 +496,11 @@ internal sealed class ForegroundCommands(
 
             // The end of its run no longer ends the command, so from here it becomes a job or is ended here.
             if (running.Held is null) dispatch.Fence = fence;
-            jobClaim = new(command.ExecutionId, claim.OwnerUserId, command.AgentId, claim.ConversationId, command.Text, "default", limitSeconds, Moved: true);
+            jobClaim = new(command.ExecutionId, claim.OwnerUserId, command.AgentId, claim.ConversationId, command.Text, "default", limitSeconds, Moved: true, MakesFile: command.MakesFile);
             try
             {
                 if ((running.Held is not null || running.Request.TryMoveTo(job.Token, ExecRuntimeClient.ReplyBudget(TimeSpan.FromSeconds(limitSeconds))))
-                    && await SaveAsync(jobClaim, dispatch, command.DeviceId, claim.Id, reason, host) is { } receipt)
+                    && await SaveAsync(jobClaim, dispatch, command, reason, host) is { } receipt)
                     return new(MoveState.Moved, Receipt: receipt);
                 return await EndAsync("The command was stopped together with its run.");
             }
@@ -481,7 +508,8 @@ internal sealed class ForegroundCommands(
             {
                 if (logger.IsEnabled(LogLevel.Error))
                     logger.LogError(exception, "Command {ToolExecutionId} was stopped: its move to the background could not be saved", command.ExecutionId);
-                return await EndAsync("The command was stopped because its move to the background could not be saved. It was not run again.");
+                return await EndAsync(command.Start.Requested ? command.Refused("its background job could not be saved.")
+                    : "The command was stopped because its move to the background could not be saved. It was not run again.");
             }
         }
 
@@ -542,7 +570,7 @@ internal sealed class ForegroundCommands(
             outstanding += (long)(await held.ExecuteScalarAsync(token))!;
         }
         return outstanding < _scheduling.MaxOutstandingPerOwner ? null
-            : $"The command stays in the foreground: you already have {outstanding} background commands, and {_scheduling.MaxOutstandingPerOwner} is the most.";
+            : $"you already have {outstanding} background commands, and {_scheduling.MaxOutstandingPerOwner} is the most.";
     }
 
     // The answer can get lost after the move took place. Asking again changes nothing then and returns the same answer. Without
@@ -557,10 +585,10 @@ internal sealed class ForegroundCommands(
 
     // The job and the tool's receipt together, and only while the run and the call are still running: a Stop that came first wins.
     // Without a fence nothing of it runs in a Pod, so no lane is held for it and its row needs no proof of that.
-    private async Task<string?> SaveAsync(ExecJobWorker.JobClaim job, ExecJobWorker.Dispatch dispatch, Guid? device, Guid run, string reason,
+    private async Task<string?> SaveAsync(ExecJobWorker.JobClaim job, ExecJobWorker.Dispatch dispatch, Command call, string reason,
         CancellationToken token)
     {
-        var receipt = Receipt(job, reason);
+        var receipt = Receipt(job, call.Start, reason);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, job.OwnerId, token);
         await ExecJobSchedulingPolicy.LockAsync(ownerDb.Connection, ownerDb.Transaction, token);
         await using (var command = new NpgsqlCommand("""
@@ -578,9 +606,9 @@ internal sealed class ForegroundCommands(
                 RETURNING started_at
             )
             INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command,
-                timeout_policy, timeout_seconds, steer_on_complete, moved, status, created_at, started_at, stdout_path, stderr_path,
+                timeout_policy, timeout_seconds, steer_on_complete, moved, yielded, status, created_at, started_at, stdout_path, stderr_path,
                 execution_runtime_instance_id, execution_runtime_generation, execution_lifecycle_generation, device_id, process_settled_at)
-            SELECT @id, @owner, @agent, @conversation, @run, @id, @command, @policy, @timeout, true, true, 'running',
+            SELECT @id, @owner, @agent, @conversation, @run, @id, @command, @policy, @timeout, true, true, @yields, 'running',
                 started_at, started_at, @stdout, @stderr, @instance, @generation, @lifecycle, @device,
                 CASE WHEN @instance IS NULL THEN started_at END
             FROM receipt;
@@ -590,7 +618,8 @@ internal sealed class ForegroundCommands(
             command.Parameters.AddWithValue("owner", job.OwnerId);
             command.Parameters.AddWithValue("agent", job.AgentId);
             command.Parameters.AddWithValue("conversation", job.ConversationId);
-            command.Parameters.AddWithValue("run", run);
+            command.Parameters.AddWithValue("run", call.Claim.Id);
+            command.Parameters.AddWithValue("yields", call.Start.Yields);
             command.Parameters.AddWithValue("command", job.Command);
             command.Parameters.AddWithValue("policy", job.TimeoutPolicy);
             command.Parameters.AddWithValue("timeout", job.TimeoutSeconds);
@@ -599,7 +628,7 @@ internal sealed class ForegroundCommands(
             command.Parameters.Add("instance", NpgsqlDbType.Uuid).Value = (object?)dispatch.Fence?.RuntimeInstanceId ?? DBNull.Value;
             command.Parameters.Add("generation", NpgsqlDbType.Bigint).Value = (object?)dispatch.Fence?.Generation ?? DBNull.Value;
             command.Parameters.Add("lifecycle", NpgsqlDbType.Uuid).Value = dispatch.Fence is null ? DBNull.Value : (object)dispatch.Lease!.Generation;
-            command.Parameters.Add("device", NpgsqlDbType.Uuid).Value = (object?)device ?? DBNull.Value;
+            command.Parameters.Add("device", NpgsqlDbType.Uuid).Value = (object?)call.DeviceId ?? DBNull.Value;
             command.Parameters.AddWithValue("receipt", receipt);
             if (await command.ExecuteNonQueryAsync(token) != 1) return null;
         }
@@ -608,12 +637,13 @@ internal sealed class ForegroundCommands(
         return receipt;
     }
 
-    private static string Receipt(ExecJobWorker.JobClaim job, string reason) => ModelInputJson.Serialize(new
+    private static string Receipt(ExecJobWorker.JobClaim job, BackgroundStart start, string reason) => ModelInputJson.Serialize(new
     {
         status = "running",
         background = true,
         job_id = job.Id,
-        message = reason + " It was not restarted and is still running. Its result will arrive here by itself when it ends. "
+        message = start.Yields ? $"{reason} {BackgroundStart.TurnEnds}"
+            : reason + (start.Requested ? "" : " It was not restarted and is still running.") + " Its result will arrive here by itself when it ends. "
             + "Continue with work that does not depend on it; otherwise end your turn with a short note. Do not poll, sleep or set a timer for it.",
         stdout_path = job.StdoutPath,
         stderr_path = job.StderrPath

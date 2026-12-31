@@ -208,6 +208,7 @@ builder.Services.AddSingleton<EsphomeVoiceTurns>();
 builder.Services.AddSingleton<EsphomeReplyAudio>();
 builder.Services.AddHostedService<EsphomeVoiceRuntime>();
 builder.Services.AddSingleton<ProviderImageGenerationService>();
+builder.Services.AddSingleton<ProviderVideoGenerationService>();
 builder.Services.AddSingleton<ProviderAudioGenerationService>();
 builder.Services.AddSingleton<AudioSourceResolver>();
 builder.Services.AddSingleton<AssistantAttachmentService>();

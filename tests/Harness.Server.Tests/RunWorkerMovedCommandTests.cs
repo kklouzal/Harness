@@ -41,6 +41,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal ExecJobWorker Worker { get; }
         internal ForegroundCommands Commands { get; }
         internal RunSteeringCoordinator Steering { get; } = new();
+        internal ExecJobWakeSignal JobSignal => _jobSignal;
 
         internal static async Task<MoveRig> StartAsync(Func<Func<ExecRootDescriptor, string>, MovableExecRuntime>? runtime = null,
             ExecJobSchedulingPolicy? policy = null, string? serverConnection = null)
@@ -67,9 +68,9 @@ public sealed partial class RunWorkerPostgreSqlTests
 
         /// <summary>A call of the fixture's run that this server follows itself; <paramref name="call"/> is its work.</summary>
         internal async Task<(Guid Id, Task<(string? Result, string? Receipt)> Outcome)> HoldAsync(Func<IHeldCall, Task<string>> call, TimeSpan? moveAfter = null,
-            CancellationToken run = default, bool succeeds = true, bool runtime = true)
+            CancellationToken run = default, bool succeeds = true, bool runtime = true, BackgroundStart start = default)
         {
-            var accepted = await AcceptAsync("a long call", moveAfter);
+            var accepted = await AcceptAsync("a long call", moveAfter) with { Start = start };
             return (accepted.ExecutionId, Commands.HoldAsync(accepted, runtime ? Runtime : null, streams: false, call,
                 result => new(succeeds ? "succeeded" : "execution_failed", result, "", succeeds ? 0 : null, succeeds ? null : "It failed."), run));
         }

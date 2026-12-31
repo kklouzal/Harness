@@ -235,7 +235,8 @@ internal static class SubagentSchema
 
     /// <summary>
     /// Schema 64: a member's run that ends while a command of its own runs in the background after a move
-    /// (<see cref="ForegroundCommands"/>) waits for its result, as for its children's reports.
+    /// (<see cref="ForegroundCommands"/>) waits for its result, as for its children's reports. Schema 68: also for one that its
+    /// run yielded to and that has not started yet.
     /// </summary>
     internal static readonly string MovedCommandWaitSql = MemberWaitsSql(movedCommands: true);
 
@@ -255,7 +256,7 @@ internal static class SubagentSchema
                     OR EXISTS (SELECT 1 FROM exec_jobs command JOIN runs origin ON origin.id = command.originating_run_id
                         JOIN execution_scopes scope ON scope.id = origin.execution_scope_id
                         WHERE command.conversation_id = NEW.conversation_id AND command.owner_user_id = NEW.owner_user_id AND command.moved
-                          AND (command.status = 'running' OR EXISTS (SELECT 1 FROM conversation_wakes notice
+                          AND (command.status IN ('queued','running') OR EXISTS (SELECT 1 FROM conversation_wakes notice
                               WHERE notice.kind = 'exec_job' AND notice.source_id = command.id AND notice.delivered_at IS NULL))
                           AND origin.autonomous_epoch = scope.autonomous_epoch AND harness_activation_live(origin.id))
         """ : "")}}) THEN

@@ -33,7 +33,7 @@ internal static class ExecTool
     private static readonly TimeSpan ReaderShutdownGrace = TimeSpan.FromSeconds(2);
 
     private static readonly string[] Properties =
-        ["command", "background", "parallel", "steer_on_complete", "timeout_seconds", "max_output_bytes", OutputTokens.Property];
+        ["command", BackgroundStart.Background, BackgroundStart.Yield, "parallel", "steer_on_complete", "timeout_seconds", "max_output_bytes", OutputTokens.Property];
 
     // Another tool's name for the same limit (file_read), and the shorter name that models know from their own requests.
     internal static readonly IReadOnlyDictionary<string, string> ArgumentAliases =
@@ -64,6 +64,7 @@ internal static class ExecTool
                     @default = false,
                     description = "Tracked job for servers/watchers/long work; returns job_id for exec_status/exec_cancel. Keep the server in this command's foreground (no &): exit stops children; restart interrupts."
                 },
+                yield = BackgroundStart.YieldSchema,
                 parallel = new
                 {
                     type = "boolean",
@@ -114,10 +115,11 @@ internal static class ExecTool
         out bool steerOnComplete,
         out int? timeoutSeconds,
         out int? maxOutputBytes,
+        out bool yields,
         out string? error)
     {
         command = null;
-        background = false;
+        background = yields = false;
         parallel = false;
         steerOnComplete = false;
         timeoutSeconds = null;
@@ -140,17 +142,19 @@ internal static class ExecTool
 
             var seenCommand = false;
             var seenBackground = false;
+            var seenYield = false;
             var seenParallel = false;
             var seenSteerOnComplete = false;
             var seenTimeout = false;
             int? outputBytes = null, outputTokenBytes = null;
             foreach (var property in root.EnumerateObject())
             {
-                if (property.Name is "background" or "parallel" or "steer_on_complete")
+                if (property.Name is BackgroundStart.Background or BackgroundStart.Yield or "parallel" or "steer_on_complete")
                 {
                     var duplicate = property.Name switch
                     {
-                        "background" => seenBackground,
+                        BackgroundStart.Background => seenBackground,
+                        BackgroundStart.Yield => seenYield,
                         "parallel" => seenParallel,
                         _ => seenSteerOnComplete
                     };
@@ -160,7 +164,8 @@ internal static class ExecTool
                         error = $"Exec arguments contain duplicate property '{property.Name}'.";
                         return false;
                     }
-                    if (property.Name == "background") seenBackground = true;
+                    if (property.Name == BackgroundStart.Background) seenBackground = true;
+                    else if (property.Name == BackgroundStart.Yield) seenYield = true;
                     else if (property.Name == "parallel") seenParallel = true;
                     else seenSteerOnComplete = true;
                     if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -169,7 +174,8 @@ internal static class ExecTool
                         error = $"Exec argument '{property.Name}' must be a boolean.";
                         return false;
                     }
-                    if (property.Name == "background") background = property.Value.GetBoolean();
+                    if (property.Name == BackgroundStart.Background) background = property.Value.GetBoolean();
+                    else if (property.Name == BackgroundStart.Yield) yields = property.Value.GetBoolean();
                     else if (property.Name == "parallel") parallel = property.Value.GetBoolean();
                     else steerOnComplete = property.Value.GetBoolean();
                     continue;
@@ -263,6 +269,20 @@ internal static class ExecTool
                 return false;
             }
 
+            if (yields && seenBackground && !background)
+            {
+                command = null;
+                error = $"Exec argument {BackgroundStart.YieldNeedsBackground}";
+                return false;
+            }
+            background |= yields;
+            if (yields && timeoutSeconds == -1)
+            {
+                command = null;
+                error = "Exec argument 'yield' waits for the command to end, and one with 'timeout_seconds' -1 need not. Give it a limit, or omit 'yield'.";
+                return false;
+            }
+
             if (timeoutSeconds == -1 && !background)
             {
                 command = null;
@@ -314,7 +334,7 @@ internal static class ExecTool
         catch (InvalidOperationException)
         {
             command = null;
-            background = parallel = steerOnComplete = false;
+            background = yields = parallel = steerOnComplete = false;
             timeoutSeconds = maxOutputBytes = null;
             error = "Exec arguments must contain valid Unicode.";
             return false;
@@ -331,7 +351,7 @@ internal static class ExecTool
         out string? error) =>
         TryParseArguments(
             argumentsJson, out command, out background, out parallel,
-            out steerOnComplete, out timeoutSeconds, out _, out error);
+            out steerOnComplete, out timeoutSeconds, out _, out _, out error);
 
     internal static bool TryParseArguments(
         string argumentsJson,

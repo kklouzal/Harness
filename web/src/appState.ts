@@ -105,7 +105,7 @@ export const toolBubblePresentation = (tool: {
   background?: MovedCommand
 }) => {
   const name = tool.providerToolName ?? 'exec'
-  // A command that moved to the background shows how it stands there; the call itself ended with the move.
+  // A call that runs in the background shows how it stands there; the call itself ended when it went there.
   const moved = tool.background
   const completedAt = moved ? moved.completedAt : tool.completedAt
   const exitCode = moved ? moved.exitCode : tool.exitCode
@@ -114,7 +114,8 @@ export const toolBubblePresentation = (tool: {
     ? 'interactive terminal'
     : name === 'playwright_page' || name === 'playwright_act' || name === 'playwright_inspect' ? 'browser' : name
   const phase = moved
-    ? moved.completedAt === null ? 'running in the background' : `${statusWords(moved.status)} in the background`
+    ? moved.status === 'queued' ? 'waiting to start in the background'
+      : moved.completedAt === null ? 'running in the background' : `${statusWords(moved.status)} in the background`
     : tool.status === 'pending'
     ? 'queued'
     : tool.status === 'running'
@@ -125,8 +126,8 @@ export const toolBubblePresentation = (tool: {
     open: tool.status !== 'succeeded',
     phaseNote: moved
       ? moved.completedAt === null
-        ? 'Moved to the background: the command keeps running, and the agent gets its result when it ends.'
-        : 'Ended after it moved to the background. Its output is under Background jobs.'
+        ? 'In the background: the agent does not wait for this call and gets its result when it ends.'
+        : 'Ended in the background. Its output is under Background jobs.'
       : tool.status === 'pending'
       ? 'Arguments received; waiting for Harness to start this tool.'
       : tool.status === 'running'

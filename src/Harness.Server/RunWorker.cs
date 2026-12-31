@@ -2085,6 +2085,7 @@ internal sealed class RunWorker(
                 Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
                 Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay, ForegroundCommands: foregroundCommands);
 
+            var awaited = new List<string>(); // The tools of the calls that this turn ends to wait for (BackgroundStart).
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
                 var parsedCall = acceptedCalls[callIndex];
@@ -2141,6 +2142,7 @@ internal sealed class RunWorker(
                     replays[callIndex].ResultContent(ModelFacingResult(parsedCall, result.Content)),
                     result.Image, result.Video, result.Audio).WithSource(parsedCall.ExecutionId));
                 if (result.Moved) toolContext = toolContext with { AfterMovedCommand = true };
+                if (result.Yields) awaited.Add(parsedCall.Call.Name);
             }
 
             noteReceipt = messages.LastOrDefault(message => message.Kind == HarnessMessageKind.ToolResult)?.SourceMessageId;
@@ -2148,6 +2150,13 @@ internal sealed class RunWorker(
             // D1.7: the completed group is a tool-group checkpoint when it could change files.
             if (contextTools.Coding is { } groupCoding && acceptedCalls.Any(MayChangeFiles))
                 await groupCoding.CompleteGroupAsync(runSequence - 1, cancellationToken);
+
+            if (awaited.Count > 0)
+            {
+                await PersistSuccessAsync(connectionString, claim, runSequence, BackgroundStart.AssistantContent(awaited), null,
+                    cancellationToken, voiceOutboxWakeSignal);
+                return;
+            }
 
             // Native steering owns wake delivery for steering-capable providers. Keeping
             // boundary delivery on the non-steering lane avoids racing an accepted offer
@@ -2517,6 +2526,8 @@ internal sealed class RunWorker(
             var outputPersistenceFailed = false;
             string? completedAssistantContent = null;
             string? movedStep = null; // The step (HarnessToolInvocation.Step) whose command moved to the background.
+            string? awaitingStep = null; // The step after which the turn ends to wait for its background calls (BackgroundStart).
+            var awaited = new List<string>();
             // The native turn's calls that wait for a result, and how many got one: a thread is kept only if it has them all.
             NativeThreads.Fence? nativeTurn = null;
             var openCalls = new HashSet<string>(StringComparer.Ordinal);
@@ -2619,10 +2630,12 @@ internal sealed class RunWorker(
                     // The provider's own words to the model stay as they are: the record says what the model was told.
                     if (badCalls.Plain && invocation.Call.Refusal is null)
                         parsedCall = Plainly(parsedCall, invocation.Call, toolCatalog.Tools);
-                    if (pendingTerminalContent is not null || contextTools.Pending is not null)
+                    if (contextTools.Pending is not null || pendingTerminalContent is not null
+                        && !(awaitingStep is not null && invocation.Step == awaitingStep && parsedCall.ContextCompact is null))
                     {
-                        parsedCall = RejectAfterParsing(parsedCall,
-                            "A terminal tool was already called and must be the final tool call in a turn.");
+                        parsedCall = RejectAfterParsing(parsedCall, awaitingStep is null
+                            ? "A terminal tool was already called and must be the final tool call in a turn."
+                            : "Not run: your turn has ended to wait for the call you started with 'yield'.");
                     }
                     LogCorrection(logger, claim, parsedCall);
                     var precedingOutput = invocation.PrecedingOutput
@@ -2695,8 +2708,15 @@ internal sealed class RunWorker(
                     // D1.7: each native callback is its own tool group.
                     if (contextTools.Coding is { } coding && MayChangeFiles(parsedCall))
                         await coding.CompleteGroupAsync(runSequence - 1, callbackCancellationToken);
+                    if (toolResult.Yields)
+                    {
+                        awaitingStep = invocation.Step;
+                        awaited.Add(parsedCall.Call.Name);
+                        pendingTerminalContent = BackgroundStart.AssistantContent(awaited);
+                    }
                     if (toolResult.TerminalContent is not null)
                     {
+                        awaitingStep = null;
                         pendingTerminalContent = toolResult.TerminalContent;
                         pendingQuestionExecutionId = toolResult.Question is null
                             ? null
@@ -3166,10 +3186,11 @@ internal sealed class RunWorker(
                 out var steerOnComplete,
                 out var timeoutSeconds,
                 out var maxOutputBytes,
+                out var yields,
                 out var error)
                 ? new ParsedToolCall(
                     call, command!, null, null, null, null, null,
-                    Background: background, Parallel: parallel,
+                    Background: background, Yields: yields, Parallel: parallel,
                     TimeoutSeconds: timeoutSeconds,
                     SteerOnComplete: steerOnComplete,
                     MaxOutputBytes: maxOutputBytes)
@@ -3327,7 +3348,8 @@ internal sealed class RunWorker(
         if (call.Name == SshTool.Name)
         {
             return SshTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
-                ? new ParsedToolCall(call, null, null, null, null, null, null, Ssh: arguments)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Ssh: arguments,
+                    Background: arguments!.Start.Requested, Yields: arguments.Start.Yields)
                 : Malformed(error);
         }
         if (GitTools.IsKnown(call.Name))
@@ -3366,10 +3388,11 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, AudioGeneration: arguments)
                 : Malformed(error);
         }
-        if (ImageTools.Names.Contains(call.Name))
+        if (ImageTools.Names.Contains(call.Name) || call.Name == VideoGenerateTool.Name)
         {
             return ImageTools.TryParse(call.Name, call.ArgumentsJson, out var arguments, out var error)
-                ? new ParsedToolCall(call, null, null, null, null, null, null, Image: arguments)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Image: arguments,
+                    Background: arguments!.Start.Requested, Yields: arguments.Start.Yields)
                 : Malformed(error);
         }
         if (call.Name == MemoryTools.SearchName)
@@ -3666,6 +3689,10 @@ internal sealed class RunWorker(
 
     private static void RejectNonTerminalCalls(ParsedToolCall[] calls)
     {
+        // The turn ends after this step, so nothing is left that a checkpoint could serve.
+        if (calls is [.. var before, { ContextCompact: not null }] && before.Any(call => call is { ArgumentError: null, Yields: true }))
+            calls[^1] = RejectAfterParsing(calls[^1],
+                $"{ContextTools.CompactName} was not run: another call of this step ends your turn ('yield').");
         for (var index = 0; index < calls.Length - 1; index++)
         {
             if (calls[index].AskUser is null && calls[index].YieldUntil is null
@@ -3956,7 +3983,7 @@ internal sealed class RunWorker(
                     context.MediaLimits, hiddenPath,
                     settings?.ForegroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
                     settings?.BackgroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
-                    context.MediaLeases, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes);
+                    context.MediaLeases, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes, Yields: call.Yields);
                 NodeToolOutcome noded;
                 if (call is { Command: not null, Background: false })
                 {
@@ -3975,7 +4002,8 @@ internal sealed class RunWorker(
                     noded.Result.Success ? "succeeded" : "execution_failed",
                     noded.Result.Success ? null : noded.Error, cancellationToken, mediaPreview: noded.Result.MediaPreview);
                 NotifyChanged();
-                return new(noded.Result.Content, noded.Result.Success, Image: noded.Result.Image, Video: noded.Result.Video, Audio: noded.Result.Audio);
+                return new(noded.Result.Content, noded.Result.Success, Image: noded.Result.Image, Video: noded.Result.Video, Audio: noded.Result.Audio,
+                    Yields: call.Yields && noded.Result.Success);
             }
 
             if (context.Claim.IsSubagent && !context.Claim.MemberDelegates && call.Call.Name == SubagentTools.SubagentName)
@@ -4066,7 +4094,7 @@ internal sealed class RunWorker(
                         SshTool.Connects(sshArguments, hosts) ? RequireRuntime(context) : null, null, streams: false, (held, token) =>
                             SshTool.RunAsync(service, held?.Environment ?? RequireRuntime(context), context.Claim.OwnerUserId, hosts, sshArguments, token),
                         result => JobResult(result.Content, result.Success, "A target was refused or a host did not complete; see the result."), cancellationToken);
-                if (movedReceipt is not null) return new(movedReceipt, Success: true, Moved: true);
+                if (movedReceipt is not null) return InBackground(call, movedReceipt);
                 EnsureProviderToolResultBound(sshContent);
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim, call.ExecutionId, sshContent,
                     sshSucceeded ? "succeeded" : "execution_failed",
@@ -4183,6 +4211,7 @@ internal sealed class RunWorker(
                     call.Command,
                     call.TimeoutSeconds,
                     call.SteerOnComplete,
+                    call.Yields,
                     context.ExecJobStore,
                     context.RuntimeSettingsAccessor,
                     cancellationToken);
@@ -4190,7 +4219,7 @@ internal sealed class RunWorker(
                     context.Claim.OwnerUserId, context.Claim.ConversationId);
                 context.DeltaBroadcaster?.NotifyDurableStateChanged(
                     context.Claim.OwnerUserId, context.Claim.ConversationId);
-                return new(content, Success: true);
+                return new(content, Success: true, Yields: call.Yields);
             }
 
             if (call.YieldUntil is not null)
@@ -4542,11 +4571,20 @@ internal sealed class RunWorker(
             {
                 if (context.AssistantAttachments is null)
                     throw new InvalidOperationException("Image attachment storage is unavailable for this run.");
-                content = await context.AssistantAttachments.GenerateImageAsync(
-                    context.Claim, context.AgentId, call.ExecutionId,
-                    context.Workspace, call.Image, cancellationToken);
+                var video = call.Image as VideoGenerateArguments;
+                var broadcaster = context.DeltaBroadcaster;
+                var (made, movedReceipt) = await HoldAsync(context, call, ImageTools.JobCommand(call.Call.Name, call.Image),
+                    video is null ? TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds) : ProviderVideoContract.MaxDuration,
+                    null, null, streams: false, (held, token) => video is null
+                        ? context.AssistantAttachments.GenerateImageAsync(context.Claim, context.AgentId, call.ExecutionId,
+                            context.Workspace, call.Image, token, held)
+                        : context.AssistantAttachments.GenerateVideoAsync(context.Claim, context.AgentId, call.ExecutionId, context.Workspace, video,
+                            broadcaster is null ? null : at => broadcaster.PublishToolProgress(context.Claim.OwnerUserId, context.Claim.ConversationId,
+                                context.Claim.Id, call.ExecutionId, new(at.Step, at.Steps > 0 ? at.Steps : null, at.Phase)), token, held),
+                    result => JobResult(result, true, ""), cancellationToken, makesFile: true);
+                if (movedReceipt is not null) return InBackground(call, movedReceipt);
                 NotifyChanged();
-                return new(content, Success: true);
+                return new(made, Success: true);
             }
             else if (call.AudioGeneration is not null)
             {
@@ -6906,7 +6944,7 @@ internal sealed class RunWorker(
 
     private static async Task<string> PersistBackgroundExecQueuedAsync(
         string connectionString, RunClaim claim, Guid agentId, Guid executionId,
-        string commandText, int? requestedTimeoutSeconds, bool steerOnComplete,
+        string commandText, int? requestedTimeoutSeconds, bool steerOnComplete, bool yields,
         ExecJobStore store,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor, CancellationToken cancellationToken)
     {
@@ -6925,10 +6963,10 @@ internal sealed class RunWorker(
         };
         var jobId = await store.EnqueueAsync(
             claim, agentId, executionId, commandText, timeoutPolicy, timeoutSeconds,
-            steerOnComplete,
+            steerOnComplete, yields,
             connection, transaction, cancellationToken);
         var providerContent = ModelInputJson.Serialize(await store.QueuedProviderPayloadAsync(
-            claim.OwnerUserId, jobId, timeoutSeconds, steerOnComplete, connection, transaction, cancellationToken));
+            claim.OwnerUserId, jobId, timeoutSeconds, steerOnComplete, yields, connection, transaction, cancellationToken));
         await using var complete = new NpgsqlCommand("""
             UPDATE tool_executions
             SET status = 'succeeded', stdout = @stdout, exit_code = 0,
@@ -6972,17 +7010,23 @@ internal sealed class RunWorker(
             cancellationToken,
             observedExecJobId, mediaPreview);
 
-    private static ForegroundCommands.Command MovableCall(ToolExecutionContext context, ParsedToolCall call, string text, TimeSpan limit, Guid? device = null) =>
+    private static ForegroundCommands.Command MovableCall(ToolExecutionContext context, ParsedToolCall call, string text, TimeSpan limit, Guid? device = null,
+        bool makesFile = false) =>
         new(context.Claim, context.AgentId, context.Root, call.ExecutionId, text, limit, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes,
-            context.Claim is { CronConversation: false, BackgroundAfterSeconds: { } seconds } ? TimeSpan.FromSeconds(seconds) : null, device);
+            context.Claim is { CronConversation: false, BackgroundAfterSeconds: { } seconds } ? TimeSpan.FromSeconds(seconds) : null, device,
+            new(call.Background, call.Yields), makesFile);
+
+    // The model itself chose the background for a call it started there, so the rest of its step cannot count on the result.
+    private static ExecutedToolResult InBackground(ParsedToolCall call, string receipt) =>
+        new(receipt, Success: true, Moved: !call.Background, Yields: call.Yields);
 
     // A long call whose work this server follows itself; it too can move to the background (ForegroundCommands.HoldAsync).
     private static async Task<(T Result, string? MovedReceipt)> HoldAsync<T>(ToolExecutionContext context, ParsedToolCall call, string text, TimeSpan limit,
         IExecRuntime? runtime, Guid? device, bool streams, Func<IHeldCall?, CancellationToken, Task<T>> execute, Func<T, ExecTool.ExecResult> describe,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool makesFile = false)
     {
         if (context.ForegroundCommands is not { } commands) return (await execute(null, cancellationToken), null);
-        var (result, receipt) = await commands.HoldAsync(MovableCall(context, call, text, limit, device), runtime, streams,
+        var (result, receipt) = await commands.HoldAsync(MovableCall(context, call, text, limit, device, makesFile), runtime, streams,
             held => execute(held, held.Token), describe, cancellationToken);
         return (result!, receipt);
     }
@@ -7338,28 +7382,16 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         var pending = new List<(Guid Id, long ByteLength)>();
-        await using (var select = new NpgsqlCommand("""
-            SELECT attachment.id, attachment.byte_length
-            FROM message_attachments attachment
-            INNER JOIN tool_executions tool
-              ON tool.id=attachment.source_tool_execution_id
-             AND tool.owner_user_id=attachment.owner_user_id
-             AND tool.conversation_id=attachment.conversation_id
-            WHERE tool.run_id=@run_id AND tool.owner_user_id=@owner_user_id
-              AND tool.conversation_id=@conversation_id
-              AND tool.status='succeeded'
-              AND tool.run_sequence < @assistant_run_sequence
-              AND attachment.message_id IS NULL
-            ORDER BY tool.run_sequence, attachment.created_at, attachment.id
-            FOR UPDATE OF attachment;
-            """, connection, transaction))
+        await using (var select = new NpgsqlCommand(BackgroundFiles.PendingSql, connection, transaction))
         {
             AddActiveRunParameters(select, claim);
             select.Parameters.AddWithValue(
                 "assistant_run_sequence", assistantRunSequence);
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
-                pending.Add((reader.GetGuid(0), reader.GetInt64(1)));
+                // A file made in the background that does not fit any more goes with the message after this one.
+                if (!reader.GetBoolean(2) || BackgroundFiles.Fits(pending.Count, pending.Sum(item => item.ByteLength), reader.GetInt64(1)))
+                    pending.Add((reader.GetGuid(0), reader.GetInt64(1)));
         }
         if (pending.Count == 0) return;
         if (pending.Count > AttachmentLimits.MaxFilesPerTurn
@@ -7972,6 +8004,8 @@ internal sealed class RunWorker(
         string? ArgumentError = null,
         Guid ExecutionId = default,
         bool Background = false,
+        // With Background: the turn ends once the calls of its step have run (BackgroundStart).
+        bool Yields = false,
         bool Parallel = false,
         int? TimeoutSeconds = null,
         bool SteerOnComplete = false,
@@ -8023,7 +8057,9 @@ internal sealed class RunWorker(
         HarnessVideoInput? Video = null,
         HarnessAudioInput? Audio = null,
         // Its command goes on as a background job; the rest of its step does not start (AfterMovedCommand).
-        bool Moved = false);
+        bool Moved = false,
+        // It started in the background and its turn ends to wait for it (BackgroundStart).
+        bool Yields = false);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record ToolExecutionContext(
         string ConnectionString,

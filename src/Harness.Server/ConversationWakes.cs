@@ -657,6 +657,8 @@ internal sealed class ConversationWakeStore(
             SELECT content FROM conversation_wakes wake WHERE id=@wake AND delivered_at IS NULL AND part_ends IS NULL
               AND {{UnsuppressedWakeSql}}
               AND NOT EXISTS (SELECT 1 FROM team_waits terminal_wait WHERE terminal_wait.run_id=@run)
+              AND NOT EXISTS (SELECT 1 FROM exec_jobs awaited WHERE awaited.conversation_id=wake.conversation_id
+                  AND awaited.originating_run_id=@run AND awaited.yielded)
             FOR UPDATE;
             """, connection, transaction))
         {
@@ -667,6 +669,7 @@ internal sealed class ConversationWakeStore(
         }
         var budget = await ReadSteeringBudgetAsync(connection, transaction, runId, wakeId, token);
         if (!FitsActiveUserMessage(budget.OccupiedBytes, content)) return null;
+        if ((await BackgroundFiles.BeyondReplyAsync(connection, transaction, ownerUserId, runId, [wakeId], token)).Count > 0) return null;
         await using (var reserve = new NpgsqlCommand(
             "UPDATE conversation_wakes SET steering_run_id=@run WHERE id=@wake", connection, transaction))
         {
@@ -906,6 +909,7 @@ internal sealed class ConversationWakeStore(
                     PartEnds: reader.IsDBNull(5) ? null : reader.GetFieldValue<int[]>(5)));
             }
         }
+        await LeaveBeyondReplyAsync(connection, transaction, ownerUserId, null, wakes, cancellationToken);
         if (wakes.Count == 0) return null;
         // The long events that do not fit the message's uncounted share join it when the run has counted its prompt
         // (TryDeliverAtProviderBoundaryAsync, before its first request).
@@ -1044,17 +1048,18 @@ internal sealed class ConversationWakeStore(
         var wakes = new List<ConversationWakeRecord>();
         await using (var due = new NpgsqlCommand($$"""
             SELECT wake.id, wake.kind, wake.content, wake.wake_at,
-                   wake.channel_origin_event_id, timer_source.run_id, wake.part_ends
+                   wake.channel_origin_event_id, timer_source.run_id, wake.part_ends, stopped.file
             FROM conversation_wakes wake
             LEFT JOIN tool_executions timer_source
               ON wake.kind='timer' AND timer_source.id=wake.source_id
+            CROSS JOIN LATERAL (SELECT {{BackgroundFiles.StoppedSql}} AS file) stopped
             WHERE wake.owner_user_id=@owner_user_id
               AND wake.conversation_id=@conversation_id
               AND wake.delivered_at IS NULL AND wake.wake_at <= @now
               AND NOT EXISTS (SELECT 1 FROM team_waits terminal_wait WHERE terminal_wait.run_id=@run_id)
               AND wake.steering_run_id IS NULL
               AND wake.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
-              AND {{UnsuppressedWakeSql}}
+              AND (stopped.file OR {{UnsuppressedWakeSql}})
               AND (NOT @passive_only OR wake.offered_run_id=@run_id OR NOT {{AutonomousWakeSql}})
               -- One part a turn: what a run took stays in its input, so a second part could not be compacted away for it.
               AND wake.part_run_id IS DISTINCT FROM @run_id
@@ -1065,7 +1070,8 @@ internal sealed class ConversationWakeStore(
                   AND {{EsphomeVoiceLineage.WakeOriginSql}} IS NOT DISTINCT FROM
                       harness_esphome_run_origin(@run_id,@owner_user_id))
                   OR (wake.kind='runtime' AND wake.channel_origin_event_id IS NULL
-                      AND NOT EXISTS (SELECT 1 FROM runs housekeeping_source WHERE housekeeping_source.id=wake.source_id)))
+                      AND NOT EXISTS (SELECT 1 FROM runs housekeeping_source WHERE housekeeping_source.id=wake.source_id))
+                  OR stopped.file)
               AND (wake.kind <> 'timer' OR timer_source.run_id IS DISTINCT FROM @run_id)
             ORDER BY wake.wake_at, wake.created_at, wake.id
             FOR UPDATE OF wake
@@ -1080,13 +1086,15 @@ internal sealed class ConversationWakeStore(
             while (await reader.ReadAsync(cancellationToken))
             {
                 wakes.Add(new(
-                    reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                    reader.GetGuid(0), reader.GetString(1),
+                    reader.GetBoolean(7) ? BackgroundFiles.StoppedNote + reader.GetString(2) : reader.GetString(2),
                     reader.GetDateTime(3),
                     reader.IsDBNull(4) ? null : reader.GetGuid(4),
                     reader.IsDBNull(5) ? null : reader.GetGuid(5),
                     reader.IsDBNull(6) ? null : reader.GetFieldValue<int[]>(6)));
             }
         }
+        await LeaveBeyondReplyAsync(connection, transaction, claim.OwnerUserId, claim.Id, wakes, cancellationToken);
         if (wakes.Count == 0)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -1277,6 +1285,15 @@ internal sealed class ConversationWakeStore(
         command.Parameters.AddWithValue("owner", ownerUserId);
         await command.PrepareAsync(cancellationToken);
         return await command.ExecuteScalarAsync(cancellationToken) is DateTime next ? next : null;
+    }
+
+    // What stays due starts the next turn, whose reply has room again.
+    private static async Task LeaveBeyondReplyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid? run,
+        List<ConversationWakeRecord> wakes, CancellationToken token)
+    {
+        if (wakes.All(wake => wake.Kind != "exec_job")) return;
+        var beyond = await BackgroundFiles.BeyondReplyAsync(connection, transaction, owner, run, [.. wakes.Select(wake => wake.Id)], token);
+        wakes.RemoveAll(wake => beyond.Contains(wake.Id));
     }
 
     private static async Task<bool> IsMemberAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid conversation,

@@ -1,7 +1,10 @@
 using System.Text.Json;
 
-/// <summary>The parsed arguments of one image tool call; pictures are still workspace paths.</summary>
-internal abstract record ImageToolArguments;
+/// <summary>The parsed arguments of one picture or video call; pictures are still workspace paths.</summary>
+internal abstract record ImageToolArguments
+{
+    internal BackgroundStart Start { get; init; }
+}
 
 internal sealed record ImageGenerateArguments(string Prompt, string NegativePrompt, int Width, int Height) : ImageToolArguments;
 
@@ -15,7 +18,7 @@ internal sealed record ImageEditArguments(string SourceImage, string Prompt, str
 
 internal sealed record ImageUpscaleArguments(string SourceImage, int Scale, bool Drawing) : ImageToolArguments;
 
-/// <summary>What the image tools share: their names, prompts, source path and parsing.</summary>
+/// <summary>What the image tools and video_generate share: names, prompts, source path and parsing.</summary>
 internal static class ImageTools
 {
     /// <summary>The tools whose result is one attached picture, previewed at the call.</summary>
@@ -43,23 +46,27 @@ internal static class ImageTools
         {
             ImageGenerateTool.Name => ["prompt", "negative_prompt", "size"],
             ImageEditTool.Name => ["source_image", "prompt", "negative_prompt", "strength", "areas", "mask_image", "invert_mask"],
+            VideoGenerateTool.Name => VideoGenerateTool.Fields,
             _ => ["source_image", "scale", "kind"]
         };
-        if (!AttachmentToolJson.TryParseObject(json, name, allowed, out var document, out error))
+        if (!AttachmentToolJson.TryParseObject(json, name, [.. allowed, .. BackgroundStart.Properties], out var document, out error))
         {
-            error += $" No image was generated. {Usage(name)} Correct the arguments before retrying.";
+            error += $" {(name == VideoGenerateTool.Name ? ProviderVideoContract.Nothing : "No image was generated.")} {Usage(name)} Correct the arguments before retrying.";
             return false;
         }
         using (document)
         {
             try
             {
-                arguments = name switch
+                if (!BackgroundStart.TryRead(document.RootElement, name, out var start, out error)) return false;
+                ImageToolArguments parsed = name switch
                 {
                     ImageGenerateTool.Name => ImageGenerateTool.Parse(document.RootElement),
                     ImageEditTool.Name => ImageEditTool.Parse(document.RootElement),
+                    VideoGenerateTool.Name => VideoGenerateTool.Parse(document.RootElement),
                     _ => ImageUpscaleTool.Parse(document.RootElement)
                 };
+                arguments = parsed with { Start = start };
                 return true;
             }
             catch (ArgumentException exception)
@@ -72,11 +79,22 @@ internal static class ImageTools
 
     private static string Usage(string name) => name switch
     {
-        ImageGenerateTool.Name => "Use exactly prompt and negative_prompt (both required); optional field: size. "
+        ImageGenerateTool.Name => "Use exactly prompt and negative_prompt (both required); optional fields: size, background, yield. "
             + "image_edit starts from an existing image.",
-        ImageEditTool.Name => "Required: source_image, prompt, negative_prompt; optional: strength, areas or mask_image, invert_mask.",
-        _ => "Required: source_image; optional: scale, kind."
+        ImageEditTool.Name => "Required: source_image, prompt, negative_prompt; optional: strength, areas or mask_image, invert_mask, background, yield.",
+        VideoGenerateTool.Name => "Required: start_image, prompt; optional: sound, end_image, duration_seconds, size, quality, model, background, yield.",
+        _ => "Required: source_image; optional: scale, kind, background, yield."
     };
+
+    /// <summary>The call as a background job lists it.</summary>
+    internal static string JobCommand(string tool, ImageToolArguments arguments) => TextBounds.Truncate(arguments switch
+    {
+        ImageGenerateArguments generate => $"{tool}: {generate.Prompt}",
+        ImageEditArguments edit => $"{tool} {edit.SourceImage}: {edit.Prompt}",
+        ImageUpscaleArguments upscale => $"{tool} {upscale.SourceImage}",
+        VideoGenerateArguments video => $"{tool} {video.StartImage}: {video.Prompt}",
+        _ => tool
+    }, SshTool.MaximumCommandLength);
 
     internal static (string Prompt, string Negative) Prompts(JsonElement root, string tool)
     {
@@ -138,7 +156,9 @@ internal static class ImageGenerateTool
                     @enum = new[] { "square", "portrait", "landscape" },
                     @default = "square",
                     description = "1024x1024, 832x1216 or 1216x832."
-                }
+                },
+                background = BackgroundStart.BackgroundSchema,
+                yield = BackgroundStart.YieldSchema
             },
             required = new[] { "prompt", "negative_prompt" },
             additionalProperties = false
@@ -220,7 +240,9 @@ internal static class ImageEditTool
                     type = "boolean",
                     @default = false,
                     description = "Repaint everything except that part (new background)."
-                }
+                },
+                background = BackgroundStart.BackgroundSchema,
+                yield = BackgroundStart.YieldSchema
             },
             required = new[] { "source_image", "prompt", "negative_prompt" },
             additionalProperties = false
@@ -276,7 +298,9 @@ internal static class ImageUpscaleTool
             {
                 source_image = ImageTools.SourceImage,
                 scale = new { type = "integer", minimum = 2, maximum = 4, @default = 2 },
-                kind = new { type = "string", @enum = new[] { "photo", "drawing" }, @default = "photo" }
+                kind = new { type = "string", @enum = new[] { "photo", "drawing" }, @default = "photo" },
+                background = BackgroundStart.BackgroundSchema,
+                yield = BackgroundStart.YieldSchema
             },
             required = new[] { "source_image" },
             additionalProperties = false

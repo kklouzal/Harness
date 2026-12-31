@@ -38,7 +38,7 @@ A base URL is the server address without `/v1`: Harness appends `/v1/...` itself
 | Memory curation | Explicit memory-curator default, otherwise compaction, otherwise the instance's Chat default. |
 | Embeddings | Explicit embedding default with matching declared dimensions; a verified change in the served model or width is adopted automatically and rebuilds every vector ([details](memory.md#served-embedding-space-changes)). Its **embedding query format** and **embedding document format** (blank: EmbeddingGemma 2's task prefixes) shape what is embedded; changing either rebuilds every vector ([task formats](memory.md#embedding-task-formats)). |
 | Speech-to-text / text-to-speech | Independent explicit speech defaults. |
-| Image generation | Explicit image-generation default; no chat fallback. |
+| Image generation | Explicit image-generation default; no chat fallback. [Videos](media.md#video-generation) use it too, where its server can make them. |
 | Music generation | Explicit music default only. |
 | Sound-effect generation | Explicit sound-effect default, otherwise the music default when its type can make sound effects (Stable Audio music can); a sound-effect default that is set but disabled is an error, not a reason to fall back. |
 | Reranking | Explicit reranking default only; without one, active memory's relevance gate decides on its embedding-only thresholds ([Reranking](#reranking)). |

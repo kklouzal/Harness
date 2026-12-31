@@ -187,6 +187,13 @@ public sealed class CronDeliveryPostgreSqlTests
             Assert.Equal("The run asked a question; answer it in Run history.", await NothingAsync(await f.RunAsync(job.Id, "succeeded", "Which branch?", tool: "ask_user")));
             Assert.Equal("The run paused itself; the reply of its continuation is delivered.", await NothingAsync(await f.RunAsync(job.Id, "succeeded", "Paused until 5 PM.", tool: "yield_until")));
             Assert.Equal("The run was cancelled.", await NothingAsync(await f.RunAsync(job.Id, "cancelled", "Partial.")));
+            var waits = await f.RunAsync(job.Id, "succeeded", "Paused until a command ends.", tool: "exec");
+            await ExecuteAsync(f.Cs, """
+                INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,timeout_policy,timeout_seconds,status,moved,yielded)
+                SELECT id,owner_user_id,agent_id,conversation_id,run_id,id,'make','default',60,'queued',true,true FROM tool_executions WHERE run_id=@run
+                """, ("run", waits));
+            Assert.Equal("The run paused itself; the reply of its continuation is delivered.", await NothingAsync(waits));
+            await ExecuteAsync(f.Cs, "DELETE FROM exec_jobs WHERE originating_run_id=@run", ("run", waits));
             // The first failure after a run that did not fail is reported in one line; a repeat is not.
             var failed = await f.RunAsync(job.Id, "failed", null, "Provider unavailable.");
             Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
@@ -199,7 +206,7 @@ public sealed class CronDeliveryPostgreSqlTests
 
             // Run history's list says what became of each, newest first.
             var runs = (await f.Store.ListRunsAsync(f.Owner, job.Id, token))!;
-            Assert.Equal(8, runs.Count);
+            Assert.Equal(9, runs.Count);
             Assert.Equal(("failed", "nothing"), (runs[0].Status, runs[0].Delivery));
             Assert.Equal(("succeeded", "delivered"), (runs[^1].Status, runs[^1].Delivery));
             Assert.Null(await f.Store.ListRunsAsync(f.Owner, Guid.NewGuid(), token));

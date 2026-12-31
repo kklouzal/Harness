@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { ApiError, type api } from './appApi.ts'
+import type { ExecJobStatus } from './appTypes.ts'
 import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -15,6 +16,13 @@ test('collapsed, failed, running and unrelated tools do not mount a preview', ()
     { tool: { ...tool, status: 'running' as const }, expanded: true },
     { tool: { ...tool, providerToolName: 'exec' }, expanded: true },
   ]) assert.equal(renderToStaticMarkup(createElement(ToolMediaPreview, props)), '')
+})
+
+test('a picture made in the background has a preview once its job succeeded', () => {
+  const render = (status: ExecJobStatus) => renderToStaticMarkup(createElement(ToolMediaPreview, { expanded: true,
+    tool: { ...tool, providerToolName: 'image_generate', background: { status, exitCode: null, completedAt: null } } }))
+  for (const status of ['running', 'failed', 'cancelled'] as const) assert.equal(render(status), '', status)
+  assert.match(render('succeeded'), /\/api\/tool-executions\/view-id\/image/)
 })
 
 test('expanded media views and Cloak captures mount lazy metadata while generation keeps its existing preview', () => {

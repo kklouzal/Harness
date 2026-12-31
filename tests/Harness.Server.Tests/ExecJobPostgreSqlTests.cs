@@ -674,7 +674,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             var claim = new RunWorker.RunClaim(fixture.RunId, fixture.UserId, fixture.ConversationId,
                 Guid.NewGuid(), "Fixture", "llamacpp", new Uri("http://stub/"), "fixture", null, TimeSpan.FromSeconds(30));
             await store.EnqueueAsync(claim, fixture.AgentId, tool, "printf admission-fixture",
-                timeout == -1 ? "unlimited" : "override", timeout, false, connection, transaction, TestContext.Current.CancellationToken);
+                timeout == -1 ? "unlimited" : "override", timeout, false, false, connection, transaction, TestContext.Current.CancellationToken);
             await transaction.CommitAsync();
             return null;
         }
