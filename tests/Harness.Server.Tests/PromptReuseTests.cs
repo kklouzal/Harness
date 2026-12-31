@@ -352,6 +352,13 @@ public sealed partial class RunWorkerPostgreSqlTests
             await WakeRunAsync();
         }
 
+        internal Task AddVoiceDeviceAsync() => SqlAsync("""
+            INSERT INTO esphome_voice_devices (id,owner_user_id,agent_id,conversation_id,name,host,port,
+                enabled,disabled_tools,active_memory,active_memory_summarize,stop_phrases,encryption_key,revision)
+            SELECT gen_random_uuid(),owner_user_id,agent_id,id,'Kitchen','192.0.2.10',6053,TRUE,'{}',FALSE,'off',ARRAY['stop'],'\x00',gen_random_uuid()
+            FROM conversations WHERE id=@id;
+            """);
+
         internal Task SqlAsync(string sql, object? value = null) =>
             ExecuteAsync(Fixture.ConnectionString, sql, Fixture.ConversationId, value);
 
@@ -809,12 +816,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             }),
             ["spoken and typed messages in the conversation of a voice device"] = new(async chat =>
             {
-                await chat.SqlAsync("""
-                    INSERT INTO esphome_voice_devices (id,owner_user_id,agent_id,conversation_id,name,host,port,
-                        enabled,disabled_tools,active_memory,active_memory_summarize,stop_phrases,encryption_key,revision)
-                    SELECT gen_random_uuid(),owner_user_id,agent_id,id,'Kitchen','192.0.2.10',6053,TRUE,'{}',FALSE,'off',ARRAY['stop'],'\x00',gen_random_uuid()
-                    FROM conversations WHERE id=@id;
-                    """);
+                await chat.AddVoiceDeviceAsync();
                 const string spoken = """
                     UPDATE runs SET esphome_voice_device_id=voice.id,esphome_voice_revision=voice.revision
                     FROM esphome_voice_devices voice WHERE voice.conversation_id=runs.conversation_id AND runs.conversation_id=@id AND runs.status='queued'
@@ -902,6 +904,18 @@ public sealed partial class RunWorkerPostgreSqlTests
             await using var chat = await PromptReuse.CreateAsync(provider, template, scenario.Context ?? PromptReuse.LargeWindow);
             await scenario.Play(chat);
             chat.AssertNothingElseIsReadAgain();
+        }
+
+        // Someone listens there. Elsewhere a run waits a minute for the answer, so that nothing is read again.
+        [PostgreSqlFact]
+        public async Task TheConversationOfAVoiceDeviceWaitsOnlySecondsForASlowServer()
+        {
+            await using var chat = await PromptReuse.CreateAsync(ProviderTypes.LlamaCpp, EarlierReasoning.PreserveThinking, PromptReuse.LargeWindow);
+            await chat.AddVoiceDeviceAsync();
+            var asked = 0;
+            chat.Server.BeforeMetadata = cancelled => Interlocked.Increment(ref asked) == 1
+                ? Task.Delay(Timeout.InfiniteTimeSpan, cancelled) : Task.CompletedTask;
+            await chat.RunAsync().WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
         }
     }
 }

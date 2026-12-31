@@ -99,8 +99,9 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal bool Initialized;
         // The cached profile came from a provider answer, not a transport failure.
-        internal bool Answered;
-        // The longest wait that brought no answer; without a limit when the provider refused or answered nonsense.
+        internal volatile bool Answered;
+        // There is no answer because the provider took too long, and the longest time that was waited so.
+        internal bool TimedOut;
         internal TimeSpan Waited;
         internal long Timestamp;
         internal TimeSpan Lifetime;
@@ -291,7 +292,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             }
             try
             {
-                if (entry.Initialized && (entry.Answered || entry.Waited >= limit)
+                if (entry.Initialized && (!entry.TimedOut || entry.Waited >= limit)
                     && clock.GetElapsedTime(entry.Timestamp) < entry.Lifetime) return entry.Profile;
                 ProviderThinkingProfile? discovered;
                 Exception? down = null;
@@ -328,8 +329,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 var profile = WithConfiguration(discovered ?? ProviderThinkingProfile.Unknown);
                 entry.Profile = profile;
                 entry.Answered = discovered is not null;
-                if (!timedOut) entry.Waited = TimeSpan.MaxValue;
-                else if (entry.Waited < limit) entry.Waited = limit;
+                entry.TimedOut = timedOut;
+                if (timedOut && entry.Waited < limit) entry.Waited = limit;
                 entry.Timestamp = clock.GetTimestamp();
                 // A configured override keeps its choices while the server gives no answer (it timed out, say); what the
                 // server would have added (its levels, its media support) is asked for again as soon as any unknown result.
