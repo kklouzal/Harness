@@ -619,6 +619,18 @@ internal static class WorkspaceFileSystem
         catch (IOException) { return null; }
     }
 
+    /// <summary>When the regular file was last written, renamed or otherwise changed, or null when there is none.</summary>
+    internal static DateTime? TryGetRegularFileChange(string workspace, string relativePath)
+    {
+        try
+        {
+            using var parent = OpenParent(workspace, relativePath, createParents: false);
+            return parent.Identity() is { Type: RegularFileType } file
+                ? DateTime.UnixEpoch.AddSeconds(file.ChangeSeconds).AddTicks(file.ChangeNanoseconds / 100) : null;
+        }
+        catch (IOException) { return null; }
+    }
+
     internal sealed class DirectoryHandle(SafeFileHandle handle, string fileName) : IDisposable
     {
         private readonly SafeFileHandle _handle = handle;

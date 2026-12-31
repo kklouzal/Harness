@@ -202,7 +202,7 @@ public sealed partial class SubagentStoreTests
                 Assert.DoesNotContain("all independent parts", text, StringComparison.Ordinal);
                 Assert.Contains(number == 1 ? "at a time" : $"at most {number} at work at the same time", text, StringComparison.Ordinal);
             }
-        var coding = new CodingOverlayContext("P", "b", "main", Guid.NewGuid(), false, Lead: true, Ledger: true);
+        var coding = new CodingOverlayContext("P", "main", Guid.NewGuid(), false, Lead: true, Ledger: true);
         var alone = CodingOverlay.EffectiveSystemPrompt("Agent.", false, coding, subagents: 0);
         Assert.Contains("\nThe user wants no subagents here: do all the work yourself.\n", alone, StringComparison.Ordinal);
         Assert.DoesNotContain("lead", alone, StringComparison.Ordinal);

@@ -1,0 +1,368 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Branches of project conversations (docs/coding.md "Branch a conversation"): the history of a chat's branch, and the files of the
+// point in a worktree and on a git branch of its own. With real git, a scripted provider and the run worker.
+public sealed partial class RunWorkerPostgreSqlTests
+{
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    private sealed class ProjectBranchRig(Fixture fixture, CodingRig rig) : IDisposable
+    {
+        internal CodingRig Rig => rig;
+        internal Fixture Fixture => fixture;
+        internal ConversationBranchService Branches { get; } =
+            new(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), rig.Service);
+
+        internal static async Task<ProjectBranchRig> CreateAsync()
+        {
+            Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+            var fixture = await CreateFixture();
+            return new(fixture, await CodingRigAsync(fixture));
+        }
+
+        /// <summary>One turn; each group is the tool calls of one reply. Returns the requests.</summary>
+        internal async Task<List<JsonElement>> TurnAsync(Guid conversation, string? input, params object[][] groups)
+        {
+            if (input is not null) await BranchRig.QueueAsync(fixture, conversation, input);
+            var requests = new List<JsonElement>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                requests.Add(body.RootElement.Clone());
+                return Sse(HttpStatusCode.OK, requests.Count <= groups.Length ? ToolCallsStream(groups[requests.Count - 1]) : TextStream("Done."));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            Assert.Equal(conversation, claim.ConversationId);
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, rig.Workspaces, client, claim,
+                providerContextService: CreateProviderContextService(contextMaximum: 65_536), execRuntime: rig.Runtime,
+                executionRoots: rig.Roots, coding: rig.Hooks);
+            await rig.Hooks.CommitTurnAsync(claim, Token);
+            return requests;
+        }
+
+        internal static object[] Create(params (string Path, string Content)[] files) =>
+            [.. files.Select((file, index) => FunctionCall(index, $"create-{file.Path}-{file.Content.Length}", FileTools.CreateName, new { path = file.Path, content = file.Content }))];
+
+        internal static object[] Replace(string path, string from, string to) =>
+            [FunctionCall(0, $"edit-{path}-{to}", FileTools.EditName, new { path, old_string = from, new_string = to })];
+
+        /// <summary>The runs' messages in order: a person's, and the last reply of each turn.</summary>
+        internal async Task<List<(Guid Asked, Guid Reply, Guid Run)>> TurnsAsync(Guid conversation)
+        {
+            await using var connection = await OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT (SELECT id FROM messages WHERE run_id=r.id AND role='user'),
+                       (SELECT id FROM messages WHERE run_id=r.id AND role='assistant' ORDER BY run_sequence DESC LIMIT 1), r.id
+                FROM runs r WHERE r.conversation_id=@conversation AND r.transcript_hidden_by IS NULL ORDER BY r.created_at, r.id;
+                """, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            var turns = new List<(Guid, Guid, Guid)>();
+            await using var reader = await command.ExecuteReaderAsync(Token);
+            while (await reader.ReadAsync(Token)) turns.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
+            return turns;
+        }
+
+        internal async Task<NpgsqlConnection> OpenAsync()
+        {
+            var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(Token);
+            return connection;
+        }
+
+        internal async Task ExecuteAsync(string sql, params (string Name, object Value)[] values)
+        {
+            await using var connection = await OpenAsync();
+            await using var command = new NpgsqlCommand(sql, connection);
+            foreach (var (name, value) in values) command.Parameters.AddWithValue(name, value);
+            await command.ExecuteNonQueryAsync(Token);
+        }
+
+        internal Task<ConversationBranchOutcome> TryAsync(Guid conversation, Guid message, bool accept = false) =>
+            Branches.BranchAsync(fixture.UserId, conversation, new BranchPlace(message, null), null, accept, Token);
+
+        internal async Task<CodingBranch> BranchAsync(Guid conversation, Guid message, bool accept = false) =>
+            await MadeAsync(await TryAsync(conversation, message, accept));
+
+        /// <summary>The branch once its worktree is made, which the answer does not wait for.</summary>
+        internal async Task<CodingBranch> MadeAsync(ConversationBranchOutcome outcome)
+        {
+            Assert.True(outcome.Status == ConversationBranchStatus.Created, $"{outcome.Status}: {outcome.Message}");
+            var branch = (await rig.Store.GetBranchAsync(fixture.UserId, outcome.ConversationId!.Value, Token))!;
+            return await rig.Service.EnsureWorktreeAsync(branch, Token);
+        }
+
+        internal string PathOf(Guid conversation, string file) => Path.Combine(Path.GetDirectoryName(rig.Worktree)!, conversation.ToString("D"), file);
+
+        internal async Task<string?> ReadAsync(Guid conversation, string file) =>
+            File.Exists(PathOf(conversation, file)) ? await File.ReadAllTextAsync(PathOf(conversation, file), Token) : null;
+
+        internal Task<string> GitAsync(CodingBranch branch, params string[] arguments) => GitAsync(branch.BuildRoot, arguments);
+
+        internal Task<string> ProjectGitAsync(CodingBranch branch, params string[] arguments) => GitAsync(branch.ProjectRoot, arguments);
+
+        private async Task<string> GitAsync(ExecRootDescriptor root, string[] arguments)
+        {
+            var result = await rig.Service.Engine.RunAsync(root, arguments, token: Token);
+            Assert.True(result.Status == "succeeded", Encoding.UTF8.GetString(result.Stderr));
+            return Encoding.UTF8.GetString(result.Stdout).Trim();
+        }
+
+        internal Task<IReadOnlyList<CodingCheckpoint>> CheckpointsAsync(Guid conversation) =>
+            rig.Store.ListCheckpointsAsync(fixture.UserId, conversation, 100, null, Token);
+
+        public void Dispose() => rig.Dispose();
+    }
+
+    private static string LastInput(List<JsonElement> requests) => requests[0].GetProperty("messages").EnumerateArray()
+        .Last(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
+
+    [PostgreSqlFact]
+    public async Task AProjectBranchHasTheFilesOfItsPointAndLeavesTheOriginalAlone()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var original = rig.Fixture.ConversationId;
+        try
+        {
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create(("parser.txt", "first\n")));
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Replace("parser.txt", "first", "second"), ProjectBranchRig.Create(("lexer.txt", "tokens\n")));
+            // By hand, after the last turn.
+            await File.WriteAllTextAsync(rig.PathOf(original, "notes.txt"), "mine\n", Token);
+            await File.WriteAllTextAsync(rig.PathOf(original, "parser.txt"), "third\n", Token);
+            var turns = await rig.TurnsAsync(original);
+            var source = (await rig.Rig.Store.GetBranchAsync(rig.Fixture.UserId, original, Token))!;
+            var tip = await rig.GitAsync(source, "rev-parse", "HEAD");
+
+            // A reply, and the message after it: the files that turn found.
+            var afterFirst = await rig.BranchAsync(original, turns[0].Reply);
+            var atSecond = await rig.TryAsync(original, turns[1].Asked);
+            Assert.Equal("Go on", atSecond.Draft!.Content);
+            foreach (var branch in new[] { afterFirst, await rig.MadeAsync(atSecond) })
+            {
+                Assert.Equal(("first\n", null, null), (await rig.ReadAsync(branch.ConversationId, "parser.txt"),
+                    await rig.ReadAsync(branch.ConversationId, "lexer.txt"), await rig.ReadAsync(branch.ConversationId, "notes.txt")));
+                // The turn's own commit, on a git branch of the new conversation.
+                Assert.Equal("Worker: Second user", await rig.GitAsync(branch, "log", "-1", "--format=%s"));
+                Assert.Equal(CodingSchema.BranchName(branch.Title!, branch.ConversationId), await rig.GitAsync(branch, "branch", "--show-current"));
+                Assert.Equal("", await rig.GitAsync(branch, "status", "--porcelain"));
+            }
+
+            // The newest reply: what is there now, the changes by hand included.
+            var now = await rig.BranchAsync(original, turns[1].Reply);
+            Assert.Equal(("third\n", "tokens\n", "mine\n"), (await rig.ReadAsync(now.ConversationId, "parser.txt"),
+                await rig.ReadAsync(now.ConversationId, "lexer.txt"), await rig.ReadAsync(now.ConversationId, "notes.txt")));
+            Assert.Equal(tip, await rig.GitAsync(now, "rev-parse", "HEAD~1"));
+            Assert.DoesNotContain("Harness snapshot", await rig.GitAsync(now, "log", "--format=%s"));
+
+            // The original: same branch, same changes by hand.
+            Assert.Equal(tip, await rig.GitAsync(source, "rev-parse", "HEAD"));
+            Assert.Equal(["M parser.txt", "?? notes.txt"], (await rig.GitAsync(source, "status", "--porcelain")).Split('\n').Select(line => line.Trim()));
+            Assert.Equal(2, (await rig.TurnsAsync(original)).Count);
+
+            // The checkpoints came along, with one ref for all of them and the start as the last.
+            var copied = await rig.CheckpointsAsync(now.ConversationId);
+            var own = await rig.CheckpointsAsync(original);
+            Assert.Equal(CodingService.BranchedLabel, copied[0].Label);
+            Assert.Equal((2, CodingCheckpointKind.Turn), (copied[0].FilesChanged, copied[0].Kind));
+            Assert.Equal(own.Select(point => (point.Sequence, point.Kind, point.CommitSha, (Guid?)point.Id)),
+                copied.Skip(1).Select(point => (point.Sequence, point.Kind, point.CommitSha, point.CopiedFromId)));
+            Assert.All(copied, point => Assert.False(point.RefDeleted));
+            Assert.Equal(2, (await rig.GitAsync(now, "for-each-ref", "--format=%(refname)", $"refs/harness/checkpoints/{now.ConversationId:D}/")).Split('\n').Length);
+            // By the ID the copied messages name.
+            Assert.Equal(copied[1].Id, (await rig.Rig.Store.GetCheckpointAsync(rig.Fixture.UserId, now.ConversationId, own[0].Id, Token))!.Id);
+
+            // The original's refs go (30 days after a merge, or with it) and git collects: the branch keeps its checkpoints.
+            foreach (var reference in (await rig.GitAsync(now, "for-each-ref", "--format=%(refname)", $"refs/harness/checkpoints/{original:D}/",
+                         $"refs/harness/snapshots/{original:D}/")).Split('\n'))
+                await rig.ProjectGitAsync(now, "update-ref", "-d", reference);
+            await rig.ProjectGitAsync(now, "gc", "--quiet", "--prune=now");
+            foreach (var point in copied) Assert.Equal(point.TreeSha, await rig.GitAsync(now, "rev-parse", point.CommitSha + "^{tree}"));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task AProjectBranchGoesBackToItsStartAndToCopiedTurnsAndTellsTheAgentOnce()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var original = rig.Fixture.ConversationId;
+        try
+        {
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create(("parser.txt", "first\n")));
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Replace("parser.txt", "first", "second"));
+            await File.WriteAllTextAsync(rig.PathOf(original, "notes.txt"), "mine\n", Token);
+            var branch = await rig.BranchAsync(original, (await rig.TurnsAsync(original))[1].Reply);
+
+            var input = LastInput(await rig.TurnAsync(branch.ConversationId, "Another way", ProjectBranchRig.Replace("parser.txt", "second", "other")));
+            Assert.Contains($"a git worktree of its own, /workspaces/projects/{rig.Rig.ProjectId:D}/worktrees/{branch.ConversationId:D}, on branch {branch.BranchName}, " +
+                "with the files as they were at this point.", input);
+            Assert.DoesNotContain("saved a milestone", input);
+            Assert.DoesNotContain("forked", input);
+            Assert.DoesNotContain("worktree of its own", LastInput(await rig.TurnAsync(branch.ConversationId, "And on", ProjectBranchRig.Create(("more.txt", "more\n")))));
+            Assert.Equal(("other\n", "mine\n"), (await rig.ReadAsync(branch.ConversationId, "parser.txt"), await rig.ReadAsync(branch.ConversationId, "notes.txt")));
+
+            // /undo, twice: the branch's own turns, back to where it started.
+            await rig.Rig.Service.UndoAsync(rig.Fixture.UserId, branch.ConversationId, Token);
+            var start = (await rig.CheckpointsAsync(branch.ConversationId)).First(point => point.Label == CodingService.BranchedLabel);
+            await rig.Rig.Service.UndoAsync(rig.Fixture.UserId, branch.ConversationId, Token);
+            Assert.Equal(("second\n", "mine\n", null), (await rig.ReadAsync(branch.ConversationId, "parser.txt"),
+                await rig.ReadAsync(branch.ConversationId, "notes.txt"), await rig.ReadAsync(branch.ConversationId, "more.txt")));
+            Assert.Equal(start.CommitSha, await rig.GitAsync(branch, "rev-parse", "HEAD"));
+
+            // A copied turn is edited as in the original: its files are those before it.
+            await using (var connection = await rig.OpenAsync())
+            await using (var transaction = await connection.BeginTransactionAsync(Token))
+            {
+                var second = (await rig.TurnsAsync(branch.ConversationId))[1];
+                var point = await CodingStore.EditRestorePointAsync(connection, transaction, branch.ConversationId, second.Run, Token);
+                var before = (await rig.CheckpointsAsync(branch.ConversationId)).Single(checkpoint => checkpoint.Id == point);
+                Assert.Equal((CodingCheckpointKind.Turn, "Second user"), (before.Kind, before.Label));
+            }
+            Assert.Equal(("second\n", "mine\n"), (await rig.ReadAsync(original, "parser.txt"), await rig.ReadAsync(original, "notes.txt")));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task AProjectBranchAtACheckpointHasTheMessagesAndFilesUpToItAlsoInsideATurn()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var original = rig.Fixture.ConversationId;
+        try
+        {
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create(("parser.txt", "first\n")));
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Replace("parser.txt", "first", "second"), ProjectBranchRig.Create(("lexer.txt", "tokens\n")));
+            var checkpoints = await rig.CheckpointsAsync(original);
+            var inside = checkpoints.Where(point => point.Kind == CodingCheckpointKind.Snapshot).OrderBy(point => point.Sequence).ElementAt(1);
+            var turn = checkpoints.Where(point => point.Kind == CodingCheckpointKind.Turn).OrderBy(point => point.Sequence).First();
+
+            var outcome = await rig.Branches.BranchAsync(rig.Fixture.UserId, original, new BranchPlace(null, inside.Id), null, false, Token);
+            Assert.Null(outcome.Draft);
+            var middle = await rig.MadeAsync(outcome);
+            Assert.Equal(("second\n", null), (await rig.ReadAsync(middle.ConversationId, "parser.txt"), await rig.ReadAsync(middle.ConversationId, "lexer.txt")));
+            // Its commits: the first turn's, then the files of the middle of the second, on top of it.
+            Assert.Equal(["Files at the branch point", "Worker: Second user"], (await rig.GitAsync(middle, "log", "-2", "--format=%s")).Split('\n'));
+            var asked = await rig.TurnAsync(middle.ConversationId, "Only this", ProjectBranchRig.Create(("own.txt", "own\n")));
+            var sent = asked[0].GetProperty("messages").GetRawText();
+            Assert.Contains("edit-parser.txt-second", sent);
+            Assert.DoesNotContain("lexer.txt", sent);
+            await rig.Rig.Service.UndoAsync(rig.Fixture.UserId, middle.ConversationId, Token);
+            Assert.Equal(("second\n", null), (await rig.ReadAsync(middle.ConversationId, "parser.txt"), await rig.ReadAsync(middle.ConversationId, "own.txt")));
+
+            var atTurn = await rig.MadeAsync(await rig.Branches.BranchAsync(rig.Fixture.UserId, original, new BranchPlace(null, turn.Id), null, false, Token));
+            Assert.Equal(turn.CommitSha, await rig.GitAsync(atTurn, "rev-parse", "HEAD"));
+            Assert.Single(await rig.TurnsAsync(atTurn.ConversationId));
+
+            // A branch of the branch, at a turn that both have as copies.
+            var second = await rig.BranchAsync(atTurn.ConversationId, (await rig.TurnsAsync(atTurn.ConversationId))[0].Reply);
+            Assert.Equal(turn.Id, (await rig.CheckpointsAsync(second.ConversationId)).Single(point => point.Label == "Second user").CopiedFromId);
+            Assert.Equal("first\n", await rig.ReadAsync(second.ConversationId, "parser.txt"));
+
+            // The branch's start has no messages before it.
+            var start = checkpoints.Single(point => point.Kind == CodingCheckpointKind.Base);
+            Assert.Equal(ConversationBranchStatus.NotBranchable,
+                (await rig.Branches.BranchAsync(rig.Fixture.UserId, original, new BranchPlace(null, start.Id), null, false, Token)).Status);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task FilesThatCannotBeRestoredAreToldBeforeAnythingIsCreated()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var original = rig.Fixture.ConversationId;
+        try
+        {
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create(("parser.txt", "first\n")));
+            var large = rig.PathOf(original, "model.bin");
+            await File.WriteAllBytesAsync(large, new byte[GitEngine.LargeFileBytes + 1], Token);
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Create(("lexer.txt", "tokens\n")));
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Create(("last.txt", "last\n")));
+            var turns = await rig.TurnsAsync(original);
+
+            // A large file that no checkpoint holds comes along while it is still the same.
+            Assert.True(File.Exists(rig.PathOf((await rig.BranchAsync(original, turns[1].Reply)).ConversationId, "model.bin")));
+            await File.WriteAllBytesAsync(large, new byte[GitEngine.LargeFileBytes + 2], Token);
+            var refused = await rig.TryAsync(original, turns[1].Reply);
+            Assert.Equal((ConversationBranchStatus.FilesDiffer, "A large file changed since this message and no checkpoint holds it, so the branch would start without it: model.bin."),
+                (refused.Status, refused.Message));
+            Assert.Null(refused.ConversationId);
+            var without = await rig.BranchAsync(original, turns[1].Reply, accept: true);
+            Assert.Equal((false, "tokens\n"), (File.Exists(rig.PathOf(without.ConversationId, "model.bin")), await rig.ReadAsync(without.ConversationId, "lexer.txt")));
+            Assert.Contains("Not all files are as they were at this point", LastInput(await rig.TurnAsync(without.ConversationId, "And now")));
+            // The newest reply has the file as it is now.
+            Assert.Equal(GitEngine.LargeFileBytes + 2, new FileInfo(rig.PathOf((await rig.BranchAsync(original, turns[2].Reply)).ConversationId, "model.bin")).Length);
+
+            // An unfinished sync: the files from before it.
+            await rig.ExecuteAsync("UPDATE coding_conversations SET sync_operation='merge', sync_started_at=clock_timestamp() WHERE conversation_id=@id", ("id", original));
+            var syncing = await rig.TryAsync(original, turns[2].Reply);
+            Assert.StartsWith("This conversation is in the middle of taking over main, so the branch would start with the files from before that", syncing.Message);
+            await rig.ExecuteAsync("UPDATE coding_conversations SET sync_operation=NULL, sync_started_at=NULL WHERE conversation_id=@id", ("id", original));
+
+            // Retention removed the merged branch and its checkpoints: only the default branch is left.
+            await rig.ExecuteAsync("""
+                UPDATE project_branches SET worktree_state='removed', status='merged' WHERE conversation_id=@id;
+                UPDATE coding_checkpoints SET ref_deleted_at=clock_timestamp() WHERE conversation_id=@id;
+                """, ("id", original));
+            var gone = await rig.TryAsync(original, turns[2].Reply);
+            Assert.Equal((ConversationBranchStatus.FilesDiffer, "The files of this point are no longer kept, so the branch would start with the files that main has now."),
+                (gone.Status, gone.Message));
+            var fresh = await rig.BranchAsync(original, turns[2].Reply, accept: true);
+            Assert.Null(await rig.ReadAsync(fresh.ConversationId, "parser.txt"));
+            Assert.Equal("Branch created", Assert.Single(await rig.CheckpointsAsync(fresh.ConversationId)).Label);
+            Assert.Equal(3, (await rig.TurnsAsync(fresh.ConversationId)).Count);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task RewindsModesAndMilestonesOfTheOriginalCountUpToThePoint()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var (original, owner, service) = (rig.Fixture.ConversationId, rig.Fixture.UserId, rig.Rig.Service);
+        try
+        {
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create(("parser.txt", "first\n")));
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Replace("parser.txt", "first", "second"));
+            var first = (await rig.CheckpointsAsync(original)).Single(point => point.Label == "Second user");
+            // Between the turns: the person goes back to the first files, and the next turn finds those, in Plan mode.
+            await service.RewindAsync(owner, original, first.Id, "files", Token);
+            await rig.Rig.Store.SetModeAsync(owner, original, CodingMode.Plan, null, Token);
+            var plan = CodingOverlay.PlanPath(original);
+            await rig.TurnAsync(original, "Plan it", ProjectBranchRig.Create((plan, "1. Parse\n")));
+            await rig.Rig.Store.SetModeAsync(owner, original, CodingMode.Build, null, Token);
+            await rig.TurnAsync(original, "Build it", ProjectBranchRig.Create(("built.txt", "built\n")));
+            var turns = await rig.TurnsAsync(original);
+
+            var beforePlan = await rig.BranchAsync(original, turns[1].Reply);
+            Assert.Equal(("first\n", CodingMode.Plan), (await rig.ReadAsync(beforePlan.ConversationId, "parser.txt"), beforePlan.Mode));
+            // The note of the rewind had come with the turn that is not copied.
+            var told = LastInput(await rig.TurnAsync(beforePlan.ConversationId, "Go on here"));
+            Assert.Contains("The user restored this conversation's files to checkpoint", told);
+            Assert.Contains("Plan mode", told);
+
+            var planned = await rig.BranchAsync(original, turns[2].Reply);
+            Assert.Equal((CodingMode.Build, null, "1. Parse\n"), (planned.Mode, await rig.ReadAsync(planned.ConversationId, "built.txt"),
+                await rig.ReadAsync(planned.ConversationId, plan)));
+            Assert.Equal(plan, await service.EarlierPlanAsync(planned, Token));
+            Assert.Null(await service.EarlierPlanAsync((await rig.Rig.Store.GetBranchAsync(owner, original, Token))!, Token));
+
+            // A rewind that waits hides the last turns with the next message. Until then they are there, with the files from before it.
+            await File.WriteAllTextAsync(rig.PathOf(original, "notes.txt"), "mine\n", Token);
+            await service.RewindAsync(owner, original, first.Id, "files_and_conversation", Token);
+            Assert.Null(await rig.ReadAsync(original, "built.txt"));
+            var kept = await rig.BranchAsync(original, turns[3].Reply);
+            Assert.Equal(("built\n", "mine\n"), (await rig.ReadAsync(kept.ConversationId, "built.txt"), await rig.ReadAsync(kept.ConversationId, "notes.txt")));
+            Assert.Equal(4, (await rig.TurnsAsync(kept.ConversationId)).Count);
+            await using var connection = await rig.OpenAsync();
+            Assert.Null(await CodingStore.PendingRewindAsync(connection, null!, kept.ConversationId, Token));
+            Assert.NotNull(await CodingStore.PendingRewindAsync(connection, null!, original, Token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
+}

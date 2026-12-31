@@ -136,8 +136,7 @@ public sealed class SubagentWorktreeToolTests
     [Fact]
     public void TheIsolatedMemberBlockOverridesTheSharedWorkspaceNote()
     {
-        var block = CodingOverlay.Block(new("Project", "harness/sub/lead-1234abcd/fix-2", "harness/lead-1234abcd", Guid.NewGuid(), false,
-            Member: true));
+        var block = CodingOverlay.Block(new("Project", "harness/lead-1234abcd", Guid.NewGuid(), false, Member: true));
         Assert.Contains("do not share your parent's workspace", block, StringComparison.Ordinal);
         Assert.Contains("git_sync brings harness/lead-1234abcd (your parent's current branch) into this branch", block, StringComparison.Ordinal);
         Assert.DoesNotContain("pull request", block, StringComparison.Ordinal);

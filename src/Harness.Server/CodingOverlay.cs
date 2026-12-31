@@ -6,7 +6,7 @@ using Npgsql;
 // Lead: the main agent, which works through subagents (CodingLead) unless the user wants none (SubagentNumber); false when its channel
 // binding switches the subagent tool off.
 // Ledger: that lead keeps a task ledger (TaskLedger).
-internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
+internal sealed record CodingOverlayContext(string ProjectName, string BaseBranch, Guid CodingConversationId,
     bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false, bool Member = false,
     bool Lead = false, bool Ledger = false, ChatOrigin? MovedFrom = null);
 
@@ -56,9 +56,11 @@ internal static class CodingOverlay
     internal static string Block(CodingOverlayContext coding, int subagents = SubagentNumber.Automatic)
     {
         var builder = new StringBuilder(BlockOpen).Append('\n');
+        // Not the branch's name, which git_inspect status gives: everything after it would be read again by a conversation branched
+        // from this one (ConversationBranchService), and by every new conversation of the project.
         builder.Append($"Project: {coding.ProjectName}. Your workspace root is ")
-            .Append(coding.Child ? "your parent's" : "this conversation's own").Append(" git worktree on branch ")
-            .Append(coding.Branch).Append(", based on ").Append(coding.BaseBranch).Append(".\n");
+            .Append(coding.Child ? "your parent's" : "this conversation's own").Append(" git worktree, on a branch of its own based on ")
+            .Append(coding.BaseBranch).Append(".\n");
         if (coding.Member)
         {
             // Overrides the subagent block's shared-workspace note, which is constant for every member (prompt caching).
@@ -129,10 +131,11 @@ internal static class CodingOverlay
         Guid project, owner;
         await using (var command = new NpgsqlCommand($"""
             WITH RECURSIVE {CodingStore.ParentChainSql("@conversation")}
-            SELECT p.name, b.branch_name, COALESCE(source.branch_name, p.default_branch), b.conversation_id, b.conversation_id <> @conversation,
+            SELECT p.name, COALESCE(source.branch_name, p.default_branch), b.conversation_id, b.conversation_id <> @conversation,
                    p.id, EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id), b.source_conversation_id IS NOT NULL,
-                   b.owner_user_id, cc.moved_from_chat_at IS NOT NULL AND EXISTS (SELECT 1 FROM conversations self
-                       WHERE self.id = @conversation AND (self.created_at IS NULL OR self.created_at < cc.moved_from_chat_at)),
+                   b.owner_user_id, cc.moved_from_chat_at IS NOT NULL AND (b.conversation_id = @conversation OR EXISTS (
+                       SELECT 1 FROM conversations self
+                       WHERE self.id = @conversation AND (self.created_at IS NULL OR self.created_at < cc.moved_from_chat_at))),
                    cc.moved_root, b.agent_id
             FROM parent_chain chain
             JOIN project_branches b ON b.conversation_id = chain.conversation_id
@@ -146,13 +149,14 @@ internal static class CodingOverlay
             command.Parameters.AddWithValue("conversation", conversationId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return null;
-            context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4),
-                HasUpstream: reader.GetBoolean(6), Member: reader.GetBoolean(7) && !reader.GetBoolean(4),
-                // A member's transcript is its own: one created before the move worked in the agent workspace too.
-                MovedFrom: !reader.GetBoolean(9) ? null
-                    : new(ExecutionRootLayout.ExecPath(ExecutionRootLayout.AgentRelativePath(reader.GetGuid(11))),
-                        reader.IsDBNull(10) ? null : reader.GetString(10)));
-            (project, owner) = (reader.GetGuid(5), reader.GetGuid(8));
+            context = new(reader.GetString(0), reader.GetString(1), reader.GetGuid(2), reader.GetBoolean(3),
+                HasUpstream: reader.GetBoolean(5), Member: reader.GetBoolean(6) && !reader.GetBoolean(3),
+                // A member's transcript is its own: one created before the move worked in the agent workspace too. So did the
+                // history of a branch of the moved conversation, which is created after the move.
+                MovedFrom: !reader.GetBoolean(8) ? null
+                    : new(ExecutionRootLayout.ExecPath(ExecutionRootLayout.AgentRelativePath(reader.GetGuid(10))),
+                        reader.IsDBNull(9) ? null : reader.GetString(9)));
+            (project, owner) = (reader.GetGuid(4), reader.GetGuid(7));
         }
         if (context is { Child: false, Member: false })
         {
@@ -190,6 +194,12 @@ internal static class CodingOverlay
     /// <summary>Where a forked conversation's branch started: the source conversation and its checkpoint.</summary>
     internal sealed record ForkNote(string? SourceTitle, int Sequence, string Kind, string? Label, string CommitSha);
 
+    /// <summary>A branched conversation's own worktree, at its first own turn: the history it goes on from names the original's.</summary>
+    /// <param name="Root">The worktree as commands see it.</param>
+    /// <param name="Exact">The files are those of the branch point; otherwise the person went on without some.</param>
+    /// <param name="Plan">The plan file that the original's plan is in.</param>
+    internal sealed record BranchNote(string Root, string Branch, bool Exact, string? Plan);
+
     /// <summary>
     /// The coding notice due at a turn's input, or null: a mode notice when the mode differs from
     /// the last notice in this context window (no notice means Build), so Plan mode is announced
@@ -197,19 +207,19 @@ internal static class CodingOverlay
     /// outside a turn that is not yet noted (oldest first: a sync moves files and commit IDs underneath the earlier
     /// messages, a milestone commits what was uncommitted and moves no file); and, once,
     /// where a forked conversation started (its files come from another conversation's checkpoint
-    /// while its transcript starts empty). A subagent member (member) has no ask_user: its Plan-mode notice tells it to
+    /// while its transcript starts empty), or that a branched one has a worktree of its own (<see cref="BranchNote"/>). A subagent member (member) has no ask_user: its Plan-mode notice tells it to
     /// report the plan to its parent, the user's liaison; the root's text is unchanged. A shared member (shared: it works
     /// in its parent's worktree) is told the plan file is its parent's and is not told of git tools it lacks. With
     /// <paramref name="devices"/>, a run that can reach a device is told what Plan mode allows there.
     /// </summary>
     internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
         IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null, bool member = false,
-        IReadOnlyList<UserCheckpointNote>? checkpoints = null, bool shared = false, bool devices = false)
+        IReadOnlyList<UserCheckpointNote>? checkpoints = null, bool shared = false, bool devices = false, BranchNote? branched = null)
     {
         checkpoints ??= [];
         var current = CodingModes.Name(mode);
         var modeDue = current != (lastNoticedMode ?? "build");
-        if (!modeDue && rewinds.Count == 0 && checkpoints.Count == 0 && fork is null) return null;
+        if (!modeDue && rewinds.Count == 0 && checkpoints.Count == 0 && fork is null && branched is null) return null;
         var builder = new StringBuilder();
         if (modeDue && mode == CodingMode.Plan)
         {
@@ -252,6 +262,17 @@ internal static class CodingOverlay
                 .Append(fork.Label is null ? "" : ": " + fork.Label).Append(", commit ").Append(fork.CommitSha[..12])
                 .Append("). This branch and its files start from that checkpoint, but that conversation's messages are not part of ")
                 .Append("this transcript; use git_inspect (history, diff) to see what the branch already contains.\n");
+        }
+        if (branched is not null)
+        {
+            if (builder.Length == 0) builder.Append("[Harness coding notice]\n");
+            builder.Append("This branched conversation has a git worktree of its own, ").Append(branched.Root).Append(", on branch ")
+                .Append(branched.Branch).Append(branched.Exact
+                    ? ", with the files as they were at this point. "
+                    : ". Not all files are as they were at this point: read them again before relying on what earlier messages say about them. ")
+                .Append("Absolute paths, branch names and running processes in earlier messages are the original's; use the same relative paths here. ")
+                .Append("Files that git ignores (installed dependencies, build output, local settings) were not copied.")
+                .Append(branched.Plan is null ? "" : $" The plan so far is at {branched.Plan}.").Append('\n');
         }
         static string At(DateTime time) => time.ToString("u", System.Globalization.CultureInfo.InvariantCulture);
         var events = rewinds.Select(rewind => (rewind.CreatedAt,

@@ -77,6 +77,9 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal static string CheckpointRef(Guid conversationId, Guid checkpointId) =>
         $"refs/harness/checkpoints/{conversationId:D}/{checkpointId:D}";
 
+    /// <summary>The one ref that keeps the commits of the checkpoints a branched conversation took over (<see cref="KeepCommitsAsync"/>).</summary>
+    internal static string BranchedCheckpointsRef(Guid conversationId) => $"refs/harness/checkpoints/{conversationId:D}/history";
+
     internal static string SafetyRef(Guid conversationId, Guid rewindId) =>
         $"refs/harness/safety/{conversationId:D}/{rewindId:D}";
 
@@ -285,6 +288,43 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     {
         var commit = await TextAsync(root, ["log", "-1", "--format=%H", "--fixed-strings", "--grep=" + line, tip], token: token);
         return commit.Length == 0 ? null : commit;
+    }
+
+    /// <summary>The newest commit of <c>from..to</c> that holds exactly <paramref name="tree"/>, or null.</summary>
+    internal async Task<string?> FindCommitOfTreeAsync(ExecRootDescriptor root, string from, string to, string tree, CancellationToken token)
+    {
+        var commits = await TextAsync(root, ["log", "--max-count=4000", "--format=%H %T", $"{from}..{to}"], token: token);
+        return commits.Split('\n').FirstOrDefault(line => line.EndsWith(" " + tree, StringComparison.Ordinal))?.Split(' ')[0];
+    }
+
+    /// <summary>
+    /// Points <paramref name="reference"/> at a commit from which all of <paramref name="commits"/> can be reached, so one ref
+    /// keeps any number of them. Returns those the repository no longer has.
+    /// </summary>
+    internal async Task<IReadOnlyList<string>> KeepCommitsAsync(ExecRootDescriptor root, string reference, IReadOnlyCollection<string> commits,
+        string message, CancellationToken token)
+    {
+        const int batch = 2000; // Lines of a commit and its parents, within the runner's output bound.
+        var parents = new HashSet<string>(StringComparer.Ordinal);
+        var found = new List<string>();
+        foreach (var some in commits.Distinct(StringComparer.Ordinal).Chunk(batch))
+        {
+            var listed = await TextAsync(root, ["rev-list", "--no-walk=unsorted", "--parents", "--ignore-missing", "--stdin"], null,
+                Encoding.ASCII.GetBytes(string.Join('\n', some) + "\n"), token);
+            foreach (var line in listed.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var ids = line.Split(' ');
+                found.Add(ids[0]);
+                parents.UnionWith(ids.Skip(1));
+            }
+        }
+        // A checkpoint's commit is usually the parent of the next one: only the ends are named, 200 at a time (the runner's arguments).
+        string? tip = null;
+        foreach (var ends in found.Where(commit => !parents.Contains(commit)).Chunk(200))
+            tip = await CommitTreeAsync(root, await TreeOfAsync(root, ends[0], token), tip is null ? ends : [tip, .. ends], message,
+                HarnessIdentity(), token);
+        if (tip is not null) await SetRefAsync(root, reference, tip, token);
+        return [.. commits.Except(found, StringComparer.Ordinal)];
     }
 
     internal async Task<bool> IsAncestorAsync(ExecRootDescriptor root, string ancestor, string descendant, CancellationToken token)

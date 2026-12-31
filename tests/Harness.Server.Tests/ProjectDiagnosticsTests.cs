@@ -117,7 +117,7 @@ public sealed class ProjectDiagnosticsTests
         Assert.Equal(content + "\n\n[plan notice]\n\nFix the build", live[0].Content);
         Assert.Equal(live[0].Content, reloaded[0].Content);
         Assert.DoesNotContain(ProjectDiagnosticsFrames.BlockOpen, CodingOverlay.EffectiveSystemPrompt("prompt", false,
-            new("Project", "harness/x-1", "main", Guid.NewGuid(), false)));
+            new("Project", "main", Guid.NewGuid(), false)));
     }
 
     private static ProjectCheckResult Result(string status = "ok", IReadOnlyList<ProjectCheckItem>? items = null, ProjectCheckTotals? totals = null,

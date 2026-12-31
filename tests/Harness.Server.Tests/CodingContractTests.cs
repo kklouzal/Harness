@@ -154,11 +154,11 @@ public sealed class CodingContractTests
     [Fact]
     public void TheCodingPromptBlockIsDeterministicModeFreeAndStatesTheWorkingContract()
     {
-        var coding = new CodingOverlayContext("Parser", "harness/fix-1234abcd", "main", Conversation, Child: false);
+        var coding = new CodingOverlayContext("Parser", "main", Conversation, Child: false);
         var prompt = CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, coding);
         Assert.Equal(prompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, coding with { }));
         Assert.StartsWith("Agent prompt.\n\n" + CodingOverlay.BlockOpen, prompt);
-        foreach (var expected in new[] { "Project: Parser", "harness/fix-1234abcd", "based on main", GitTools.InspectName,
+        foreach (var expected in new[] { "Project: Parser", "based on main", GitTools.InspectName,
                      GitTools.CheckpointName, GitTools.SyncName, "pull requests", "Plan mode", "files they save are copied here under .playwright-cli/" })
             Assert.Contains(expected, prompt);
         Assert.DoesNotContain("currently", prompt);
@@ -168,7 +168,7 @@ public sealed class CodingContractTests
         // A shared member works in its parent's worktree and keeps the branch rule; the pull-request route (the user's /pr) is
         // not its concern, as for an isolated member, so its block is the same with and without an upstream.
         var shared = CodingOverlay.Block(coding with { Child = true });
-        Assert.Contains("Your workspace root is your parent's git worktree on branch harness/fix-1234abcd, based on main.", shared);
+        Assert.Contains("Your workspace root is your parent's git worktree, on a branch of its own based on main.", shared);
         Assert.Contains("do not switch branches, rewrite or merge into main, or leave a rebase or merge in progress.", shared);
         Assert.DoesNotContain("pull request", shared);
         Assert.DoesNotContain("this conversation's own", shared);
@@ -198,8 +198,8 @@ public sealed class CodingContractTests
         const string open = "[Harness coding mode]\n";
         const string tail = "Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n" +
             "The Playwright tools run in the agent workspace; files they save are copied here under .playwright-cli/ (worktree_path in their result).\n[/Harness coding mode]";
-        var root = new CodingOverlayContext("Parser", "harness/fix-1234abcd", "main", Conversation, Child: false);
-        const string rootHead = open + "Project: Parser. Your workspace root is this conversation's own git worktree on branch harness/fix-1234abcd, " +
+        var root = new CodingOverlayContext("Parser", "main", Conversation, Child: false);
+        const string rootHead = open + "Project: Parser. Your workspace root is this conversation's own git worktree, on a branch of its own " +
             "based on main.\nHarness records a checkpoint after each tool group that changes files and commits your work to this branch at the " +
             "end of every turn. git_inspect shows status, diffs and history; git_checkpoint saves a named milestone or restores files; git_sync " +
             "brings main into this branch.\nStay on this branch: do not switch branches, rewrite main, or leave a rebase or merge in progress " +
@@ -220,13 +220,12 @@ public sealed class CodingContractTests
         Assert.Equal(CodingOverlay.Block(root).Replace(tail, CodingLead.Role(ledger: false).ReplaceLineEndings("\n") + tail, StringComparison.Ordinal),
             CodingOverlay.Block(root with { Lead = true }));
         Assert.EndsWith("to investigate for it.\n", CodingLead.Role(ledger: false));
-        Assert.Equal(open + "Project: Parser. Your workspace root is your parent's git worktree on branch harness/fix-1234abcd, based on main.\n" +
+        Assert.Equal(open + "Project: Parser. Your workspace root is your parent's git worktree, on a branch of its own based on main.\n" +
             "Use git_inspect to see status, diffs and history; your parent owns checkpoints and syncing.\nStay on this branch: do not switch " +
             "branches, rewrite or merge into main, or leave a rebase or merge in progress.\n" + tail, CodingOverlay.Block(root with { Child = true }));
-        var isolated = new CodingOverlayContext("Parser", "harness/sub/fix-1234abcd/lexer-2", "harness/fix-1234abcd", Conversation, false,
-            Member: true);
-        Assert.Equal(open + "Project: Parser. Your workspace root is this conversation's own git worktree on branch " +
-            "harness/sub/fix-1234abcd/lexer-2, based on harness/fix-1234abcd.\nUnlike other subagents you do not share your parent's workspace: " +
+        var isolated = new CodingOverlayContext("Parser", "harness/fix-1234abcd", Conversation, false, Member: true);
+        Assert.Equal(open + "Project: Parser. Your workspace root is this conversation's own git worktree, on a branch of its " +
+            "own based on harness/fix-1234abcd.\nUnlike other subagents you do not share your parent's workspace: " +
             "this worktree started as a snapshot of your parent's (its uncommitted files included), and your parent cannot see your changes " +
             "until it merges this branch. Harness records a checkpoint after each tool group that changes files and commits your work to this " +
             "branch when each activation ends. git_inspect shows status, diffs and history; git_checkpoint saves a named milestone or restores " +

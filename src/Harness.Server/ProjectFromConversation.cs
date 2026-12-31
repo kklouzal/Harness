@@ -390,10 +390,11 @@ internal static partial class ProjectFromConversation
         }
 
         foreach (var (id, path) in attachments) await CarryAttachmentAsync(id, path);
-        foreach (var (conversation, shared) in await JobOwnersAsync()) CarryTree($"{JobsDirectory}/{conversation:D}", shared);
+        foreach (var (conversation, shared) in await JobOwnersAsync())
+            CarryTree(agentRoot, worktree, $"{JobsDirectory}/{conversation:D}", !shared, cancellationToken);
         foreach (var directory in OutputDirectories)
-            foreach (var (execution, shared) in await SavedOutputsAsync(directory))
-                CarryTree($"{directory}/{execution:N}", shared);
+            foreach (var (execution, shared) in await SavedOutputsAsync(store, owner, agentRoot, directory, members, cancellationToken))
+                CarryTree(agentRoot, worktree, $"{directory}/{execution:N}", !shared, cancellationToken);
         await using (var ownerDb = await store.ScopeAsync(owner, cancellationToken))
         {
             await using var command = new NpgsqlCommand(
@@ -457,48 +458,99 @@ internal static partial class ProjectFromConversation
             return named;
         }
 
-        // The tool calls of these conversations that have an output in the agent workspace's directory.
-        async Task<IReadOnlyList<(Guid Execution, bool Shared)>> SavedOutputsAsync(string directory)
+    }
+
+    /// <summary>
+    /// The same for a branch of a project conversation, from the original's worktree (null: it is gone), which keeps its own:
+    /// what the copied messages name is at the same relative paths in the branch's worktree. What is missing there is skipped.
+    /// </summary>
+    internal static async Task CopyBranchFilesAsync(CodingStore store, CodingBranch branch, string? original, string worktree,
+        CancellationToken cancellationToken)
+    {
+        var owner = branch.OwnerUserId;
+        await using (var ownerDb = await store.ScopeAsync(owner, cancellationToken))
         {
-            var saved = new List<Guid>();
+            var attachments = new List<(Guid Id, string Path)>();
+            await using (var command = new NpgsqlCommand("""
+                SELECT DISTINCT ON (workspace_relative_path) id, workspace_relative_path FROM message_attachments
+                WHERE conversation_id = @conversation AND workspace_relative_path LIKE '.harness/%' ORDER BY workspace_relative_path, id;
+                """, ownerDb.Connection))
+            {
+                command.Parameters.AddWithValue("conversation", branch.ConversationId);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken)) attachments.Add((reader.GetGuid(0), reader.GetString(1)));
+            }
+            foreach (var (id, path) in attachments)
+            {
+                if (WorkspaceFileSystem.TryGetRegularFileSize(worktree, path) is not null) continue;
+                await using var read = new NpgsqlCommand($"SELECT {AttachmentSql.Content} FROM message_attachments a WHERE a.id = @id;", ownerDb.Connection);
+                read.Parameters.AddWithValue("id", id);
+                if (await read.ExecuteScalarAsync(cancellationToken) is not byte[] content) continue;
+                using var file = await WorkspaceFileSystem.CreateNewFileAsync(path, worktree, content, cancellationToken);
+                file.Commit();
+            }
+        }
+        if (original is null) return;
+        foreach (var directory in OutputDirectories)
+            foreach (var (execution, _) in await SavedOutputsAsync(store, owner, original, directory, [branch.ConversationId], cancellationToken))
+                CarryTree(original, worktree, $"{directory}/{execution:N}", move: false, cancellationToken);
+        var logs = new List<string>();
+        await using (var ownerDb = await store.ScopeAsync(owner, cancellationToken))
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT job.conversation_id, job.id FROM tool_executions copy JOIN exec_jobs job ON job.tool_execution_id = copy.copied_from_id
+                WHERE copy.conversation_id = @conversation AND job.completed_at IS NOT NULL;
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("conversation", branch.ConversationId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) logs.Add(ExecJobStore.JobOutputDirectory(reader.GetGuid(0), reader.GetGuid(1)));
+        }
+        foreach (var path in logs) CarryTree(original, worktree, path, move: false, cancellationToken);
+    }
+
+    // The tool calls of these conversations, or the ones they are copies of, that have an output in the root's directory. Shared:
+    // another conversation names it too.
+    private static async Task<IReadOnlyList<(Guid Execution, bool Shared)>> SavedOutputsAsync(CodingStore store, Guid owner, string root,
+        string directory, IReadOnlyList<Guid> conversations, CancellationToken cancellationToken)
+    {
+        var saved = new List<Guid>();
+        try
+        {
+            using var outputs = WorkspaceFileSystem.OpenExistingDirectoryChain(root, directory.Split('/'));
+            foreach (var name in outputs.EnumerateEntryNames())
+                if (Guid.TryParseExact(name, "N", out var id)) saved.Add(id);
+        }
+        catch (IOException failure) when (WorkspaceFileSystem.IsMissingPath(failure)) { return []; }
+        await using var ownerDb = await store.ScopeAsync(owner, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT named.id, bool_or(NOT named.member) FROM (
+                SELECT id, conversation_id = ANY(@conversations) AS member FROM tool_executions WHERE id = ANY(@saved)
+                UNION ALL
+                SELECT copied_from_id, conversation_id = ANY(@conversations) FROM tool_executions WHERE copied_from_id = ANY(@saved)) named
+            GROUP BY named.id HAVING bool_or(named.member);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("saved", saved.ToArray());
+        command.Parameters.AddWithValue("conversations", conversations.ToArray());
+        var owned = new List<(Guid, bool)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) owned.Add((reader.GetGuid(0), reader.GetBoolean(1)));
+        return owned;
+    }
+
+    // Move: renamed when both roots are on one mount. A project on a share gets a copy, and the workspace keeps its own.
+    private static void CarryTree(string from, string to, string path, bool move, CancellationToken cancellationToken)
+    {
+        using var source = WorkspaceFileSystem.OpenParentIfExists(from, path);
+        if (source is null || source.Inspect(source.FileName).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
+        using var target = WorkspaceFileSystem.OpenParent(to, path, createParents: true);
+        target.DeleteTree(target.FileName); // An interrupted copy; the source is still whole.
+        if (move)
             try
             {
-                using var outputs = WorkspaceFileSystem.OpenExistingDirectoryChain(agentRoot, directory.Split('/'));
-                foreach (var name in outputs.EnumerateEntryNames())
-                    if (Guid.TryParseExact(name, "N", out var id)) saved.Add(id);
+                source.TryMoveTo(target);
+                return;
             }
-            catch (IOException failure) when (WorkspaceFileSystem.IsMissingPath(failure)) { return []; }
-            await using var ownerDb = await store.ScopeAsync(owner, cancellationToken);
-            await using var command = new NpgsqlCommand("""
-                SELECT named.id, bool_or(NOT named.member) FROM (
-                    SELECT id, conversation_id = ANY(@conversations) AS member FROM tool_executions WHERE id = ANY(@saved)
-                    UNION ALL
-                    SELECT copied_from_id, conversation_id = ANY(@conversations) FROM tool_executions WHERE copied_from_id = ANY(@saved)) named
-                GROUP BY named.id HAVING bool_or(named.member);
-                """, ownerDb.Connection);
-            command.Parameters.AddWithValue("saved", saved.ToArray());
-            command.Parameters.AddWithValue("conversations", members.ToArray());
-            var owned = new List<(Guid, bool)>();
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) owned.Add((reader.GetGuid(0), reader.GetBoolean(1)));
-            return owned;
-        }
-
-        // Renamed when both roots are on one mount. A project on a share gets a copy, and the workspace keeps its own.
-        void CarryTree(string path, bool shared)
-        {
-            using var source = WorkspaceFileSystem.OpenParentIfExists(agentRoot, path);
-            if (source is null || source.Inspect(source.FileName).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
-            using var target = WorkspaceFileSystem.OpenParent(worktree, path, createParents: true);
-            target.DeleteTree(target.FileName); // An interrupted copy; the source is still whole.
-            if (!shared)
-                try
-                {
-                    source.TryMoveTo(target);
-                    return;
-                }
-                catch (IOException failure) when (WorkspaceFileSystem.IsCrossMountPublication(failure)) { }
-            ProjectImport.CopyTree(source, target, source.FileName, cancellationToken);
-        }
+            catch (IOException failure) when (WorkspaceFileSystem.IsCrossMountPublication(failure)) { }
+        ProjectImport.CopyTree(source, target, source.FileName, cancellationToken);
     }
 }

@@ -253,7 +253,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(HarnessToolCatalog.ForConversation(false, false, coding: true).Select(tool => tool.Name), advertised);
                 var system = requests[0].GetProperty("messages")[0].GetProperty("content").GetString()!;
                 Assert.Contains(CodingOverlay.BlockOpen, system);
-                Assert.Contains("harness/conversation-", system);
+                // Not the branch's name: a conversation branched from this one begins with the same bytes.
+                Assert.DoesNotContain("harness/conversation-", system);
                 var status = JsonDocument.Parse(ToolMessageContent(requests[1], "status")).RootElement;
                 Assert.Equal(CodingSchema.BranchName("Conversation", fixture.ConversationId), status.GetProperty("branch").GetString());
                 Assert.Contains(status.GetProperty("changed").EnumerateArray(), entry => entry.GetProperty("path").GetString() == "notes.md");

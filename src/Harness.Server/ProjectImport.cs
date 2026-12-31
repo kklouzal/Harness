@@ -131,6 +131,18 @@ internal static class ProjectImport
         CopyDirectory(from, to, 1, new(false, cancellationToken));
     }
 
+    /// <summary>Copies single files between two roots, to the same paths and within the same bounds.</summary>
+    internal static void CopyFiles(string sourceRoot, string destinationRoot, IReadOnlyList<string> paths, CancellationToken cancellationToken)
+    {
+        var state = new CopyState(false, cancellationToken);
+        foreach (var path in paths)
+        {
+            using var source = WorkspaceFileSystem.OpenParent(sourceRoot, path, createParents: false);
+            using var destination = WorkspaceFileSystem.OpenParent(destinationRoot, path, createParents: true);
+            CopyFile(source, destination, source.FileName, source.Inspect(source.FileName).Size, state);
+        }
+    }
+
     private static WorkspaceFileSystem.DirectoryHandle OpenSourceDirectory(WorkspaceFileSystem.DirectoryHandle parent,
         string segment, string sourcePath)
     {

@@ -128,6 +128,12 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal ManualTimeProvider Clock { get; } = new(DateTimeOffset.UtcNow);
         internal RunWorker.RunClaim? Run { get; private set; }
 
+        /// <summary>The project of a project conversation, with real git; its commands run there too.</summary>
+        private CodingRig? project;
+
+        /// <summary>The conversation is one of a project.</summary>
+        internal async Task InAProjectAsync() => project = await CodingRigAsync(Fixture);
+
         /// <summary>What each command prints.</summary>
         internal string ToolCommand { get; set; } = "head -c 900 /dev/zero | tr '\\0' o";
         internal Func<CancellationToken, Task>? DuringTool { get; set; }
@@ -194,9 +200,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             var adapters = new ProviderAdapterCatalog([adapter]);
             var settings = new StaticRuntimeSettingsAccessor(50);
             var summaries = new ProviderCompactionService(compaction, new SummarizesItself(new(Configuration), Run!), adapters);
-            await RunWorker.ExecuteClaimedRunAsync(Fixture.ConnectionString, Workspace, Run!, adapter.TurnExecutor, adapter,
+            await RunWorker.ExecuteClaimedRunAsync(Fixture.ConnectionString, project?.Workspaces ?? Workspace, Run!, adapter.TurnExecutor, adapter,
                 adapter.Descriptor.Capabilities, broadcaster, stop.Token, runtimeSettingsAccessor: settings,
-                providerDisplayName: adapter.Descriptor.DisplayName, execRuntime: Runtime, ownerRuntimes: new TestOwnerRuntimes(Runtime),
+                providerDisplayName: adapter.Descriptor.DisplayName, execRuntime: (IExecRuntime?)project?.Runtime ?? Runtime,
+                ownerRuntimes: new TestOwnerRuntimes((IExecRuntime?)project?.Runtime ?? Runtime), executionRoots: project?.Roots, coding: project?.Hooks,
                 runtimeContextStatusService: status, providerRuntimeSystemMessage: adapter, timeProvider: new RetryDelayTimeProvider(),
                 conversationWakeStore: Wakes, skillStore: Skills, execJobStore: Jobs, subagents: Team,
                 contextStatusService: new(compaction), pauses: pauses.Pauses, promptBounds: bounds,
@@ -204,6 +211,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     broadcaster, bounds),
                 conversationCompactionMaintenance: new(Configuration, compaction, settings, adapters, summaries, broadcaster,
                     new Warnings<ConversationCompactionMaintenance>(warnings), bounds));
+            if (project is not null) await project.Hooks.CommitTurnAsync(Run!, token);
         }
 
         private sealed class Warnings<T>(ConcurrentQueue<string> warnings) : ILogger<T>
@@ -280,7 +288,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             step = $"the branch's message \"{text}\"";
             var reply = await ScalarAsync<Guid>(Fixture.ConnectionString,
                 "SELECT id FROM messages WHERE conversation_id=@id AND role='assistant' ORDER BY created_at DESC, id DESC LIMIT 1", Fixture.ConversationId);
-            var branch = (await new ConversationBranchService(Configuration).BranchAsync(Fixture.UserId, Fixture.ConversationId, reply, null, token)).ConversationId!.Value;
+            var branch = (await new ConversationBranchService(Configuration, project?.Service).BranchAsync(Fixture.UserId, Fixture.ConversationId, reply, null, token)).ConversationId!.Value;
             foreach (var ((conversation, model), read) in before.ToArray())
                 if (conversation == Fixture.ConversationId) before[(branch, model)] = read;
             await BranchRig.QueueAsync(Fixture, branch, text);
@@ -511,6 +519,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             notifications.Dispose();
             cancellation.Dispose();
             jobCancellation.Dispose();
+            project?.Dispose();
             var provider = await ScalarAsync<Guid>(Fixture.ConnectionString, "SELECT provider_id FROM conversations WHERE id=@id", Fixture.ConversationId);
             await PostgresTestSupport.DeleteUsers(Fixture.ConnectionString, Fixture.UserId);
             await ExecuteAsync(Fixture.ConnectionString, "DELETE FROM providers WHERE id=@id", provider);
@@ -806,6 +815,22 @@ public sealed partial class RunWorkerPostgreSqlTests
                 chat.Answers(Answer.Exec("three"), new("Here it goes another way."));
                 await chat.SayInABranchAsync("Do it another way here.");
                 await chat.AnswerAsync("The second");
+                await chat.SayAsync("Thanks.");
+            }),
+            // Its prompt names no worktree and no git branch: those differ in the branch.
+            ["a branch of a project conversation, and more messages in both"] = new(async chat =>
+            {
+                static Answer Create(string path) => Answer.Call(FileTools.CreateName, new { path, content = "one\n" });
+                await chat.InAProjectAsync();
+                chat.Answers(Create("parser.txt"), new("The parser is there."));
+                await chat.RunAsync();
+                chat.Answers(Create("lexer.txt"), new("And the lexer."));
+                await chat.SayAsync("Go on.");
+                chat.Answers(Create("tests.txt"), new("Here it goes another way."));
+                await chat.SayInABranchAsync("Write the tests first here.");
+                chat.LastRequestHas("This branched conversation has a git worktree of its own");
+                chat.Answers(Create("printer.txt"));
+                await chat.SayAsync("Now the printer.");
                 await chat.SayAsync("Thanks.");
             }),
             ["a background command ends the turn, and its result starts the next"] = new(async chat =>
