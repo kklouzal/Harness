@@ -1,13 +1,13 @@
-import { lazy, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, failureText } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { Dialog } from './AppPrimitives.tsx'
 import { mcpHeaderSummary, mcpNeedsOwnCredential, mcpOwnCredentialNoun, mcpPaths, mcpServerInUse, mcpServerNeedsAttention, readMcpConversationSelection, type McpConversationSelection } from './mcp.ts'
 import type { McpSelectionLoad as Loaded } from './McpSelectionDialog.tsx'
-import { LazyView } from './ViewLoading.tsx'
+import { LazyView, splitView } from './ViewLoading.tsx'
 
 // The panel loads on first open: the header needs only its summary at first paint.
-const McpSelectionDialog = lazy(() => import('./McpSelectionDialog.tsx').then(module => ({ default: module.McpSelectionDialog })))
+const McpSelectionDialog = splitView(() => import('./McpSelectionDialog.tsx').then(module => module.McpSelectionDialog))
 
 
 /**

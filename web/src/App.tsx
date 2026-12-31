@@ -1,4 +1,4 @@
-import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import {
   COMPOSER_SESSION_KEY,
   composerWorkIds,
@@ -89,9 +89,9 @@ import {
 import { AgentsWorkspace } from './AgentsWorkspace.tsx'
 import { isRecord } from './jsonValues.ts'
 import { ChatWorkspace, type ChatWorkspaceHandle } from './ChatWorkspace.tsx'
-import { MemoryWikiWorkspace } from './MemoryWikiWorkspace.tsx'
+import { MemoryWikiPanel, MemoryWikiWorkspace } from './MemoryWikiWorkspace.tsx'
 import { rememberWikiPage as rememberWikiPlace, retainAgentPlaces, type AgentPlaces } from './agentPlaces.ts'
-import { SettingsWorkspace, type SettingsWorkspaceHandle } from './SettingsWorkspace.tsx'
+import { SettingsPanel, SettingsWorkspace, type SettingsWorkspaceHandle } from './SettingsWorkspace.tsx'
 import { RootTransitionBanner } from './RootTransitionBanner.tsx'
 import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } from './ShellChrome.tsx'
 import { FeedbackProvider } from './FeedbackDialog.tsx'
@@ -100,7 +100,7 @@ import { reconcilePushDelivery } from './DesktopNotifications.tsx'
 import { companionSearch, followCompanionWindow, inCompanionWindow } from './companionWindow.ts'
 import { RoleDeniedView } from './RoleDeniedView.tsx'
 import { LeaveGuardContext, SessionDraftContext, useDiscardConfirmation } from './DiscardChangesDialog.tsx'
-import { LazyView } from './ViewLoading.tsx'
+import { LazyView, splitView } from './ViewLoading.tsx'
 import { Dialog } from './AppPrimitives.tsx'
 import { workspaceViewIcons } from './icons.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
@@ -108,15 +108,21 @@ import type { PaletteDestination } from './CommandPalette.tsx'
 import { isApplePlatform, isPaletteShortcut, paletteShortcutLabel } from './commandPalette.ts'
 
 // Views without state that must outlive a view switch load on first use.
-const CronJobsView = lazy(() => import('./CronJobsView.tsx').then((module) => ({ default: module.CronJobsView })))
-const AccountView = lazy(() => import('./AccountView.tsx').then((module) => ({ default: module.AccountView })))
-const HelpView = lazy(() => import('./HelpView.tsx').then((module) => ({ default: module.HelpView })))
-const DevicesView = lazy(() => import('./DevicesView.tsx').then((module) => ({ default: module.DevicesView })))
-const UsageView = lazy(() => import('./UsageView.tsx').then((module) => ({ default: module.UsageView })))
-const SkillLibraryView = lazy(() => import('./SkillLibraryView.tsx').then((module) => ({ default: module.SkillLibraryView })))
+const CronJobsView = splitView(() => import('./CronJobsView.tsx').then((module) => module.CronJobsView))
+const AccountView = splitView(() => import('./AccountView.tsx').then((module) => module.AccountView))
+const HelpView = splitView(() => import('./HelpView.tsx').then((module) => module.HelpView))
+const DevicesView = splitView(() => import('./DevicesView.tsx').then((module) => module.DevicesView))
+const UsageView = splitView(() => import('./UsageView.tsx').then((module) => module.UsageView))
+const SkillLibraryView = splitView(() => import('./SkillLibraryView.tsx').then((module) => module.SkillLibraryView))
 // Off the first load; fetched once the shell is idle so that the first Ctrl+K opens at once.
-const loadCommandPalette = () => import('./CommandPalette.tsx').then((module) => ({ default: module.CommandPalette }))
-const CommandPalette = lazy(loadCommandPalette)
+const CommandPalette = splitView(() => import('./CommandPalette.tsx').then((module) => module.CommandPalette))
+
+const splitViews: Partial<Record<WorkspaceViewId, { prepare: () => void }>> = {
+  account: AccountView, 'channel-bindings': SettingsPanel, cron: CronJobsView, devices: DevicesView, help: HelpView,
+  'memory-wiki': MemoryWikiPanel, settings: SettingsPanel, 'skill-library': SkillLibraryView, usage: UsageView,
+}
+/** Fetches the code of a view that is likely to be opened next (ShellHeader). */
+const prepareView = (view: WorkspaceViewId) => splitViews[view]?.prepare()
 
 type SettingsSection = SettingsSectionId
 
@@ -1053,7 +1059,7 @@ export function App({ session }: { session: AccountSession }) {
   const openPalette = useCallback(() => setPaletteOpen(true), [])
   const closePalette = useCallback(() => setPaletteOpen(false), [])
   useEffect(() => {
-    const preload = window.setTimeout(() => { void loadCommandPalette().catch(() => {}) }, 3000)
+    const preload = window.setTimeout(CommandPalette.prepare, 3000)
     return () => window.clearTimeout(preload)
   }, [])
   useEffect(() => {
@@ -1164,6 +1170,7 @@ export function App({ session }: { session: AccountSession }) {
         openSetup={openSetup}
         refreshProviderOutages={refreshProviderOutages}
         refreshProviderStatus={refreshProviderStatus}
+        prepareView={prepareView}
         selectView={stableSelectView}
         openPalette={openPalette}
         paletteShortcut={paletteShortcutLabel(applePlatform)}

@@ -84,7 +84,8 @@ const scenarios = {
     const { page, context } = await open(browser, fixture, DESK)
     await showChat(page, fixture, chatId(0)); await settle(page)
     for (const [name, hash] of [['Settings', 'settings'], ['Agents', 'agents'], ['Memory Wiki', 'memory-wiki'], ['Cron', 'cron']]) {
-      const until = `!document.querySelector('.messages') && document.querySelector('main h2')?.getClientRects().length > 0 && location.hash.includes('${hash}')`
+      const until = `!document.querySelector('.messages') && document.querySelector('main h2')?.getClientRects().length > 0 && location.hash.includes('${hash}')
+        && ![...document.querySelectorAll('main [aria-busy=true]')].some((busy) => busy.getClientRects().length > 0 && /^Loading .*…$/.test(busy.innerText.trim()))`
       const go = () => page.locator('.shell-header, header').first().getByRole('button', { name, exact: true }).first().click()
       say(name + ' first', await timed(page, go, until)); await settle(page)
       say('back to chat', await timed(page, () => page.locator('.shell-header, header').first().getByRole('button', { name: 'Chat', exact: true }).first().click(), lastReply(fixture, chatId(0)))); await settle(page)

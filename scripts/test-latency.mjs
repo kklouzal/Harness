@@ -107,6 +107,42 @@ try {
       await shows(page, chatId(0))
     })
 
+    const view = (name) => page.locator('#primary-navigation').getByRole('button', { name, exact: true })
+    await check('the pointer on a view\'s button fetches its code, and the view then opens without a loading state', async () => {
+      await page.evaluate(() => {
+        window.__loading = 0
+        new MutationObserver(() => { if (/Loading Devices…/.test(document.querySelector('main').textContent)) window.__loading++ })
+          .observe(document.querySelector('main'), { subtree: true, childList: true })
+      })
+      await view('Devices').hover()
+      await eventually(() => fixture.requests.some((request) => /\/assets\/DevicesView/.test(request.path)), 'the code is asked for before the click')
+      await quiet(page)
+      await view('Devices').click()
+      await page.locator('main').getByRole('heading', { name: 'Devices', level: 2 }).first().waitFor()
+      assert.equal(await page.evaluate(() => window.__loading), 0)
+    })
+
+    await check('back in Chat the newest rows show first, and then all of them', async () => {
+      const rows = page.locator('[data-transcript-key]')
+      await view('Chat').click(); await shows(page, chatId(0)); await quiet(page)
+      const all = await rows.count()
+      assert.ok(all > 100, all + ' rows')
+      await view('Devices').click(); await messages(page).waitFor({ state: 'detached' })
+      await page.evaluate(() => {
+        window.__firstRows = null
+        const look = new MutationObserver(() => {
+          const count = document.querySelectorAll('[data-transcript-key]').length
+          if (count > 0) { window.__firstRows = count; look.disconnect() }
+        })
+        look.observe(document.querySelector('main'), { subtree: true, childList: true })
+      })
+      await view('Chat').click()
+      await eventually(async () => await rows.count() === all, 'every row is back')
+      const first = await page.evaluate(() => window.__firstRows)
+      assert.ok(first < 60, first + ' rows at once')
+      await eventually(() => messages(page).evaluate((element) => element.scrollHeight - element.clientHeight - element.scrollTop < 2), 'at the newest row')
+    })
+
     await check('a change made while the chat was away is read and shown', async () => {
       await row(page, 1).click(); await shows(page, chatId(1)); await quiet(page)
       fixture.start(chatId(0), 'Asked from another device')

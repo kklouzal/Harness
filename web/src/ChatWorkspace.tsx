@@ -4,7 +4,6 @@ import { createChatterSignals, transcriptRowTime, type ChatterChange } from './c
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage } from './accountStorage.ts'
 import {
-  lazy,
   memo,
   useCallback,
   useEffect,
@@ -222,7 +221,7 @@ import { rewindSummary, treeWait, withPreparedMessage } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingExecution, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
-import { LazyView } from './ViewLoading.tsx'
+import { LazyView, splitView } from './ViewLoading.tsx'
 import { ConversationSubagentsField, useConversationSubagentNumber } from './SubagentNumberControls.tsx'
 import { SubagentList, SubagentReadOnlyNote, SubagentTranscript } from './SubagentViews.tsx'
 import { PendingWakeNotice } from './PendingWakeNotice.tsx'
@@ -244,11 +243,11 @@ const EMPTY_PENDING_CARDS = { elicitations: [] as McpElicitation[], deviceConfir
 const ChatRuntimeInspector = memo(RuntimeInspector)
 // A coding conversation's views and the project dialogs are one lazily loaded chunk (CodingViews.tsx).
 const codingViews = () => import('./CodingViews.tsx')
-const CodingBar = lazy(() => codingViews().then(module => ({ default: module.CodingBar })))
-const CodingInspector = lazy(() => codingViews().then(module => ({ default: module.CodingInspector })))
-const NewProjectDialog = lazy(() => codingViews().then(module => ({ default: module.NewProjectDialog })))
-const CodingConversationDialog = lazy(() => codingViews().then(module => ({ default: module.CodingConversationDialog })))
-const ProjectSettingsDialog = lazy(() => codingViews().then(module => ({ default: module.ProjectSettingsDialog })))
+const CodingBar = splitView(() => codingViews().then(module => module.CodingBar))
+const CodingInspector = splitView(() => codingViews().then(module => module.CodingInspector))
+const NewProjectDialog = splitView(() => codingViews().then(module => module.NewProjectDialog))
+const CodingConversationDialog = splitView(() => codingViews().then(module => module.CodingConversationDialog))
+const ProjectSettingsDialog = splitView(() => codingViews().then(module => module.ProjectSettingsDialog))
 /** Consecutive invalid conversation snapshots tolerated before live updates stop. */
 const INVALID_SNAPSHOT_RECONNECTS = 3
 /** First reconnect delay after an invalid snapshot; doubles per consecutive one. */
@@ -1076,7 +1075,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   ), [messages, toolExecutions, reasoningMessages, runs, successfulCompactions, hasOlderHistory])
   // While the reader follows the newest rows, older windows are let go again (historyWindow.ts), so a repair reads about
   // one window however long the conversation stays open. An open question whose run is let go is read by its receipt.
-  const shownRows = useNewestRowsFirst(transcriptRows, transcriptKey)
+  const [shownRows, showNewestRowsFirst] = useNewestRowsFirst(transcriptRows, transcriptKey, active)
   const releaseCheckedRef = useRef<{ held: typeof conversationRowsRef.current; floor: HistoryFloor | undefined } | null>(null)
   const releaseOlderHistory = () => {
     // History read back for a found message is not let go before that message is shown.
@@ -1110,6 +1109,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     },
     releaseOlderHistory,
   )
+  // The transcript leaves the page with this view. One that followed its newest rows comes back the way it opened; a
+  // reader further up gets every row back at once, which finds the place again.
+  useLayoutEffect(() => { if (!active && chatHistory.following) showNewestRowsFirst() }, [active])
   // A search hit opens its conversation at the message. The rail asks (openMessageHit); once the conversation is the
   // shown one and has been read, the message is shown if the held window has it. Otherwise the history from the hit's
   // run up to the held window is read first (one read: a hit can be far older than the newest window). A hit whose
@@ -3709,6 +3711,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const pressConversation = useStableCallback((conversationId: string) => {
     if (conversationId !== selectedConversationId) beginConversationReads(conversationId, knownConversations.find(conversationId)?.floor)
   })
+  const pressCodingConversation = useStableCallback((conversationId: string) => {
+    CodingBar.prepare()
+    pressConversation(conversationId)
+  })
   const stableEditConversationTitle = useStableCallback((title: string) => {
     conversationTitleDraftGenerationRef.current += 1
     setEditConversationTitle(title)
@@ -3864,9 +3870,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   </div> : null, [codingNotice])
   const [expandedProjects, setExpandedProjects] = useState<ReadonlySet<string>>(() => new Set())
   const projectSection = useMemo(() => ({ coding: codingProjects, execution, expanded: expandedProjects, newConversation: openNewCodingConversation,
-    openConversation: openCodingConversation, openSettings: openProjectSettings, pressConversation, revealProjectId: revealedProjectId, selected: codingRailSelected,
+    openConversation: openCodingConversation, openSettings: openProjectSettings, pressConversation: pressCodingConversation, revealProjectId: revealedProjectId, selected: codingRailSelected,
     setExpanded: setExpandedProjects,
-  }), [codingProjects, codingRailSelected, execution, expandedProjects, openCodingConversation, openNewCodingConversation, openProjectSettings, pressConversation, revealedProjectId])
+  }), [codingProjects, codingRailSelected, execution, expandedProjects, openCodingConversation, openNewCodingConversation, openProjectSettings, pressCodingConversation, revealedProjectId])
   const showOlderChats = useCallback(() => { void directory.loadOlder() }, [directory])
   const codingRuntime = useMemo(() => <RuntimeInspectorBody
     cancellingJobId={cancellingExecJobId}
