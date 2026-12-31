@@ -234,6 +234,7 @@ public sealed class EndpointClassificationTests
         "POST /api/conversations/{conversationId}/compactions",
         "POST /api/conversations/{conversationId}/context-estimate",
         "POST /api/conversations/{conversationId}/context-reset",
+        "POST /api/conversations/{conversationId}/branch",
         "POST /api/conversations/{conversationId}/edit-turn",
         "POST /api/conversations/{conversationId}/exec-jobs/{jobId}/cancel",
         "POST /api/conversations/{conversationId}/exec-jobs/{jobId}/settle",

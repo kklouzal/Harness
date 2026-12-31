@@ -4,7 +4,7 @@ namespace Harness.Server.Tests;
 // page's earlier text is in its history.
 public static class SchemaSixtyFourRestore
 {
-    internal const string Sql = """
+    internal const string Sql = ConversationBranchSchemaRollback.Sql + """
         DO $restore64$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 65 THEN RETURN; END IF;
             UPDATE agent_memory_wiki_page_history SET cause='unrecorded' WHERE cause='wording';
