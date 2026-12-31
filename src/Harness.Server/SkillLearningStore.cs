@@ -614,7 +614,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         {
             await using var setup = new NpgsqlCommand($"""
                 SELECT id,COALESCE(goal_ledger_changed_at,created_at) FROM messages
-                WHERE execution_scope_id=@scope AND role='user' AND {TranscriptVisibility.MessageSql("messages")}
+                WHERE execution_scope_id=@scope AND role='user' AND copied_from_id IS NULL AND {TranscriptVisibility.MessageSql("messages")}
                   AND NOT EXISTS(SELECT 1 FROM messages included WHERE included.id=ANY(@included) AND included.role='user')
                   AND COALESCE(goal_ledger_changed_at,created_at)<@first
                 ORDER BY COALESCE(goal_ledger_changed_at,created_at) DESC,id DESC LIMIT 1;

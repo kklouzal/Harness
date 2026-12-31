@@ -121,6 +121,9 @@ internal sealed class MemoryRecallSearch(string connectionString)
                 JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
                 WHERE sc.owner_user_id = @owner AND b.multi_user
             UNION SELECT task.conversation_id FROM team_members task WHERE task.owner_user_id = @owner
+        ), held AS MATERIALIZED (
+            -- What a branch took over from its original is in its context already, like its own messages.
+            SELECT copied_from_id AS id FROM messages WHERE conversation_id = @current AND copied_from_id IS NOT NULL
         ), eligible AS NOT MATERIALIZED (
             -- Inlined where it is used: each list checks only its nearest rows, in order, until it is full.
             SELECT am.memory_id, am.source_message_id, am.conversation_id, am.content, am.embedding,
@@ -134,6 +137,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
             LEFT JOIN runs r ON r.id = m.run_id AND r.owner_user_id = @owner
             WHERE am.owner_user_id = @owner AND am.agent_id = @agent
               AND am.conversation_id NOT IN (SELECT id FROM excluded)
+              AND am.source_message_id NOT IN (SELECT id FROM held)
               -- Other people's words: a run of a multi-user channel binding, whatever the binding is now.
               AND NOT COALESCE(r.multi_user_channel, FALSE)
               AND NOT EXISTS (SELECT 1 FROM memory_index_jobs job WHERE job.source_message_id = am.source_message_id)

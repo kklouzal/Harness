@@ -239,6 +239,36 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Empty(wikiOnly.Candidates);
     }
 
+    // A branch has what it copied in its context, so its past conversations leave the originals of that out, not what the
+    // original chat went on with. A copy never becomes a memory source, also not in the sweep after a restart.
+    [PostgreSqlFact]
+    public async Task ABranchRecallsWhatItsOriginalWentOnWithAndIndexesNoCopy()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var provider = (await scene.Services.Registry.GetDefaultEmbeddingAsync(scene.Owner, CancellationToken.None))!;
+        const string text = "We looked at a Lisbon apartment in Alfama.";
+        var original = await scene.ConversationAsync("Flats");
+        var copied = await TranscriptAsync(scene, provider, original, text);
+        var configuration = PostgresTestSupport.Configuration(scene.Cs, "unused", "unused");
+        // At a message after it, so the branch has the first message.
+        var later = await TranscriptAsync(scene, provider, original, text + " Later.");
+        var branch = (await new ConversationBranchService(configuration).BranchAsync(scene.Owner, original, later, null, CancellationToken.None)).ConversationId!.Value;
+        Assert.Equal(copied, await Scalar<Guid>(scene.Cs, "SELECT copied_from_id FROM messages WHERE conversation_id=@branch", ("branch", branch)));
+
+        var query = await scene.Services.Store.EmbedQueryAsync(scene.Owner, "Lisbon apartment Alfama", CancellationToken.None);
+        async Task<string[]> RecalledAsync(Guid conversation) => [.. (await new MemoryRecallSearch(scene.Cs).SearchAsync(scene.Owner, scene.Agent,
+            ["lisbon", "apartment", "alfama"], query, new(true, conversation, false, false), 20, CancellationToken.None))
+            .Candidates.Select(candidate => candidate.Content).Order(StringComparer.Ordinal)];
+        Assert.Equal([text + " Later."], await RecalledAsync(branch));
+        Assert.Equal([text, text + " Later."], await RecalledAsync(scene.Conversation));
+
+        await DatabaseInitializer.MigrateAsync(configuration, CancellationToken.None);
+        await scene.Services.Store.EnqueueBackfillAsync(CancellationToken.None);
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_index_jobs job JOIN messages m ON m.id=job.source_message_id WHERE m.conversation_id=@branch", ("branch", branch)));
+        Assert.Equal([later, copied], (await scene.Services.Store.SearchLexicalAsync(scene.Owner, scene.Agent, "Lisbon apartment", 20, CancellationToken.None))
+            .Select(source => source.SuppressionId));
+    }
+
     private static async Task<Guid> TranscriptAsync(Scene scene, ProviderConfig provider, Guid conversation, string text, bool multiUserRun = false)
     {
         var run = Guid.NewGuid();
