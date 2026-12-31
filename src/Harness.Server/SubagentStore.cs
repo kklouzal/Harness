@@ -778,6 +778,7 @@ internal sealed class SubagentStore(
         var self = await LockSelfAsync(connection, transaction, parent, token);
         var results = new Dictionary<string, string>();
         var cancelledRuns = new List<Guid>();
+        var stoppedConversations = new List<Guid>();
         var cancelledCommands = new List<(Guid Conversation, Guid Job)>();
         var locked = await LockMembersAsync(connection, transaction, parent, handles, token);
         // Cancelling a member cancels its whole subtree (each activation ends silently: its parent asked for the end).
@@ -789,6 +790,7 @@ internal sealed class SubagentStore(
             if (found.Retired) { results[handle] = "retired"; continue; }
             var stopped = await StopMemberAsync(connection, transaction, parent.OwnerUserId, found, token);
             if (stopped.Run is { } run) cancelledRuns.Add(run);
+            if (stopped.Changed) stoppedConversations.Add(found.ConversationId);
             cancelledCommands.AddRange(stopped.Commands.Select(command => (found.ConversationId, command)));
             var below = 0;
             foreach (var descendant in subtrees.GetValueOrDefault(found.Id, []))
@@ -796,7 +798,9 @@ internal sealed class SubagentStore(
                 var stoppedBelow = await StopMemberAsync(connection, transaction, parent.OwnerUserId, descendant, token);
                 if (stoppedBelow.Run is { } belowRun) cancelledRuns.Add(belowRun);
                 cancelledCommands.AddRange(stoppedBelow.Commands.Select(command => (descendant.ConversationId, command)));
-                if (stoppedBelow.Changed) below++;
+                if (!stoppedBelow.Changed) continue;
+                stoppedConversations.Add(descendant.ConversationId);
+                below++;
             }
             results[handle] = (stopped.Changed ? "cancelled" : "not_active") + (below == 0 ? "" : $", with {below} of its subagents");
         }
@@ -804,6 +808,8 @@ internal sealed class SubagentStore(
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         foreach (var run in cancelledRuns) cancellation.Cancel(run);
+        // A member's own page: no run worker reports the end of a run that was queued or inside a tool.
+        foreach (var conversation in stoppedConversations) broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, conversation);
         await CancelJobsAsync(parent.OwnerUserId, cancelledCommands, token);
         wake?.Signal();
         NotifyTeam(parent.OwnerUserId, parent.ConversationId, self.Team);
@@ -2231,9 +2237,9 @@ internal sealed class SubagentStore(
     {
         // Bound the batch. No provider calls and no transcript materialization.
         var cancelled = new List<Guid>();
-        // Parents and team roots whose listed members changed status here (ReadListAsync).
-        var changedLists = new HashSet<Guid>();
-        var targets = new List<(Guid Id, string Reason, Guid Parent, Guid Team)>();
+        // The cancelled members' own conversations, and the parents and team roots that list them (ReadListAsync).
+        var changedConversations = new HashSet<Guid>();
+        var targets = new List<(Guid Id, string Reason, Guid Child, Guid Parent, Guid Team)>();
         await using (var read = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
         {
             // An activation stands while every run above it does (harness_activation_live: a failed, cancelled or stopped
@@ -2244,7 +2250,7 @@ internal sealed class SubagentStore(
                     WHEN NOT {VisibleSql("m")} THEN @rewound
                     WHEN NOT harness_activation_live(t.id) THEN 'Parent run failed, was cancelled, or its execution authority was revoked.'
                     ELSE @budget END,
-                    t.parent_conversation_id,m.team_conversation_id
+                    t.child_conversation_id,t.parent_conversation_id,m.team_conversation_id
                 FROM subagent_tasks t JOIN runs r ON r.id=t.id JOIN team_members m ON m.id=t.member_id
                 WHERE t.owner_user_id=@owner AND t.reported_at IS NULL AND r.status IN ('queued','running')
                     AND (NOT harness_activation_live(t.id) OR {SubagentSettings.ExpiredSql("r")}
@@ -2254,7 +2260,8 @@ internal sealed class SubagentStore(
             command.Parameters.AddWithValue("rewound", RewoundReason);
             command.Parameters.AddWithValue("budget", BudgetReason);
             await using var reader = await command.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token)) targets.Add((reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetGuid(3)));
+            while (await reader.ReadAsync(token))
+                targets.Add((reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetGuid(3), reader.GetGuid(4)));
         }
         foreach (var target in targets)
         {
@@ -2273,10 +2280,10 @@ internal sealed class SubagentStore(
             }
             await transaction.CommitAsync(token);
             cancelled.Add(target.Id);
-            changedLists.UnionWith([target.Parent, target.Team]);
+            changedConversations.UnionWith([target.Child, target.Parent, target.Team]);
         }
         foreach (var id in cancelled) cancellation.Cancel(id);
-        foreach (var list in changedLists) broadcaster.NotifyDurableStateChanged(ownerUserId, list);
+        foreach (var conversation in changedConversations) broadcaster.NotifyDurableStateChanged(ownerUserId, conversation);
         // Cancellation may predate worker registration, or happen through a user API.
         await using (var read = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
         {

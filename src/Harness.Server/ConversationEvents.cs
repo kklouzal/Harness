@@ -60,6 +60,8 @@ internal static class ConversationEvents
             return;
         }
 
+        // Read after subscribing, so that every later change is announced on this stream.
+        var lastChange = deltaBroadcaster.LastChange(currentIdentity.User.Id, conversationId);
         // Keep the actual first cancellation receipt: a repeated CancelAsync
         // can complete while the first invocation's callbacks still execute.
         using var cancellation = new CancellationTokenSource();
@@ -129,6 +131,10 @@ internal static class ConversationEvents
             streaming = true;
 
             await context.Response.WriteAsync("retry: 2000\n", cancellationToken);
+            // A history read that began after the last change needs no repeat because this baseline is partial.
+            if (targetedHistory)
+                await WriteEventAsync(context.Response, "history-version",
+                    JsonSerializer.SerializeToUtf8Bytes(new { conversationId, version = lastChange }, JsonOptions), cancellationToken);
             await WriteStateEventAsync(context.Response, serialized, baselineIds.Next(), cancellationToken);
             await WriteServerTimeAsync(context.Response, snapshot.ServerTime, cancellationToken);
 

@@ -50,6 +50,24 @@ test('a line that arrives over many chunks is one line, whatever ends it', () =>
   }
 })
 
+/** The window that onPageReturn listens to. */
+function pageStandIn() {
+  const listeners = new Map<() => void, string>()
+  const target = {
+    addEventListener: (type: string, listener: () => void) => { listeners.set(listener, type) },
+    removeEventListener: (_type: string, listener: () => void) => { listeners.delete(listener) },
+  }
+  const document = { hidden: false, ...target }
+  const fire = (type: string) => { for (const [listener, of] of [...listeners]) if (of === type) listener() }
+  Object.assign(globalThis, { window: { ...target, document } })
+  return {
+    show: (hidden: boolean) => { document.hidden = hidden; fire('visibilitychange') },
+    goOnline: () => fire('online'),
+    listeners: () => listeners.size,
+    remove: () => { delete (globalThis as { window?: unknown }).window },
+  }
+}
+
 function stream() {
   let control!: ReadableStreamDefaultController<Uint8Array>
   const body = new ReadableStream<Uint8Array>({ start(controller) { control = controller } })
@@ -111,7 +129,7 @@ test('a connection that went silent without closing is replaced; a quiet one tha
   transport.bind(alice)
   const lifecycle: string[] = []
   const stop = openReconnectingEventSource(
-    sessionEventSource('/api/notifications/events/v2', transport, { checkMilliseconds: 40, checks: 3 }),
+    sessionEventSource('/api/notifications/events/v2', transport, { checkMilliseconds: 40, checks: 3, returnMilliseconds: 10 }),
     () => undefined, () => lifecycle.push('open'), () => { lifecycle.push('disconnect') }, backoff)
   await until(() => lifecycle.length === 3)
   assert.deepEqual(lifecycle, ['open', 'disconnect', 'open'])
@@ -122,6 +140,35 @@ test('a connection that went silent without closing is replaced; a quiet one tha
   }
   assert.deepEqual(lifecycle, ['open', 'disconnect', 'open'])
   stop()
+})
+
+test('on return of the page a connection without its next comment is replaced at once; one that still speaks is kept', async () => {
+  const page = pageStandIn()
+  const dead = stream(), alive = stream()
+  const { transport, requests } = fixture([(signal) => dead.following(signal), (signal) => alive.following(signal)])
+  transport.bind(alice)
+  const lifecycle: string[] = []
+  // Without the return, the silence would take 100 s to notice.
+  const stop = openReconnectingEventSource(
+    sessionEventSource('/api/notifications/events/v2', transport, { checkMilliseconds: 50, checks: 2_000, returnMilliseconds: 30 }),
+    () => undefined, () => lifecycle.push('open'), () => { lifecycle.push('disconnect') }, backoff)
+  try {
+    await until(() => lifecycle.length === 1)
+    page.show(true)
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.deepEqual(lifecycle, ['open'], 'a hidden page asks nothing')
+    page.show(false)
+    await until(() => lifecycle.length === 3)
+    assert.equal(requests[0]!.signal.aborted, true)
+    page.goOnline()
+    alive.send(': heartbeat\n\n')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.deepEqual(lifecycle, ['open', 'disconnect', 'open'])
+  } finally {
+    stop()
+    page.remove()
+  }
+  assert.equal(page.listeners(), 0)
 })
 
 test('an old stream never reconnects under whoever is signed in now', async () => {

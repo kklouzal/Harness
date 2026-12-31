@@ -50,7 +50,7 @@ export function SubagentSettingsForm() {
     } finally { setBusy(false) }
   }
   return (
-    <form aria-labelledby="subagent-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={save}>
+    <form aria-labelledby="subagent-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form${draft ? ' settings-fields' : ''}`} noValidate onSubmit={save}>
       <WorkspaceSurfaceHeader description="Limits for every agent's subagents. They apply to the next delegation, start or wait."
         meta="Delegation" title="Subagents" titleId="subagent-settings-title" />
       {busy && !draft && <p className="muted" role="status">Loading subagent settings…</p>}

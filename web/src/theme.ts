@@ -10,8 +10,6 @@
 // sets `data-theme` and the two metas the same way, because this entry module runs only after the first frame has been painted. main.tsx
 // creates the controller, which takes over from there.
 
-import { createContext } from 'react'
-
 export type ThemeChoice = 'system' | 'dark' | 'light'
 export type ResolvedTheme = 'dark' | 'light'
 
@@ -61,7 +59,7 @@ function applyResolved(document: Document, resolved: ResolvedTheme): void {
 
 /**
  * Owns the document's theme for the page's lifetime: created once by main.tsx before the first render, which applies
- * the stored choice at once, and handed to the views through ThemeContext.
+ * the stored choice at once, and handed to the views through ThemeContext (themeContext.ts).
  */
 export class ThemeController {
   private state: ThemeState
@@ -105,6 +103,3 @@ export class ThemeController {
     for (const listener of this.listeners) listener()
   }
 }
-
-/** The page's ThemeController; null only where no controller was created (isolated component renders). */
-export const ThemeContext = createContext<ThemeController | null>(null)

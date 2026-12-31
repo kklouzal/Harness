@@ -1,4 +1,4 @@
-import { lazy, memo, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Dispatch, type FormEvent, type Ref, type RefObject, type SetStateAction } from 'react'
+import { memo, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Dispatch, type FormEvent, type Ref, type RefObject, type SetStateAction } from 'react'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { decodeHttpsAutomationStatus, httpsConfigurationBody } from './httpsAutomation.ts'
 import { providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
@@ -42,14 +42,14 @@ import type {
   RuntimeSettings,
   StorageGovernanceStatus,
 } from './appTypes.ts'
-import { LazyView } from './ViewLoading.tsx'
+import { LazyView, splitView } from './ViewLoading.tsx'
 import { useSkillModeSetting } from './SkillModeSettings.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import { useDiscardConfirmation, useLeaveGuard, useSessionDraft } from './DiscardChangesDialog.tsx'
 import { SettingsDirtyContext } from './settingsDirty.ts'
 import { focusableByScript, focusIfDropped, keepingFocus } from './focusRestore.ts'
 
-const SettingsPanel = lazy(() => import('./SettingsPanel.tsx').then((module) => ({ default: module.SettingsPanel })))
+export const SettingsPanel = splitView(() => import('./SettingsPanel.tsx').then((module) => module.SettingsPanel))
 
 type SettingsSection = SettingsSectionId
 type SettingsRegistry = SettingsRegistryId

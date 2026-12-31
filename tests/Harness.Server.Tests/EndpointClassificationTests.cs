@@ -132,6 +132,7 @@ public sealed class EndpointClassificationTests
         "GET /api/conversations/{conversationId}/exec-jobs",
         "GET /api/conversations/{conversationId}/exec-jobs/{jobId}",
         "GET /api/conversations/{conversationId}/execution-scopes",
+        "GET /api/conversations/{conversationId}/history",
         "GET /api/conversations/{conversationId}/history-window",
         "GET /api/conversations/{conversationId}/maintenance-failures",
         "GET /api/conversations/{conversationId}/messages",

@@ -1,3 +1,4 @@
+import { onPageReturn } from './pageReturn.ts'
 import type { EventSourceConnection } from './reconnectingEventSource.ts'
 import { SessionEndedError, sessionTransport, type SessionBinding, type SessionTransport } from './sessionTransport.ts'
 
@@ -10,9 +11,10 @@ const MAX_BUFFERED_CHARACTERS = 64 * 1024 * 1024
 
 /** Every private stream sends at least a comment each 15 seconds (docs/api.md). A connection that several checks in a row
  * found silent is gone although nothing closed it, as after a network change or a sleep. Checks are counted rather than
- * time: a page the browser had frozen reads what arrived meanwhile before the silence can add up. */
-type SilenceLimit = { checkMilliseconds: number; checks: number }
-const SILENCE_LIMIT: SilenceLimit = { checkMilliseconds: 15_000, checks: 4 }
+ * time: a page the browser had frozen reads what arrived meanwhile before the silence can add up. After a sleep or on
+ * another network the connection is likely gone, so there the first missing comment ends it (returnMilliseconds late). */
+type SilenceLimit = { checkMilliseconds: number; checks: number; returnMilliseconds: number }
+const SILENCE_LIMIT: SilenceLimit = { checkMilliseconds: 15_000, checks: 4, returnMilliseconds: 3_000 }
 
 type ParsedEvent = { type: string; data: string; lastEventId: string }
 
@@ -144,18 +146,38 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
       if (!this.abort.signal.aborted) this.dispatchEvent(new MessageEvent(type, { data, lastEventId }))
     })
     let silentChecks = 0
-    const watch = setInterval(() => { if (++silentChecks >= silence.checks) interrupt() }, silence.checkMilliseconds)
+    let heardAt = Date.now()
+    let pieces = 0
+    let checkedAt = heardAt
+    let returnCheck: ReturnType<typeof setTimeout> | undefined
+    const checkReturn = () => {
+      clearTimeout(returnCheck)
+      const before = pieces
+      returnCheck = setTimeout(() => { if (pieces === before) interrupt() },
+        Math.max(0, heardAt + silence.checkMilliseconds - Date.now()) + silence.returnMilliseconds)
+    }
+    const watch = setInterval(() => {
+      if (++silentChecks >= silence.checks) { interrupt(); return }
+      // A computer that slept with the page in view tells it nothing; only its clock has moved on.
+      const now = Date.now()
+      if (now - checkedAt > 2 * silence.checkMilliseconds) checkReturn()
+      checkedAt = now
+    }, silence.checkMilliseconds)
+    const stopReturn = onPageReturn(checkReturn)
+    const stopWatching = () => { clearInterval(watch); clearTimeout(returnCheck); stopReturn() }
     // A closed connection is not watched, also when its body never settles.
-    this.abort.signal.addEventListener('abort', () => clearInterval(watch), { once: true })
+    this.abort.signal.addEventListener('abort', stopWatching, { once: true })
     try {
       for (;;) {
         const { done, value } = await reader.read()
         if (done || this.abort.signal.aborted) return
         silentChecks = 0
+        heardAt = Date.now()
+        pieces++
         feed(decoder.decode(value, { stream: true }))
       }
     } finally {
-      clearInterval(watch)
+      stopWatching()
       void reader.cancel().catch(() => undefined)
     }
   }

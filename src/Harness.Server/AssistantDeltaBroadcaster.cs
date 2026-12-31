@@ -17,6 +17,45 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     private readonly MemoryIndexWakeSignal? _indexWake;
     private int _disposed;
 
+    // The conversations whose durable state changed last, each with the number of its last change; an older one counts as
+    // changed at _forgottenChanges. Numbers belong to this process: the versions made of them name it.
+    internal const int MaxRememberedChanges = 4096;
+    private readonly string _changesOf = Guid.NewGuid().ToString("N");
+    private readonly object _changesGate = new();
+    private readonly Dictionary<ConversationKey, long> _lastChange = [];
+    private long _changes;
+    private long _forgottenChanges;
+
+    /// <summary>
+    /// Taken before a read of a conversation's durable state, this says what the read holds: every change notified until
+    /// then. A read holds all of a conversation's changes when its version is not below <see cref="LastChange"/>.
+    /// </summary>
+    internal string ReadVersion() { lock (_changesGate) return Version(_changes); }
+
+    /// <summary>The version of the conversation's last notified change; whatever is notified later reaches a subscriber
+    /// that subscribed before it asked.</summary>
+    internal string LastChange(Guid ownerUserId, Guid conversationId)
+    {
+        lock (_changesGate)
+            return Version(_lastChange.GetValueOrDefault(new(ownerUserId, conversationId), _forgottenChanges));
+    }
+
+    private string Version(long change) => $"{_changesOf}.{change}";
+
+    private void RecordChange(ConversationKey key)
+    {
+        lock (_changesGate)
+        {
+            _changes++;
+            if (_lastChange.Count >= MaxRememberedChanges && !_lastChange.ContainsKey(key))
+            {
+                _lastChange.Clear();
+                _forgottenChanges = _changes;
+            }
+            _lastChange[key] = _changes;
+        }
+    }
+
     /// <summary>The voice side's view of running replies (ChannelVoiceLiveReplies); calls are cheap and never block.</summary>
     internal IAssistantSpeechTap? SpeechTap { get; set; }
 
@@ -119,7 +158,10 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     internal void NotifyDurableStateChanged(Guid ownerUserId, Guid conversationId, Guid? toolExecutionId = null)
     {
         _indexWake?.Signal();
-        if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
+        var key = new ConversationKey(ownerUserId, conversationId);
+        // Before the subscribers hear of it: one that is not among them yet finds it recorded.
+        RecordChange(key);
+        if (_hubs.TryGetValue(key, out var hub))
             hub.NotifyDurableStateChanged(toolExecutionId);
         SpeechTap?.Changed(ownerUserId, conversationId);
     }

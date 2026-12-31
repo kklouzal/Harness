@@ -789,7 +789,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     settingsTaskLedgerEnabled, setSettingsTaskLedgerEnabled, settingsTaskLedgerContinuations, setSettingsTaskLedgerContinuations,
     settingsTaskLedgerError, settingsGoalFollowUps, setSettingsGoalFollowUps, settingsGoalError } = settings
   return (
-    <form aria-busy={settingsLoading} aria-labelledby="runtime-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
+    <form aria-busy={settingsLoading} aria-labelledby="runtime-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form${runtimeSettings ? ' settings-columns' : ''}`} noValidate onSubmit={saveRuntimeSettings}>
       <WorkspaceSurfaceHeader description="For every account. Saved values apply to new model calls, summaries, commands and terminals." meta="Instance-wide" title="Runtime settings" titleId="runtime-settings-title" />
     {settingsLoading && !runtimeSettings && <p className="muted" role="status">Loading settings…</p>}
     {settingsError && <p className="error" role="alert">{settingsError}</p>}

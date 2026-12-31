@@ -8,13 +8,13 @@ import {
   execJobDetailPath,
   execJobDetailRequestMatches,
   execJobDetailRevision,
-  execJobsPath,
   reconcileExecJobs,
   RuntimeInspector,
   requestExecJobCancellation,
   safeExecJobRelativePath,
   type ExecJob,
 } from './execJobs.ts'
+import { execJobsPath } from './conversationPaths.ts'
 
 const job = (id: string, status: ExecJob['status'], createdAt: string): ExecJob => ({
   id,

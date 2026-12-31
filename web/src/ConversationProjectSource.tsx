@@ -4,7 +4,7 @@ import type { Agent, Conversation } from './appTypes.ts'
 import { codingPaths, decodeProjectSources, MAX_PROJECT_NAME_LENGTH, workspaceFilePath, type ProjectDraft, type ProjectSource, type ProjectSources } from './codingApi.ts'
 import type { Loadable } from './codingHooks.ts'
 import { useFocusAfter } from './focusRestore.ts'
-import { conversationPagePath } from './conversationDirectory.ts'
+import { conversationPagePath } from './conversationPaths.ts'
 import { decodeConversationPage } from './workspaceContracts.ts'
 
 /** What the conversation did with it, as the reason to take it or leave it. */

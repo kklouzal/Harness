@@ -168,7 +168,7 @@ stack refuses to start without it.
 The server's companion stages build with `docker build --target companion-payloads -f src/Harness.Server/Dockerfile .`.
 
 `scripts/test-web-compression.mjs` uses the same isolated NGINX fixture to verify the web proxy's
-compression contract: build-time precompressed hashed assets (`gzip_static`), gzip for proxied API
+compression contract: hashed assets precompressed at build time (Brotli copies, and `gzip_static` for the rest), gzip for proxied API
 JSON, and uncompressed, incrementally delivered `text/event-stream` responses.
 
 The protocol generator checks managed constants against the authoritative native
@@ -287,6 +287,7 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | `npm run test:scroll-lock` | [`test-scroll-lock.mjs`](../scripts/test-scroll-lock.mjs) | Transcript bottom lock: kept through every layout change (streaming, reasoning, tool calls, cards, images, resizes), let go only by wheel, keys, touch or scrollbar, regained at the bottom, opened at the bottom on a switch; the hook alone and the App with a chat (coding conversations and subagents in `test:coding`) |
 | `npm run test:live-snapshots` | [`test-live-snapshots.mjs`](../scripts/test-live-snapshots.mjs) | Conversation SSE snapshots, reconnects and history reconciliation (below) |
 | `npm run test:history-windows` | [`test-history-windows.mjs`](../scripts/test-history-windows.mjs) | History windows: the App and a standalone subagent transcript against fixtures with the server's window semantics |
+| `npm run test:latency` | [`test-latency.mjs`](../scripts/test-latency.mjs) | What keeps the app quick, counted against a stand-in server with a chat of 5,000 rows and 300 chats: requests and bytes of opening the app and a chat, known chats and sent messages shown before an answer, elements touched by a key and by an arriving answer, reconnecting. [`measure-web-latency.mjs`](../scripts/measure-web-latency.mjs) times the same places, also for several builds in turn, with a slowed processor and network |
 | `npm run test:editor-writes` | [`test-editor-writes.mjs`](../scripts/test-editor-writes.mjs) | Held write receipts: newer drafts survive, accepted identities and revisions, uploads |
 | `npm run test:agent-editor` | [`test-agent-editor.mjs`](../scripts/test-agent-editor.mjs) | Agents editor drafts, limits and stale receipts |
 | `npm run test:active-memory` | [`test-active-memory.mjs`](../scripts/test-active-memory.mjs) | Active memory: the agent editor's section and the binding editor's two controls |

@@ -127,7 +127,7 @@ export function LanguagePackSettings({ agents, request = api }: { agents: readon
   }, [polling, request])
 
   const volumeAvailable = catalog?.toolsVolume.available ?? false
-  return <div className="settings-group">
+  return <div className={`settings-group${catalog?.packs.length ? ' language-packs' : ''}`}>
     <section aria-labelledby="language-packs-title" className={workspaceClasses.surface} aria-busy={loading}>
       <WorkspaceSurfaceHeader description="Installed once for every agent; workspace language tools load them from the shared tools volume."
         meta="Tool service" title="Installed toolchains" titleId="language-packs-title"

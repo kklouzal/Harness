@@ -860,27 +860,84 @@ public sealed partial class AccountSessionPostgreSqlTests
             Assert.Equal(0, body.GetProperty("devices").GetProperty("onTransitionRoot").GetInt32());
         }
 
+        // Opening the application waits for the bootstrap: a cluster that never answers must not hold it, nor hide the
+        // address and the root transition Harness already knows.
+        [PostgreSqlFact]
+        public async Task TheClientBootstrapAsksNothingOfTheCluster()
+        {
+            var tokenPath = Path.GetTempFileName();
+            await File.WriteAllTextAsync(tokenPath, new string('t', 32), TestContext.Current.CancellationToken);
+            using var cluster = new SilentCluster();
+            var state = new MemoryHttpsAutomationState();
+            state.Instance = state.Instance with
+            {
+                ManagedHostname = "harness.example.test",
+                CompanionHostname = "companion.example.test",
+                TransitionPhase = "staging",
+                TransitionGeneration = 2
+            };
+            try
+            {
+                await using var fixture = await StartAsync(services =>
+                {
+                    services.RemoveAll<IHttpsAutomation>();
+                    services.AddSingleton<IHttpsAutomation>(HttpsAutomationTests.Automation(tokenPath, cluster, state));
+                });
+                var (_, username) = await fixture.AccountAsync();
+                using var browser = await fixture.LoggedInAsync(username);
+                var https = await HttpsAsync(browser);
+                Assert.Equal("harness.example.test", https.GetProperty("hostname").GetString());
+                Assert.Equal("https://harness.example.test/", https.GetProperty("httpsUrl").GetString());
+                Assert.Equal("staging", https.GetProperty("trust").GetProperty("phase").GetString());
+                Assert.Equal(2, https.GetProperty("trust").GetProperty("transitionGeneration").GetInt32());
+                Assert.DoesNotContain("companion.example.test", https.GetRawText(), StringComparison.Ordinal);
+
+                // The next page follows a change at once: nothing keeps the old address.
+                await state.SetManagedHostnameAsync(null, TestContext.Current.CancellationToken);
+                https = await HttpsAsync(browser);
+                Assert.Equal(JsonValueKind.Null, https.GetProperty("hostname").ValueKind);
+                Assert.Equal(JsonValueKind.Null, https.GetProperty("httpsUrl").ValueKind);
+                Assert.Equal(0, cluster.Requests);
+            }
+            finally { File.Delete(tokenPath); }
+
+            static async Task<JsonElement> HttpsAsync(Browser browser)
+            {
+                using var response = await browser.SendAsync(HttpMethod.Get, "/api/client/bootstrap");
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("https");
+            }
+        }
+
+        private sealed class SilentCluster : HttpMessageHandler
+        {
+            internal int Requests { get; private set; }
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Requests++;
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+                throw new InvalidOperationException("This cluster never answers.");
+            }
+        }
+
         [Fact]
-        public void TheBootstrapHttpsProjectionKeepsAddressesAndFailureDetailFromAUser()
+        public void TheBootstrapHttpsProjectionKeepsFailureDetailFromAUser()
         {
             var failure = "cert-manager in namespace harness: secret harness-root is unreadable";
-            var status = new HttpsAutomationStatus(
-                Supported: true, Configured: true, Hostname: "harness.example.internal", State: "ready", Message: "internal message",
-                HttpsUrl: "https://harness.example.internal/", ExternalAddress: "172.16.8.17", NotBefore: null, NotAfter: null, RenewAt: null,
-                CaCertificateAvailable: true, CaNotAfter: null, CertificateDurationDays: 825, CertificateRenewBeforeDays: 95,
-                Companion: new HttpsCompanionStatus("companion.internal", null, "https://companion.internal", "ready", null, "172.16.8.19", null, true, null, false),
-                Trust: new HttpsTrustStatus(1, "blocked", 2, null, null, failure, "rotator detail", null, null, false, [1, 2]));
+            var known = new HttpsKnownState("harness.example.internal",
+                new HttpsTrustStatus(1, "blocked", 2, null, null, failure, "rotator detail", null, null, false, [1, 2]));
             var roots = new[] { new ClientBootstrapEndpoints.RootView(1, "aa") };
 
             var forUser = JsonSerializer.Serialize(
-                ClientBootstrapEndpoints.ProjectHttps(status, roots, administrator: false), new JsonSerializerOptions(JsonSerializerDefaults.Web));
-            foreach (var hidden in new[] { failure, "rotator detail", "172.16.8.17", "172.16.8.19", "internal message", "companion.internal" })
+                ClientBootstrapEndpoints.ProjectHttps(known, roots, administrator: false), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            foreach (var hidden in new[] { failure, "rotator detail" })
                 Assert.DoesNotContain(hidden, forUser, StringComparison.Ordinal);
             Assert.Contains("harness.example.internal", forUser, StringComparison.Ordinal);
             Assert.Contains("\"phase\":\"blocked\"", forUser, StringComparison.Ordinal);
 
-            Assert.Equal(failure, ClientBootstrapEndpoints.ProjectHttps(status, roots, administrator: true).Trust!.Failure);
-            Assert.Null(ClientBootstrapEndpoints.ProjectHttps(status with { Trust = null }, roots, administrator: false).Trust);
+            Assert.Equal(failure, ClientBootstrapEndpoints.ProjectHttps(known, roots, administrator: true).Trust!.Failure);
+            Assert.Null(ClientBootstrapEndpoints.ProjectHttps(known with { Trust = null }, roots, administrator: false).Trust);
         }
 
         [Fact]

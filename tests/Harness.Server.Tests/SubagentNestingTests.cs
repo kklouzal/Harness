@@ -345,8 +345,13 @@ public sealed partial class SubagentStoreTests
         await WithSettings("max_depth=2", async f =>
         {
             var (lead, leaf) = await TwoLevels(f);
+            // An open page of either member learns that its run ended: no run worker reports it here.
+            using var leadPage = f.Broadcaster.Subscribe(f.Parent.OwnerUserId, lead.Conversation)!;
+            using var leafPage = f.Broadcaster.Subscribe(f.Parent.OwnerUserId, leaf.Conversation)!;
             using (var cancelled = JsonDocument.Parse(await f.Store.CancelAsync(f.Parent, await f.Tool(f.Parent), [lead.Handle], f.Token)))
                 Assert.Equal("cancelled, with 1 of its subagents", cancelled.RootElement.GetProperty(lead.Handle).GetString());
+            Assert.True(leadPage.DurableStateChanges.TryRead(out _));
+            Assert.True(leafPage.DurableStateChanges.TryRead(out _));
             Assert.Equal(("cancelled", SubagentStore.ParentCancelledReason), await RunAndReason(f, leaf.Id));
             await f.Store.SettleAsync(f.Parent.OwnerUserId, leaf.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
@@ -354,7 +359,8 @@ public sealed partial class SubagentStoreTests
         });
     }
 
-    // The root's page lists the whole tree, so a change of a nested member that no run worker reports reaches its stream too.
+    // The root's page lists the whole tree, so a change of a nested member that no run worker reports reaches its stream too,
+    // and the member's own.
     [PostgreSqlFact]
     public async Task ANestedMembersChangesNotifyTheTeamRootsStream()
     {
@@ -362,10 +368,12 @@ public sealed partial class SubagentStoreTests
         {
             var (_, leaf) = await TwoLevels(f);
             using var root = f.Broadcaster.Subscribe(f.Parent.OwnerUserId, f.Parent.ConversationId)!;
+            using var member = f.Broadcaster.Subscribe(f.Parent.OwnerUserId, leaf.Conversation)!;
             await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp()-interval '1 day' WHERE id=@leaf", ("leaf", leaf.Id));
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal("cancelled", (await RunAndReason(f, leaf.Id)).Status);
             Assert.True(root.DurableStateChanges.TryRead(out _));
+            Assert.True(member.DurableStateChanges.TryRead(out _));
             await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, leaf.Id, f.Token);
             Assert.True(root.DurableStateChanges.TryRead(out _));
             await f.Store.SettleAsync(f.Parent.OwnerUserId, leaf.Id, f.Token);

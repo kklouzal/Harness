@@ -487,7 +487,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 </button>
               </>}
             />
-            <WorkspaceBody key={editingAgent.id} className="agent-editor-body">
+            <WorkspaceBody key={editingAgent.id} className="agent-editor-body with-prompt">
               <section aria-label="Agent profile" className={`${workspaceClasses.surface} agent-profile`}>
                 <div className="agent-identity-surface">
                   <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>

@@ -55,7 +55,7 @@ try {
   let fixtureRuns = [], fixtureSessions = [], fixtureCompactions = [], fixtureExecJobs = [], fixtureTools = []
   const compactionResponses = []
   const execJobResponses = []
-  let failRuns = false
+  let failJobs = false
   let messages = Array.from({ length: 8 }, (_, i) => ({ id: 'message-' + i, conversationId, runId: null,
     runSequence: null, role: 'user', content: 'Durable message ' + i, createdAt: new Date(Date.parse(stamp) + i * 1000).toISOString() }))
   const agent = { id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }
@@ -140,6 +140,7 @@ try {
     }
     if (pathname === `/api/conversations/${conversationId}/tool-executions`) return route.fulfill({ json: fixtureTools })
     if (pathname === `/api/conversations/${conversationId}/exec-jobs`) {
+      if (failJobs) return route.fulfill({ status: 503, json: { error: 'Fixture sibling failure' } })
       execJobResponses.push(fixtureExecJobs.map(job => ({ id: job.id, status: job.status, settlement: job.scheduling?.settlement })))
       return route.fulfill({ json: fixtureExecJobs })
     }
@@ -174,8 +175,7 @@ try {
       messages = [...messages, message]; fixtureRuns = [run]
       return route.fulfill({ status: 201, json: { message, run } })
     }
-    if (pathname === `/api/conversations/${conversationId}/runs`) return route.fulfill(failRuns
-      ? { status: 503, json: { error: 'Fixture sibling failure' } } : { json: fixtureRuns })
+    if (pathname === `/api/conversations/${conversationId}/runs`) return route.fulfill({ json: fixtureRuns })
     if (pathname.startsWith('/api/runs/')) return route.fulfill({ json: fixtureRuns[0] })
     if (pathname === `/api/conversations/${conversationId}/execution-scopes`) return route.fulfill({ json: { selectionRequired: false, scopes: [] } })
     if (pathname === `/api/conversations/${conversationId}/context-estimate`) return route.fulfill({ json: {
@@ -350,14 +350,14 @@ try {
   await idle()
   assert.equal(reads, beforeTargetedInvalidation + 2)
   checks.push('Targeted partial updates produce no extra history fetch, and an uncovered edit still reconciles')
-  // Failure of one sibling aborts the held read; a later invalidation can restart.
+  // A failed exec-job list aborts the held history read beside it; a later invalidation can restart.
   const abortedBefore = abortedHistoryReads.length
-  hold = true; failRuns = true
+  hold = true; failJobs = true
   await emit('conversation-history-invalidated', { conversationId })
   await eventually(() => held !== null)
   await page.getByRole('alert').filter({ hasText: 'Fixture sibling failure' }).waitFor()
   await eventually(() => abortedHistoryReads.length > abortedBefore)
-  failRuns = false
+  failJobs = false
   await emit('conversation-history-invalidated', { conversationId })
   await page.getByRole('alert').filter({ hasText: 'Fixture sibling failure' }).waitFor({ state: 'detached' })
   await held.fulfill({ json: messages }).catch(() => {}); held = null
@@ -576,6 +576,8 @@ try {
     createdAt: '2026-10-06T00:03:00.500Z', completedAt: '2026-10-06T00:03:00.600Z', active: true }
   const fallbackRun = { ...fixtureRuns[0], id: 'fallback-run', status: 'succeeded', completedAt: '2026-10-06T00:04:00Z' }
   fixtureCompactions = [fallbackSummary]; fixtureRuns = [fallbackRun]; fixtureSessions = []; fail = true
+  // A page that has not shown this conversation yet: one it has keeps its rows (knownConversations.ts).
+  await page.reload()
   await page.getByRole('button', { name: /^Live fixture/ }).click()
   await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
   await idle()
@@ -695,6 +697,8 @@ try {
   const beforeBootstrapReads = reads, beforeCompactionResponses = compactionResponses.length
   hold = true
   await page.reload()
+  // The page asks for these before the application has loaded and opened the conversation's event stream.
+  await page.waitForFunction(() => window.__liveFixture?.urls().some(url => url.includes('/conversations/')))
   await eventually(() => held !== null && compactionResponses.length > beforeCompactionResponses)
   assert.ok(compactionResponses.slice(beforeCompactionResponses).every(response => response.ids.length === 0))
   const newBootstrapSummary = { ...newerSummary, id: 'new-bootstrap-summary', parentCompactionId: null,

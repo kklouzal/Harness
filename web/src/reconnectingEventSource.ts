@@ -1,3 +1,5 @@
+import { onPageReturn } from './pageReturn.ts'
+
 export type EventSourceConnection = {
   addEventListener(type: string, listener: EventListenerOrEventListenerObject): void
   close(): void
@@ -32,7 +34,8 @@ export function reconnectDelay(failures: number, backoff: ReconnectBackoff): num
 /**
  * One event stream that replaces its connection after an error (the native source's own retry is closed off so
  * this owner alone schedules reconnects, with {@link reconnectDelay}). Consecutive failures double the delay;
- * a successful open resets it. The returned function stops it, including a pending reconnect.
+ * a successful open resets it. A page that is shown again or back on a network does not wait for the delay.
+ * The returned function stops it, including a pending reconnect.
  */
 export function openReconnectingEventSource(
   create: () => EventSourceConnection,
@@ -41,6 +44,7 @@ export function openReconnectingEventSource(
   /** Called on each failure; returning false ends the stream instead of reconnecting (the failure is permanent). */
   onDisconnect: (event: Event) => boolean | void,
   backoff: ReconnectBackoff = DEFAULT_RECONNECT_BACKOFF,
+  onReturn: typeof onPageReturn = onPageReturn,
 ): () => void {
   let connection: EventSourceConnection | null = null
   let retryTimer: ReturnType<typeof setTimeout> | null = null
@@ -61,19 +65,24 @@ export function openReconnectingEventSource(
       if (stopped || connection !== current) return
       current.close()
       connection = null
-      if (onDisconnect(event) === false) { stopped = true; return }
+      if (onDisconnect(event) === false) { stopped = true; stopReturn(); return }
       failures += 1
-      retryTimer = setTimeout(() => {
-        retryTimer = null
-        connect()
-      }, reconnectDelay(failures, backoff))
+      retryTimer = setTimeout(retry, reconnectDelay(failures, backoff))
     }
   }
+  const retry = () => {
+    if (retryTimer === null) return
+    clearTimeout(retryTimer)
+    retryTimer = null
+    connect()
+  }
 
+  const stopReturn = onReturn(retry)
   connect()
   return () => {
     if (stopped) return
     stopped = true
+    stopReturn()
     if (retryTimer !== null) clearTimeout(retryTimer)
     retryTimer = null
     connection?.close()

@@ -67,10 +67,6 @@ export function execJobDetailPath(conversationId: string, jobId: string): string
     `/exec-jobs/${encodeURIComponent(jobId)}`
 }
 
-export function execJobsPath(conversationId: string): string {
-  return `/api/conversations/${encodeURIComponent(conversationId)}/exec-jobs`
-}
-
 function execJobCancelPath(conversationId: string, jobId: string): string {
   return `${execJobDetailPath(conversationId, jobId)}/cancel`
 }

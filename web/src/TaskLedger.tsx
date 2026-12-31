@@ -30,7 +30,7 @@ export const TaskLedgerPanel = memo(function TaskLedgerPanel({ ledger, links, op
         <strong>Task ledger</strong>
         {/* One line: what does not fit is cut off as a whole item, least urgent first. */}
         <span className="task-ledger-line">
-          <span>{taskLedgerProgress(ledger.parts)}</span>
+          <span className="task-ledger-progress">{taskLedgerProgress(ledger.parts)}</span>
           {taskLedgerHighlights(ledger.parts).map(({ state, text }) => <span className="task-ledger-state" data-state={state} key={state}>
             <span className="visually-hidden">, </span>{text}</span>)}
         </span>

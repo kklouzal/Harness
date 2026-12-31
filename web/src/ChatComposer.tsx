@@ -1,4 +1,4 @@
-import { lazy, memo, useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type SetStateAction } from 'react'
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type SetStateAction } from 'react'
 import type { Attachment, ExecutionScopes, Run, SkillChip } from './appTypes.ts'
 import { MAX_UPLOAD_FILES } from './attachmentUploads.ts'
 import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, shouldSubmitComposerKey } from './appState.ts'
@@ -16,13 +16,13 @@ import { useMcpArgumentMenu } from './McpCompletion.tsx'
 import { useSlashCommandMenu } from './SlashCommandMenu.tsx'
 import type { CommandCatalog } from './slashCommands.ts'
 import { turnEditNotice, type TurnEdit } from './turnEdit.ts'
-import { LazyView } from './ViewLoading.tsx'
+import { LazyView, splitView } from './ViewLoading.tsx'
 import { SkillPicker } from './SkillPicker.tsx'
 import { attachedSizeNote } from './skillChips.ts'
 import { formatDateTime } from './dateTime.ts'
 
 // The picker loads when it is first opened.
-const McpResourcePicker = lazy(() => import('./McpResourcePicker.tsx').then(module => ({ default: module.McpResourcePicker })))
+const McpResourcePicker = splitView(() => import('./McpResourcePicker.tsx').then(module => module.McpResourcePicker))
 
 type ChatComposerProps = {
   selectedConversationId: string | null

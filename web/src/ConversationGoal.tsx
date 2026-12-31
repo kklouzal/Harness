@@ -36,7 +36,7 @@ export const ConversationGoalBar = memo(function ConversationGoalBar({ goal, run
           {!open && <span className="goal-bar-summary">{goal.text}</span>}
         </button>
         <div className="goal-bar-actions">
-          {followUps && <small>{followUps}</small>}
+          {followUps && <small className="goal-bar-follow-ups">{followUps}</small>}
           <button aria-expanded={draft !== null} disabled={busy && draft === null} onClick={() => draft === null ? setDraft(goal.text) : close()} ref={edit} type="button">Edit</button>
           {goal.status === 'active'
             ? <button disabled={busy} onClick={() => void run('pause')} title="This turn ends as usual, and the agent is not sent on (/goal pause)." type="button">Pause</button>

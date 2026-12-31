@@ -26,7 +26,8 @@ import { keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focus
 import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { formatDateTime } from './dateTime.ts'
 import { sessionTransport } from './sessionTransport.ts'
-import { ThemeContext, type ThemeChoice, type ThemeController } from './theme.ts'
+import type { ThemeChoice, ThemeController } from './theme.ts'
+import { ThemeContext } from './themeContext.ts'
 
 /** `onProvidersChanged`: a change in Providers (a default, a configuration, a sign-in) that the rest of the app shows (the
  * provider pickers, the system status), so the shell reads them again. */
@@ -97,7 +98,7 @@ export function AccountView({ active, onProvidersChanged, signOutWarning }: {
     </WorkspaceRail>}>
     <WorkspaceContent labelledBy="account-content-title">
       <WorkspaceHeader eyebrow="Account" title={shown.label} titleId="account-content-title" />
-      <WorkspaceBody className="settings-body">
+      <WorkspaceBody className={showing('providers') ? 'settings-body account-providers' : 'settings-body'}>
         {showing('profile') && <ProfilePanel requestSignOut={requestSignOut} setUnsaved={setUnsaved} />}
         {showing('sessions') && <SessionsPanel requestSignOut={requestSignOut} />}
         {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} onChanged={onProvidersChanged} /></div>}

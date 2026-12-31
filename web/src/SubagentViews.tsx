@@ -11,8 +11,7 @@ import { waitingMessages } from './pendingSteering.ts'
 import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds, type QuestionTool } from './askUser.ts'
 import { ApiError, api, createRequestId, failureText, jsonRequest, mergeOrdered } from './appApi.ts'
 import {
-  applyToolCallStart, decodeConversationMessages, decodeConversationReasoning, decodeConversationRuns, decodePendingQuestionReceipts,
-  decodeConversationToolExecutions, decodeRunsProviderMetrics, isConversationState, isToolCallStart, reconcileReadMembership,
+  applyToolCallStart, decodePendingQuestionReceipts, isConversationState, isToolCallStart, reconcileReadMembership,
   reconcileToolCallStarts, reconcileToolExecutions, snapshotNeedsHistoryReconciliation, type LiveToolCallStart,
 } from './appState.ts'
 import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, PendingSteering, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
@@ -22,8 +21,8 @@ import { liveOrKeptPartial, providerWaitHeadline } from './providerWait.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import {
-  historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, historyRelease, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow,
-  type HistoryFloor, type HistoryList,
+  historyFloorAfterRead, historyFloorOfSnapshot, historyRelease, readHistory, releasedHistoryFloor, withinHistoryWindow,
+  type HistoryFloor,
 } from './historyWindow.ts'
 import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
@@ -370,7 +369,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       setView({ loading: false, problem })
     }
     // Coalesced: at most one read in flight, and one more after it when requested meanwhile.
-    const readHistory = async () => {
+    const reconcileHistory = async () => {
       if (stopped) return
       if (historyInFlight) { historyRequested = true; return }
       historyInFlight = true
@@ -383,17 +382,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         tools: new Map(atStart.toolExecutions.map(row => [row.id, row])),
       }
       try {
-        const windowStart = floorAtStart !== undefined ? Promise.resolve(floorAtStart)
-          : readHistoryWindowStart(conversationId, null, controller.signal)
-        const list = (name: HistoryList) => windowStart.then(from =>
-          api<unknown>(historyListPath(conversationId, name, from), { signal: controller.signal }))
-        const [messages, reasoningRows, runs, tools, from] = await Promise.all([
-          list('messages').then(value => decodeConversationMessages(value, conversationId)),
-          list('reasoning-messages?includeContent=false').then(value => decodeConversationReasoning(value, conversationId)),
-          list('runs').then(value => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
-          list('tool-executions?includeOutput=false').then(value => decodeConversationToolExecutions(value, conversationId)),
-          windowStart,
-        ])
+        const { from, messages, reasoningMessages: reasoningRows, runs, toolExecutions: tools } = await readHistory(
+          conversationId, floorAtStart === undefined ? {} : { from: floorAtStart }, controller.signal)
         const floor = historyFloorAfterRead(from, runs)
         const older = await olderCompactions(floor, controller.signal)
         if (stopped) return
@@ -421,7 +411,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         historyInFlight = false
         if (historyRequested && !stopped) {
           historyRequested = false
-          historyFollowUpRef.current = () => { void readHistory() }
+          historyFollowUpRef.current = () => { void reconcileHistory() }
           setHistoryFollowUp(value => value + 1)
         }
       }
@@ -435,19 +425,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       controller.signal.addEventListener('abort', stopRead, { once: true })
       signal.addEventListener('abort', stopRead, { once: true })
       try {
-        const from = await readHistoryWindowStart(conversationId, floor, read.signal)
-        const list = (name: HistoryList) => api<unknown>(historyListPath(conversationId, name, from, floor), { signal: read.signal })
-        const reads = [
-          list('messages').then(value => decodeConversationMessages(value, conversationId)),
-          list('reasoning-messages?includeContent=false').then(value => decodeConversationReasoning(value, conversationId)),
-          list('runs').then(value => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
-          list('tool-executions?includeOutput=false').then(value => decodeConversationToolExecutions(value, conversationId)),
-        ] as const
-        const [messages, reasoningRows, runs, tools] = await Promise.all(reads).catch(async (reason: unknown) => {
-          read.abort()
-          await Promise.allSettled(reads)
-          throw reason
-        })
+        const { from, messages, reasoningMessages: reasoningRows, runs, toolExecutions: tools } = await readHistory(
+          conversationId, { before: floor }, read.signal)
         const next = historyFloorAfterRead(from, [...runs, { id: floor.runId, createdAt: floor.createdAt }])
         const older = await olderCompactions(next, read.signal)
         if (stopped || floorRef.current !== floor) return
@@ -507,10 +486,10 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           mcpLive.retainProgress(snapshot.toolExecutions, snapshot.runs)
           const first = !receivedSnapshot
           receivedSnapshot = true
-          if (snapshot.coverage?.historyComplete === false && first || membershipChanged) void readHistory()
+          if (snapshot.coverage?.historyComplete === false && first || membershipChanged) void reconcileHistory()
           else setView(current => current.problem ? current : { loading: false, problem: null })
         })
-        events.addEventListener('conversation-history-invalidated', () => { if (!stopped) void readHistory() })
+        events.addEventListener('conversation-history-invalidated', () => { if (!stopped) void reconcileHistory() })
         events.addEventListener('server-time', (event) => {
           const now = decodeServerTime((event as MessageEvent).data)
           if (now !== null && !stopped) setServerClockOffset((current) => nextServerClockOffset(current, now, Date.now()))
@@ -547,7 +526,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null); mcpLive.clearProgress()
         setView(current => current.problem?.startsWith('Live updates disconnected') ? { ...current, problem: null } : current)
         // A reconnect may have missed any number of changes.
-        if (receivedSnapshot) void readHistory()
+        if (receivedSnapshot) void reconcileHistory()
       },
       (event) => {
         if (stopped) return
@@ -754,6 +733,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           pausedRun={pausedRun}
           pendingCompaction={pendingCompaction}
           providerActivity={providerActivity}
+          sending={null}
           serverClockOffset={serverClockOffset}
           takeBackSteering={null}
           toolCallStarts={visibleToolCallStarts}

@@ -52,6 +52,7 @@ try {
       }
       return delivered
     }
+    window.__conversationStreams = () => sources.filter(source => source.readyState === 1 && source.url.includes('/conversations/')).length
     window.__emitConversation = value => {
       let delivered = 0
       for (const source of sources)
@@ -523,6 +524,8 @@ try {
   // and the conversation loads only once Chat is shown.
   await page.goto(origin)
   await assertEventually(() => Boolean(heldAttemptPage))
+  // The page asks for these before the application has loaded and opened the conversation's event stream.
+  await page.waitForFunction(() => window.__conversationStreams() > 0)
   liveCompactions = [boundaries[0], { ...boundaries[2], status: 'pending', summaryBytes: null,
     outputUsage: null, contextUsageAfter: null, completedAt: null, active: false }]
   await emit()
@@ -562,6 +565,8 @@ try {
   holdAttemptPage = true
   await page.goto(origin)
   await assertEventually(() => Boolean(heldAttemptPage))
+  // The page asks for these before the application has loaded and opened the conversation's event stream.
+  await page.waitForFunction(() => window.__conversationStreams() > 0)
   liveCompactions = [terminalBuffered]
   await emit()
   await heldAttemptPage.fulfill({ json: attempts }); heldAttemptPage = null

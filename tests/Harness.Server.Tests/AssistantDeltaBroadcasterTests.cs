@@ -36,6 +36,39 @@ public sealed class AssistantDeltaBroadcasterTests
     }
 
     [Fact]
+    public void ReadVersionCoversTheChangesNotifiedBeforeIt()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        long Number(string version) => long.Parse(version.Split('.')[1]);
+        bool Covers(string read) => Number(read) >= Number(broadcaster.LastChange(owner, conversation));
+
+        var early = broadcaster.ReadVersion();
+        Assert.True(Covers(early));
+        broadcaster.NotifyDurableStateChanged(owner, conversation);
+        Assert.False(Covers(early));
+        var read = broadcaster.ReadVersion();
+        Assert.True(Covers(read));
+        // Another conversation's change, or the same ID under another owner, leaves the read whole.
+        broadcaster.NotifyDurableStateChanged(owner, Guid.NewGuid());
+        broadcaster.NotifyDurableStateChanged(Guid.NewGuid(), conversation, Guid.NewGuid());
+        Assert.True(Covers(read));
+        broadcaster.NotifyDurableStateChanged(owner, conversation, Guid.NewGuid());
+        Assert.False(Covers(read));
+
+        // Beyond the bound, a conversation that is no longer remembered counts as changed.
+        read = broadcaster.ReadVersion();
+        for (var index = 0; index < AssistantDeltaBroadcaster.MaxRememberedChanges; index++)
+            broadcaster.NotifyDurableStateChanged(owner, Guid.NewGuid());
+        Assert.False(Covers(read));
+        Assert.True(Covers(broadcaster.ReadVersion()));
+
+        using var restarted = new AssistantDeltaBroadcaster();
+        Assert.NotEqual(read.Split('.')[0], restarted.ReadVersion().Split('.')[0]);
+    }
+
+    [Fact]
     public async Task StartingRunCannotBeOrphanedByConcurrentIdleRemoval()
     {
         using var removalReached = new ManualResetEventSlim();

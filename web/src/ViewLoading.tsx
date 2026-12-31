@@ -1,4 +1,4 @@
-import { Component, Suspense, type ErrorInfo, type ReactNode } from 'react'
+import { Component, createContext, Suspense, use, useEffect, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react'
 import { workspaceClasses } from './viewArchitecture.ts'
 
 /** Placeholder while a code-split workspace view's module loads. */
@@ -46,12 +46,44 @@ class ViewErrorBoundary extends Component<BoundaryProps, { failed: boolean }> {
   }
 }
 
-/** Suspense plus failure containment for one lazily loaded workspace view. */
+/** What a splitView shows while its file is on its way: the loading state of the LazyView around it. */
+const LoadingState = createContext<ReactNode>(null)
+
+/** The loading state plus failure containment for one lazily loaded workspace view (splitView, or lazy). */
 export function LazyView({ label, children, wrap }: BoundaryProps) {
-  const loading = <ViewLoading label={label} />
+  const loading = wrap ? wrap(<ViewLoading label={label} />) : <ViewLoading label={label} />
   return (
     <ViewErrorBoundary label={label} wrap={wrap}>
-      <Suspense fallback={wrap ? wrap(loading) : loading}>{children}</Suspense>
+      <LoadingState value={loading}><Suspense fallback={loading}>{children}</Suspense></LoadingState>
     </ViewErrorBoundary>
   )
+}
+
+/**
+ * A view in a file of its own, for one place inside a LazyView. `prepare` fetches the file ahead, when the pointer or
+ * the focus reaches what opens the view; a view whose file is there renders at once. React.lazy cannot do that: it
+ * suspends even then, and React keeps a Suspense fallback on the page for 300 ms.
+ */
+export function splitView<Props extends object>(load: () => Promise<ComponentType<Props>>): ComponentType<Props> & { prepare: () => void } {
+  let view: ComponentType<Props> | null = null
+  let arriving: Promise<ComponentType<Props>> | null = null
+  const arrive = () => arriving ??= load().then((loaded) => view = loaded, (reason: unknown) => {
+    arriving = null
+    throw reason
+  })
+  function SplitView(props: Props) {
+    const [View, setView] = useState(() => view)
+    const loading = use(LoadingState)
+    useEffect(() => {
+      if (View) return
+      let shown = true
+      void arrive().then(
+        (loaded) => { if (shown) setView(() => loaded) },
+        // Thrown while rendering, so that the boundary of the LazyView contains it.
+        (reason: unknown) => { if (shown) setView(() => { throw reason }) })
+      return () => { shown = false }
+    }, [View])
+    return View ? <View {...props} /> : loading
+  }
+  return Object.assign(SplitView, { prepare: () => { void arrive().catch(() => {}) } })
 }

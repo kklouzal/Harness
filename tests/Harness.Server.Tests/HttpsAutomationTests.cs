@@ -738,6 +738,9 @@ public sealed class HttpsAutomationTests
             return Task.FromResult(Status(ConfiguredHostname));
         }
 
+        public Task<HttpsKnownState> GetKnownAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new HttpsKnownState(ConfiguredHostname, null));
+
         public Task<HttpsAutomationStatus> ConfigureAsync(
             string hostname,
             CompanionHostnameUpdate companion,

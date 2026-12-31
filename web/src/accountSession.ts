@@ -91,6 +91,8 @@ export type SessionControllerEnvironment = {
   transport: SessionTransport
   readState(): Promise<unknown>
   readBootstrap(): Promise<unknown>
+  /** Requests may now be sent for this account, whose application mounts once its bootstrap has been read. */
+  sessionBound(userId: string): void
   /** POST /api/auth/logout for the session that started sign-out. */
   postLogout(binding: SessionBinding): Promise<void>
   channel: SessionChannel
@@ -246,6 +248,8 @@ export class AccountSessionController {
       this.publish({ view: { phase: 'loading' } })
     }
     transport.bind({ sessionContext: state.sessionContext!, userId: state.user.id })
+    // A link being redeemed shows its own page first.
+    if (!this.snapshot.capability) this.environment.sessionBound(state.user.id)
     let bootstrap: ClientBootstrap
     try {
       bootstrap = decodeClientBootstrap(await this.environment.readBootstrap())
