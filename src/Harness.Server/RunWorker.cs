@@ -6346,7 +6346,7 @@ internal sealed class RunWorker(
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
         var voiceChannel = await VoiceChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
-            claim.IsSubagent, cancellationToken, claim.Id);
+            claim.IsSubagent, cancellationToken);
         var mcpChange = await McpRunSelection.SinceLastRunAsync(connection, ownerDb.Transaction, claim, cancellationToken);
         var subagents = await SubagentNumber.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
             cancellationToken);

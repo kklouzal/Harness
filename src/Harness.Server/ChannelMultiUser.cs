@@ -308,21 +308,22 @@ internal static class VoiceChannel
     /// </summary>
     internal const string MultiUserPromptBlock = BlockOpen + "\n" + Instructions + " " + MultiUserChannel.FrameRule + "\n" + BlockClose;
 
-    /// <summary>Whether this run uses spoken replies through a private voice device or Cloak voice.</summary>
+    /// <summary>
+    /// Whether the conversation belongs to an enabled private voice device or Cloak voice channel. Not whether this run was spoken:
+    /// a typed message or an event between two spoken ones would change the start of the prompt twice, and the provider would read
+    /// the whole conversation again each time.
+    /// </summary>
     internal static async Task<bool> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation,
-        bool isSubagent, CancellationToken token, Guid? run = null)
+        bool isSubagent, CancellationToken token)
     {
         if (isSubagent) return false;
-        if (run is { } id)
+        await using (var device = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM esphome_voice_devices WHERE owner_user_id=@owner AND conversation_id=@conversation AND enabled)",
+            connection, transaction))
         {
-            await using var query = new NpgsqlCommand("""
-                SELECT esphome_voice_device_id IS NOT NULL FROM runs
-                WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
-                """, connection, transaction);
-            query.Parameters.AddWithValue("id", id);
-            query.Parameters.AddWithValue("owner", owner);
-            query.Parameters.AddWithValue("conversation", conversation);
-            if (await query.ExecuteScalarAsync(token) is true) return true;
+            device.Parameters.AddWithValue("owner", owner);
+            device.Parameters.AddWithValue("conversation", conversation);
+            if (await device.ExecuteScalarAsync(token) is true) return true;
         }
         return CloakToolService.Scope(await CloakToolService.ReadBindingsAsync(connection, transaction!, owner, conversation, token))
             == CloakToolScope.Voice;
