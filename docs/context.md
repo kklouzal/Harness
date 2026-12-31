@@ -51,7 +51,7 @@ Everything before the request only asks whether there is plenty of room, and use
 
 | Check | With room by the bound | Otherwise |
 |---|---|---|
-| Whether a run starts with tool-pair and conversation maintenance | No count | One count of the loaded conversation |
+| Whether a run starts with tool-pair and conversation maintenance | No count | One count of the loaded conversation with the skill guidance it keeps |
 | Runtime status, once per run | Joins the prompt before its count; its context line says `about`, from the last count and a third of the bytes added | Counts without and with the block |
 | Skill guidance that may be dropped | Kept; counted with the prompt. Its own bytes must also be within its allowance (attached skills: a quarter of the context) | Counts without it, then with it, and again after each procedure that is dropped or replaced by its [card](skills.md#large-skills) |
 | A note on a tool result | Joins the prompt before its count | Counts without and with the note |

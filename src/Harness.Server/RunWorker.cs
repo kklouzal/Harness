@@ -1105,14 +1105,19 @@ internal sealed class RunWorker(
         var servedWindow = !maintains || conversationCompactionMaintenance is null || usesNativeContinuation || providerPromptMetrics is null ? null
             : ReadContextMaximumAsync(providerPromptMetrics, provider, cancellationToken);
         var compactedAtStart = false;
-        if (maintains && toolPairCompactionMaintenance is not null)
-            await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(connectionString, claim.OwnerUserId, claim.ConversationId,
-                maintenanceAsOf ?? DateTime.UtcNow, cancellationToken);
+        // Without a size to judge by, only the passes can tell whether they have anything to do.
+        if (maintains && (servedWindow is null || stepSettings is null)) await MaintainAtStartAsync();
         RunContext context;
-        try { context = await LoadAsync(); }
+        try
+        {
+            if (maintains && toolPairCompactionMaintenance is not null)
+                await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(connectionString, claim.OwnerUserId, claim.ConversationId,
+                    maintenanceAsOf ?? DateTime.UtcNow, cancellationToken);
+            context = await LoadAsync();
+        }
         catch (Exception exception) when (maintains && exception is not OperationCanceledException)
         {
-            // Larger than a request may be: only maintenance can change that.
+            // Larger than a request may be, which only maintenance can change; or its own failure, which it reports.
             await MaintainAtStartAsync();
             context = await LoadAsync();
         }
@@ -1170,13 +1175,16 @@ internal sealed class RunWorker(
         // no counts, is left to maintenance and to the request's admission.
         async Task<bool> HasRoomAtStartAsync()
         {
-            if (context.MaintenanceFailed || servedWindow is null || stepSettings is null) return false;
+            if (context.MaintenanceFailed) return false;
             try
             {
-                var maximum = await servedWindow;
-                var reserved = (await stepSettings.GetAsync(cancellationToken)).ReservedCompletionTokens;
+                var maximum = await servedWindow!;
+                var reserved = (await stepSettings!.GetAsync(cancellationToken)).ReservedCompletionTokens;
                 if (bounds.HasRoom(context.Messages, maximum, reserved) || bounds.HasRoomAsLoaded(context.Messages, maximum, reserved)) return true;
-                var counted = context.Messages.ToList();
+                // With the guidance that is put back into it, as the passes count it.
+                var counted = SkillContextSession.Project(context.Messages, await SkillContextSession.LoadRetainedAsync(connectionString,
+                    claim.OwnerUserId, context.AgentId, context.ScopeId,
+                    SkillContextSession.WindowKey(context.Compaction?.Id, provider, claim.ProviderReasoningEffort), cancellationToken));
                 await PrepareReasoningAsync(counted, cancellationToken);
                 var tokens = ProviderResultContract.ValidatePromptTokenCount(await providerPromptMetrics!.CountPromptTokensAsync(provider, counted,
                     HarnessToolChoice.Auto, toolCatalog.Tools, new HarnessPromptMeasurementOptions(claim.ProviderReasoningEffort), cancellationToken));

@@ -117,6 +117,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal ConversationWakeStore? Wakes { get; set; }
         internal RunProviderPauses? Pauses { get; set; }
         internal SkillStore? Skills { get; set; }
+        /// <summary>Without it the start of a run has no size to judge by, as with a provider that keeps its own context.</summary>
+        internal bool CompactsConversations { get; set; } = true;
         internal RunWorker.RunClaim? Claim { get; private set; }
 
         internal static async Task<CountingRun> CreateAsync(Fixture fixture, CountingServer server)
@@ -166,7 +168,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 runtimeContextStatusService: _status, providerRuntimeSystemMessage: _adapter, contextStatusService: new(policy), execRuntime: Runtime, ownerRuntimes: new TestOwnerRuntimes(Runtime),
                 timeProvider: new RetryDelayTimeProvider(), conversationWakeStore: Wakes,
                 toolPairCompactionMaintenance: new(configuration, policy, adapters, summaries, NullLogger<ToolPairCompactionMaintenance>.Instance, broadcaster, Bounds),
-                conversationCompactionMaintenance: new(configuration, policy, new StaticRuntimeSettingsAccessor(64), adapters, summaries, broadcaster,
+                conversationCompactionMaintenance: !CompactsConversations ? null : new(configuration, policy, new StaticRuntimeSettingsAccessor(64), adapters, summaries, broadcaster,
                     NullLogger<ConversationCompactionMaintenance>.Instance, Bounds),
                 promptBounds: Bounds, pauses: Pauses, skillStore: Skills);
         }
@@ -485,6 +487,76 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal((1, 1), await CostAsync(run, server));
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // Without a size to judge by, the maintenance looks first and the run then reads once, as before.
+        [PostgreSqlFact]
+        public async Task ARunThatCannotTellItsRoomIsMaintainedBeforeItsConversationIsRead()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var server = new CountingServer(chat => chat == 2 ? TextStream("Done.") : Command(chat));
+                var run = await CountingRun.CreateAsync(fixture, server);
+                run.CompactsConversations = false;
+                Assert.Equal(2, (await CostAsync(run, server)).Reads);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // The start's own count is of the conversation with the guidance it gets back, as maintenance counts it.
+        [PostgreSqlFact]
+        public async Task TheCountThatDecidesOnMaintenanceIncludesTheGuidanceThatReturns()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var server = new CountingServer(chat => chat is 2 or 3 ? TextStream("Done.") : Command(chat)) { Reports = tokens => tokens };
+                var run = await CountingRun.CreateAsync(fixture, server);
+                await run.UseSkillAsync();
+                await run.ExecuteAsync();
+                server.Take();
+
+                // As after a restart: nothing is known of the conversation.
+                var restarted = await CountingRun.CreateAsync(fixture, server);
+                restarted.Skills = run.Skills;
+                await restarted.QueueAsync("And then?");
+                await restarted.ExecuteAsync();
+                var first = server.Take().First(call => call.Kind == CountingServer.Count);
+                Assert.Contains("[Harness procedural guidance:", first.Body, StringComparison.Ordinal);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // Housekeeping at the start of a run is not the person's concern: its failure is logged, and the run goes on.
+        [PostgreSqlFact]
+        public async Task ARunGoesOnWhenOldPayloadsCannotBeRetired()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var server = new CountingServer(chat => chat is 2 or 3 ? TextStream("Done.") : Command(chat)) { Reports = tokens => tokens };
+                var run = await CountingRun.CreateAsync(fixture, server);
+                await run.ExecuteAsync();
+                await Sql.ExecuteAsync(fixture.ConnectionString, $"""
+                    UPDATE tool_executions SET provider_pair_summary='Printed x.', provider_pair_summarized_at=old.at, provider_pair_compacted_at=old.at
+                    FROM (SELECT clock_timestamp() - interval '121 days' AS at) old WHERE run_id='{fixture.RunId}';
+                    CREATE FUNCTION refuse_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+                    CREATE TRIGGER refuse_retirement BEFORE UPDATE ON tool_executions FOR EACH ROW
+                        WHEN (NEW.raw_payload_retired_at IS NOT NULL) EXECUTE FUNCTION refuse_retirement();
+                    """);
+                await run.QueueAsync("And then?");
+                await run.ExecuteAsync();
+                Assert.Equal(2L, await Sql.ScalarAsync<long>(fixture.ConnectionString,
+                    "SELECT count(*) FROM runs WHERE conversation_id=@id AND status='succeeded'", ("id", fixture.ConversationId)));
+                Assert.Equal(0L, await Sql.ScalarAsync<long>(fixture.ConnectionString,
+                    "SELECT count(*) FROM tool_executions WHERE conversation_id=@id AND raw_payload_retired_at IS NOT NULL", ("id", fixture.ConversationId)));
+            }
+            finally
+            {
+                await Sql.ExecuteAsync(fixture.ConnectionString, "DROP FUNCTION IF EXISTS refuse_retirement() CASCADE");
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
         }
 
         // A step whose guidance the model already has searches the library once and writes nothing for it.
