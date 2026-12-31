@@ -146,6 +146,11 @@ public sealed partial class CodingProjectsPostgreSqlTests
             await harness.Service.ResumePreparationsAsync(harness.Owner.Id, Token);
             Assert.Equal("by hand\n", await ReadAsync(await PreparedAsync(harness, branch), "notes.txt"));
             Assert.Equal(start.CommitSha, await GitAsync(harness, root, "rev-parse", start.RefName!));
+
+            // It stopped at the very last step, with everything made: the branch must not stay "Preparing the files…".
+            await ExecuteAsync(harness, "UPDATE project_branches SET worktree_state = 'pending' WHERE conversation_id = @id;", ("id", branch));
+            await harness.Service.ResumePreparationsAsync(harness.Owner.Id, Token);
+            await PreparedAsync(harness, branch);
         }
 
         [PostgreSqlFact]

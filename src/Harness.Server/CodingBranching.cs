@@ -10,6 +10,7 @@ using NpgsqlTypes;
 /// <param name="Before">The time up to which checkpoints, rewinds and changes count.</param>
 /// <param name="Now">Nothing came after the message: the files are those in the worktree, changes by hand included.</param>
 /// <param name="Checkpoint">The checkpoint with these files, or the last one before them.</param>
+/// <param name="Newest">Of the files as they are now: the last checkpoint there is.</param>
 /// <param name="SafetyCommit">A rewind that waits is about to hide the message: the files from before it.</param>
 /// <param name="PreviousTip">The git branch before that rewind.</param>
 /// <param name="Unfinished">A sync is unfinished; the checkpoint is the last one from before it.</param>
@@ -43,7 +44,7 @@ internal sealed record BranchPointFiles(DateTime Before, bool Now, Guid? NextTur
                 WHERE k.id = COALESCE(@checkpoint, (SELECT id FROM files)) AND k.conversation_id = @conversation
             )
             SELECT target.before, (SELECT id FROM following), chosen.id, (SELECT synced_commit FROM files WHERE @checkpoint IS NULL),
-                   COALESCE((SELECT max(sequence) FROM coding_checkpoints WHERE conversation_id = @conversation), 0),
+                   CASE WHEN target.before = 'infinity' THEN COALESCE((SELECT max(sequence) FROM coding_checkpoints WHERE conversation_id = @conversation), 0) ELSE 0 END,
                    (SELECT id FROM coding_rewinds WHERE conversation_id = @conversation AND state <> 'redone' ORDER BY created_at DESC LIMIT 1),
                    (SELECT safety_commit FROM held), (SELECT previous_tip FROM held),
                    -- What the turns were told goes with their window; it is needed only for a mode that has changed since.

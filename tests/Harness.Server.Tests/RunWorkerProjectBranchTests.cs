@@ -417,9 +417,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             var quiet = await rig.BranchAsync(original, turns[1].Reply);
             Assert.Equal((true, null), (File.Exists(rig.PathOf(quiet.ConversationId, "model.bin")), await rig.ReadAsync(quiet.ConversationId, "lexer.txt")));
 
-            // A branch of a branch does not wait for a message either: the first one's files are made first.
-            var first = await rig.TryAsync(original, turns[2].Reply);
-            var second = await rig.BranchAsync(first.ConversationId!.Value, (await rig.TurnsAsync(first.ConversationId.Value))[2].Reply);
+            // A branch of a branch whose files are still on their way: they are made first.
+            var first = await rig.InterruptAsync(await rig.BranchAsync(original, turns[2].Reply));
+            var second = await rig.BranchAsync(first.ConversationId, (await rig.TurnsAsync(first.ConversationId))[2].Reply);
             Assert.Equal((true, "tokens\n"), (File.Exists(rig.PathOf(second.ConversationId, "model.bin")), await rig.ReadAsync(second.ConversationId, "lexer.txt")));
 
             // Changed in the original after the branch was made, but before its files were: neither half nor new, and said.
@@ -549,6 +549,18 @@ public sealed partial class RunWorkerPostgreSqlTests
             await rig.ExecuteAsync("DELETE FROM coding_frames f USING runs r WHERE r.id=f.run_id AND r.conversation_id=@id", ("id", original));
             var planned = await rig.BranchAsync(original, turns[2].Reply);
             Assert.Equal(CodingMode.Plan, planned.Mode);
+
+            // What the original's running turn records meanwhile does not make an older point another one.
+            var (_, _, run) = turns[0];
+            var older = new ConversationBranchPoint(turns[0].Reply, Reply: true, run, null, Guid.Empty, false, false, "succeeded",
+                await ScalarAsync<DateTime>(rig.Fixture.ConnectionString, "SELECT created_at FROM runs WHERE id=@id", run), DateTime.UtcNow, DateTime.UtcNow);
+            var before = (await service.PrepareBranchAsync(owner, original, older, Token)).Point;
+            await rig.ExecuteAsync("""
+                INSERT INTO coding_checkpoints(id, conversation_id, sequence, kind, run_id, ref_name, commit_sha, tree_sha)
+                SELECT gen_random_uuid(), conversation_id, sequence + 1, 'snapshot', @run, 'refs/harness/snapshots/x', commit_sha, tree_sha
+                FROM coding_checkpoints WHERE conversation_id=@id ORDER BY sequence DESC LIMIT 1
+                """, ("id", original), ("run", turns[3].Run));
+            Assert.Equal(before, (await service.PrepareBranchAsync(owner, original, older, Token)).Point);
 
             // Checkpoints that failed after this point, and again later.
             for (var turn = 0; turn < 2; turn++)
