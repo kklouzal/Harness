@@ -79,7 +79,8 @@ export function ProjectSection({
   // and its turns and questions, so the list's working and needs-input state is current when
   // another conversation is selected.
   const selectedKey = selected ? [selected.snapshot.modeRevision, selected.snapshot.checkpointCount, selected.snapshot.worktreeState,
-    selected.snapshot.pendingRewind?.rewindId ?? '', selected.snapshot.mainCommit ?? '', selected.running, selected.needsInput].join('|') : null
+    selected.snapshot.worktreeError ?? '', selected.snapshot.pendingRewind?.rewindId ?? '', selected.snapshot.mainCommit ?? '',
+    selected.running, selected.needsInput].join('|') : null
   const followed = useRef<{ projectId: string; key: string } | null>(null)
   useEffect(() => {
     if (!selectedProjectId || selectedKey === null) return
@@ -212,6 +213,7 @@ function CodingConversationRow({ conversation, agentName, base, selected, live, 
   const mode = live ? live.mode : conversation.mode
   const running = live ? live.running : conversation.running
   const needsInput = live ? live.needsInput : conversation.needsInput
+  const worktree = live ? { state: live.snapshot.worktreeState, error: live.snapshot.worktreeError } : conversation.worktree
   return (
     <button aria-current={selected ? 'true' : undefined} className={`${workspaceClasses.row} coding-row`} onClick={open} type="button">
       <strong>{conversation.title ?? 'Untitled conversation'}</strong>
@@ -221,7 +223,7 @@ function CodingConversationRow({ conversation, agentName, base, selected, live, 
         {needsInput && <span className="tone-badge tone-warning" title="The agent asked a question and waits for your answer">Needs input</span>}
         {running && <span className="tone-badge tone-info" title="A turn is queued or running">Working</span>}
         {mode === 'plan' && <span className="tone-badge mode-badge" data-mode="plan">Plan</span>}
-        {conversation.worktree.state === 'pending' && (conversation.worktree.error === null
+        {worktree.state === 'pending' && (worktree.error === null
           ? <span className="tone-badge tone-info">Preparing the files…</span>
           : <span className="tone-badge tone-warning">Files not ready</span>)}
         {ahead && <AheadBehind ahead={ahead.ahead} base={base} behind={ahead.behind} />}

@@ -2344,6 +2344,10 @@ try {
       state.worktreeErrors = { [state.branched]: 'The execution environment could not start.' }
       await emitState(state.branched, agentA)
       await bar.getByText('The files are not ready: The execution environment could not start. Harness tries again before the next turn.').waitFor()
+      if (size === 'desktop') {
+        const row = page.locator('.coding-row').filter({ hasText: 'Add the coding UI (branch)' })
+        assert.deepEqual([await row.getByText('Files not ready').count(), await row.getByText('Preparing the files…').count()], [1, 0])
+      }
       await shot(`${size}-branch-failed`)
       state.worktreeErrors = {}
       state.worktreeStates[state.branched] = 'present'
