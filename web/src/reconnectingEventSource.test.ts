@@ -113,6 +113,30 @@ test('consecutive failures back off, a successful open resets, and stop cancels 
   assert.equal(connections.length, count)
 })
 
+test('a returning page retries at once, and only while a retry waits', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const connections: FakeEventSource[] = []
+  let returned = () => {}
+  let listening = false
+  const stop = openReconnectingEventSource(
+    () => { const connection = new FakeEventSource(); connections.push(connection); return connection },
+    () => {}, () => {}, () => {}, { ...DEFAULT_RECONNECT_BACKOFF, random: () => 0.5 },
+    (listener) => { returned = listener; listening = true; return () => { listening = false } },
+  )
+  returned()
+  assert.equal(connections.length, 1, 'a connection that is open stays')
+  for (let failure = 0; failure < 5; failure += 1) connections.at(-1)!.onerror?.(new Event('error')), t.mock.timers.tick(30_000)
+  assert.equal(connections.length, 6)
+  connections.at(-1)!.onerror?.(new Event('error'))
+  returned()
+  returned()
+  assert.equal(connections.length, 7)
+  t.mock.timers.tick(60_000)
+  assert.equal(connections.length, 7, 'the replaced retry does not run as well')
+  stop()
+  assert.equal(listening, false)
+})
+
 test('a stale connection\'s late open does not reset the backoff', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const connections: FakeEventSource[] = []

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  compareRunOrder, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyRelease,
+  compareRunOrder, coversChange, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyRelease,
   historyWindowCut, readHistory, releasedHistoryFloor, withinHistoryWindow, HISTORY_RELEASE_ITEMS,
   type HistoryCutRow,
 } from './historyWindow.ts'
@@ -36,16 +36,27 @@ test('a history read is one request and its answer is validated', async () => {
   const signal = new AbortController().signal
   const rows = { messages: [], reasoningMessages: [], runs: [], toolExecutions: [] }
   const read = (start: object, range = {}) => readHistory('c', range, signal, reply({ ...rows, ...start }))
-  assert.deepEqual(await read({ fromRunId: 'r5', fromRunSequence: null }), { from: { runId: 'r5', runSequence: null }, ...rows })
+  assert.deepEqual(await read({ fromRunId: 'r5', fromRunSequence: null }), { version: null, from: { runId: 'r5', runSequence: null }, ...rows })
   assert.deepEqual((await read({ fromRunId: 'r5', fromRunSequence: 12 }, { before: { runId: 'r5', runSequence: null } })).from, { runId: 'r5', runSequence: 12 })
   assert.equal((await read({ fromRunId: null, fromRunSequence: null })).from, null)
-  assert.equal(paths.length, 3)
+  assert.equal((await read({ version: 'p.7', fromRunId: null })).version, 'p.7')
+  assert.equal(paths.length, 4)
   for (const invalid of [{ fromRunId: 5 }, { fromRunId: 'r5', fromRunSequence: -1 }, { fromRunId: 'r5', fromRunSequence: 1.5 },
     { fromRunId: 'r5', fromRunSequence: '3' }, { fromRunId: null, fromRunSequence: 3 }])
     await assert.rejects(read(invalid), /invalid response/, JSON.stringify(invalid))
   // A list missing from the answer, or a row of another conversation, is refused rather than shown as an empty history.
   await assert.rejects(readHistory('c', {}, signal, reply({ fromRunId: null, messages: [], reasoningMessages: [], runs: [] })))
   await assert.rejects(read({ fromRunId: null, messages: [{ id: 'm', conversationId: 'other' }] }))
+})
+
+test('a read holds a change announced before it began, and says nothing about another server process', () => {
+  assert.equal(coversChange('p.7', 'p.7'), true)
+  assert.equal(coversChange('p.10', 'p.9'), true)
+  assert.equal(coversChange('p.7', 'p.8'), false)
+  assert.equal(coversChange('p.7', 'q.1'), false)
+  assert.equal(coversChange('p', 'p.0'), false)
+  assert.equal(coversChange(null, 'p.0'), false)
+  assert.equal(coversChange('p.7', null), false)
 })
 
 test('the floor is the read window\'s first position, or none when the window reaches the start', () => {

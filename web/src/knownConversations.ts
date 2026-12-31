@@ -3,7 +3,7 @@ import { historyRelease, releasedHistoryFloor, type HistoryFloor, type HistoryWi
 // What the transcript held of the conversations left last, so that going back to one shows it at once while its rows are
 // read again. In memory only, one store per signed-in application: nothing of it outlives the session or is written down.
 
-export type HeldHistory = Omit<HistoryWindow, 'from'>
+export type HeldHistory = Omit<HistoryWindow, 'from' | 'version'>
 
 /** The conversations kept, and with HISTORY_RELEASE_ITEMS their size: a longer one is kept from its newest window on. */
 export const KNOWN_CONVERSATIONS = 8

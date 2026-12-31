@@ -974,11 +974,28 @@ public sealed partial class ConversationEventsTests
                 var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                 var token = deadline.Token;
+                async Task<string> ReadVersion() =>
+                    (await client.GetFromJsonAsync<JsonElement>($"/api/conversations/{conversation.Id}/history?limit=200", token)).GetProperty("version").GetString()!;
+                static long Number(string version) => long.Parse(version.Split('.')[1]);
+                var beforeChange = await ReadVersion();
+                broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
+                var afterChange = await ReadVersion();
                 using var response = await client.GetAsync(
                     $"/api/conversations/{conversation.Id}/events?liveWindow=true&targetedHistory={targeted.ToString().ToLowerInvariant()}",
                     HttpCompletionOption.ResponseHeadersRead, token);
                 response.EnsureSuccessStatusCode();
                 using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
+                if (targeted)
+                {
+                    // It precedes the baseline, so that a client knows which of its reads the partial baseline leaves whole.
+                    Assert.Equal("retry: 2000", await reader.ReadLineAsync(token));
+                    Assert.Equal("event: history-version", await reader.ReadLineAsync(token));
+                    var last = JsonDocument.Parse((await reader.ReadLineAsync(token))!["data: ".Length..]).RootElement;
+                    Assert.Equal(conversation.Id, last.GetProperty("conversationId").GetGuid());
+                    var lastChange = last.GetProperty("version").GetString()!;
+                    Assert.Equal(afterChange.Split('.')[0], lastChange.Split('.')[0]);
+                    Assert.True(Number(beforeChange) < Number(lastChange) && Number(lastChange) <= Number(afterChange));
+                }
                 var initial = (await ReadNamedFrame(reader, "conversation-state", token)).Data;
                 Assert.False(initial.GetProperty("coverage").GetProperty("historyComplete").GetBoolean());
                 Assert.Equal(targeted, initial.TryGetProperty("targetedHistoryInvalidation", out var capability) && capability.GetBoolean());

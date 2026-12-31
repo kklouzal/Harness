@@ -29,6 +29,8 @@ const isRunSequence = (value: unknown): value is number => typeof value === 'num
 /** One window of the history: its first position (null when it reaches the first run) and its rows. Reasoning and older
  * tool rows carry sizes; their text is read when a row opens. */
 export type HistoryWindow = {
+  /** What the server had announced of the conversation when the read began (coversChange). */
+  version: string | null
   from: HistoryCursor | null
   messages: Message[]
   reasoningMessages: ReasoningMessage[]
@@ -47,6 +49,7 @@ function decodeHistory(value: unknown, conversationId: string): HistoryWindow {
     || !(runSequence === null || isRunSequence(runSequence)) || value.fromRunId === null && runSequence !== null)
     throw new Error('History window returned an invalid response.')
   return {
+    version: typeof value.version === 'string' ? value.version : null,
     from: value.fromRunId === null ? null : { runId: value.fromRunId, runSequence },
     messages: decodeConversationMessages(value.messages, conversationId),
     reasoningMessages: decodeConversationReasoning(value.reasoningMessages, conversationId),
@@ -54,6 +57,15 @@ function decodeHistory(value: unknown, conversationId: string): HistoryWindow {
     runs: decodeConversationRuns(decodeRunsProviderMetrics(value.runs), conversationId),
     toolExecutions: decodeConversationToolExecutions(value.toolExecutions, conversationId),
   }
+}
+
+/** Whether a read of this version holds the change of that version: both are numbers of one server process,
+ * `<process>.<number>`. A version that is missing or another process's says nothing. */
+export function coversChange(read: string | null, change: string | null): boolean {
+  if (read === null || change === null) return false
+  const [readProcess, readNumber] = read.split('.')
+  const [changeProcess, changeNumber] = change.split('.')
+  return readProcess === changeProcess && Number(readNumber) >= Number(changeNumber)
 }
 
 /** The floor after a read of the window that starts at `from`; its run is among `runs`: the read runs (a run sits at its

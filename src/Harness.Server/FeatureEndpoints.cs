@@ -2021,8 +2021,11 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         RunExecutionSettlement settlement,
+        AssistantDeltaBroadcaster deltaBroadcaster,
         CancellationToken cancellationToken)
     {
+        // Before the first read: what is notified from here on may be missing in this answer (ConversationEvents).
+        var version = deltaBroadcaster.ReadVersion();
         var start = new HistoryWindowStart(fromRunId, fromRunSequence);
         if (limit is not null)
         {
@@ -2047,6 +2050,7 @@ internal static class FeatureEndpoints
         object? Rows(int index) => ((IValueHttpResult)lists[index]).Value;
         return Results.Ok(new
         {
+            version,
             start.FromRunId,
             start.FromRunSequence,
             messages = Rows(0),

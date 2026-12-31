@@ -24,9 +24,10 @@ import {
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
 import {
-  historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyRelease, readHistory, releasedHistoryFloor, withinHistoryWindow,
+  coversChange, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyRelease, readHistory, releasedHistoryFloor, withinHistoryWindow,
   type HistoryFloor,
 } from './historyWindow.ts'
+import { isRecord } from './jsonValues.ts'
 import { execJobsPath, historyListPath, stagedAttachmentsPath } from './conversationPaths.ts'
 import { beginConversationReads, earlyReads } from './earlyReads.ts'
 import { createKnownConversations } from './knownConversations.ts'
@@ -1367,6 +1368,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     let receivedConnectionSnapshot = false
     // Whether a history read began after the current connection opened (its baseline then precedes the read).
     let readSinceConnection = false
+    // The conversation's last change before the current connection, and what the last history read covers (coversChange).
+    let lastChangeBeforeConnection: string | null = null
+    let readVersion: string | null = null
+    let partialBaselineDuringRead = false
     let loadState = initialConversationLoad<ConversationState>()
     let reportedSetupFailure = false
     let invalidSnapshots = 0
@@ -1524,7 +1529,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       // subscription. After it, a server advertising targeted invalidation explicitly signals uncovered changes.
       if (historyReadInFlight) {
         if (snapshot.coverage?.historyComplete === false) {
-          if (!receivedConnectionSnapshot || snapshot.targetedHistoryInvalidation !== true) historyReadRequested = true
+          if (snapshot.targetedHistoryInvalidation !== true) historyReadRequested = true
+          else if (!receivedConnectionSnapshot) partialBaselineDuringRead = true
         } else if (!loadState.initialRestPending) {
           if (snapshot.coverage?.historyComplete === true) completeSnapshotDuringRead = snapshot
           else historyReadRequested = true
@@ -1533,7 +1539,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       // The first read can also end before the stream first opens (a slow or refused connection). What changed between
       // the two was announced to nobody, and a partial baseline need not show it.
       const baselineAfterRead = !receivedConnectionSnapshot && !historyReadInFlight && loadedRest && !readSinceConnection
-        && snapshot.coverage?.historyComplete === false
+        && snapshot.coverage?.historyComplete === false && !coversChange(readVersion, lastChangeBeforeConnection)
       receivedConnectionSnapshot = true
       latestSnapshot = snapshot
       invalidSnapshots = 0
@@ -1624,6 +1630,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       sessionEventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true&targetedHistory=true`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
+        events.addEventListener('history-version', (event) => {
+          let value: unknown
+          try { value = JSON.parse((event as MessageEvent).data) } catch { value = null }
+          lastChangeBeforeConnection = isRecord(value) && value.conversationId === conversationId && typeof value.version === 'string'
+            ? value.version : null
+        })
         events.addEventListener('server-time', (event) => {
           const now = decodeServerTime((event as MessageEvent).data)
           if (now !== null) setServerClockOffset((current) => nextServerClockOffset(current, now, Date.now()))
@@ -1664,6 +1676,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         liveConnected = true
         receivedConnectionSnapshot = false
         readSinceConnection = false
+        lastChangeBeforeConnection = null
         resetPartial()
         // A reconnect may have missed any number of durable notifications, including
         // mutations outside the newly visible suffix. Reload once, with coalescing.
@@ -1759,6 +1772,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const readController = readCancellation.controller
       const readSignal = readController.signal
       completeSnapshotDuringRead = null
+      partialBaselineDuringRead = false
       let readTasks: Promise<unknown>[] = []
       loadState = isBootstrap ? initialConversationLoad<ConversationState>()
         : { initialRestPending: false, pendingSnapshot: null, restFailed: false }
@@ -1833,6 +1847,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           }
           setExecJobsConversationId(conversationId)
           loadedRest = true
+          readVersion = loaded.version
+          // A connection's partial baseline does not show every change that no event announced; this read may.
+          if (partialBaselineDuringRead && !coversChange(readVersion, lastChangeBeforeConnection)) historyReadRequested = true
           // Rows this read returned that a newer complete snapshot no longer has (or compactions it adds) need one more read.
           const readOlderThan = (snapshot: ConversationState) =>
             snapshotNeedsHistoryReconciliation(loaded, snapshot)
