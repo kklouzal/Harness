@@ -7,3 +7,7 @@ Harness (https://github.com/kklouzal/Harness).
 Under section 4(d) of the Apache License, Version 2.0, any redistribution of
 Harness or of a work derived from it must include a readable copy of this NOTICE
 file, keeping the attribution above.
+
+Harness Companion for Windows contains the Microsoft Edge WebView2 loader,
+Copyright (C) Microsoft Corporation, unchanged and under the license in
+src/Harness.Companion/crates/chat/webview2/LICENSE.txt.

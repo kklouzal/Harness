@@ -13,7 +13,7 @@ fn main() {
 mod linux {
     use harness_companion_desktop::DesktopBackend;
     use harness_companion_desktop::linux::x11::X11Backend;
-    use harness_companion_ui::{ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost, run};
+    use harness_companion_ui::{ActivitySnapshot, NotificationsOff, SettingsSnapshot, TrayDetail, TrayState, UiHost, run};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -68,6 +68,10 @@ mod linux {
         fn set_start_at_sign_in(&self, _: bool) {}
         fn set_direct_control(&self, _: bool) {}
         fn set_glow(&self, _: bool) {}
+        fn set_notifications_off(&self, _: NotificationsOff) {}
+        fn open_harness(&self, _: Option<String>) {
+            self.calls.lock().unwrap().push("open".into());
+        }
         fn import_registration(&self, _: &std::path::Path) -> Result<String, String> {
             Err("no".into())
         }
@@ -238,7 +242,7 @@ mod linux {
         let _: () = block_on(async { menu_proxy(bus, service).await.call("Event", &(id, "clicked", Variant::from(0i32), 0u32)).await }).unwrap();
     }
 
-    /// With no watcher on the bus: the always-visible window, all four actions, and it refuses to close.
+    /// With no watcher on the bus: the always-visible window, its actions, and it refuses to close.
     fn no_tray_scenario(display: String) {
         let host = Arc::new(Host::default());
         let driver_host = host.clone();
@@ -249,8 +253,8 @@ mod linux {
             let window = windows_by_title(&display)["Harness Companion"];
             focus(&display, window);
             std::thread::sleep(Duration::from_millis(300));
-            // Activity, Settings, Stop Agent, Exit: three tabs reach Stop Agent.
-            activate_button(&display, 3);
+            // Open Harness, Activity, Settings, Stop Agent, Exit: four tabs reach Stop Agent.
+            activate_button(&display, 4);
             wait_until("Stop Agent through the window", 10, || host.stopped.load(Ordering::SeqCst));
 
             // The button now resumes, in the same place. Focus stays on it, so Space is enough.
@@ -305,7 +309,7 @@ mod linux {
             assert!(windows_by_title(&display).is_empty(), "{:?}", windows_by_title(&display));
 
             let labels = |bus: &zbus::Connection| -> Vec<String> { menu_entries(bus, &service).into_iter().map(|entry| entry.1).collect() };
-            wait_until("the menu", 10, || labels(&bus) == ["Activity", "Settings", "Stop Agent", "Turn Off Screen Glow", "Exit"]);
+            wait_until("the menu", 10, || labels(&bus) == ["Open Harness", "Activity", "Settings", "Stop Agent", "Turn Off Screen Glow", "Exit"]);
 
             // Every state has its own icon, and the tooltip says what it means.
             let mut seen: Vec<IconList> = Vec::new();
@@ -327,11 +331,17 @@ mod linux {
             // Stop Agent from the menu, which then offers Resume Agent and shows the Stopped state.
             click_menu(&bus, &service, "Stop Agent");
             wait_until("Stop Agent", 10, || host.stopped.load(Ordering::SeqCst));
-            wait_until("the Resume Agent label", 10, || labels(&bus) == ["Activity", "Settings", "Resume Agent", "Turn Off Screen Glow", "Exit"]);
+            wait_until("the Resume Agent label", 10, || labels(&bus) == ["Open Harness", "Activity", "Settings", "Resume Agent", "Turn Off Screen Glow", "Exit"]);
             wait_until("the Stopped tooltip", 10, || tooltip(&bus, &service).starts_with("Stopped"));
             assert!(!seen.contains(&pixmap(&bus, &service)), "Stopped has its own icon");
             click_menu(&bus, &service, "Resume Agent");
             wait_until("Resume Agent", 10, || !host.stopped.load(Ordering::SeqCst));
+
+            // Harness from the menu, and from a click on the icon itself.
+            click_menu(&bus, &service, "Open Harness");
+            wait_until("Open Harness", 10, || host.calls.lock().unwrap().iter().filter(|call| *call == "open").count() == 1);
+            let _: () = block_on(async { item_proxy(&bus, &service).await.call("Activate", &(0i32, 0i32)).await }).unwrap();
+            wait_until("the icon's click", 10, || host.calls.lock().unwrap().iter().filter(|call| *call == "open").count() == 2);
 
             // Menu entries open windows, and a window can be closed again.
             click_menu(&bus, &service, "Activity");
@@ -363,7 +373,7 @@ mod linux {
         });
         run(host.clone()).unwrap();
         driver.join().unwrap();
-        assert_eq!(*host.calls.lock().unwrap(), ["stop", "resume", "exit"]);
+        assert_eq!(*host.calls.lock().unwrap(), ["stop", "resume", "open", "open", "exit"]);
         drop(watcher);
         println!("tray scenario: ok");
     }

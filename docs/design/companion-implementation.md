@@ -41,7 +41,7 @@ Implement:
 - A Harness Devices page listing registered companions.
 - A generated, preconfigured installer for each supported platform.
 - Generic installation and already-installed registration using the same enrollment backend.
-- A native desktop companion whose tray menu has **Activity**, **Settings**, **Stop Agent** and **Exit**, with an icon showing what the agent is doing. A desktop that shows no tray menu gets the same actions in a small window.
+- A native desktop companion whose tray menu has **Open Harness**, **Activity**, **Settings**, **Stop Agent** and **Exit**, with an icon showing what the agent is doing. A desktop that shows no tray menu gets the same actions in a small window.
 - Automatic launch at the enrolling user's graphical sign-in.
 - Outbound WSS through Harness's own NGINX reverse proxy with device certificate authentication.
 - System-wide installation of the existing Harness root, supported-browser trust integration, and automatic root replacement with staged propagation.
@@ -183,7 +183,7 @@ If installation is temporarily offline, finish local installation when possible 
 
 ### 3.3 Companion UI
 
-**Tray menu:** **Activity**, **Settings**, **Stop Agent** (or **Resume Agent**), **Turn Off Screen Glow** (or **Turn On Screen Glow**), and **Exit**. While direct control is on, **Turn Off Direct Control** stands beside **Stop Agent**.
+**Tray menu:** **Open Harness**, **Activity**, **Settings**, **Stop Agent** (or **Resume Agent**), **Turn Off Screen Glow** (or **Turn On Screen Glow**), and **Exit**. While direct control is on, **Turn Off Direct Control** stands beside **Stop Agent**.
 
 **Tray icon** shows at a glance what the agent is doing, with the same text in its tooltip:
 
@@ -217,12 +217,37 @@ It has no controls beyond closing and scrolling, because Stop Agent is the only 
 - Certificate expiry, pending trust maintenance and any root transition.
 - Registration-file import.
 - Start-at-sign-in preference.
-- The switch for the glow.
+- The switch for the glow, and those for notifications (section 3.4).
+- Why Harness opens in the browser, when it could not open in its own window.
 - Desktop permission/readiness state, with relevant OS-settings actions.
 - **Direct control**, only on a Wayland desktop that asks nobody before a program uses the mouse and keyboard (section 11.3): one switch with a plain explanation, off until a person at the device turns it on.
 - Companion version, update state, and a diagnostics copy/export action that excludes secrets.
 
-Launching the application again opens the running instance's Settings. On a desktop without a tray host, or whose bar shows icons but no menus (Sway's), normal launch must expose all of the menu's actions and the status in a window; the process must not become invisible and uncontrollable.
+Launching the application again, or clicking the tray icon, opens Harness (section 3.4). On a desktop without a tray host, or whose bar shows icons but no menus (Sway's), normal launch must expose all of the menu's actions and the status in a window; the process must not become invisible and uncontrollable.
+
+### 3.4 The Harness window and notifications
+
+Asked for by the owner on 2026-12-30. [The guide](../companion.md#the-harness-window) says what a person sees; these are the decisions.
+
+**The window shows the web interface itself.** There is no second chat client. It opens at the managed browser address, never the companion's, and only that origin opens inside: http, https and mail links elsewhere go to the person's own programs, and any other scheme is refused. The person signs in there as in a browser. The device certificate MUST NOT become an account session: that would let whoever holds a device's key read the account.
+
+**It is a process of its own,** the same binary in the role `chat-window`, started when a person opens Harness and gone when they close it. A web engine cannot be unloaded from a running process, and a crash in one ends its process. The companion holds about 16 MB, and the window's memory exists only while it is open. The two talk in lines of JSON over the child's standard input and output.
+
+**The page has no way into native code.** The companion reads the address, which names the open conversation, and dispatches one event to change it. The page knows the window by `HarnessCompanion/<version>` in the user agent. Of what a page can ask for, the clipboard is allowed, and the microphone after a question to the person; the web interface does not ask for it today.
+
+**The system's web engine, not a bundled one:**
+
+| | Windows | Linux |
+| --- | --- | --- |
+| Engine | WebView2 Runtime, called through `webview2-com`, with Microsoft's loader in the binary | WebKitGTK 6.0 (GTK 4), opened at run time |
+| Why | With `wry`, a program built for `x86_64-pc-windows-gnu` needs the loader's DLL beside it to start, and the companion is one file | Linking would keep the companion from starting where WebKitGTK is missing, and `wry` links GTK 3 and WebKitGTK 4.1. Version 6.0 is on the same desktops, and its page sandbox is on by default |
+| Missing | The default browser opens, and a notification says why once | The same |
+
+TLS is validated by the engine against the system store, where setup put the root. A certificate error has no way around it.
+
+**Notifications are the events of `UserNotifications`,** the same as Web Push, over the device's own connection as the additive capability `notifications`. They go only to the owner's enabled, connected devices. A device that was away gets at most one: the single event it missed, or a count. The conversation's title goes to the desktop and no text of the conversation does. On Windows they carry the AppUserModelID `Harness.Companion`, registered for the user, and a click opens the per-user scheme `harness-companion:` with the conversation's ID. A web page can open that scheme too, so all it can do is open Harness, at one of the person's own conversations.
+
+**The focused window suppresses them,** since the page shows its own there.
 
 ## 4. Identity and persistent records
 
@@ -1032,7 +1057,7 @@ Orderly Exit:
 2. Cancel queued input, active desktop batches, and recording.
 3. Release keys/buttons the agent holds.
 4. Cancel owned jobs under one shared deadline: allow a 3-second graceful phase, then terminate owned process groups/jobs where supported, with a 5-second total local shutdown limit.
-5. Close WSS and local UI/tray resources.
+5. Close WSS, the Harness window and local UI/tray resources.
 6. Exit without waiting indefinitely for the network.
 
 Preserve local identity, startup registration, and system/browser trust.
@@ -1094,7 +1119,7 @@ Terminal response:
 
 Terminal statuses: `ok`, `error`, `cancelled`, `unknown`. Include structured results on success and partial progress where relevant.
 
-Other message types cover hello/welcome, heartbeat/ack, cancellation, job/output events, device state changes such as Stop Agent, and artifact headers/chunks. Freeze the selected schema in the generated definitions and reject unknown required fields/revisions rather than silently misinterpreting them.
+Other message types cover hello/welcome, heartbeat/ack, cancellation, job/output events, device state changes such as Stop Agent, notifications (section 3.4), and artifact headers/chunks. Freeze the selected schema in the generated definitions and reject unknown required fields/revisions rather than silently misinterpreting them.
 
 Harness MUST check the encoded size of a call against the control-message limit before sending it, and fail the tool call with `request_too_large` before any effect. JSON escaping makes the encoded size larger than the argument bytes.
 
@@ -1524,7 +1549,7 @@ These two routes use HTTPS rather than the WSS protocol, and their shape is **fr
 1. Check at connect and every 6 hours. `welcome` also carries the offer, so a Harness release is noticed on the reconnect it causes.
 2. If the offered version differs from the installed one and is not locally marked bad, download in the background to a staging directory, with bounded disk use, resumable by range and counted separately from the artifact quota. Reject a digest, size or platform mismatch.
 3. Write the payload into a new versioned slot under the install directory, and make it runnable.
-4. Wait for idle: no managed jobs, no desktop owner, no recording, no artifact on its way in or out, for 60 seconds. If the device stays busy for 2 hours after download, enter **Update draining**: reject new work with a retryable `device_updating`, and let current work finish within its own limits (a managed job runs at most 1 hour; an upload under way may still publish).
+4. Wait for idle: no managed jobs, no desktop owner, no recording, no artifact on its way in or out, for 60 seconds. If the device stays busy for 2 hours after download, enter **Update draining**: reject new work with a retryable `device_updating`, and let current work finish within its own limits (a managed job runs at most 1 hour; an upload under way may still publish). An open Harness window holds the update for at most a day, because a message not yet sent would be lost with it; then the window closes with the old version and opens again with the new one.
 5. Set the pending version, start the launcher, and exit normally under the section 12.4 steps.
 6. The launcher starts the pending version and waits up to 120 seconds for its authenticated `Connected` report. Success: the pending version becomes current, and the old one is kept as previous. Failure, crash, or timeout: the launcher restores the previous version, marks the new one bad, and the device reports `update_failed` with the reason once connected.
 
@@ -1787,7 +1812,9 @@ Use real OS integration tests for capture/input, key stores, installers, and bro
 | A74 | Cutover whose new certificate cannot be issued | Blocked, reported, old chain still serving, no trust removed |
 | A75 | Leaked-root procedure | Fresh installer in repair mode, fingerprint shown in the elevated step, identity preserved |
 | A80 | One web conversation on Harness asked to do something on each of the owner's computers, with one of them online and then offline; the same request in a cron or binding conversation | The model reaches each device by its own `node` choice, in its own shell, with no node named in the prompt and the default unchanged; offline gives `device_offline`, the rest is done and the person is told; a bound or cron conversation reaches only its fixed node, unless a binding's owner turned off **Restrict to this node only** |
-| A81 | Exit, then start the companion from the Start menu or the application menu | The entry is there after setup and repair, shows the icon, starts the companion, opens Settings while it runs, and is gone after uninstall |
+| A81 | Exit, then start the companion from the Start menu or the application menu | The entry is there after setup and repair, shows the icon, starts the companion, opens Harness while it runs, and is gone after uninstall |
+| A82 | Open Harness, sign in, close the window, open it again; then without the web engine | The window shows Chat and is still signed in; no window process is left while it is closed; without the engine the browser opens and the reason is told once |
+| A83 | A turn ends with the Harness window focused, behind another window, minimized and closed, and while the computer is offline; a click on each notification | Nothing from the desktop while focused; otherwise one notification, whose click shows that conversation; after time offline at most one |
 
 Exercise timing/race cases with deterministic fault injection around commits, writes, socket replacement, and process completion. Broaden tests only to resolve a concrete failure or validate an advertised platform.
 
@@ -1836,6 +1863,7 @@ References ground protocol/platform behavior. Product defaults and route names i
 - **R22 — Windows reputation controls:** [SmartScreen reputation](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation), [SmartScreen application reputation explained](https://textslashplain.com/2023/08/23/smartscreen-application-reputation-in-pictures), and [code signing options](https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options). The effect of a private root on UAC and SmartScreen comes from secondary sources and is tested in milestone 0.
 - **R23 — Cross-origin request protection:** [Fetch Metadata `Sec-Fetch-Site`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site). Section 8.5's plain-HTTP behavior is proved by A51 rather than assumed.
 - **R24 — NGINX TLS:** [ngx_http_ssl_module](https://nginx.org/en/docs/http/ngx_http_ssl_module.html). `ssl_verify_client optional`, `$ssl_client_verify`, `$ssl_client_escaped_cert`, chains in `ssl_certificate`, `ssl_reject_handshake`. Verification failure behavior under `optional` is proved in milestone 0.
+- **R25 — Web view and notifications:** [WebView2 distribution](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution), [WebKitGTK 6.0](https://webkitgtk.org/reference/webkitgtk/stable/), [Application User Model IDs](https://learn.microsoft.com/en-us/windows/win32/shell/appids), the [toast schema](https://learn.microsoft.com/en-us/uwp/schemas/tiles/toastschema/element-toast), and the [desktop notifications specification](https://specifications.freedesktop.org/notification-spec/latest/). Read on 2026-12-30.
 
 The original R15 (OpenAI computer-use guide) is removed, because Harness keeps provider-neutral tools and disables native computer use. R19 (apt-secure) is removed with the `.deb` plan.
 

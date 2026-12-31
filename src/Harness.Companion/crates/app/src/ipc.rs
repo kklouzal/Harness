@@ -1,25 +1,32 @@
-//! One instance per user across graphical sessions, and "second launch opens Settings", through a
+//! One instance per user across graphical sessions, and "a second start opens Harness", through a
 //! local endpoint that is not a network server (spec 12.2): an owner-only Unix socket, or a named
 //! pipe that rejects remote clients. The lock file decides; the endpoint only carries one short verb.
 use crate::paths::{Paths, ensure_private_dir};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-const MAX_MESSAGE: usize = 128;
+const MAX_MESSAGE: usize = 1024;
+/// The desktop's proof of a click is a short word. One longer, or with anything else in it, is not one.
+const MAX_TOKEN: usize = 512;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verb {
-    ShowSettings,
+    /// Shows Harness, at a conversation if one is named.
+    Open { conversation: Option<String>, token: Option<String> },
     /// A setup binary repairing this install, or an updater handing off.
     Exit,
 }
 
-impl Verb {
-    fn text(self) -> &'static str {
-        match self {
-            Self::ShowSettings => "show-settings",
-            Self::Exit => "exit",
-        }
+/// A token as this endpoint and an environment variable can carry it, or none.
+pub fn clean_token(token: Option<String>) -> Option<String> {
+    token.filter(|token| !token.is_empty() && token != "-" && token.len() <= MAX_TOKEN && token.bytes().all(|b| b.is_ascii_graphic()))
+}
+
+/// The request, in words parted by one space. An absent word is a dash.
+fn request(verb: Verb, session: &str) -> String {
+    match verb {
+        Verb::Open { conversation, token } => format!("open {session} {} {}\n", conversation.as_deref().unwrap_or("-"), clean_token(token).as_deref().unwrap_or("-")),
+        Verb::Exit => format!("exit {session}\n"),
     }
 }
 
@@ -52,40 +59,41 @@ pub enum Reply {
     OtherSession,
 }
 
-/// Starts the endpoint on its own thread. `handler` must return quickly.
-pub fn serve(paths: &Paths, handler: Arc<dyn Fn(Verb) + Send + Sync>) -> std::io::Result<()> {
+/// What the instance does with a request. It returns quickly, and says whether the instance took it: one that is ending does not,
+/// and gives no answer.
+pub type Handler = Arc<dyn Fn(Verb) -> bool + Send + Sync>;
+
+/// Starts the endpoint on its own thread.
+pub fn serve(paths: &Paths, handler: Handler) -> std::io::Result<()> {
     platform::serve(paths, handler)
 }
 
 pub fn send(paths: &Paths, verb: Verb) -> std::io::Result<Reply> {
     let mut stream = platform::connect(paths)?;
-    let message = format!("{} {}\n", verb.text(), crate::platform::session_id());
-    stream.write_all(message.as_bytes())?;
+    stream.write_all(request(verb, &crate::platform::session_id()).as_bytes())?;
     stream.flush()?;
     let mut reply = String::new();
     let mut limited = stream.take(MAX_MESSAGE as u64);
     limited.read_to_string(&mut reply)?;
-    // An instance dying as it was asked closes without an answer, and nothing was done.
+    // An instance that is ending closes without an answer, and nothing was done.
     if reply.trim().is_empty() {
         return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
     Ok(if reply.trim() == "other-session" { Reply::OtherSession } else { Reply::Done })
 }
 
-fn answer(request: &[u8], handler: &Arc<dyn Fn(Verb) + Send + Sync>) -> &'static str {
+fn answer(request: &[u8], handler: &Handler) -> &'static str {
     let text = String::from_utf8_lossy(request);
-    let mut parts = text.trim().splitn(2, ' ');
-    let verb = match parts.next() {
-        Some("show-settings") => Verb::ShowSettings,
-        Some("exit") => Verb::Exit,
+    let mut words = text.trim_end_matches('\n').split(' ');
+    let (verb, session) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+    let mut word = || words.next().filter(|word| *word != "-").map(str::to_owned);
+    let verb = match verb {
+        "exit" => Verb::Exit,
+        "open" if session != crate::platform::session_id() => return "other-session",
+        "open" => Verb::Open { conversation: word().filter(|id| harness_companion_chat::is_conversation(id)), token: clean_token(word()) },
         _ => return "refused",
     };
-    let session = parts.next().unwrap_or("");
-    if verb == Verb::ShowSettings && session != crate::platform::session_id() {
-        return "other-session";
-    }
-    handler(verb);
-    "done"
+    if handler(verb) { "done" } else { "" }
 }
 
 #[cfg(unix)]
@@ -108,7 +116,7 @@ mod platform {
         Ok(stream)
     }
 
-    pub fn serve(paths: &Paths, handler: Arc<dyn Fn(Verb) + Send + Sync>) -> std::io::Result<()> {
+    pub fn serve(paths: &Paths, handler: Handler) -> std::io::Result<()> {
         ensure_private_dir(&paths.runtime).map_err(|e| std::io::Error::other(e.to_string()))?;
         let path = socket_path(paths);
         // The instance lock is held, so any socket here is a stale one of ours.
@@ -144,7 +152,7 @@ mod platform {
         status == 0 && credentials.uid == uid
     }
 
-    fn handle(mut stream: UnixStream, handler: &Arc<dyn Fn(Verb) + Send + Sync>) {
+    fn handle(mut stream: UnixStream, handler: &Handler) {
         let mut buffer = [0u8; MAX_MESSAGE];
         let mut used = 0;
         while used < buffer.len() {
@@ -298,7 +306,7 @@ mod platform {
         }
     }
 
-    pub fn serve(paths: &Paths, handler: Arc<dyn Fn(Verb) + Send + Sync>) -> std::io::Result<()> {
+    pub fn serve(paths: &Paths, handler: Handler) -> std::io::Result<()> {
         let name: Vec<u16> = std::ffi::OsStr::new(&pipe_name(paths)).encode_wide().chain(Some(0)).collect();
         let sddl: Vec<u16> = std::ffi::OsStr::new("D:P(A;;GA;;;OW)").encode_wide().chain(Some(0)).collect();
         let mut descriptor = std::ptr::null_mut();
@@ -313,7 +321,7 @@ mod platform {
         // off the network.
         let create = move |name: &[u16]| unsafe {
             let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor as *mut _, bInheritHandle: 0 };
-            CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 256, 256, 0, &attributes)
+            CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, MAX_MESSAGE as u32, MAX_MESSAGE as u32, 0, &attributes)
         };
         // Before returning: a launch right after this one must find the name, and a name that cannot be
         // taken is this caller's to report.
@@ -359,7 +367,6 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[cfg(unix)]
     #[test]
@@ -374,7 +381,7 @@ mod tests {
             let mut request = [0u8; 64];
             let _ = stream.read(&mut request);
         });
-        assert_eq!(send(&paths, Verb::ShowSettings).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(send(&paths, Verb::Open { conversation: None, token: None }).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         dying.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -386,16 +393,31 @@ mod tests {
         let guard = try_acquire(&paths).unwrap().expect("first acquire");
         assert!(try_acquire(&paths).unwrap().is_none(), "one instance per user");
         assert!(instance_running(&paths));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counter = hits.clone();
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hears = heard.clone();
         serve(&paths, Arc::new(move |verb| {
-            if verb == Verb::ShowSettings {
-                counter.fetch_add(1, Ordering::SeqCst);
-            }
+            // The first is taken, as each until the instance ends.
+            let mut heard = hears.lock().unwrap();
+            heard.push(verb);
+            heard.len() == 1
         }))
         .unwrap();
-        assert_eq!(send(&paths, Verb::ShowSettings).unwrap(), Reply::Done);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let open = |conversation: Option<&str>, token: Option<&str>| Verb::Open { conversation: conversation.map(str::to_owned), token: token.map(str::to_owned) };
+        let id = "0b9d6c1e-3f52-4a77-9f6b-5a5f0c2f8b11";
+        let longest = "t".repeat(MAX_TOKEN);
+        for (sent, received) in [
+            (open(None, None), open(None, None)),
+            (open(Some(id), Some("shell/1-host_TIME5")), open(Some(id), Some("shell/1-host_TIME5"))),
+            (open(None, Some(&longest)), open(None, Some(&longest))),
+            // Neither can say anything else to the instance.
+            (open(Some("x"), Some("two words")), open(None, None)),
+            (Verb::Exit, Verb::Exit),
+        ] {
+            assert_eq!(send(&paths, sent).unwrap(), Reply::Done);
+            assert_eq!(heard.lock().unwrap().pop(), Some(received));
+        }
+        heard.lock().unwrap().push(Verb::Exit);
+        assert_eq!(send(&paths, open(None, None)).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof, "an instance that is ending takes no more");
         drop(guard);
         // Another test's fork can briefly share the descriptor until its exec closes it.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);

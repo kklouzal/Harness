@@ -168,12 +168,13 @@ Client certificate required. Shape frozen permanently (spec 18.1).
 ```json
 {
   "version": "0.1.0+abcdef012345", "sha256": "hex", "size": 12345678, "format": "executable",
-  "protocol_min": 1, "protocol_max": 1, "os_minimum": "26.04", "launcher_contract": 1
+  "protocol_min": 1, "protocol_max": 1, "os_minimum": "26.04", "launcher_contract": 2
 }
 ```
 
 404 with `{ "code": "update_unavailable", ... }` when Harness carries no payload for that platform.
-`launcher_contract` is an integer that changes only if the launcher must be replaced with the slot.
+`launcher_contract` is an integer that changes only if the launcher must be replaced with the slot. It is 2
+since the launcher takes `--open [conversation]` and passes it on.
 
 ## GET /api/companion/updates/{version}/{platform}/{arch}
 
@@ -185,6 +186,28 @@ ranged request restarts the download from zero. `{version}` is percent-encoded (
 
 Client certificate required. Body `{}`. Best-effort uninstall revocation (spec 18.3); the device is
 revoked as in section 18.2. 204 on success. Local uninstall ignores any failure.
+
+## Notifications
+
+A device whose `hello` names the capability `notifications` is told of its owner's turns. The frames and fields
+came later than protocol revision 1 and leave it as it is: a companion without the capability never gets the
+frames, and unknown fields are ignored on both sides.
+
+- `notification` is one event, sent as it happens and never answered. `kind` is `needs_input`,
+  `needs_input_reminder`, `turn_completed`, `turn_failed` or `turn_cancelled`; a device shows nothing for another.
+  `heartbeat: true` marks an agent's heartbeat and `approval: true` a device confirmation. `event_id` grows with
+  every event. The title and the name are one line of at most `NOTIFICATION_TEXT_CHARS` characters.
+- `hello.last_notification_id` is the last `event_id` the device was told of, or absent when it knows none.
+- `missed_notifications` follows `welcome` once: the newest `event_id`, which the device keeps in place of its own,
+  and how many events of the last 24 hours came after the device's. Without `last_notification_id` all counts are 0.
+  Questions count while they still wait. A single missed event is sent as its own `notification` instead, before a
+  `missed_notifications` that counts nothing.
+
+An event published while the device is offline is among the missed ones of the next connection. So is one that a full
+connection does not take, unless a later one gets through. A disabled account's devices get neither frame.
+
+`welcome.harness_url` is the address of the web interface, `https://<managed hostname>`, for the companion's Harness
+window. It is absent while no hostname is managed, and the device then keeps the address it has.
 
 ## Device method conventions
 
@@ -200,7 +223,7 @@ String values the schema leaves open, as the companion produces or accepts them:
 | `Action.button` | `left`, `right`, `middle` (default `left`) |
 | `Action.unit` | `pixels`, `wheel_ticks`, as advertised by `desktop.describe` |
 | `Action.method` | `auto`, `type`, `paste` (default `auto`) |
-| `hello.capabilities` | `process`, `pty`, `file`, `artifact`, plus `desktop` and `recording` when a backend opened |
+| `hello.capabilities` | `process`, `pty`, `file`, `artifact`, `notifications`, plus `desktop` and `recording` when a backend opened |
 
 `file.list` with `recursive` names each `.git` directory below `path` and does not enter it.
 `file.read` returns at most 128 KiB per call, and its `sha256` covers the whole file, empty above

@@ -344,6 +344,9 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>On Arch Linux, <strong>Add device</strong> lists what to install first. On Hyprland and Sway, agents can see the screen you share, but use the mouse and keyboard only after someone at that computer turns on <strong>Direct control</strong> in the companion’s Settings. It can be turned off there at any time.</p>
             <p>While an agent looks at a computer’s screen or uses its mouse or keyboard, a soft glow lights the edges of that screen. To turn it off, choose <strong>Turn Off Screen Glow</strong> in the companion’s menu.</p>
             <p>A device asks before deleting outside <strong>approved folders</strong>, writing to protected or system files, or running commands that could damage the system. Review the card in Chat. A subagent’s request appears in the conversation you started. These checks help prevent accidents. Commands still run with the installer’s permissions.</p>
+            <h4>Use Harness from the companion</h4>
+            <p>Click the companion’s tray icon, or choose <strong>Open Harness</strong> in its menu, to open Harness in its own window. Sign in there once. When you close the window, the companion stays in the tray, and a message you have not sent is lost.</p>
+            <p>The companion also tells you when a turn is complete or has failed, and when an agent needs you. Click a notification to open its conversation. Choose which ones you get in the companion’s <strong>Settings</strong>. If this browser shows notifications on the same computer too, turn one of the two off.</p>
             <h4>Cancel setup or revoke access</h4>
             <p>Use <strong>Discard</strong> to cancel an unused setup. If registration has finished, open <strong>All devices</strong> and select the computer. Check <strong>Used by</strong> before choosing <strong>Remove registration</strong>. Conversations, bindings and cron jobs set to that computer will lose access.</p>
             <h4>Connect an SSH host</h4>
@@ -405,7 +408,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li>{administrator ? <>Open <strong>Settings → Rules</strong> to manage personal and global rules.</> : <>Open <strong>Account → Rules</strong> to see global rules and add your own rules for agents and projects.</>} You can test a call here. A refusal in any scope wins.</li>
             </ul>
             <h4>Notifications and feedback</h4>
-            <p>Turn on alerts for questions, finished turns and failures under <strong>Notifications</strong>. Use <strong>Send test notification</strong> to check this browser. Receiving alerts with the page closed requires the trusted HTTPS address.</p>
+            <p>Turn on alerts for questions, finished turns and failures under <strong>Notifications</strong>. Use <strong>Send test notification</strong> to check this browser. Receiving alerts with the page closed requires the trusted HTTPS address. A computer with the Harness companion can show them without a browser.</p>
             <p><strong>Feedback</strong> shows what you sent to administrators and the status of each report.</p>
           </section>
 

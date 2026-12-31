@@ -33,9 +33,17 @@ public sealed class CompanionDeviceRouterTests
         internal readonly System.Collections.Concurrent.ConcurrentQueue<Guid> Owners = [];
         internal int LastSeenWrites;
         internal bool DeviceActive = true;
+        internal Func<long?, Task<MissedNotifications>> Missed = _ => Task.FromResult(new MissedNotifications(0, []));
+        internal readonly Dictionary<long, UserNotification> Notifications = [];
+
+        public Task<MissedNotifications> ReadMissedNotificationsAsync(Guid ownerUserId, long? lastEventId, CancellationToken cancellationToken) =>
+            ownerUserId == DeviceOwner ? Missed(lastEventId) : throw new InvalidOperationException("Not the device's owner.");
+
+        public Task<UserNotification?> ReadNotificationAsync(Guid ownerUserId, long eventId, CancellationToken cancellationToken) =>
+            Task.FromResult(ownerUserId == DeviceOwner ? Notifications.GetValueOrDefault(eventId) : null);
 
         public Task<CompanionWelcomeContext> GetWelcomeContextAsync(string os, string architecture, string version, CancellationToken cancellationToken) =>
-            Task.FromResult(new CompanionWelcomeContext("https://companion.example.test", 1, "stable",
+            Task.FromResult(new CompanionWelcomeContext("https://companion.example.test", "https://harness.example.test", 1, "stable",
                 new CompanionUpdateOffer("9.9.9+abc", new string('a', 64), 123, "executable")));
 
         public Task<bool> ApplyHelloAsync(Guid ownerUserId, Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
@@ -91,7 +99,7 @@ public sealed class CompanionDeviceRouterTests
         }
     }
 
-    private sealed class FakeDevice : IAsyncDisposable
+    internal sealed class FakeDevice : IAsyncDisposable
     {
         private readonly Pipe _toServer = new(new PipeOptions(pauseWriterThreshold: 0));
         private readonly Pipe _toDevice;
@@ -155,9 +163,21 @@ public sealed class CompanionDeviceRouterTests
                     continue;
                 }
                 if (got == type) return document;
+                Skipped.Add(got!);
                 document.Dispose();
             }
         }
+
+        // Everything the server had queued before it answered this heartbeat.
+        internal async Task<IReadOnlyList<string>> DrainAsync()
+        {
+            Skipped.Clear();
+            await SendAsync("heartbeat", new CompanionHeartbeatFrame(7));
+            using var ack = await ReceiveAsync("heartbeat_ack");
+            return Skipped;
+        }
+
+        internal readonly List<string> Skipped = [];
 
         internal readonly List<byte[]> Chunks = [];
 
@@ -188,8 +208,8 @@ public sealed class CompanionDeviceRouterTests
         return (new CompanionDeviceRouter(persistence, TimeProvider.System, NullLogger<CompanionDeviceRouter>.Instance, options ?? FastOptions), persistence);
     }
 
-    private static AuthenticatedDevice Authenticated(Guid id, DateTimeOffset? notAfter = null) =>
-        new(DeviceRow(id), "aabb", notAfter ?? DateTimeOffset.UtcNow.AddDays(30), 1, WorkFenced: false);
+    internal static AuthenticatedDevice Authenticated(Guid id, DateTimeOffset? notAfter = null, Guid? owner = null) =>
+        new(DeviceRow(id) with { OwnerUserId = owner ?? DeviceOwner }, "aabb", notAfter ?? DateTimeOffset.UtcNow.AddDays(30), 1, WorkFenced: false);
 
     private static async Task<(FakeDevice Device, Task Connection, Guid Session)> ConnectAsync(CompanionDeviceRouter router, Guid id, DateTimeOffset? notAfter = null, bool slowLink = false)
     {
@@ -287,6 +307,121 @@ public sealed class CompanionDeviceRouterTests
             Assert.True((await stat).Sent);
         }
         await reconnected.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+    }
+
+    private static async Task<(FakeDevice Device, Task Connection)> ConnectNotifiedAsync(CompanionDeviceRouter router, Guid id, long? lastEventId, Guid? owner = null)
+    {
+        var device = new FakeDevice();
+        var connection = router.RunConnectionAsync(device.Server, Authenticated(id, owner: owner), CancellationToken.None);
+        var hello = FakeDevice.Hello(1, 1, "dev-01");
+        await device.SendAsync("hello", hello with { Capabilities = [.. hello.Capabilities, CompanionProtocol.NotificationsCapability], LastNotificationId = lastEventId });
+        using var welcome = await device.ReceiveAsync("welcome");
+        Assert.Equal("https://harness.example.test", welcome.RootElement.GetProperty("harness_url").GetString());
+        return (device, connection);
+    }
+
+    private static UserNotification Notification(long id, string kind = "turn_completed", Guid? owner = null, string title = "Fix the build") =>
+        new(id, owner ?? DeviceOwner, kind, Guid.Parse("77777777-7777-4777-8777-777777777777"), Guid.NewGuid(), Guid.NewGuid(), null, title, "Nova", DateTime.UtcNow);
+
+    [Fact]
+    public async Task ANotificationReachesOnlyTheOwnersCompanionsThatShowThem()
+    {
+        var (router, persistence) = NewRouter();
+        var asked = new List<long?>();
+        persistence.Missed = last => { asked.Add(last); return Task.FromResult(new MissedNotifications(40, [])); };
+        var (older, _, _) = await ConnectAsync(router, Guid.NewGuid());
+        var id = Guid.NewGuid();
+        var (device, _) = await ConnectNotifiedAsync(router, id, 40);
+        await using (older)
+        await using (device)
+        {
+            using (var missed = await device.ReceiveAsync("missed_notifications"))
+            {
+                Assert.Equal(40, missed.RootElement.GetProperty("last_event_id").GetInt64());
+                Assert.Equal(0, missed.RootElement.GetProperty("turn_completed").GetInt32());
+            }
+            Assert.Equal([40L], asked);
+
+            router.Notify(Notification(41, owner: Guid.NewGuid()));
+            router.Notify(Notification(42, title: "Line\none " + new string('x', 300)) with { Heartbeat = true });
+            using (var shown = await device.ReceiveAsync("notification"))
+            {
+                var root = shown.RootElement;
+                Assert.Equal(42, root.GetProperty("event_id").GetInt64());
+                Assert.Equal("turn_completed", root.GetProperty("kind").GetString());
+                Assert.Equal("77777777-7777-4777-8777-777777777777", root.GetProperty("conversation_id").GetString());
+                Assert.Equal("Nova", root.GetProperty("agent_name").GetString());
+                Assert.True(root.GetProperty("heartbeat").GetBoolean());
+                Assert.False(root.TryGetProperty("approval", out _));
+                var title = root.GetProperty("conversation_title").GetString()!;
+                Assert.StartsWith("Line one xxx", title, StringComparison.Ordinal);
+                Assert.Equal(200, title.Length);
+            }
+            Assert.DoesNotContain("notification", await device.DrainAsync());
+            // The companion without the capability would end its connection over a frame it cannot read.
+            Assert.DoesNotContain("notification", await older.DrainAsync());
+
+            router.FenceOwner(DeviceOwner, closeSessions: false);
+            router.Notify(Notification(43));
+            Assert.DoesNotContain("notification", await device.DrainAsync());
+            router.UnfenceOwner(DeviceOwner);
+            router.Notify(Notification(44));
+            using (var back = await device.ReceiveAsync("notification")) Assert.Equal(44, back.RootElement.GetProperty("event_id").GetInt64());
+            router.CloseDevice(id, "registration_removed", "This device's registration was removed.");
+            router.Notify(Notification(45));
+            using (await device.ReceiveAsync("refused")) Assert.DoesNotContain("notification", device.Skipped);
+        }
+    }
+
+    [Fact]
+    public async Task MissedNotificationsBecomeOneSummaryAndASingleOneIsShownAsItself()
+    {
+        var (router, persistence) = NewRouter();
+        var question = Guid.NewGuid();
+        persistence.Missed = _ => Task.FromResult(new MissedNotifications(9, [
+            new(9, "turn_cancelled", null), new(8, "needs_input_reminder", question), new(7, "turn_completed", null), new(6, "needs_input", question), new(5, "turn_completed", null)]));
+        var (device, _) = await ConnectNotifiedAsync(router, Guid.NewGuid(), 4);
+        await using (device)
+        {
+            using var missed = await device.ReceiveAsync("missed_notifications");
+            Assert.DoesNotContain("notification", device.Skipped);
+            var root = missed.RootElement;
+            Assert.Equal((9L, 1, 2, 1), (root.GetProperty("last_event_id").GetInt64(), root.GetProperty("needs_input").GetInt32(),
+                root.GetProperty("turn_completed").GetInt32(), root.GetProperty("turn_failed").GetInt32()));
+        }
+
+        persistence.Missed = _ => Task.FromResult(new MissedNotifications(12, [new(12, "turn_completed", null)]));
+        persistence.Notifications[12] = Notification(12);
+        var (single, _) = await ConnectNotifiedAsync(router, Guid.NewGuid(), 9);
+        await using (single)
+        {
+            using (var shown = await single.ReceiveAsync("notification")) Assert.Equal(12, shown.RootElement.GetProperty("event_id").GetInt64());
+            using var missed = await single.ReceiveAsync("missed_notifications");
+            Assert.Equal(0, missed.RootElement.GetProperty("turn_completed").GetInt32());
+        }
+    }
+
+    // An event published while the missed ones are read can be in both: it is told once, whichever way it came first.
+    [Fact]
+    public async Task AnEventIsNotToldBothLiveAndAsMissed()
+    {
+        var (router, persistence) = NewRouter();
+        var read = new TaskCompletionSource<MissedNotifications>(TaskCreationOptions.RunContinuationsAsynchronously);
+        persistence.Missed = _ => read.Task;
+        var (device, _) = await ConnectNotifiedAsync(router, Guid.NewGuid(), 0);
+        await using (device)
+        {
+            router.Notify(Notification(3));
+            using (var live = await device.ReceiveAsync("notification")) Assert.Equal(3, live.RootElement.GetProperty("event_id").GetInt64());
+            read.SetResult(new(5, [new(5, "turn_failed", null), new(4, "turn_completed", null), new(3, "turn_completed", null)]));
+            using (var missed = await device.ReceiveAsync("missed_notifications"))
+                Assert.Equal((1, 1), (missed.RootElement.GetProperty("turn_completed").GetInt32(), missed.RootElement.GetProperty("turn_failed").GetInt32()));
+            router.Notify(Notification(5));
+            Assert.DoesNotContain("notification", await device.DrainAsync());
+            router.Notify(Notification(6));
+            using var next = await device.ReceiveAsync("notification");
+            Assert.Equal(6, next.RootElement.GetProperty("event_id").GetInt64());
+        }
     }
 
     // A connection admitted with its account already not active needs no callback to be fenced.
@@ -521,7 +656,7 @@ public sealed class CompanionDeviceRouterTests
         {
             var runId = Guid.NewGuid();
             var call = router.CallAsync(id, new CompanionCall(
-                CompanionProtocol.Methods.DesktopDescribe, new { }, TimeSpan.FromSeconds(5), runId, new CompanionOrigin("Claudia", "Fix")), CancellationToken.None);
+                CompanionProtocol.Methods.DesktopDescribe, new { }, TimeSpan.FromSeconds(5), runId, new CompanionOrigin("Nova", "Fix")), CancellationToken.None);
             using var frame = await device.ReceiveAsync("call");
             var root = frame.RootElement;
             Assert.Equal(1, root.GetProperty("protocol").GetInt32());

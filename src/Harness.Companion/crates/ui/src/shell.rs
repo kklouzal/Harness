@@ -101,6 +101,7 @@ impl Shell {
 
     pub fn apply(&mut self, command: TrayCommand) {
         match command {
+            TrayCommand::OpenHarness(token) => self.host.open_harness(token),
             TrayCommand::Activity => {
                 self.open.activity = true;
                 self.focus_activity = true;

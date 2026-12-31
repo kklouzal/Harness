@@ -1,6 +1,6 @@
 # Native desktop companion: server side
 
-A companion is a native program on a Harness account's Windows or Linux desktop that connects outbound to its parent Harness over WSS, so tools can run on that computer. This guide covers what the server provides: device identity, certificates, the reverse proxy, the device router, updates and root lifecycle. The authoritative design is [the implementation specification](design/companion-implementation.md); the wire shapes are [`src/Harness.Companion/docs/http-contract.md`](../src/Harness.Companion/docs/http-contract.md) and [`protocol.json`](../src/Harness.Companion/protocol/protocol.json). Node routing, tools and the Devices page build on this.
+A companion is a native program on a Harness account's Windows or Linux desktop that connects outbound to its parent Harness over WSS, so tools can run on that computer. It also opens [Harness in a window of its own](#the-harness-window) and [tells the person of finished turns](#notifications). This guide covers what the server provides: device identity, certificates, the reverse proxy, the device router, updates and root lifecycle. The authoritative design is [the implementation specification](design/companion-implementation.md); the wire shapes are [`src/Harness.Companion/docs/http-contract.md`](../src/Harness.Companion/docs/http-contract.md) and [`protocol.json`](../src/Harness.Companion/protocol/protocol.json). Node routing, tools and the Devices page build on this.
 
 **A signed-in account's web access means command execution on every computer that account enrolled**, as the enrolling user, and on no other account's. [Trust boundaries](architecture.md#trust-boundaries) states this and its other consequences plainly.
 
@@ -85,9 +85,9 @@ A full session means: setup with the password window, the root in the system sto
 
 ### Before setup on Arch
 
-**Add device** shows these steps with a Linux installer. Install PipeWire, WirePlumber, polkit and the portal of the desktop, then sign in again:
+**Add device** shows these steps with a Linux installer. Install PipeWire, WirePlumber, polkit, the portal of the desktop, and WebKitGTK for [the Harness window](#the-harness-window), then sign in again:
 
-| Desktop | Packages besides `pipewire wireplumber polkit xdg-desktop-portal` | Also needed |
+| Desktop | Packages besides `pipewire wireplumber polkit xdg-desktop-portal webkitgtk-6.0` | Also needed |
 |---|---|---|
 | KDE Plasma | `xdg-desktop-portal-kde` | |
 | GNOME | `xdg-desktop-portal-gnome` | |
@@ -173,6 +173,44 @@ The glow is a few small still pictures. It is drawn again only while it fades, a
 - **A paste puts the copied text back** afterwards, as plain text. On Hyprland and Sway the companion then holds that text, so without a clipboard manager it is gone when direct control ends.
 - **A lock is noticed** through the desktop's own signal, logind, Hyprland's lock signal, or a running `swaylock`, `hyprlock`, `gtklock` or `waylock`. When none of these can answer, the companion says that it does not know, never that the screen is unlocked. Another lock program on Sway goes unnoticed.
 - **Changing a screen's scale while sharing** can put the pointer in the wrong place until the screen is shared again, on every Wayland desktop. Sign in again after such a change.
+
+## The Harness window
+
+**Open Harness** in the tray menu shows Harness's web interface in a window of its own, at Chat. A click on the tray icon, the entry in the Start menu or application menu, and starting the companion again do the same. At sign-in to the computer the companion only takes its place in the tray.
+
+It is the web interface itself, at the browser address of this Harness, so chat and coding conversations and everything else work as in a browser.
+
+- **Sign in once.** The window has its own sign-in, apart from the browser's, and keeps it when it closes. The device's certificate never signs anybody in. **Account** lists the window as "Harness Companion on Windows" or "on Linux". Uninstalling removes the sign-in, and so does opening the window after the computer was registered with another Harness.
+- **Only Harness opens inside.** Links elsewhere open in the default browser. That includes the sign-in page of a tool server: when Harness is not signed in in that browser, use **Paste the address instead**.
+- **Certificates are checked as everywhere.** With a certificate that cannot be verified the window shows an error and no way around it.
+- **Downloads, uploads, copy and paste work.** A camera, a location and whatever else a page can ask a browser for is refused.
+- **Closing it frees its memory.** The companion stays in the tray. A message that was typed and not sent is lost, as when a browser tab closes. The page asks first when a queued message or a chosen file would be lost.
+- **It remembers its size.** Where a window appears is up to the desktop.
+- **An update waits for it.** A new version of the companion is installed once the window is closed. After a day it is installed anyway, and the window opens again where it was.
+
+The window needs the system's own web engine:
+
+| System | Needs | Notes |
+|---|---|---|
+| Windows | WebView2 Runtime | Part of Windows 11 |
+| Ubuntu | `libwebkitgtk-6.0-4` | Part of the Ubuntu and Xubuntu desktops; not of Kubuntu |
+| Arch Linux | `webkitgtk-6.0` | |
+
+Without it Harness opens in the default browser, a notification says why the first time, and **Settings** keeps saying it. Everything else in the companion works.
+
+The window is a second process of the same program, started when it opens and gone when it closes ([`crates/chat`](../src/Harness.Companion/crates/chat/src/lib.rs)). The page cannot call it. The companion learns the open conversation from the page's address, and asks for another one with one event ([`companionWindow.ts`](../web/src/companionWindow.ts)).
+
+## Notifications
+
+The companion shows a notification of the desktop when a turn is complete, when one failed or was cancelled, and when an agent waits for an answer or an approval. It has the conversation's title and nothing of its text. A click opens the Harness window at that conversation. On Windows that also works after **Exit**: the click starts the companion.
+
+- **Settings** in the companion has a switch for all of them and one for each kind. They are on at first, and count for this computer only.
+- **Nothing is shown while the Harness window has the focus**: the page then says it itself. A newer notification of a conversation replaces the one before it.
+- **After time offline there is at most one**: "While this computer was offline: 3 turns are complete." It counts the last 24 hours, and only questions that still wait. If only one thing happened, that one is shown as usual.
+- **A browser on the same computer** with [desktop notifications](notifications.md) switched on shows its own beside these. Switch one of the two off.
+- What a locked screen shows, for how long and with what sound is the desktop's decision. Some small Linux desktops, such as Hyprland and Sway, need a notification program like `mako` or `dunst`; without one nothing is shown.
+
+They are the same events as the ones of the browser, from [`UserNotifications.cs`](../src/Harness.Server/UserNotifications.cs). The publisher hands each one to the device router, which sends it to the connected companions of the conversation's owner and to no one else, in one frame that needs no answer. A disabled account's or a revoked device receives none, and neither does a companion from before them, which does not name the `notifications` capability. Nothing waits for a device. The companion keeps the number of the last event it was told and names it when it connects; the server then counts what came after it, in the owner's transaction, and answers with that one event or one count. The frames are in the [contract](../src/Harness.Companion/docs/http-contract.md#notifications). None of this calls a model.
 
 ## Renewal proof
 

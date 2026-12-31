@@ -132,9 +132,13 @@ internal interface ICompanionRouterPersistence
     Task<bool> ApplyHelloAsync(Guid ownerUserId, Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken);
     Task ApplyDeviceStateAsync(Guid ownerUserId, Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken);
     Task TouchLastSeenAsync(Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken);
+    /// <summary>The owner's notification events after <paramref name="lastEventId"/>; from now on when it is null.</summary>
+    Task<MissedNotifications> ReadMissedNotificationsAsync(Guid ownerUserId, long? lastEventId, CancellationToken cancellationToken);
+    /// <summary>One of the owner's notifications as it is shown, or null when it no longer exists.</summary>
+    Task<UserNotification?> ReadNotificationAsync(Guid ownerUserId, long eventId, CancellationToken cancellationToken);
 }
 
-internal sealed record CompanionWelcomeContext(string? CompanionUrl, long TrustGeneration, string TrustPhase, CompanionUpdateOffer? Update);
+internal sealed record CompanionWelcomeContext(string? CompanionUrl, string? HarnessUrl, long TrustGeneration, string TrustPhase, CompanionUpdateOffer? Update);
 
 internal sealed class CompanionRouterOptions
 {
@@ -192,6 +196,16 @@ internal sealed class CompanionDeviceRouter(
         if (!_fencedOwners.TryRemove(ownerUserId, out _)) return;
         foreach (var session in _sessions.Values)
             if (session.Presence.OwnerUserId == ownerUserId) session.Unfence();
+    }
+
+    /// <summary>
+    /// Tells the owner's connected companions that can show notifications. It asks nothing of a device and never waits on
+    /// one: what a full or closing connection does not take, the companion hears about as missed when it is back.
+    /// </summary>
+    internal void Notify(UserNotification notification)
+    {
+        foreach (var session in _sessions.Values)
+            if (session.Presence.OwnerUserId == notification.OwnerUserId) session.Notify(notification);
     }
 
     public Task<CompanionCallOutcome> CallAsync(Guid deviceId, CompanionCall call, CancellationToken cancellationToken) =>
@@ -307,7 +321,7 @@ internal sealed class CompanionDeviceRouter(
             var presence = new CompanionDevicePresence(
                 device.Device.Id, device.Owner, sessionId, generation, protocol, hello.Hostname, hello.Os, hello.Arch, hello.Version,
                 hello.Capabilities, hello.Desktop, hello.Shells, hello.Home, hello.AgentStopped, now, device.NotAfter);
-            session = new CompanionDeviceSession(socket, presence, device.NotAfter, persistence, this, time, logger, _options);
+            session = new CompanionDeviceSession(socket, presence, device.NotAfter, hello.LastNotificationId, persistence, this, time, logger, _options);
             if (device.WorkFenced) _fencedOwners[device.Owner] = 0;
             if (_fencedOwners.ContainsKey(device.Owner)) session.Fence(closeSession: false);
             _sessions[device.Device.Id] = session;
@@ -316,7 +330,7 @@ internal sealed class CompanionDeviceRouter(
             session.SendWelcome(new CompanionWelcomeFrame(
                 sessionId.ToString("D"), protocol,
                 (int)_options.HeartbeatInterval.TotalSeconds, (int)_options.Liveness.TotalSeconds,
-                context.CompanionUrl ?? hello.CompanionUrl, context.TrustGeneration, context.TrustPhase, context.Update));
+                context.CompanionUrl ?? hello.CompanionUrl, context.TrustGeneration, context.TrustPhase, context.Update, context.HarnessUrl));
             Publish(new CompanionDeviceConnected(device.Device.Id, sessionId, presence));
         }
         finally
@@ -382,6 +396,7 @@ internal sealed class CompanionDeviceRouter(
             || hello.Capabilities.Count > MaxCapabilities || hello.Shells.Count > MaxShells
             || hello.Capabilities.Any(capability => !IsReportText(capability, 64, false))
             || hello.Shells.Any(shell => !IsReportText(shell.Name, 64, false) || !IsReportText(shell.Path, 4096, false))
+            || hello.LastNotificationId < 0
             || hello.Trust.Generation is < 0 or > int.MaxValue
             || hello.Trust.SuccessorRootInstalled is < 0 or > int.MaxValue
             || hello.Trust.SuccessorCredentialInUse is < 0 or > int.MaxValue)

@@ -11,20 +11,22 @@ use crate::jobs::JobManager;
 use crate::journal::Journal;
 use crate::keystore::KeyStore;
 use crate::machine_trust::{self, TrustDocument};
+use crate::notices::{NoticeLog, notice_for, summary_for};
 use crate::paths::Paths;
 use crate::platform;
 use crate::registration::{Registration, check_origin, control_url_for, format_time};
 use crate::session::{self, Backoff, RetryPolicy, SessionEnd, policy_for};
 use crate::state::{ConfigStore, RegistrationState};
 use crate::tls::{PresentedCert, TrustSource};
+use crate::window::{HarnessWindow, Target, WindowOptions};
 use crate::update::{self, ApplyAction, Manifest, ReadyVersion, UpdateFailure, UpdateRecord, plan_apply, wants_offer};
 use harness_companion_desktop::DesktopBackend;
 use harness_companion_protocol as wire;
 use harness_companion_protocol::{DesktopReadiness, DeviceStateFrame, Frame, HelloFrame, ServerCertSeen, TrustState, UpdateState};
 use harness_companion_trust::MachinePaths;
-use harness_companion_ui::{ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost};
+use harness_companion_ui::{ActivitySnapshot, NotificationsOff, SettingsSnapshot, Toaster, TrayDetail, TrayState, UiHost};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -66,7 +68,7 @@ const DRAIN_BEFORE_EXPIRY_SECONDS: i64 = 4200;
 /// …and reconnect regardless, cancelling what remains, this long before it (spec 8.6).
 const RECONNECT_BEFORE_EXPIRY_SECONDS: i64 = 600;
 const DIAGNOSTIC_EVENTS: usize = 256;
-const HANDOFF_WAIT: Duration = Duration::from_secs(10);
+pub const HANDOFF_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {
@@ -129,6 +131,8 @@ pub struct AppOptions {
     pub backend: Result<Arc<dyn DesktopBackend>, String>,
     pub keys: Box<dyn KeyStore>,
     pub version: String,
+    pub window: WindowOptions,
+    pub toaster: Arc<dyn Toaster>,
 }
 
 pub struct App {
@@ -142,6 +146,10 @@ pub struct App {
     journal: Arc<Journal>,
     activity: Arc<Activity>,
     link: Arc<Mutex<Option<Arc<SessionLink>>>>,
+    window: HarnessWindow,
+    notices: NoticeLog,
+    /// The last event this session told as it happened.
+    live_event: AtomicI64,
     status: Mutex<Status>,
     /// Retry, or a configuration change the supervisor should see at once.
     wake: Notify,
@@ -221,6 +229,8 @@ impl App {
         let services = Services { journal: journal.clone(), artifacts: artifacts.clone(), jobs: jobs.clone(), desktop: desktop.clone(), activity: activity.clone(), gate: gate.clone() };
         let record = UpdateRecord::load(&options.paths)?;
         let update_state = initial_update_state(&record, &options.version);
+        let window = HarnessWindow::new(options.window.clone(), options.toaster.clone(), &options.paths.data, platform::icon_file(&options.paths), options.version.clone());
+        let notices = NoticeLog::open(&options.paths);
         Ok(Arc::new(Self {
             options,
             config,
@@ -232,6 +242,9 @@ impl App {
             journal,
             activity,
             link,
+            window,
+            notices,
+            live_event: AtomicI64::new(0),
             status: Mutex::new(Status { connection: Connection::Unconfigured, last_error: None, errors_recorded: 0, session_id: None, server_cert: None, url_error: None, address_move: None, session_leaf_not_after: 0, session_serial: String::new() }),
             wake: Notify::new(),
             shutdown: Arc::new(Notify::new()),
@@ -516,7 +529,12 @@ impl App {
             self.runtime.spawn(async move { this.maintain_while_connected().await })
         };
         let connected_at = Instant::now();
-        let end = session::run(established, channels, self.dispatcher.clone(), self.shutdown.clone(), self.planned_reconnect.clone()).await;
+        self.live_event.store(0, Ordering::SeqCst);
+        let notices = {
+            let this = self.clone();
+            Arc::new(move |frame| this.on_notice(frame))
+        };
+        let end = session::run(established, channels, self.dispatcher.clone(), self.shutdown.clone(), self.planned_reconnect.clone(), notices).await;
         maintenance.abort();
         // A request this session ended before reaching is met by its end, and must not end the next one too. The
         // session is gone first, so a plan still under way cannot request it again after the clear (for_session).
@@ -543,7 +561,7 @@ impl App {
     fn build_hello(&self, credential_serial: &str, cert: Option<&PresentedCert>) -> HelloFrame {
         let config = self.config.get();
         let facts = self.device_facts();
-        let mut capabilities: Vec<String> = ["process", "pty", "file", "artifact"].iter().map(|s| s.to_string()).collect();
+        let mut capabilities: Vec<String> = ["process", "pty", "file", "artifact", wire::NOTIFICATIONS_CAPABILITY].iter().map(|s| s.to_string()).collect();
         if self.options.backend.is_ok() {
             capabilities.push("desktop".into());
             capabilities.push("recording".into());
@@ -566,6 +584,7 @@ impl App {
             update: self.update_state.lock().expect("update lock").clone(),
             home: crate::paths::home_dir().map(|p| p.display().to_string()).unwrap_or_default(),
             companion_url: config.companion_url,
+            last_notification_id: self.notices.last(&config.instance_id),
         }
     }
 
@@ -626,9 +645,37 @@ impl App {
         if welcome.companion_url != config.companion_url || welcome.trust_generation > config.trust_generation {
             *self.trust_refresh_at.lock().expect("trust lock") = 0;
         }
+        // The browser's address can change too, and the window goes there. The page's own certificate check guards it.
+        if let Some(url) = &welcome.harness_url
+            && *url != config.harness_url
+            && check_origin(url, "https").is_ok()
+            && let Err(failure) = self.config.update(|c| c.harness_url = url.clone())
+        {
+            self.record_error("harness address", &failure);
+        }
         // Check at every connect (spec 18.1), unless failed checks are backing off.
         if welcome.update.is_some() || *self.update_interval.lock().expect("update lock") >= wire::UPDATE_CHECK_SECONDS {
             *self.update_check_at.lock().expect("update lock") = 0;
+        }
+    }
+
+    /// A turn's event, or the count of those this computer missed. Runs on the session's task, in the order Harness sent them.
+    fn on_notice(&self, frame: Frame) {
+        let config = self.config.get();
+        let (notice, kept) = match frame {
+            Frame::Notification(event) => {
+                self.live_event.fetch_max(event.event_id, Ordering::SeqCst);
+                (notice_for(&event, config.notifications_off), self.notices.told(&config.instance_id, event.event_id))
+            }
+            Frame::MissedNotifications(missed) => (summary_for(&missed, config.notifications_off), self.notices.counted(&config.instance_id, missed.last_event_id, self.live_event.load(Ordering::SeqCst))),
+            _ => return,
+        };
+        if let Err(failure) = kept {
+            self.diag("notifications", format!("{}: {}", failure.code, failure.message));
+        }
+        // To a person looking at Harness in the window, the page itself says it.
+        if let Some(notice) = notice.filter(|_| !self.window.is_watched()) {
+            self.options.toaster.show(notice);
         }
     }
 
@@ -1048,8 +1095,14 @@ impl App {
         let busy = self.is_busy();
         let idle_for = self.activity.last_work().unwrap_or(self.started).elapsed();
         let since_ready = Duration::from_secs((now() - ready.ready_at).max(0) as u64);
-        match plan_apply(busy, idle_for, since_ready) {
-            ApplyAction::Wait => {}
+        match plan_apply(busy, self.window.shown().is_some(), idle_for, since_ready) {
+            ApplyAction::Wait => {
+                // A window opened during draining holds the update again, and refusing work until it closes would help nobody.
+                if self.update_state.lock().expect("update lock").state == "draining" {
+                    self.gate.draining.store(false, Ordering::SeqCst);
+                    self.set_update_state(UpdateState { state: "ready".into(), version: Some(ready.version), error: None });
+                }
+            }
             ApplyAction::BeginDraining => {
                 if !self.gate.draining.swap(true, Ordering::SeqCst) {
                     self.set_update_state(UpdateState { state: "draining".into(), version: Some(ready.version.clone()), error: None });
@@ -1079,7 +1132,8 @@ impl App {
         }
         self.set_update_state(UpdateState { state: "applying".into(), version: Some(ready.version.clone()), error: None });
         let mut command = std::process::Command::new(&launcher);
-        command.args(["launcher", "--handoff"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        // The window closes with this version, and the next one opens it again where it was.
+        command.args(["launcher", "--handoff"]).args(update::opening_arguments(&self.window.shown())).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1193,6 +1247,7 @@ impl App {
         let this = self.clone();
         let _ = std::thread::Builder::new().name("exit".into()).spawn(move || {
             let until = Instant::now() + Duration::from_secs(wire::SHUTDOWN_DEADLINE_SECONDS as u64);
+            this.window.close();
             for _ in 0..2 {
                 let left = until.saturating_duration_since(Instant::now());
                 if finished.recv_timeout(left).is_err() {
@@ -1336,6 +1391,7 @@ impl App {
         // trips to the server, and this runs on the window's thread.
         let readiness = self.desktop.last_readiness();
         let update = self.update_state.lock().expect("update lock").clone();
+        let window_holds_update = update.state == "ready" && self.window.shown().is_some();
         SettingsSnapshot {
             computer_name: self.hostname.lock().expect("hostname lock").0.clone(),
             harness_url: config.harness_url.clone(),
@@ -1356,12 +1412,15 @@ impl App {
             desktop_permission_required: self.desktop.permission_required(),
             direct_control: self.desktop.direct_control(),
             glow_off: self.desktop.glow_off(),
+            notifications_off: config.notifications_off,
+            window_problem: self.window.problem(),
             version: self.options.version.clone(),
             update_state: {
                 // The state is a wire word such as `update_failed`; the Devices page shows it with spaces too.
                 let state = update.state.replace('_', " ");
                 match (update.error, update.version) {
                     (Some(error), _) => format!("{state}: {error}"),
+                    (None, Some(version)) if window_holds_update => format!("{state} {version}, waiting for you to close the Harness window, at most a day"),
                     (None, Some(version)) => format!("{state} {version}"),
                     (None, None) => state,
                 }
@@ -1443,6 +1502,9 @@ impl App {
         line(&mut out, "desktop_reason", readiness.reason.unwrap_or_default());
         line(&mut out, "direct_control", self.desktop.direct_control().map_or("not used by this desktop", |on| if on { "on" } else { "off" }).to_string());
         line(&mut out, "screen_glow", if self.desktop.glow_off() { "off".into() } else { self.desktop.glow_problem().map_or("on".into(), |problem| format!("on, but the last one failed: {problem}")) });
+        line(&mut out, "harness_window", self.window.problem().unwrap_or_else(|| if self.window.shown().is_some() { "open" } else { "closed" }.into()));
+        line(&mut out, "notifications", format!("off: {:?}", config.notifications_off));
+        line(&mut out, "last_notification", self.notices.last(&config.instance_id).map(|id| id.to_string()).unwrap_or_default());
         line(&mut out, "agent_stopped", self.gate.stopped.load(Ordering::SeqCst).to_string());
         let record = self.update_record();
         line(&mut out, "update_current", record.current.unwrap_or_default());
@@ -1527,13 +1589,35 @@ impl App {
         }
     }
 
+    /// The person's choice of notifications on this computer.
+    pub fn set_notifications_off(&self, off: NotificationsOff) {
+        if let Err(failure) = self.config.update(|c| c.notifications_off = off) {
+            self.record_error("notifications", &failure);
+        }
+    }
+
+    /// Shows Harness, at a conversation if one is named. A computer that was never set up has no address to show, so it gets Settings.
+    /// False when the companion is ending and opens nothing more.
+    pub fn open_harness(&self, conversation: Option<String>, token: Option<String>) -> bool {
+        if self.exiting() {
+            return false;
+        }
+        let config = self.config.get();
+        let site = check_origin(&config.harness_url, "https").ok().and_then(|origin| harness_companion_chat::Site::new(&format!("https://{}", origin.authority)));
+        match site {
+            Some(site) => self.window.open(Target { site, instance_id: config.instance_id, conversation, token }),
+            None => self.request_show_settings(),
+        }
+        true
+    }
+
     /// Settings' request for the desktop's permission dialog, off the UI thread.
     pub fn request_desktop_permission(&self) {
         let desktop = self.desktop.clone();
         let _ = std::thread::Builder::new().name("desktop-permission".into()).spawn(move || desktop.request_permission());
     }
 
-    pub fn request_show_settings(&self) {
+    fn request_show_settings(&self) {
         self.show_settings.store(true, Ordering::SeqCst);
     }
 
@@ -1622,6 +1706,12 @@ impl UiHost for UiBridge {
     }
     fn set_glow(&self, on: bool) {
         self.0.set_glow(on);
+    }
+    fn open_harness(&self, token: Option<String>) {
+        self.0.open_harness(None, token);
+    }
+    fn set_notifications_off(&self, off: NotificationsOff) {
+        self.0.set_notifications_off(off);
     }
 }
 

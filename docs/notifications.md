@@ -28,6 +28,10 @@ The **Enable desktop notifications** button requests permission through explicit
 
 Each identity can have up to 32 subscriptions. An endpoint belongs to one Harness identity at a time; endpoints are validated against supported browser push services rather than permitting arbitrary HTTPS server-side requests. Transient sends retry at most five times, expired 404/410 endpoints are removed, and payloads contain bounded status/display metadata and an in-app deep link—not prompt/answer text. Question TTL is at most 24 hours at the push service, other turn TTL at most one hour.
 
+## On computers with the companion
+
+A connected [native companion](companion.md#notifications) shows the same events as notifications of the desktop, with no browser open and no Web Push. It needs no VAPID keys and sends nothing over the internet: the events travel over the companion's own connection. The person switches them in the companion's **Settings**, for that computer. The companion's own window takes no Web Push, and **Account → Notifications** there says so. A browser with push enabled on the same computer shows its own beside them.
+
 ## Preferences and disabling
 
 Browser preferences independently select question, completion and failure/cancellation categories. Local cache writes are best effort; a successful subscription is not reported as absent merely because storage is blocked. Browser unsubscription occurs before bounded server cleanup, so an offline server or inaccessible local storage does not prevent the user from disabling that endpoint. Actual browser-unsubscribe failure stays visible.

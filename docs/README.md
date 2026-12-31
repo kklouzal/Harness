@@ -30,7 +30,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Notifications](notifications.md) | Attention state, question reminders, Web Push setup, and troubleshooting. |
 | [SSH hosts](ssh.md) | Devices → SSH: Harness-held keys, host-key pinning, the `ssh` tool's fleet runs and inventory frame, and the relay through the owner's Pod. |
 | [Voice devices](voice-devices.md) | Devices → Voice: private ESPHome satellites with one agent conversation and per-binding tool controls. |
-| [Native desktop companion](companion.md) | Device identity and certificates, the companion proxy, enrollment and renewal, the device router, updates, and root lifecycle. |
+| [Native desktop companion](companion.md) | The Harness window and notifications on a computer, device identity and certificates, the companion proxy, enrollment and renewal, the device router, updates, and root lifecycle. |
 | [Usage](usage.md) | Token usage, speeds and estimated costs per account and provider; prices; the Administrators' view of every account. |
 | [Feedback](feedback.md) | The Feedback button: categories, screenshots and their limits, diagnostic details, drafts; the Administrators' review with the curator model, the overview of topics, and account deletion. |
 | [Development](development.md) | Repository map, supported toolchain, test isolation, and documentation maintenance. |
