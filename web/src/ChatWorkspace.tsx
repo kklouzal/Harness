@@ -4005,7 +4005,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <button aria-controls="conversation-settings" aria-expanded={conversationSettingsOpen} aria-haspopup="dialog"
               className="conversation-settings-toggle" onClick={() => setConversationSettingsOpen(true)} ref={conversationSettingsToggleRef}
               title="Provider, model, thinking, subagents and node of this conversation" type="button">
-              <Icon name="sliders" /><span className="visually-hidden">Conversation settings · </span><span>{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
+              <Icon name="sliders" /><span className="visually-hidden">Conversation settings · </span><span className="conversation-settings-name">{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
               {selectedReasoningEffort && <span className="conversation-settings-thinking">{selectedReasoningEffort}</span>}
             </button>
             {conversationSettingsOpen && <div aria-hidden="true" className="conversation-settings-backdrop" onClick={closeConversationSettings} />}

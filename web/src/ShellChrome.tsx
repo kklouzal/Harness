@@ -140,6 +140,7 @@ export const ShellHeader = memo(function ShellHeader({
       <nav
         aria-label="Primary navigation"
         className={`primary-navigation${menuOpen ? ' open' : ''}`}
+        data-counts={attention.count > 0 || newFeedback > 0 || undefined}
         id="primary-navigation"
         ref={navigation}
       >

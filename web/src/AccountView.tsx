@@ -97,7 +97,7 @@ export function AccountView({ active, onProvidersChanged, signOutWarning }: {
     </WorkspaceRail>}>
     <WorkspaceContent labelledBy="account-content-title">
       <WorkspaceHeader eyebrow="Account" title={shown.label} titleId="account-content-title" />
-      <WorkspaceBody className="settings-body">
+      <WorkspaceBody className={showing('providers') ? 'settings-body account-providers' : 'settings-body'}>
         {showing('profile') && <ProfilePanel requestSignOut={requestSignOut} setUnsaved={setUnsaved} />}
         {showing('sessions') && <SessionsPanel requestSignOut={requestSignOut} />}
         {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} onChanged={onProvidersChanged} /></div>}
