@@ -18,6 +18,9 @@ public sealed class BackgroundWorkWatchPostgreSqlTests
                 provider_wait_state, provider_wait_resume_at)
             VALUES (gen_random_uuid(), @owner, gen_random_uuid(), 
         """;
+    private const string PushSql = """
+        INSERT INTO web_push_deliveries (event_id, subscription_id, owner_user_id, next_attempt_at) VALUES (1, gen_random_uuid(), @owner, clock_timestamp())
+        """;
     private const string RunProviderSql = ", gen_random_uuid(), 'Stub', 'llama.cpp', 'test-model', 120, gen_random_uuid(), clock_timestamp(), ";
     private const string JobSql = """
         INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command, status, started_at, device_id)
@@ -43,6 +46,12 @@ public sealed class BackgroundWorkWatchPostgreSqlTests
                 "UPDATE channel_accounts SET enabled=FALSE"),
             (BackgroundWork.ChannelOutbox, OutboxSql("clock_timestamp()"), OutboxSql("clock_timestamp() + interval '1 hour'"),
                 "UPDATE channel_outbox SET status='sent'"),
+            // A text turn that has just failed, perhaps between two looks: its report to the room does not exist yet.
+            (BackgroundWork.ChannelOutbox, FailedTurnSql("text", "clock_timestamp()"),
+                FailedTurnSql("text", "clock_timestamp() - interval '1 hour'") + FailedTurnSql("voice", "clock_timestamp()"), """
+                INSERT INTO channel_outbox (id, owner_user_id, account_id, conversation_kind, native_conversation_id, content, status, source_event_id, source_run_id)
+                    SELECT gen_random_uuid(), @owner, @account, 'group', 'room', 'It failed.', 'sent', channel_origin_event_id, id FROM runs
+                """),
             (BackgroundWork.ChannelVoiceOutbox, """
                 INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, native_scope_id, native_conversation_id, content, status)
                     VALUES (gen_random_uuid(), @owner, @account, gen_random_uuid(), gen_random_uuid(), 'server', 'room', 'Hello.', 'queued')
@@ -63,10 +72,9 @@ public sealed class BackgroundWorkWatchPostgreSqlTests
                 null, "UPDATE user_notification_events SET published_at=clock_timestamp()"),
             (BackgroundWork.Notifications, QuestionSql("- interval '1 second'"), QuestionSql("+ interval '1 hour'"),
                 "UPDATE pending_user_questions SET reminded_at=clock_timestamp()"),
-            (BackgroundWork.Notifications, """
-                INSERT INTO web_push_deliveries (event_id, subscription_id, owner_user_id, next_attempt_at)
-                    VALUES (1, gen_random_uuid(), @owner, clock_timestamp())
-                """, null, "UPDATE web_push_deliveries SET delivered_at=clock_timestamp()"),
+            (BackgroundWork.Notifications, QuestionSql("- interval '1 second'"), null, "UPDATE users SET state='disabled'"),
+            (BackgroundWork.Notifications, PushSql, null, "UPDATE web_push_deliveries SET delivered_at=clock_timestamp()"),
+            (BackgroundWork.Notifications, PushSql, null, "UPDATE users SET state='disabled'"),
         ];
         Assert.Equal(BackgroundWork.None, (await rows.LookAsync()).Waiting);
         foreach (var (work, waiting, notYet, ended) in kinds)
@@ -89,6 +97,17 @@ public sealed class BackgroundWorkWatchPostgreSqlTests
         static string OutboxSql(string available) => $"""
             INSERT INTO channel_outbox (id, owner_user_id, account_id, conversation_kind, native_conversation_id, content, status, available_at, source_event_id)
                 VALUES (gen_random_uuid(), @owner, @account, 'group', 'room', 'Hello.', 'queued', {available}, gen_random_uuid())
+            """;
+        static string FailedTurnSql(string mode, string ended) => $"""
+            WITH event AS (
+                INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind, native_conversation_id, native_user_id,
+                        native_message_id, content, status, channel_mode)
+                    VALUES (gen_random_uuid(), @owner, @account, 'message:{mode}', 'message', 'group', 'room', 'someone', '1', 'hello', 'admitted', '{mode}')
+                    RETURNING id)
+            INSERT INTO runs (id, owner_user_id, conversation_id, status, error, provider_id, provider_name, provider_type, provider_model,
+                    provider_request_timeout_seconds, execution_scope_id, created_at, started_at, completed_at, channel_origin_event_id)
+                SELECT gen_random_uuid(), @owner, gen_random_uuid(), 'failed', 'Refused.', gen_random_uuid(), 'Stub', 'llama.cpp', 'test-model',
+                        120, gen_random_uuid(), {ended}, {ended}, {ended}, event.id FROM event;
             """;
         static string QuestionSql(string due) => $"""
             INSERT INTO pending_user_questions (conversation_id, owner_user_id, run_id, tool_execution_id, reminder_due_at)
@@ -265,7 +284,7 @@ public sealed class BackgroundWorkWatchPostgreSqlTests
             await ExecuteAsync("""
                 DELETE FROM runs; DELETE FROM exec_jobs; DELETE FROM channel_inbound_events; DELETE FROM channel_outbox; DELETE FROM channel_voice_outbox;
                 DELETE FROM channel_topology_events; DELETE FROM user_notification_events; DELETE FROM pending_user_questions;
-                DELETE FROM web_push_deliveries; DELETE FROM channel_accounts;
+                DELETE FROM web_push_deliveries; DELETE FROM channel_accounts; UPDATE users SET state='active';
                 """);
             await AddAccountAsync();
         }

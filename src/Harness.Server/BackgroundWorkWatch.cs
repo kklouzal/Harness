@@ -162,7 +162,8 @@ internal sealed class BackgroundWorkWatch : BackgroundService
     }
 
     // Each question is one probe of the partial index that holds only waiting rows, so it costs the same with a million
-    // finished ones. PL/pgSQL keeps the plans for the connection. A mark is a digest of the row versions (xmin): it changes
+    // finished ones. Only a failed channel turn leaves nothing that waits: one that began and ended between two looks was
+    // never seen running, so those of the last minute without a report are asked for. PL/pgSQL keeps the plans for the connection. A mark is a digest of the row versions (xmin): it changes
     // with every committed write to those few configuration rows, whoever makes it.
     internal static readonly string FunctionSql = $"""
         CREATE OR REPLACE FUNCTION harness_background_work()
@@ -181,6 +182,13 @@ internal sealed class BackgroundWorkWatch : BackgroundService
                   + {Bit(BackgroundWork.ChannelOutbox, """
                         SELECT 1 FROM channel_outbox item WHERE item.status IN ('queued','sending')
                             AND (item.status='queued' AND item.available_at <= clock_timestamp() OR item.lease_until < clock_timestamp())
+                        UNION ALL
+                        SELECT 1 FROM runs run
+                        JOIN channel_inbound_events event ON event.id=run.channel_origin_event_id
+                            AND event.status='admitted' AND event.kind='message' AND event.channel_mode='text'
+                        WHERE run.status='failed' AND run.channel_origin_event_id IS NOT NULL
+                            AND COALESCE(run.completed_at, run.created_at) > clock_timestamp() - interval '1 minute'
+                            AND NOT EXISTS (SELECT 1 FROM channel_outbox report WHERE report.source_run_id=run.id AND report.source_run_sequence IS NULL)
                         """)}
                   + {Bit(BackgroundWork.ChannelVoiceOutbox, """
                         SELECT 1 FROM channel_voice_outbox item WHERE item.status IN ('queued','playing')
@@ -204,6 +212,7 @@ internal sealed class BackgroundWorkWatch : BackgroundService
                   + {Bit(BackgroundWork.DeviceJobs, "SELECT 1 FROM exec_jobs job WHERE job.device_id IS NOT NULL AND job.status='running'")}
                   + {Bit(BackgroundWork.Notifications, """
                         SELECT 1 FROM pending_user_questions question
+                        JOIN users account ON account.id=question.owner_user_id AND account.state='active'
                         WHERE question.reminded_at IS NULL AND question.reminder_due_at <= clock_timestamp()
                         UNION ALL
                         SELECT 1 FROM user_notification_events event
@@ -211,6 +220,7 @@ internal sealed class BackgroundWorkWatch : BackgroundService
                         WHERE event.published_at IS NULL
                         UNION ALL
                         SELECT 1 FROM web_push_deliveries delivery
+                        JOIN users account ON account.id=delivery.owner_user_id AND account.state='active'
                         WHERE delivery.delivered_at IS NULL AND delivery.abandoned_at IS NULL AND delivery.next_attempt_at <= clock_timestamp()
                         """)},
                     (SELECT md5(string_agg(account.id || account.state || account.role, ',' ORDER BY account.id)) FROM users account),
