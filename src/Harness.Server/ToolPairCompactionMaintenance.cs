@@ -228,8 +228,9 @@ internal sealed class ToolPairCompactionMaintenance(
                 .SelectCompletedToolPairsForMaintenance(units, cut)
                 .ToHashSet();
 
+            var summaryTokens = measurement is null ? 4 * SummaryTokens : SummaryTokens; // Bytes, for a native provider.
             var candidates = loaded.Tools
-                .Where(tool => eligible.Contains(tool.Id) && tool.PairSummary is null)
+                .Where(tool => eligible.Contains(tool.Id) && tool.PairSummary is null && pairWeights[tool.Id] > summaryTokens)
                 .OrderByDescending(tool => pairWeights[tool.Id])
                 .ThenBy(tool => tool.CreatedAt)
                 .ThenBy(tool => tool.Id)
@@ -239,8 +240,7 @@ internal sealed class ToolPairCompactionMaintenance(
             // makes it in one cut. Unless that failed the last time: then a pass gets below the trigger as far as it can, for
             // otherwise the context would only grow until no request fits.
             var targetTokens = TargetTokens(triggerTokens);
-            var summaryTokens = measurement is null ? 4 * SummaryTokens : SummaryTokens; // Bytes, for a native provider.
-            if (currentTokens - candidates.Sum(tool => Math.Max(0L, pairWeights[tool.Id] - summaryTokens)) > targetTokens)
+            if (currentTokens - candidates.Sum(tool => (long)pairWeights[tool.Id] - summaryTokens) > targetTokens)
             {
                 if (await ConversationMaintenanceFailures.ReadVersionAsync(_connectionString, ownerUserId, conversationId,
                         loaded.ScopeId, "conversation", cancellationToken) is null) candidates = [];
@@ -251,7 +251,6 @@ internal sealed class ToolPairCompactionMaintenance(
                 cancellationToken.ThrowIfCancellationRequested();
                 if (currentTokens <= targetTokens) break;
                 var rawCost = pairWeights[tool.Id];
-                if (rawCost == 0) continue;
 
                 string summary;
                 try

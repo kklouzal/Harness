@@ -33,6 +33,7 @@ public sealed class ToolPairAccountingTests
     public Task ResultsAreSummarizedAnywayWhenTheConversationsCompactionFailed() =>
         CheckAsync(assistantBytes: 11_000, resultBytes: 2_500, expectedSummaries: 2, compactionFailed: true);
 
+    // A result that is shorter than a summary is none that could help, whatever the text beside it takes.
     [PostgreSqlFact]
     public Task RetainedAssistantTextCannotMakeAnExpandingPairSummaryLookUseful() =>
         CheckAsync(assistantBytes: 20_000, resultBytes: 1, expectedSummaries: 0, compactionFailed: true);
