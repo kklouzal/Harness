@@ -65,6 +65,7 @@ import type { ComposerSessionState, QueueEdit } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
 import { applyAcceptedTurn, dispatchQueuedHead } from './queuedTurnDispatch.ts'
 import { beginTurnEdit, isEditableTurnMessage, turnEditPath, turnEditRequest, type TurnEdit } from './turnEdit.ts'
+import { branchPath, decodeBranch, isBranchableConversation } from './conversationBranch.ts'
 import { retryWhileSettling } from './settlingRetry.ts'
 import {
   commandExecutionPath,
@@ -2078,6 +2079,36 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
+  /** Branches the open chat at `message` and opens the new one, with the text of a person's message as its draft. */
+  const branchRequest = useRef<{ messageId: string; requestId: string } | null>(null)
+  const branchFrom = useStableCallback(async (message: Message) => {
+    const conversation = selectedConversation
+    if (!conversation || message.conversationId !== conversation.id || creatingConversationRef.current) return
+    const explicitNavigationGeneration = explicitNavigationGenerationRef.current
+    // Asking again after an answer that never arrived opens the branch that was made.
+    const request = branchRequest.current?.messageId === message.id ? branchRequest.current
+      : branchRequest.current = { messageId: message.id, requestId: createRequestId() }
+    creatingConversationRef.current = true
+    setCreatingConversation(true)
+    setChannelError('mutation', null)
+    try {
+      const branch = decodeBranch(await api<unknown>(branchPath(conversation.id), jsonRequest(request)), conversation.agentId)
+      branchRequest.current = null
+      directory.put(branch.conversation)
+      if (branch.draft !== null) {
+        const { id } = branch.conversation, content = branch.draft
+        setComposerDrafts((current) => setComposerDraft(current, id, content))
+        setStagedSkills(id, editedTurnSkills(message.skills).staged)
+      }
+      openCreatedConversation(explicitNavigationGeneration, branch.conversation.id)
+    } catch (reason) {
+      setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not branch the conversation.', { conversationId: conversation.id })
+    } finally {
+      creatingConversationRef.current = false
+      setCreatingConversation(false)
+    }
+  })
+
   // The list orders by the newest turn: a turn seen here moves its conversation up without reading it.
   useEffect(() => {
     if (!latestRun) return
@@ -3962,8 +3993,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           titleId="messages-title"
           disclosure={selectedConversation ? { name: 'Conversation controls', contents: 'the provider, model, thinking, subagents, node and MCP controls',
             open: showHeaderControls, setOpen: setShowHeaderControls } : undefined}
-          meta={selectedChannelConversation && <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
-            <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>}
+          meta={selectedChannelConversation ? <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
+            <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>
+            : selectedConversation?.branchedFrom && <span className="channel-conversation-note">Branched from{' '}
+              <button className="link-button" onClick={() => openConversation(selectedConversation.branchedFrom!.id)} type="button">{selectedConversation.branchedFrom.title}</button></span>}
           actions={selectedConversation ? (<>
             {/* Where the header has no room for every selection control (styles.css), those left out are in a sheet
                 behind this one button; else the button is hidden and the wrapper below lays them all out in the toolbar. */}
@@ -4148,6 +4181,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               activeQuestionId={activeQuestionId}
               answerQuestion={stableAnswerQuestion}
               assistantName={conversationAgentName}
+              branchFrom={creatingConversation || !selectedConversation || !isBranchableConversation(selectedConversation) ? null : branchFrom}
+              unsettledRunId={activeRun?.id ?? null}
               deferredQuestionIds={deferredQuestionIds}
               dismissQuestion={stableDismissQuestion}
               editTurn={activeRun || pendingCompaction || queueBlocksIdleActions || editedQueuedTurn || sendingTurnEdit

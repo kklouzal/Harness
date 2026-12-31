@@ -713,6 +713,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           activeQuestionId={answers && question.sentId !== question.pendingId ? question.pendingId : null}
           answerQuestion={answers ? answerQuestion : answerNothing}
           assistantName={assistantName}
+          branchFrom={null}
           deferredQuestionIds={deferredQuestionIds}
           dismissQuestion={answers ? dismissQuestion : undefined}
           editTurn={null}
