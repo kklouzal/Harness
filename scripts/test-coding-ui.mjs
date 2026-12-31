@@ -357,7 +357,7 @@ const codingSection = (state, conversationId) => {
   const items = state.checkpoints[conversationId] ?? []
   const mode = state.modes[conversationId] ?? { mode: entry.mode, revision: entry.modeRevision }
   return { projectId: entry.projectId, projectName: state.projects.find(item => item.id === entry.projectId).name, branch: entry.branchName,
-    base: 'main', mainCommit: sha('a'), mode: mode.mode, modeRevision: mode.revision, worktreeState: state.worktreeStates?.[conversationId] ?? 'present', syncOperation: null,
+    base: 'main', mainCommit: sha('a'), mode: mode.mode, modeRevision: mode.revision, worktreeState: state.worktreeStates?.[conversationId] ?? 'present', worktreeError: state.worktreeErrors?.[conversationId] ?? null, syncOperation: null,
     checkpointCount: items.length, latestCheckpoint: items[0] ?? null, pendingRewind: state.rewinds[conversationId] ?? null,
     buildRequested: mode.mode === 'plan' && state.buildRequests[conversationId] ? { questionId: state.buildRequests[conversationId] } : null,
     terminals: (state.terminals[conversationId] ?? []).map(item => ({ id: item.id, mode: item.mode, createdAt: item.createdAt, cleanupError: null })),
@@ -694,6 +694,22 @@ async function route(state, request) {
       return json({ error: 'Cannot rewind while the conversation\u2019s last turn is still settling (its changes are being committed); retry in a moment.',
         code: 'turn_settling' }, 409)
     }
+    // Branch (docs/coding.md "Branch a conversation"): the history up to the place; the worktree is made after the answer.
+    if (tail === 'branch' && method === 'POST') {
+      const request = body(), of = state.transcripts[id].messages, at = of.findIndex(item => item.id === request.messageId)
+      if (state.branchRefusal && !request.acceptFiles) return json(state.branchRefusal, 409)
+      const reply = at < 0 || of[at].role === 'assistant', branchId = uuid(700 + state.bodies.length), title = `${entry.title} (branch)`
+      const value = branch(branchId, entry.projectId, entry.agentId, title, 'add-the-coding-ui-branch-2000', { worktree: { state: 'pending', error: null }, lastActivityAt: stamp(55) })
+      state.projectConversations[entry.projectId].unshift(value)
+      const listed = { ...conversation(branchId, entry.agentId, title, entry.projectId), branchedFrom: { id, title: entry.title } }
+      state.agentConversations[entry.agentId].push(listed)
+      state.worktreeStates = { ...state.worktreeStates, [branchId]: 'pending' }
+      state.checkpoints[branchId] = [{ ...checkpoint(5, 'turn', runA, 'Branched here', 55, 0, 0, 0), branchStart: true }, ...state.checkpoints[id].slice(2)]
+      state.transcripts[branchId] = { runs: [], toolExecutions: [], messages: of.slice(0, at < 0 ? of.length : reply ? at + 1 : at)
+        .map((item, index) => ({ ...item, id: uuid(750 + index), conversationId: branchId })) }
+      state.branched = branchId
+      return json({ conversation: listed, draft: reply ? null : { content: of[at].content, skillIds: [] } }, 201)
+    }
     if (tail === 'coding') {
       if (!entry) return json({ error: 'Not a coding conversation.' }, 404)
       if (state.codingReadFailures[id] > 0) {
@@ -816,8 +832,8 @@ async function route(state, request) {
       const checkpointId = tail.split('/')[1]
       const item = state.checkpoints[id].find(value => value.id === checkpointId)
       const previous = state.checkpoints[id].find(value => value.sequence === item.sequence - 1)
-      // A turn commit or milestone is diffed from its parent commit (the whole turn); a step from the previous checkpoint.
-      const base = item.kind === 'turn' || item.kind === 'milestone' ? 'parent' : previous ? 'previous' : 'none'
+      // A turn commit or milestone is diffed from its parent commit (the whole turn); a step or a branch's start from the previous checkpoint.
+      const base = (item.kind === 'turn' || item.kind === 'milestone') && !item.branchStart ? 'parent' : previous ? 'previous' : 'none'
       return json({ checkpoint: item, base, from: base === 'previous' ? previous.id : null,
         fromCommit: base === 'parent' ? sha('f') : base === 'previous' ? previous.commit : null, diff: patch, truncated: false })
     }
@@ -1598,7 +1614,7 @@ try {
       await inspector.getByText('This milestone was saved outside any turn, so only its files can be restored.').waitFor()
       await inspector.getByText('Changes in this milestone').waitFor()
       assert.equal(await inspector.getByRole('button', { name: 'Rewind files & conversation' }).count(), 0)
-      await inspector.getByRole('button', { name: 'Fork new conversation' }).waitFor()
+      await inspector.getByRole('button', { name: 'New conversation with these files' }).waitFor()
       await inspector.getByRole('button', { name: 'Rewind files only' }).click()
       const dialog = page.getByRole('dialog', { name: 'Rewind to this checkpoint' })
       await dialog.getByText('Milestone #7', { exact: false }).waitFor()
@@ -2281,6 +2297,89 @@ try {
     await context.close()
   })
 
+  // 3d2. Branch in a project: the button of chats, the question when files cannot be restored, and the files that follow the answer.
+  for (const [size, viewport, theme] of [['desktop', { width: 1440, height: 900 }, 'dark'], ['phone', { width: 390, height: 844 }, 'light']]) sections.add(async () => {
+    const { context, page, state, emitState, shot, overflow } = await open({ navigation: coding, viewport, theme, setup: value => {
+      const of = (n, role, content) => ({ id: uuid(840 + n), conversationId: c1, runId: n < 3 ? runA : runB, runSequence: role === 'user' ? 0 : 2, role, content, createdAt: stamp(15 + n) })
+      value.transcripts[c1] = { toolExecutions: [], runs: [runOf(runA, c1, 'succeeded', 15), runOf(runB, c1, 'succeeded', 25)], messages: [of(1, 'user', 'Add the coding rail.'),
+        of(2, 'assistant', 'The rail is there.'), of(3, 'user', 'Wire the inspector panes.'), of(4, 'assistant', 'The panes are wired.')] }
+    } })
+    const bar = page.locator('.coding-bar'), inspector = page.locator('.coding-inspector')
+    const posted = () => state.bodies.filter(item => item.path.endsWith('/branch')).map(item => item.body)
+    const title = name => page.locator('#messages-title', { hasText: name }).waitFor()
+    const composer = page.getByLabel('New user message')
+    await title('Add the coding UI')
+    await emitState(c1, agentA)
+    await check(`${size}: Branch at a reply asks before files are left out; Cancel creates nothing and returns to the button`, async () => {
+      state.branchRefusal = { code: 'files_differ', error: 'A large file changed since this message and no checkpoint holds it, so the branch would start without it: model.bin.' }
+      const button = page.getByRole('button', { name: 'Branch from this reply', exact: true }).first()
+      await button.focus()
+      await page.keyboard.press('Enter')
+      const dialog = page.getByRole('dialog', { name: 'Branch without all the files?' })
+      await dialog.getByText('the branch would start without it: model.bin.', { exact: false }).waitFor()
+      assert.equal(await dialog.getByRole('button', { name: 'Cancel' }).evaluate(element => element === document.activeElement), true)
+      assert.equal((await overflow()).scroll, 0)
+      await shot(`${size}-branch-question`)
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'detached' })
+      assert.equal(await button.evaluate(element => element === document.activeElement), true)
+      assert.equal(state.branched, undefined)
+    })
+    await check(`${size}: Branch anyway opens the branch in the project, which can be read while its files are prepared`, async () => {
+      await page.getByRole('button', { name: 'Branch from this message', exact: true }).nth(1).click()
+      await page.getByRole('dialog', { name: 'Branch without all the files?' }).getByRole('button', { name: 'Branch anyway' }).click()
+      await title('Add the coding UI (branch)')
+      assert.deepEqual(posted().map(({ messageId, acceptFiles }) => [messageId, acceptFiles]), [[uuid(842), false], [uuid(843), false], [uuid(843), true]])
+      assert.equal(posted()[1].requestId, posted()[2].requestId)
+      assert.equal(await composer.inputValue(), 'Wire the inspector panes.')
+      await page.getByText('Branched from').getByRole('button', { name: 'Add the coding UI', exact: true }).waitFor()
+      await emitState(state.branched, agentA)
+      await bar.getByRole('status').filter({ hasText: 'Preparing the files… You can write your message already.' }).waitFor()
+      await page.getByText('The rail is there.').waitFor()
+      assert.equal(await page.getByText('The panes are wired.').count(), 0)
+      assert.equal((await overflow()).scroll, 0)
+      await shot(`${size}-branch-preparing`)
+    })
+    await check(`${size}: a failed preparation says why; then the files are there and Checkpoints shows where the branch started`, async () => {
+      state.worktreeErrors = { [state.branched]: 'The execution environment could not start.' }
+      await emitState(state.branched, agentA)
+      await bar.getByText('The files are not ready: The execution environment could not start. Harness tries again before the next turn.').waitFor()
+      if (size === 'desktop') {
+        const row = page.locator('.coding-row').filter({ hasText: 'Add the coding UI (branch)' })
+        assert.deepEqual([await row.getByText('Files not ready').count(), await row.getByText('Preparing the files…').count()], [1, 0])
+      }
+      await shot(`${size}-branch-failed`)
+      state.worktreeErrors = {}
+      state.worktreeStates[state.branched] = 'present'
+      state.projectConversations[p1][0].worktree.state = 'present'
+      await emitState(state.branched, agentA)
+      await bar.getByText(/files are not ready|Preparing the files/).waitFor({ state: 'detached' })
+      if (size === 'phone') await inspector.getByRole('button', { name: /open the coding inspector/ }).click()
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      const start = inspector.getByRole('button', { name: /^Branched here #5/ })
+      await start.click()
+      assert.equal(await inspector.locator('.checkpoint-group').first().locator('.checkpoint-items > li').count(), 1)
+      await inspector.getByText('Changes since the previous checkpoint').waitFor()
+      assert.equal((await overflow()).scroll, 0)
+      await shot(`${size}-branch-checkpoints`)
+    })
+    await check(`${size}: Branch at a checkpoint takes the messages along; its refusal is shown there`, async () => {
+      state.branchRefusal = { code: 'conversation_busy', error: 'That turn is still running. Branch at an earlier message, or when it has ended.' }
+      const row = inspector.locator('.checkpoint-item[data-open]')
+      await row.getByRole('button', { name: 'Branch', exact: true }).click()
+      await row.getByRole('alert').filter({ hasText: 'That turn is still running.' }).waitFor()
+      state.branchRefusal = null
+      const from = state.branched
+      await row.getByRole('button', { name: 'Branch', exact: true }).click()
+      await title('Add the coding UI (branch) (branch)')
+      assert.notEqual(state.branched, from)
+      assert.deepEqual([posted().at(-1).checkpointId, posted().at(-1).messageId], [uuid(105), undefined])
+      assert.equal(await composer.inputValue(), '')
+    })
+    await check(`${size}: no unexpected requests or page errors (branch)`, () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
   // 3e. An archived conversation (maintenance removed its worktree and moved its branch to the archive ref):
   // the coding views say so instead of reading the live tree or the branch, and the checkpoint history stays.
   sections.add(async () => {
@@ -2874,8 +2973,9 @@ try {
       await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
       await inspector.getByRole('button', { name: /Turn commit #2/ }).click()
       assert.equal(await inspector.getByRole('button', { name: 'Rewind files only' }).isDisabled(), true)
-      assert.equal(await inspector.getByRole('button', { name: 'Fork new conversation' }).isDisabled(), true)
-      await inspector.getByText('Rewinds, forks and checkpoint diffs are available again when the share answers.').waitFor()
+      assert.equal(await inspector.getByRole('button', { name: 'Branch', exact: true }).isDisabled(), true)
+      assert.equal(await inspector.getByRole('button', { name: 'New conversation with these files' }).isDisabled(), true)
+      await inspector.getByText('Rewinds, branches and checkpoint diffs are available again when the share answers.').waitFor()
       await inspector.getByRole('tab', { name: /^Terminal/ }).click()
       assert.equal(await inspector.getByRole('button', { name: 'New terminal' }).isDisabled(), true)
       const treeReads = state.requests.filter(r => r.path.endsWith('/diff') || r.path.endsWith('/files') || r.path.endsWith('/file'))

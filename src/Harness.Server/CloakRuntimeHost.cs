@@ -519,6 +519,8 @@ internal sealed class CloakRuntimeHost(
     private readonly Dictionary<Guid, VoiceMetadataCatalog> _voiceMetadata = [];
     private readonly Dictionary<Guid, RetryState> _retries = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _permissionWarnings = [];
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid,
+        (ChannelAccountContext Connection, Dictionary<string, ScopePermission> Scopes)> _scopePermissions = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _forumWarnings = [];
     private readonly Dictionary<Guid, HashSet<string>> _forumTargetKeys = [];
     private readonly Dictionary<Guid, string> _attachmentWarnings = [];
@@ -743,6 +745,8 @@ internal sealed class CloakRuntimeHost(
     // missing channel names, which a background worker fills in.
     private async Task AccountReadyAsync(Guid accountId)
     {
+        // The bridge drops the targets it is sent while it still logs in: they are sent again now.
+        wakeSignal.Signal();
         cardWake?.AccountConnected(accountId);
         if (nameBackfill is not null)
         {
@@ -1051,13 +1055,15 @@ internal sealed class CloakRuntimeHost(
         {
             while (!stoppingToken.IsCancellationRequested)
             {
+                var failed = false;
                 try { await SynchronizeAsync(stoppingToken); }
                 catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
                 {
+                    failed = true;
                     if (logger.IsEnabled(LogLevel.Warning))
                         logger.LogWarning(exception, "Cloak account synchronization failed");
                 }
-                await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken);
+                await WaitForWorkAsync(failed, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
@@ -1106,6 +1112,25 @@ internal sealed class CloakRuntimeHost(
             catch (Exception failure) { failures.Add(failure); }
             if (failures.Count > 0)
                 throw new AggregateException("Cloak shutdown completed independent cleanup attempts, but retained owners remain unconfirmed.", failures);
+        }
+    }
+
+    // A changed connection, binding or account signals. Otherwise a pass is due after one that failed, and for what only this
+    // process sees: a bridge that ended or is still to be cleaned up, and one that waits to be started again.
+    private async Task WaitForWorkAsync(bool failed, CancellationToken cancellationToken)
+    {
+        var since = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (!await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken))
+        {
+            if (failed || spools.HasClosedAccounts
+                || System.Diagnostics.Stopwatch.GetElapsedTime(since) >= wakeSignal.Idle(TimeSpan.Zero)) return;
+            await _gate.WaitAsync(cancellationToken);
+            try
+            {
+                if (_retries.Count > 0 || _running.Values.Any(running =>
+                        running.Stopping || !running.Process.IsAcceptingOperations || running.Process.HasExited)) return;
+            }
+            finally { _gate.Release(); }
         }
     }
 
@@ -1489,8 +1514,8 @@ internal sealed class CloakRuntimeHost(
                     try { ObserveVoiceScopeAuthorityLocked(account, revision, serverId!, viewText && voiceListen, observedAt); }
                     finally { _gate.Release(); }
                     if (observedAt is { } at)
-                        await ChannelNativeAvailability.ApplyScopePermissionObservationAsync(
-                            _connectionString, account.Id, serverId!, viewText, at, CancellationToken.None);
+                        await ObserveScopePermissionAsync(account, serverId!, viewText, at);
+                    bool changed;
                     await _gate.WaitAsync();
                     try
                     {
@@ -1499,7 +1524,7 @@ internal sealed class CloakRuntimeHost(
                         if (viewText && messageSend && embedLink && uploadFile
                             && sendInThread && reactionAdd
                             && messageReadHistory && commands && voiceConnect && voiceListen && voiceSpeak)
-                            warnings.Remove(serverId!);
+                            changed = warnings.Remove(serverId!);
                         else
                         {
                             var missing = new List<string>(11);
@@ -1514,13 +1539,15 @@ internal sealed class CloakRuntimeHost(
                             if (!voiceConnect) missing.Add("voice_connect");
                             if (!voiceListen) missing.Add("voice_listen");
                             if (!voiceSpeak) missing.Add("voice_speak");
-                            warnings[serverId!] =
-                                $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
+                            var warning = $"Cloak server {serverId} has not granted: {string.Join(", ", missing)}.";
+                            changed = !warnings.TryGetValue(serverId!, out var current) || current != warning;
+                            warnings[serverId!] = warning;
                         }
                     }
                     finally { _gate.Release(); }
-                    await PersistRuntimeWarningAsync(
-                        account, CancellationToken.None);
+                    if (changed)
+                        await PersistRuntimeWarningAsync(
+                            account, CancellationToken.None);
                     break;
                 }
             case "inbound":
@@ -1535,6 +1562,7 @@ internal sealed class CloakRuntimeHost(
             case "binding_visibility":
                 {
                     var snapshot = CloakBindingVisibilityMapper.Parse(value);
+                    await SettleScopePermissionsAsync(account, snapshot);
                     await ApplyBindingVisibilityAsync(
                         _connectionString, account, snapshot,
                         CancellationToken.None);
@@ -2169,6 +2197,57 @@ internal sealed class CloakRuntimeHost(
                 item.Value.Overflowed));
     }
 
+    // The bridge repeats every server's permissions about once a second. A repeat changes no fact, and writing it would
+    // rewrite the permission and every text binding of that server, so only a change is written.
+    private async Task ObserveScopePermissionAsync(ChannelAccountContext account, string scope, bool viewText, DateTime observedAt)
+    {
+        var scopes = ScopePermissions(account);
+        if (scopes.TryGetValue(scope, out var last))
+        {
+            if (observedAt <= last.ObservedAt) return; // As the stored fact: only a newer observation counts.
+            if (viewText == last.ViewText)
+            {
+                scopes[scope] = last with { ObservedAt = observedAt, Stored = false };
+                return;
+            }
+            scopes.Remove(scope); // Unknown until the write has succeeded.
+        }
+        await StoreScopePermissionAsync(account, scopes, scope, viewText, observedAt);
+    }
+
+    // A visibility snapshot can also deny a server's view permission, and it can be older than a repeat that was not
+    // written. That repeat is written first, so the stored fact refuses the older denial; a newer denial makes the next
+    // permissions line a change again.
+    private async Task SettleScopePermissionsAsync(ChannelAccountContext account, CloakBindingVisibilitySnapshot snapshot)
+    {
+        var scopes = ScopePermissions(account);
+        foreach (var scope in snapshot.Observations.Where(observation => observation.Reason == "view_permission_missing")
+                     .Select(observation => observation.ScopeId).OfType<string>().Distinct(StringComparer.Ordinal).ToArray())
+        {
+            if (!scopes.TryGetValue(scope, out var last)) continue;
+            if (last.ObservedAt < snapshot.ObservedAt) scopes.Remove(scope);
+            else if (!last.Stored) await StoreScopePermissionAsync(account, scopes, scope, last.ViewText, last.ObservedAt);
+        }
+    }
+
+    private async Task StoreScopePermissionAsync(ChannelAccountContext account, Dictionary<string, ScopePermission> scopes,
+        string scope, bool viewText, DateTime observedAt)
+    {
+        await ChannelNativeAvailability.ApplyScopePermissionObservationAsync(
+            _connectionString, account.Id, scope, viewText, observedAt, CancellationToken.None);
+        scopes[scope] = new(viewText, observedAt, Stored: true);
+    }
+
+    // Read and changed only by the account's own bridge reader, one line at a time. A bridge started later has a context of
+    // its own and starts with nothing known.
+    private Dictionary<string, ScopePermission> ScopePermissions(ChannelAccountContext account)
+    {
+        if (_scopePermissions.TryGetValue(account.Id, out var known) && ReferenceEquals(known.Connection, account)) return known.Scopes;
+        var scopes = new Dictionary<string, ScopePermission>(StringComparer.Ordinal);
+        _scopePermissions[account.Id] = (account, scopes);
+        return scopes;
+    }
+
     internal static async Task ApplyBindingVisibilityAsync(
         string connectionString,
         ChannelAccountContext account,
@@ -2615,6 +2694,9 @@ internal sealed class CloakRuntimeHost(
         var jitter = 0.8 + (uint)accountId.GetHashCode() % 401 / 1_000d;
         return (count, TimeSpan.FromSeconds(baselineSeconds * jitter));
     }
+
+    // What a bridge last said about one server's view permission, and whether that very observation is stored.
+    private sealed record ScopePermission(bool ViewText, DateTime ObservedAt, bool Stored);
 
     private sealed record RunningAccount(
         Guid AccountId,

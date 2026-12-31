@@ -12,7 +12,7 @@
 
 | Key | Compose environment override | Meaning |
 | --- | --- | --- |
-| `ConnectionStrings:Postgres` | fixed to the Compose PostgreSQL service | PostgreSQL connection string |
+| `ConnectionStrings:Postgres` | fixed to the Compose PostgreSQL service | PostgreSQL connection string; what Harness adds to it is under [Database connections](#database-connections) |
 | `ConnectionStrings:PostgresMigration` | fixed to the Compose PostgreSQL service, `migrate-schema` only | the `--migrate` job's connection, as the role that owns the schema; falls back to `ConnectionStrings:Postgres`. Kubernetes gives it its own Secret, so the serving login cannot change the schema ([Private data](architecture.md#private-data)) |
 | `ApiAccess:ProxyKey` | `HARNESS_PROXY_KEY` (required; also given to the web container) | web proxy key: every API request except the health probes must carry it as `X-Harness-Proxy-Key`; required, 32–512 characters of `A-Z a-z 0-9 + / = _ -` ([Trust boundaries](architecture.md#trust-boundaries)) |
 | `ApiAccess:AllowedHosts` | `HARNESS_ALLOWED_HOSTS` (optional) | further hostnames the owner API accepts in `Host`, as a comma-, semicolon- or space-separated list or a configuration array. Loopback names and the managed HTTPS hostname are always accepted; add the address or name you use when binding Compose to a LAN address ([Trust boundaries](architecture.md#trust-boundaries)) |
@@ -169,6 +169,17 @@ collection and response-authority contract.
 ## Logging
 
 Every mode of the server image (the server, and an owner Pod's execution and native-worker containers) loads [`appsettings.json`](../src/Harness.Server/appsettings.json): Harness categories log at `Information`, while ASP.NET Core request/endpoint/result logging is limited to `Warning`. Kubelet and Docker rotate container logs by size, so per-request entries for health, readiness and owner Pod probes would otherwise displace actual warnings within hours. Outbound provider `HttpClient` start/end/failure entries stay at `Information` because they are the only log trace of some transport outages; durable run, maintenance and index records remain the authoritative failure state. Raise a category temporarily with the standard override, for example `Logging__LogLevel__Microsoft.AspNetCore=Information`, rather than editing the image.
+
+## Database connections
+
+Harness adds these settings to `ConnectionStrings:Postgres` ([`DatabaseConnections.cs`](../src/Harness.Server/DatabaseConnections.cs)). One that the connection string already has is left as it is.
+
+| Setting | Why |
+| --- | --- |
+| `Options=-c jit=off -c random_page_cost=1.1` | PostgreSQL's defaults suit long reports on rotating disks. Harness's statements are short: compiling one took 18 ms where running it took 1.5. Options of your own are added after these, so `-c jit=on` turns it back on |
+| `Maximum Pool Size=90` | stays below PostgreSQL's default of 100 connections, three of them reserved: a request at the limit waits for a free one (as long as `Timeout` allows: 15 s, in Compose 3 s) instead of being refused |
+
+The database server itself needs no settings beyond PostgreSQL's defaults, but its container needs more shared memory than Docker's 64 MB when many connections are busy: Compose and the k3s installation give it 256 MB. A larger `shared_buffers` (512 MB instead of 128) saved about 2 % of the database's time on production-like data that fits into the machine's memory, and takes that memory from everything else on a small machine.
 
 ## Secrets and safe inspection
 

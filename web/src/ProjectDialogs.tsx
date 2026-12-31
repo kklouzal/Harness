@@ -555,14 +555,14 @@ export function CodingConversationDialog({ execution, project, agents, defaultAg
   }
   return <><Dialog busy={busy} description={`In ${project.name}`} size="small"
     onClose={() => leave(close)}
-    title={fork ? 'Fork a new conversation' : 'New coding conversation'}
+    title={fork ? 'New conversation with these files' : 'New coding conversation'}
     footer={<>
       <button className="secondary-button" disabled={busy} onClick={() => paused ? leave(close) : close()} type="button">Cancel</button>
       <button className="primary-button" disabled={busy || paused || !hasAgent} form={formId} type="submit">{busy ? 'Creating…' : 'Create conversation'}</button>
     </>}>
     <form className="dialog-form" id={formId} onSubmit={event => void keepingFocus(submit, { preventScroll: true })(event)}>
       {execution.unsupported && (fork
-        ? <p className="coding-notice warning compact" role="alert">You can save a fork, but its worktree and commands need an installation that can run Git.</p>
+        ? <p className="coding-notice warning compact" role="alert">You can create it, but its files and commands need an installation that can run Git.</p>
         : <PausedCreation execution={execution} message="This installation cannot start a new branch." />)}
       <label>Title
         <input data-autofocus disabled={busy} maxLength={MAX_CODING_TITLE_LENGTH} onChange={event => setTitle(event.target.value)}

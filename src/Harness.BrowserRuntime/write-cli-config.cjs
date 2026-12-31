@@ -6,6 +6,12 @@
 // for each open browser). Turning those features off needs --disable-features, and Chromium honours only the last
 // such switch, so the list Playwright passes itself has to be repeated in full. It is taken from the pinned
 // Playwright, by letting it start a stand-in that records its arguments instead of a browser.
+//
+// timeouts.settle: after a click, a script or a submit the CLI waits this long for requests the action causes, waits for
+// those (up to 5 s), and then waits this long again. Its default of 500 ms was half or more of most actions. The agent
+// mostly looks at the page in its next response, a second or more later, and then sees the same with either value. A call
+// asked for in the same response comes right after it, so Harness holds that one back for the difference
+// (PlaywrightPageTool.SettledAfterAction): change the two together.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -25,7 +31,7 @@ async function main() {
     const lists = fs.readFileSync(recorded, 'utf8').split('\n').filter(argument => argument.startsWith(option));
     assert.equal(lists.length, 1, 'Playwright no longer passes exactly one --disable-features list; review this file');
     const args = [[lists[0], ...unusedFeatures].join(',')];
-    fs.writeFileSync(path.join(__dirname, 'cli.config.json'), JSON.stringify({ browser: { launchOptions: { args } } }, null, 2) + '\n');
+    fs.writeFileSync(path.join(__dirname, 'cli.config.json'), JSON.stringify({ browser: { launchOptions: { args } }, timeouts: { settle: 200 } }, null, 2) + '\n');
   } finally {
     fs.rmSync(directory, { recursive: true });
   }

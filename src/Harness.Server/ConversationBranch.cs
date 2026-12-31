@@ -1,11 +1,14 @@
 using Npgsql;
 using NpgsqlTypes;
 
-internal enum ConversationBranchStatus { Created, Replayed, NotFound, NotBranchable, Busy, RequestConflict, Changed }
+internal enum ConversationBranchStatus { Created, Replayed, NotFound, NotBranchable, Busy, RequestConflict, Changed, FilesDiffer }
 
 /// <summary>What the branch's composer starts with after branching at a person's message: that message, not sent. Its files are
 /// staged in the new conversation already.</summary>
 internal sealed record ConversationBranchDraft(string Content, IReadOnlyList<Guid> SkillIds);
+
+/// <summary>Where to branch: at a message, or in a project conversation at one of its checkpoints.</summary>
+internal sealed record BranchPlace(Guid? Message, Guid? Checkpoint);
 
 internal sealed record ConversationBranchOutcome(ConversationBranchStatus Status, Guid? ConversationId = null,
     ConversationBranchDraft? Draft = null, string? Message = null);
@@ -16,8 +19,10 @@ internal sealed record ConversationBranchOutcome(ConversationBranchStatus Status
 /// The visible history up to there is copied in one transaction (<see cref="ConversationBranchCopy"/>), with the summary, the
 /// context frames and the settings a turn at that point had, so the branch's first request starts with the bytes the original
 /// sent and the provider's prompt cache serves them. Nothing that runs, waits or is bound to the original is copied.
+/// A project conversation's branch also gets the files of that point, in a worktree and on a git branch of its own
+/// (<see cref="CodingService.PrepareBranchAsync"/>); there the point can also be a checkpoint.
 /// </summary>
-internal sealed class ConversationBranchService(IConfiguration configuration)
+internal sealed class ConversationBranchService(IConfiguration configuration, CodingService? coding = null)
 {
     internal const int MaximumTitleLength = 200;
 
@@ -27,15 +32,35 @@ internal sealed class ConversationBranchService(IConfiguration configuration)
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    internal async Task<ConversationBranchOutcome> BranchAsync(Guid owner, Guid conversation, Guid message, string? requestId,
-        CancellationToken cancellationToken)
+    internal Task<ConversationBranchOutcome> BranchAsync(Guid owner, Guid conversation, Guid message, string? requestId,
+        CancellationToken cancellationToken) => BranchAsync(owner, conversation, new BranchPlace(message, null), requestId, false, cancellationToken);
+
+    /// <param name="acceptFiles">The person was told that the files of the point cannot be restored exactly, and goes on.</param>
+    internal async Task<ConversationBranchOutcome> BranchAsync(Guid owner, Guid conversation, BranchPlace place, string? requestId,
+        bool acceptFiles, CancellationToken cancellationToken)
     {
-        try { return await BranchOnceAsync(owner, conversation, message, requestId, cancellationToken); }
+        try
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                var start = await StartAsync(owner, conversation, place, requestId, cancellationToken);
+                if (start?.Differs is { } differs && !acceptFiles) return new(ConversationBranchStatus.FilesDiffer, Message: differs);
+                var (outcome, moved) = await BranchOnceAsync(owner, conversation, place, requestId, start, cancellationToken);
+                if (!moved)
+                {
+                    if (outcome.Status is ConversationBranchStatus.Created or ConversationBranchStatus.Replayed && start is not null)
+                        coding!.PrepareWorktree(owner, outcome.ConversationId!.Value);
+                    return outcome;
+                }
+                // The conversation went on between its files and its history.
+                if (attempt == 3) return Changed;
+            }
+        }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation
             && exception.ConstraintName == "conversations_branch_request_idx")
         {
             // The same request, sent twice at once: the other one made the branch.
-            return await BranchOnceAsync(owner, conversation, message, requestId, cancellationToken);
+            return (await BranchOnceAsync(owner, conversation, place, requestId, null, cancellationToken)).Outcome;
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.ForeignKeyViolation
             && exception.ConstraintName == "conversations_provider_fkey")
@@ -46,19 +71,57 @@ internal sealed class ConversationBranchService(IConfiguration configuration)
         catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.ForeignKeyViolation
             or PostgresErrorCodes.DeadlockDetected)
         {
-            return new(ConversationBranchStatus.Changed,
-                Message: "The conversation, or something it uses, was changed or deleted meanwhile. Nothing was created; try again.");
+            return Changed;
         }
     }
 
-    private async Task<ConversationBranchOutcome> BranchOnceAsync(Guid owner, Guid conversation, Guid message, string? requestId,
-        CancellationToken cancellationToken)
+    private static readonly ConversationBranchOutcome Changed = new(ConversationBranchStatus.Changed,
+        Message: "The conversation, or something it uses, was changed or deleted meanwhile. Nothing was created; try again.");
+
+    // A project conversation's files at the point, before any lock: git may have to start the environment. Null for a chat, and
+    // when the answer needs no files (a repeated request, a refusal).
+    private async Task<BranchStart?> StartAsync(Guid owner, Guid conversation, BranchPlace place, string? requestId, CancellationToken cancellationToken)
+    {
+        if (coding is null) return null;
+        ConversationBranchPoint point;
+        await using (var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken))
+        {
+            await using (var project = new NpgsqlCommand("""
+                SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation AND owner_user_id=@owner
+                    AND NOT EXISTS(SELECT 1 FROM team_members member WHERE member.conversation_id=@conversation);
+                """, ownerDb.Connection, ownerDb.Transaction))
+            {
+                project.Parameters.AddWithValue("conversation", conversation);
+                project.Parameters.AddWithValue("owner", owner);
+                if (await project.ExecuteScalarAsync(cancellationToken) is null) return null;
+            }
+            if (requestId is not null && await ExistingAsync(ownerDb.Connection, ownerDb.Transaction, owner, requestId, cancellationToken) is not null
+                || await PointAsync(ownerDb.Connection, ownerDb.Transaction, owner, conversation, place, cancellationToken) is not { } found
+                || Refusal(place, found) is not null) return null;
+            point = found;
+        }
+        return await coding.PrepareBranchAsync(owner, conversation, point, cancellationToken);
+    }
+
+    private static ConversationBranchOutcome? Refusal(BranchPlace place, ConversationBranchPoint? point) =>
+        point is null ? place.Checkpoint is null ? new(ConversationBranchStatus.NotFound, Message: "That message is not part of this conversation.")
+            : new(ConversationBranchStatus.NotBranchable, Message:
+                "That checkpoint is not one of this conversation's own turns. Start a new conversation with its files instead.")
+        : point.Hidden ? new(ConversationBranchStatus.NotBranchable, Message: $"That {(point.CheckpointId is null ? "message" : "turn")} is hidden by a rewind.")
+        : point.FromHarness ? new(ConversationBranchStatus.NotBranchable, Message: "Harness wrote that message; branch at a message of yours or at a reply.")
+        : point.RunStatus is "queued" or "running"
+            ? new(ConversationBranchStatus.Busy, Message: "That turn is still running. Branch at an earlier message, or when it has ended.") : null;
+
+    // Moved: the project conversation's files are no longer those of start, or it became a project conversation meanwhile.
+    private async Task<(ConversationBranchOutcome Outcome, bool Moved)> BranchOnceAsync(Guid owner, Guid conversation, BranchPlace place,
+        string? requestId, BranchStart? start, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         // SHARE: a new turn, a rewind or the deletion of the original waits for the copy.
         string title;
+        bool project;
         await using (var lockRow = new NpgsqlCommand("""
             SELECT c.title, EXISTS(SELECT 1 FROM team_members member WHERE member.conversation_id=c.id),
                    EXISTS(SELECT 1 FROM coding_conversations coding WHERE coding.conversation_id=c.id)
@@ -68,30 +131,25 @@ internal sealed class ConversationBranchService(IConfiguration configuration)
             lockRow.Parameters.AddWithValue("conversation", conversation);
             lockRow.Parameters.AddWithValue("owner", owner);
             await using var reader = await lockRow.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return new(ConversationBranchStatus.NotFound);
+            if (!await reader.ReadAsync(cancellationToken)) return (new(ConversationBranchStatus.NotFound), false);
             if (reader.GetBoolean(1))
-                return new(ConversationBranchStatus.NotBranchable, Message: "This is a subagent's transcript; branch the conversation it works for.");
-            if (reader.GetBoolean(2))
-                return new(ConversationBranchStatus.NotBranchable, Message:
-                    "A project conversation cannot be branched with its messages yet. Start a new conversation from one of its checkpoints instead (Checkpoints, Fork new conversation).");
+                return (new(ConversationBranchStatus.NotBranchable, Message: "This is a subagent's transcript; branch the conversation it works for."), false);
             title = reader.GetString(0);
+            project = reader.GetBoolean(2);
         }
-        var point = await PointAsync(connection, transaction, owner, conversation, message, cancellationToken);
+        var point = await PointAsync(connection, transaction, owner, conversation, place, cancellationToken);
         if (requestId is not null && await ExistingAsync(connection, transaction, owner, requestId, cancellationToken) is { } existing)
-            return existing.Message != message || existing.Source is { } source && source != conversation
+            return (existing.Message != (place.Message ?? point?.MessageId ?? existing.Message) || existing.Source is { } source && source != conversation
                 ? new(ConversationBranchStatus.RequestConflict, Message: "This requestId already made another branch.")
                 : new(ConversationBranchStatus.Replayed, existing.Conversation,
-                    point is null ? null : await DraftAsync(connection, transaction, point, cancellationToken));
-        if (point is null)
-            return new(ConversationBranchStatus.NotFound, Message: "That message is not part of this conversation.");
-        if (point.Hidden)
-            return new(ConversationBranchStatus.NotBranchable, Message: "That message is hidden by a rewind.");
-        if (point.FromHarness)
-            return new(ConversationBranchStatus.NotBranchable, Message: "Harness wrote that message; branch at a message of yours or at a reply.");
-        if (point.RunStatus is "queued" or "running")
-            return new(ConversationBranchStatus.Busy, Message: "That turn is still running. Branch at an earlier message, or when it has ended.");
+                    point is null ? null : await DraftAsync(connection, transaction, point, cancellationToken)), false);
+        if (Refusal(place, point) is { } refusal) return (refusal, false);
+        if (point is null) throw new InvalidOperationException("A missing branch point was not refused.");
+        if (project ? start is null || start.Point != await BranchPointFiles.ReadAsync(connection, transaction, conversation, point, cancellationToken)
+            : start is not null) return (Changed, true);
 
         var branch = Guid.NewGuid();
+        var branchTitle = await TitleAsync(connection, transaction, owner, title, cancellationToken);
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id, selected_model, reasoning_effort,
                 default_node_id, subagent_number, branched_from_conversation_id, branched_from_message_id, branch_request_id)
@@ -103,15 +161,19 @@ internal sealed class ConversationBranchService(IConfiguration configuration)
             insert.Parameters.AddWithValue("branch", branch);
             insert.Parameters.AddWithValue("conversation", conversation);
             insert.Parameters.AddWithValue("owner", owner);
-            insert.Parameters.AddWithValue("message", message);
+            insert.Parameters.AddWithValue("message", point.MessageId);
             insert.Parameters.Add("request", NpgsqlDbType.Text).Value = (object?)requestId ?? DBNull.Value;
-            insert.Parameters.AddWithValue("title", await TitleAsync(connection, transaction, owner, title, cancellationToken));
+            insert.Parameters.AddWithValue("title", branchTitle);
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
-        await ConversationBranchCopy.CopyAsync(connection, transaction, owner, conversation, branch, point, CopyTimeoutSeconds, cancellationToken);
+        if (start is not null && !await CodingService.InsertBranchAsync(connection, transaction, owner, conversation, branch, branchTitle, start, cancellationToken))
+            return (new(ConversationBranchStatus.Changed, Message: "The project takes no new conversation now: it is being created or deleted."), false);
+        await ConversationBranchCopy.CopyAsync(connection, transaction, owner, conversation, branch, point, start?.Point.Before, CopyTimeoutSeconds,
+            cancellationToken);
+        if (start is not null) await CodingService.RecordBranchStartAsync(connection, transaction, branch, start, cancellationToken);
         var draft = await DraftAsync(connection, transaction, point, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return new(ConversationBranchStatus.Created, branch, draft);
+        return (new(ConversationBranchStatus.Created, branch, draft), false);
     }
 
     /// <summary>"Title (branch)", then "Title (branch 2)" and so on, also for a branch of a branch.</summary>
@@ -156,6 +218,42 @@ internal sealed class ConversationBranchService(IConfiguration configuration)
             ? (reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2)) : null;
     }
 
+    private static Task<ConversationBranchPoint?> PointAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
+        Guid conversation, BranchPlace place, CancellationToken cancellationToken) => place.Checkpoint is { } checkpoint
+            ? CheckpointPointAsync(connection, transaction, owner, conversation, checkpoint, cancellationToken)
+            : PointAsync(connection, transaction, owner, conversation, place.Message!.Value, cancellationToken);
+
+    // The place of a checkpoint in the history: the end of its turn; inside one, right after the tool calls it was taken for; for the
+    // person's own (a milestone or sync between turns), the end of the turn before. The branch's start has no message before it, and
+    // a subagent's lies inside a turn of another conversation.
+    private static async Task<ConversationBranchPoint?> CheckpointPointAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid conversation, Guid checkpoint, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT input.id, run.id, CASE WHEN k.run_id IS NULL OR k.kind='turn' THEN NULL ELSE k.run_sequence END AS after_sequence,
+                   COALESCE((SELECT min(part.start_offset) FROM conversation_input_appends part
+                       WHERE part.message_id=input.id AND part.after_sequence>=k.run_sequence), char_length(input.content)),
+                   input.execution_scope_id,
+                   run.transcript_hidden_by IS NOT NULL OR k.run_id IS NOT NULL AND run.visible_through_sequence IS NOT NULL
+                       AND (k.kind='turn' OR k.run_sequence>run.visible_through_sequence),
+                   run.status, run.created_at, input.created_at, CASE WHEN k.kind='turn' THEN run.completed_at ELSE k.created_at + interval '1 microsecond' END, k.id
+            FROM coding_checkpoints k JOIN LATERAL (
+                SELECT r.* FROM runs r WHERE r.conversation_id=k.conversation_id AND r.owner_user_id=@owner
+                  AND CASE WHEN k.run_id IS NULL THEN r.transcript_hidden_by IS NULL AND r.created_at<k.created_at ELSE r.id=k.run_id END
+                ORDER BY r.created_at DESC, r.id DESC LIMIT 1) run ON TRUE
+            JOIN messages input ON input.run_id=run.id AND input.run_sequence=0 AND input.role='user'
+            WHERE k.id=@checkpoint AND k.conversation_id=@conversation AND k.kind<>'base';
+            """, connection, transaction);
+        command.Parameters.AddWithValue("checkpoint", checkpoint);
+        command.Parameters.AddWithValue("conversation", conversation);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        ConversationBranchPoint.InputPart? part = reader.IsDBNull(2) ? null : new(reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(3));
+        return new(reader.GetGuid(0), part is null, reader.GetGuid(1), part, reader.GetGuid(4), reader.GetBoolean(5), false, reader.GetString(6),
+            reader.GetDateTime(7), reader.GetDateTime(8), reader.IsDBNull(9) ? DateTime.UnixEpoch : reader.GetDateTime(9), reader.GetGuid(10));
+    }
+
     // The message with this ID: a stored one, or a part of one that reached the agent while it worked (DeliveredMessages).
     private static async Task<ConversationBranchPoint?> PointAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, Guid conversation, Guid message, CancellationToken cancellationToken)
@@ -196,7 +294,7 @@ internal sealed class ConversationBranchService(IConfiguration configuration)
     private static async Task<ConversationBranchDraft?> DraftAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         ConversationBranchPoint point, CancellationToken cancellationToken)
     {
-        if (point.Reply) return null;
+        if (point.Reply || point.CheckpointId is not null) return null;
         await using var command = new NpgsqlCommand($"""
             SELECT CASE WHEN @start IS NULL THEN {DeliveredMessages.OpeningContentSql("m")}
                        ELSE substring(m.content FROM @start::integer + 1 FOR @end::integer - @start::integer) END,
@@ -266,20 +364,22 @@ internal sealed record ConversationOrigin(Guid Id, string Title)
 
 internal static class ConversationBranchEndpoints
 {
-    internal sealed record BranchRequest(Guid? MessageId, string? RequestId = null);
+    internal sealed record BranchRequest(Guid? MessageId, string? RequestId = null, Guid? CheckpointId = null, bool AcceptFiles = false);
     internal sealed record BranchResponse(FeatureEndpoints.ConversationResponse Conversation, ConversationBranchDraft? Draft);
 
     internal static void MapConversationBranch(this WebApplication app) =>
         app.MapPost("/api/conversations/{conversationId:guid}/branch", BranchAsync);
 
-    private static async Task<IResult> BranchAsync(Guid conversationId, BranchRequest request, ConversationBranchService branches,
-        IConfiguration configuration, CurrentIdentity identity, CancellationToken cancellationToken)
+    private static Task<IResult> BranchAsync(Guid conversationId, BranchRequest request, ConversationBranchService branches,
+        IConfiguration configuration, CurrentIdentity identity, CancellationToken cancellationToken) => CodingEndpoints.GuardAsync(async () =>
     {
-        if (request.MessageId is not { } message) return Results.BadRequest(new { error = "messageId is required." });
+        if (request.MessageId is null == request.CheckpointId is null)
+            return Results.BadRequest(new { error = "messageId or checkpointId is required, and not both." });
         var requestId = request.RequestId?.Trim();
         if (requestId is { Length: 0 or > 200 } || requestId is not null && !TextBounds.IsPersistable(requestId))
             return Results.BadRequest(new { error = "requestId must contain 1 to 200 characters." });
-        var outcome = await branches.BranchAsync(identity.User.Id, conversationId, message, requestId, cancellationToken);
+        var outcome = await branches.BranchAsync(identity.User.Id, conversationId, new BranchPlace(request.MessageId, request.CheckpointId), requestId,
+            request.AcceptFiles, cancellationToken);
         if (outcome.ConversationId is not { } branch)
             return outcome.Status switch
             {
@@ -293,6 +393,7 @@ internal static class ConversationBranchEndpoints
                         ConversationBranchStatus.Busy => "conversation_busy",
                         ConversationBranchStatus.RequestConflict => "request_conflict",
                         ConversationBranchStatus.Changed => "conversation_changed",
+                        ConversationBranchStatus.FilesDiffer => "files_differ",
                         _ => "message_not_branchable"
                     }
                 })
@@ -301,13 +402,14 @@ internal static class ConversationBranchEndpoints
         if (created.Count == 0) return ApiErrors.NotFound("conversation"); // A branch of this request that was deleted meanwhile.
         var response = new BranchResponse(created[0], outcome.Draft);
         return outcome.Status == ConversationBranchStatus.Created ? Results.Created($"/api/conversations/{branch}", response) : Results.Ok(response);
-    }
+    });
 }
 
 /// <summary>Where a branch leaves the original. <c>MessageId</c> is the stored message, <c>Part</c> the part of it that is meant
-/// (steering). <c>AsOf</c> is the time whose summaries the model had at that point.</summary>
+/// (steering). <c>AsOf</c> is the time whose summaries the model had at that point. <c>CheckpointId</c>: the point was named by a
+/// checkpoint of a project conversation, whose files the branch has.</summary>
 internal sealed record ConversationBranchPoint(Guid MessageId, bool Reply, Guid? RunId, ConversationBranchPoint.InputPart? Part,
-    Guid ScopeId, bool Hidden, bool FromHarness, string? RunStatus, DateTime? RunCreatedAt, DateTime CreatedAt, DateTime AsOf)
+    Guid ScopeId, bool Hidden, bool FromHarness, string? RunStatus, DateTime? RunCreatedAt, DateTime CreatedAt, DateTime AsOf, Guid? CheckpointId = null)
 {
     /// <param name="AfterSequence">The turn's last stored row before it.</param>
     internal sealed record InputPart(int AfterSequence, int Start, int End);

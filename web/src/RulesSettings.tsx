@@ -268,7 +268,7 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
           </li>)}
         </ol>}
       </div>)}
-      <form className="settings-form rule-test" onSubmit={event => { event.preventDefault(); keepFocusInSection(evaluate)() }}>
+      <form className={`settings-form rule-test${testError || testing ? ' settings-aside' : ''}`} onSubmit={event => { event.preventDefault(); keepFocusInSection(evaluate)() }}>
         <fieldset className="settings-timeouts" disabled={testing || busy} onChangeCapture={resetResult}>
           <legend id="rule-test-heading">Test a command, tool or path</legend>
           {editing && <small>Tests use saved rules. Save your changes first to include them.</small>}

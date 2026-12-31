@@ -102,10 +102,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.StartsWith($"Harness needs your confirmation before this runs on dev-01:\n{DeviceDelete}", question.GetProperty("prompt").GetString(), StringComparison.Ordinal);
                 Assert.Equal(["Approve once", "Approve for this conversation", "Add folder /srv", "Add folder /srv/data", "Deny"],
                     question.GetProperty("choices").EnumerateArray().Select(choice => choice.GetProperty("label").GetString()));
-                await ExecuteAsync(cs, """
-                    UPDATE channel_outbox SET status='sent', external_message_id='card-1', dispatched_at=clock_timestamp(), updated_at=clock_timestamp()
+                Task SentAsync(Guid request, string messageId) => ExecuteAsync(cs, $"""
+                    UPDATE channel_outbox SET status='sent', external_message_id='{messageId}', dispatched_at=clock_timestamp(), updated_at=clock_timestamp()
                     WHERE source_elicitation_id=@id
-                    """, id, owner.Id);
+                    """, request, owner.Id);
+                await SentAsync(id, "card-1");
                 var press = await ProcessAsync(Envelope("interaction:1", "allowed", "Add folder /srv/data") with { QuestionId = id });
                 Assert.Equal("approved_folder", (await asked.WaitAsync(TimeSpan.FromSeconds(10), token)).Status);
                 Assert.Equal("admitted/device_confirmation_answered", await Disposition(press.Id));
@@ -116,12 +117,22 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await cardWorker.ReconcileOnceAsync(token);
                 Assert.Equal(("card-1", "Approved, and the folder added"), (Assert.Single(cards.Retired).NativeMessageId, cards.Retired[0].Outcome));
 
-                // A typed label while it is the one question pending here; a press on its retired card is stale.
-                asked = Ask();
-                var second = await PendingAsync();
-                var typed = await ProcessAsync(Envelope("deny", "allowed", "deny"));
-                Assert.Equal("declined", (await asked.WaitAsync(TimeSpan.FromSeconds(10), token)).Status);
-                Assert.Equal("Denied: nothing is run on dev-01.", await Answered(typed.Id));
+                // Typed words as the next message after its card: a label, and "yes" and "no", which mean this call alone. A press
+                // on its retired card is stale.
+                var second = Guid.Empty;
+                foreach (var (text, status, answer) in new[]
+                {
+                    ("Yes", "approved_once", "Approved once: running it on dev-01."), ("no", "declined", "Denied: nothing is run on dev-01."),
+                    ("deny", "declined", "Denied: nothing is run on dev-01.")
+                })
+                {
+                    asked = Ask();
+                    second = await PendingAsync();
+                    await SentAsync(second, "card-" + text);
+                    var typed = await ProcessAsync(Envelope(text, "allowed", text));
+                    Assert.Equal(status, (await asked.WaitAsync(TimeSpan.FromSeconds(10), token)).Status);
+                    Assert.Equal(answer, await Answered(typed.Id));
+                }
                 var stale = await ProcessAsync(Envelope("interaction:2", "allowed", "Approve once") with { QuestionId = second });
                 Assert.Equal("ignored/stale_device_confirmation", await Disposition(stale.Id));
 

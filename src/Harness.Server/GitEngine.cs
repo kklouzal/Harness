@@ -77,6 +77,9 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal static string CheckpointRef(Guid conversationId, Guid checkpointId) =>
         $"refs/harness/checkpoints/{conversationId:D}/{checkpointId:D}";
 
+    /// <summary>The one ref that keeps the commits of the checkpoints a branched conversation took over (<see cref="KeepCommitsAsync"/>).</summary>
+    internal static string BranchedCheckpointsRef(Guid conversationId) => $"refs/harness/checkpoints/{conversationId:D}/history";
+
     internal static string SafetyRef(Guid conversationId, Guid rewindId) =>
         $"refs/harness/safety/{conversationId:D}/{rewindId:D}";
 
@@ -178,14 +181,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal async Task<GitWorktreeTree> CaptureTreeAsync(ExecRootDescriptor root, string serverWorktree,
         CancellationToken token, bool readHead = true)
     {
-        if (readHead) await RequireAsync(root, ["read-tree", "--reset", "HEAD"], Index, token: token);
-        var untracked = await RunAsync(root, ["ls-files", "-z", "--others", "--exclude-standard"], Index, token: token);
-        Require("list untracked files", untracked);
-        var omitted = new List<string>();
-        foreach (var path in Encoding.UTF8.GetString(untracked.Stdout).Split('\0', StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (WorkspaceFileSystem.TryGetRegularFileSize(serverWorktree, path) is > LargeFileBytes) omitted.Add(path);
-        }
+        var (omitted, truncated) = await LargeFilesAsync(root, serverWorktree, token, readHead);
         if (omitted.Count == 0)
             await RequireAsync(root, ["add", "-A"], Index, token: token, timeout: MaintenanceTimeout);
         else
@@ -196,7 +192,29 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
                 Encoding.UTF8.GetBytes(pathspec.ToString()), token, MaintenanceTimeout);
         }
         var tree = await TextAsync(root, ["write-tree"], Index, token: token);
-        return new(tree, omitted, untracked.StdoutTruncated);
+        return new(tree, omitted, truncated);
+    }
+
+    /// <summary>The untracked files above <see cref="LargeFileBytes"/>, which no snapshot holds. Resets the private index to HEAD.</summary>
+    internal async Task<(IReadOnlyList<string> Paths, bool ListingTruncated)> LargeFilesAsync(ExecRootDescriptor root, string serverWorktree,
+        CancellationToken token, bool readHead = true)
+    {
+        if (readHead) await RequireAsync(root, ["read-tree", "--reset", "HEAD"], Index, token: token);
+        var untracked = await RunAsync(root, ["ls-files", "-z", "--others", "--exclude-standard"], Index, token: token);
+        Require("list untracked files", untracked);
+        return ([.. Encoding.UTF8.GetString(untracked.Stdout).Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Where(path => WorkspaceFileSystem.TryGetRegularFileSize(serverWorktree, path) is > LargeFileBytes)], untracked.StdoutTruncated);
+    }
+
+    /// <summary>The folders of a tree that are repositories of their own (a submodule, a clone inside the project): git records the
+    /// commit they are at, not their files.</summary>
+    internal async Task<IReadOnlyList<string>> RepositoriesInAsync(ExecRootDescriptor root, string tree, CancellationToken token)
+    {
+        const string commit = "commit ";
+        var folders = await RunAsync(root, ["ls-tree", "-r", "-d", "-z", "--format=%(objecttype) %(path)", tree], token: token);
+        Require("list folders", folders);
+        return [.. Encoding.UTF8.GetString(folders.Stdout).Split('\0').Where(folder => folder.StartsWith(commit, StringComparison.Ordinal))
+            .Select(folder => folder[commit.Length..])];
     }
 
     internal async Task<string> CommitTreeAsync(ExecRootDescriptor root, string tree, IReadOnlyList<string> parents,
@@ -285,6 +303,44 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     {
         var commit = await TextAsync(root, ["log", "-1", "--format=%H", "--fixed-strings", "--grep=" + line, tip], token: token);
         return commit.Length == 0 ? null : commit;
+    }
+
+    /// <summary>The newest commit of <c>from..to</c> made up to <paramref name="time"/> that holds exactly <paramref name="tree"/>, or null.</summary>
+    internal async Task<string?> FindCommitOfTreeAsync(ExecRootDescriptor root, string from, string to, string tree, DateTime time, CancellationToken token)
+    {
+        var commits = await TextAsync(root, ["log", "--max-count=4000", "--format=%H %T",
+            string.Create(CultureInfo.InvariantCulture, $"--until={time:yyyy-MM-dd'T'HH:mm:ss'Z'}"), $"{from}..{to}"], token: token);
+        return commits.Split('\n').FirstOrDefault(line => line.EndsWith(" " + tree, StringComparison.Ordinal))?.Split(' ')[0];
+    }
+
+    /// <summary>
+    /// Points <paramref name="reference"/> at a commit from which all of <paramref name="commits"/> can be reached, so one ref
+    /// keeps any number of them. Returns those the repository no longer has.
+    /// </summary>
+    internal async Task<IReadOnlyList<string>> KeepCommitsAsync(ExecRootDescriptor root, string reference, IReadOnlyCollection<string> commits,
+        string message, CancellationToken token)
+    {
+        const int batch = 2000; // Lines of a commit and its parents, within the runner's output bound.
+        var parents = new HashSet<string>(StringComparer.Ordinal);
+        var found = new List<string>();
+        foreach (var some in commits.Distinct(StringComparer.Ordinal).Chunk(batch))
+        {
+            var listed = await TextAsync(root, ["rev-list", "--no-walk=unsorted", "--parents", "--ignore-missing", "--stdin"], null,
+                Encoding.ASCII.GetBytes(string.Join('\n', some) + "\n"), token);
+            foreach (var line in listed.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var ids = line.Split(' ');
+                found.Add(ids[0]);
+                parents.UnionWith(ids.Skip(1));
+            }
+        }
+        // A checkpoint's commit is usually the parent of the next one: only the ends are named, 200 at a time (the runner's arguments).
+        string? tip = null;
+        foreach (var ends in found.Where(commit => !parents.Contains(commit)).Chunk(200))
+            tip = await CommitTreeAsync(root, await TreeOfAsync(root, ends[0], token), tip is null ? ends : [tip, .. ends], message,
+                HarnessIdentity(), token);
+        if (tip is not null) await SetRefAsync(root, reference, tip, token);
+        return [.. commits.Except(found, StringComparer.Ordinal)];
     }
 
     internal async Task<bool> IsAncestorAsync(ExecRootDescriptor root, string ancestor, string descendant, CancellationToken token)

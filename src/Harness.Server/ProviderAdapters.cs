@@ -432,9 +432,10 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     }
 
     private Task<T> RecordedAsync<T>(ProviderConfig provider, ProviderCallAttribution? attribution, string operation,
-        Func<Task<T>> call, Func<T, (ProviderCallTokens?, HarnessProviderMetrics?)> read, CancellationToken cancellationToken) =>
+        Func<Task<T>> call, Func<T, (ProviderCallTokens?, HarnessProviderMetrics?)> read, CancellationToken cancellationToken,
+        Action<Task>? beside = null) =>
         ForgetMetadataOnFailureAsync(provider,
-            callRecorder is null ? call() : callRecorder.ObserveAsync(provider, attribution, operation, call, read, cancellationToken));
+            callRecorder is null ? call() : callRecorder.ObserveAsync(provider, attribution, operation, call, read, cancellationToken, beside: beside));
 
     public async Task<HarnessTurnResult> CompleteChatAsync(
         ProviderConfig provider,
@@ -465,7 +466,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                 request.ReasoningEffort,
                 request.ContinueFinalMessage),
             $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken),
-            turn => (ProviderCallTokens.From(turn.Usage), turn.ProviderMetrics), cancellationToken);
+            turn => (ProviderCallTokens.From(turn.Usage), turn.ProviderMetrics), cancellationToken, request.StatisticsWrite);
     }
 
     private static string ToolChoiceWireValue(HarnessToolChoice choice) => choice switch

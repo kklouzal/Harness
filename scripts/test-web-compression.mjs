@@ -15,12 +15,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { brotliCompressSync, gunzipSync, gzipSync } from 'node:zlib';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const source = await readFile(path.join(repository, 'deploy/nginx.conf'), 'utf8');
 const dockerfile = await readFile(path.join(repository, 'web/Dockerfile'), 'utf8');
 assert.match(dockerfile, /gzip -9 -k -n/, 'the web image must precompress static assets');
+assert.match(dockerfile, /&& node brotli-assets\.mjs/, 'the web image must make the Brotli copies');
 const temporary = await mkdtemp(path.join(tmpdir(), 'harness-web-compression-'));
 await chmod(temporary, 0o700);
 const html = path.join(temporary, 'html');
@@ -29,6 +30,10 @@ const script = `export const values = ${JSON.stringify(Array.from({ length: 4000
 const precompressed = gzipSync(script, { level: 9 });
 await writeFile(path.join(html, 'assets', 'app-fixture.js'), script);
 await writeFile(path.join(html, 'assets', 'app-fixture.js.gz'), precompressed);
+const brotli = brotliCompressSync(script);
+await mkdir(path.join(html, 'brotli', 'assets'), { recursive: true });
+await writeFile(path.join(html, 'brotli', 'assets', 'app-fixture.js'), brotli);
+await writeFile(path.join(html, 'assets', 'font-fixture.woff2'), 'font');
 await writeFile(path.join(html, 'index.html'), '<!doctype html><title>fixture</title>');
 const json = JSON.stringify({ rows: Array.from({ length: 3000 }, (_, index) => ({ index, text: `row ${index} text` })) });
 let releaseStream;
@@ -129,7 +134,26 @@ try {
   assert.ok(asset.headers['content-security-policy'], 'security headers must survive compression');
   const identity = await get(port, '/assets/app-fixture.js');
   assert.equal(identity.headers['content-encoding'], undefined);
+  assert.match(identity.headers.vary ?? '', /Accept-Encoding/);
   assert.equal(identity.body.toString('utf8'), script);
+
+  // A browser that takes Brotli gets the build's Brotli copy, under the same address and with the asset's own type; a
+  // file without a copy comes as it is.
+  const smaller = await get(port, '/assets/app-fixture.js', { 'Accept-Encoding': 'gzip, deflate, br, zstd' });
+  assert.equal(smaller.headers['content-encoding'], 'br');
+  assert.deepEqual(smaller.body, brotli);
+  assert.equal(smaller.headers['content-type'], asset.headers['content-type']);
+  assert.match(smaller.headers['cache-control'], /immutable/);
+  assert.equal(smaller.headers.vary, 'Accept-Encoding');
+  assert.ok(smaller.headers['content-security-policy']);
+  const font = await get(port, '/assets/font-fixture.woff2', { 'Accept-Encoding': 'gzip, deflate, br, zstd' });
+  assert.equal(font.status, 200);
+  assert.equal(font.headers['content-encoding'], undefined);
+  const missing = await get(port, '/assets/missing.js', { 'Accept-Encoding': 'br' });
+  assert.equal(missing.status, 404);
+  // Asked for during a rollout, it exists a moment later: no browser may keep the refusal.
+  assert.equal(missing.headers['cache-control'], undefined);
+  assert.equal((await get(port, '/assets/app-fixture.js', { 'Accept-Encoding': 'gzip, br;q=0' })).headers['content-encoding'], 'gzip');
 
   // Proxied API JSON is compressed on the fly and decodes to the exact upstream body.
   const rows = await get(port, '/api/rows', { 'Accept-Encoding': 'gzip' });

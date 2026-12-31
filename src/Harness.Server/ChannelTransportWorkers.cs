@@ -477,7 +477,8 @@ internal sealed class ChannelInboxStore(
 
     // steering: the active run that may take this waiting message at a tool-group
     // boundary (RunSteeringStore); recomputed, or cleared, at every attempt. dispositionDetail: why a message
-    // that waits to be answered addresses the agent. An accepted model wake survives unrelated retries.
+    // that waits to be answered addresses the agent. An accepted model wake survives unrelated retries, and what a message
+    // waits for survives a retry after a storage failure: it was read before (ChannelQuestions.FollowsCardAsync).
     internal async Task RequeueAsync(
         ChannelInboundReceipt receipt,
         TimeSpan delay,
@@ -492,7 +493,8 @@ internal sealed class ChannelInboxStore(
             SET status = 'received',
                 disposition = CASE WHEN disposition='attachment_cleanup_pending' THEN disposition
                     WHEN turn_revision=@revision AND source_mutation_revision=@source_revision
-                    THEN CASE WHEN @keep_model_wake THEN disposition ELSE @disposition END ELSE 'source_changed' END,
+                    THEN CASE WHEN @keep_model_wake OR @disposition='storage_retry' AND disposition IS NOT NULL
+                        THEN disposition ELSE @disposition END ELSE 'source_changed' END,
                 available_at = clock_timestamp() + CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @delay ELSE interval '0' END,
                 steering_run_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_run END,
                 steering_binding_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_binding END,
@@ -630,7 +632,7 @@ internal sealed class ChannelInboxWorker(
                 }
                 if (receipt is null)
                 {
-                    await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken);
+                    await wakeSignal.WaitAsync(wakeSignal.Idle(TimeSpan.FromSeconds(2)), stoppingToken);
                     continue;
                 }
                 // A message naming a command may run template shell interpolation for up
@@ -1625,7 +1627,8 @@ internal sealed class ChannelTypingWorker(
                         logger.LogWarning(exception,
                             "Channel typing reconciliation storage failed; retrying");
                 }
-                await wakeSignal.WaitAsync(RefreshInterval, stoppingToken);
+                // An indicator that is shown is renewed; with none, there is only a new turn to wait for.
+                await wakeSignal.WaitAsync(_active.Count > 0 ? RefreshInterval : wakeSignal.Idle(RefreshInterval), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
@@ -3032,7 +3035,7 @@ internal sealed class ChannelOutboxWorker(
                 }
                 if (item is null)
                 {
-                    await wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
+                    await wakeSignal.WaitAsync(wakeSignal.Idle(TimeSpan.FromSeconds(1)), stoppingToken);
                     continue;
                 }
                 inFlight.Add(DispatchAsync(item, lifetime.Token));

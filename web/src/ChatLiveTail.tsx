@@ -8,6 +8,7 @@ import { McpUnhostedElicitations } from './McpElicitations.tsx'
 import { DeviceUnhostedConfirmations } from './DeviceConfirmations.tsx'
 import { ProviderWaitNotice } from './ProviderWaitNotice.tsx'
 import { MessageSkills } from './MessageSkills.tsx'
+import type { QueuedTurn } from './composerQueue.ts'
 import { waitingText, type WaitingMessage, type WaitingMessages } from './pendingSteering.ts'
 
 // Live-tail neighbours of the partial bubbles: their props change only with
@@ -36,6 +37,8 @@ type ChatLiveTailProps = {
   assistantName: string | null
   /** The server's clock minus this page's (serverClock.ts), null while unknown: a paused run's times count against it. */
   serverClockOffset: number | null
+  /** The message on its way to the server, which has not accepted it yet; null when none is. */
+  sending: QueuedTurn | null
   /** Messages for the active run that the agent has not got yet. */
   waitingSteering: WaitingMessages
   /** Whether Harness hands them over between the run's steps (pendingSteering.ts); false for Codex and Claude Code runs. */
@@ -50,10 +53,11 @@ type ChatLiveTailProps = {
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, expandTools, toolCallStarts, pendingCompaction,
   latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, pausedRun, assistantName,
-  serverClockOffset, waitingSteering, stepwise = true, takeBackSteering,
+  serverClockOffset, sending, waitingSteering, stepwise = true, takeBackSteering,
 }: ChatLiveTailProps) {
   const workingName = assistantName ?? 'Assistant'
   return <>
+    {sending && <Sending turn={sending} />}
     {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
     {partialAssistant !== null && <PartialAssistant assistantName={assistantName} content={partialAssistant} />}
     {toolCallStarts.length > 0 && (
@@ -79,6 +83,22 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     {waitingSteering.unlisted > 0 && <p className="muted" role="status">{waitingSteering.unlisted} earlier {waitingSteering.unlisted === 1 ? 'message waits' : 'messages wait'} for the agent too.</p>}
     {waitingSteering.items.map((message) => <WaitingSteering key={message.requestId} message={message} paused={pausedRun !== null} stepwise={stepwise} takeBack={takeBackSteering} />)}
   </>
+})
+
+/** As the message will stand there once the server has accepted it, "Sending…" in the place of its time. */
+const Sending = memo(function Sending({ turn }: { turn: QueuedTurn }) {
+  const files = turn.attachmentIds?.length ?? 0
+  return (
+    <article aria-label="user, sending" data-role="user" data-waiting="">
+      <div className="message-header">
+        <div className="message-label"><h3><strong>user</strong></h3></div>
+        <span role="status">Sending…</span>
+      </div>
+      <MessageBody content={turn.content} kind="plain" />
+      <MessageSkills skills={turn.skills} />
+      {files > 0 && <p className="waiting-note">{files === 1 ? '1 file' : `${files} files`}</p>}
+    </article>
+  )
 })
 
 /** A message for the working agent, at the end of the transcript until the agent has it. */

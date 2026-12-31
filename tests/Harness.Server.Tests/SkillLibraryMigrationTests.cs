@@ -30,7 +30,7 @@ public sealed class SkillLibraryMigrationTests
             CREATE TABLE runs(id uuid PRIMARY KEY,owner_user_id uuid,execution_scope_id uuid,status text,created_at timestamptz,
                 started_at timestamptz,completed_at timestamptz,error text);
             CREATE TABLE messages(id uuid PRIMARY KEY,content text);
-            CREATE TABLE tool_executions(id uuid PRIMARY KEY,learning_evidence jsonb);
+            CREATE TABLE tool_executions(id uuid PRIMARY KEY,completed_at timestamptz,learning_evidence jsonb);
             CREATE TABLE exec_jobs(id uuid PRIMARY KEY,learning_evidence jsonb);
             CREATE TABLE skills (
                 id uuid PRIMARY KEY,owner_user_id uuid NOT NULL,agent_id uuid NOT NULL,active_revision integer,

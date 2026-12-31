@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  compareRunOrder, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyListPath, historyRelease,
-  historyWindowCut, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow, HISTORY_RELEASE_ITEMS, HISTORY_WINDOW_ITEMS,
+  compareRunOrder, coversChange, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyRelease,
+  historyWindowCut, readHistory, releasedHistoryFloor, withinHistoryWindow, HISTORY_RELEASE_ITEMS,
   type HistoryCutRow,
 } from './historyWindow.ts'
+import { HISTORY_WINDOW_ITEMS, historyListPath, historyPath } from './conversationPaths.ts'
 
 const run = (id: string, createdAt: string, status = 'succeeded') => ({ id, createdAt, status })
 
@@ -14,38 +15,48 @@ test('run order is the server order: time to the sub-millisecond, then the id', 
   assert.equal(compareRunOrder(run('a', '2026-01-01T00:00:00Z'), run('a', '2026-01-01T00:00:00.000Z')), 0)
 })
 
-test('list paths keep the list\'s own query and add the window cursors', () => {
-  assert.equal(historyListPath('c 1', 'messages', null), '/api/conversations/c%201/messages')
-  assert.equal(historyListPath('c', 'tool-executions?includeOutput=false', { runId: 'r1', runSequence: null }),
-    '/api/conversations/c/tool-executions?includeOutput=false&fromRunId=r1')
-  assert.equal(historyListPath('c', 'runs', { runId: 'r1', runSequence: null }, { runId: 'r9', runSequence: null }),
-    '/api/conversations/c/runs?fromRunId=r1&beforeRunId=r9')
-  assert.equal(historyListPath('c', 'reasoning-messages?includeContent=false', null, { runId: 'r9', runSequence: null }),
-    '/api/conversations/c/reasoning-messages?includeContent=false&beforeRunId=r9')
+test('a history read names its window: the newest, the next older one, or everything from a position on', () => {
+  assert.equal(historyPath('c 1', {}), `/api/conversations/c%201/history?limit=${HISTORY_WINDOW_ITEMS}`)
+  assert.equal(historyPath('c', { before: { runId: 'r5', runSequence: null } }), `/api/conversations/c/history?limit=${HISTORY_WINDOW_ITEMS}&beforeRunId=r5`)
+  assert.equal(historyPath('c', { before: { runId: 'r5', runSequence: 12 } }),
+    `/api/conversations/c/history?limit=${HISTORY_WINDOW_ITEMS}&beforeRunId=r5&beforeRunSequence=12`)
+  assert.equal(historyPath('c', { from: { runId: 'r1', runSequence: null }, before: { runId: 'r9', runSequence: null } }),
+    '/api/conversations/c/history?fromRunId=r1&beforeRunId=r9')
   // A position inside a run carries its run sequence; 0 is a position, not an absent one.
-  assert.equal(historyListPath('c', 'messages', { runId: 'r1', runSequence: 0 }, { runId: 'r1', runSequence: 37 }),
-    '/api/conversations/c/messages?fromRunId=r1&fromRunSequence=0&beforeRunId=r1&beforeRunSequence=37')
+  assert.equal(historyPath('c', { from: { runId: 'r1', runSequence: 0 } }), '/api/conversations/c/history?fromRunId=r1&fromRunSequence=0')
+  // A window that reaches the first run holds the whole history.
+  assert.equal(historyPath('c', { from: null }), '/api/conversations/c/history')
+  assert.equal(historyListPath('c 1', 'messages', null), '/api/conversations/c%201/messages')
+  assert.equal(historyListPath('c', 'runs', { runId: 'r1', runSequence: 4 }), '/api/conversations/c/runs?fromRunId=r1&fromRunSequence=4')
 })
 
-test('the window start is read with the item budget and an optional cursor, and validated', async () => {
+test('a history read is one request and its answer is validated', async () => {
   const paths: string[] = []
   const reply = (value: unknown) => (async <T,>(path: string) => { paths.push(path); return value as T }) as never
   const signal = new AbortController().signal
-  assert.deepEqual(await readHistoryWindowStart('c', null, signal, reply({ fromRunId: 'r5', fromRunSequence: null })),
-    { runId: 'r5', runSequence: null })
-  assert.deepEqual(await readHistoryWindowStart('c', { runId: 'r5', runSequence: null }, signal,
-    reply({ fromRunId: 'r5', fromRunSequence: 12 })), { runId: 'r5', runSequence: 12 })
-  assert.equal(await readHistoryWindowStart('c', { runId: 'r5', runSequence: 12 }, signal,
-    reply({ fromRunId: null, fromRunSequence: null })), null)
-  // A server without run sequences answers whole runs.
-  assert.deepEqual(await readHistoryWindowStart('c', null, signal, reply({ fromRunId: 'r5' })), { runId: 'r5', runSequence: null })
-  assert.deepEqual(paths, [`/api/conversations/c/history-window?limit=${HISTORY_WINDOW_ITEMS}`,
-    `/api/conversations/c/history-window?limit=${HISTORY_WINDOW_ITEMS}&beforeRunId=r5`,
-    `/api/conversations/c/history-window?limit=${HISTORY_WINDOW_ITEMS}&beforeRunId=r5&beforeRunSequence=12`,
-    `/api/conversations/c/history-window?limit=${HISTORY_WINDOW_ITEMS}`])
-  for (const invalid of [{ fromRunId: 5 }, [], { fromRunId: 'r5', fromRunSequence: -1 }, { fromRunId: 'r5', fromRunSequence: 1.5 },
+  const rows = { messages: [], reasoningMessages: [], runs: [], toolExecutions: [] }
+  const read = (start: object, range = {}) => readHistory('c', range, signal, reply({ ...rows, ...start }))
+  assert.deepEqual(await read({ fromRunId: 'r5', fromRunSequence: null }), { version: null, from: { runId: 'r5', runSequence: null }, ...rows })
+  assert.deepEqual((await read({ fromRunId: 'r5', fromRunSequence: 12 }, { before: { runId: 'r5', runSequence: null } })).from, { runId: 'r5', runSequence: 12 })
+  assert.equal((await read({ fromRunId: null, fromRunSequence: null })).from, null)
+  assert.equal((await read({ version: 'p.7', fromRunId: null })).version, 'p.7')
+  assert.equal(paths.length, 4)
+  for (const invalid of [{ fromRunId: 5 }, { fromRunId: 'r5', fromRunSequence: -1 }, { fromRunId: 'r5', fromRunSequence: 1.5 },
     { fromRunId: 'r5', fromRunSequence: '3' }, { fromRunId: null, fromRunSequence: 3 }])
-    await assert.rejects(readHistoryWindowStart('c', null, signal, reply(invalid)), /invalid response/, JSON.stringify(invalid))
+    await assert.rejects(read(invalid), /invalid response/, JSON.stringify(invalid))
+  // A list missing from the answer, or a row of another conversation, is refused rather than shown as an empty history.
+  await assert.rejects(readHistory('c', {}, signal, reply({ fromRunId: null, messages: [], reasoningMessages: [], runs: [] })))
+  await assert.rejects(read({ fromRunId: null, messages: [{ id: 'm', conversationId: 'other' }] }))
+})
+
+test('a read holds a change announced before it began, and says nothing about another server process', () => {
+  assert.equal(coversChange('p.7', 'p.7'), true)
+  assert.equal(coversChange('p.10', 'p.9'), true)
+  assert.equal(coversChange('p.7', 'p.8'), false)
+  assert.equal(coversChange('p.7', 'q.1'), false)
+  assert.equal(coversChange('p', 'p.0'), false)
+  assert.equal(coversChange(null, 'p.0'), false)
+  assert.equal(coversChange('p.7', null), false)
 })
 
 test('the floor is the read window\'s first position, or none when the window reaches the start', () => {

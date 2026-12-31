@@ -30,7 +30,7 @@ with unknown tokens, never as zero.
   requests inside the CLI). They report no timings, so they have no rates.
 - **Not counted yet**: embeddings, reranking, speech, image and audio generation.
 
-Recording happens after the call and never changes its result. If the database refuses or cannot take the row, the
+Recording happens after the call, beside the run's next work, and never changes its result; a run waits for it before its next call and before it ends. If the database refuses or cannot take the row, the
 server logs a warning naming the call; the call itself is unaffected.
 
 ## Retention

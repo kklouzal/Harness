@@ -16,7 +16,7 @@ internal sealed class ExecJobWorker(
     ExecJobSchedulingPolicy? schedulingPolicy = null) : BackgroundService
 {
     private readonly ExecJobSchedulingPolicy _scheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
-    private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
+    internal TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(2);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
     private readonly ExecJobRecovery recovery = new(configuration, wakeSignal, deltaBroadcaster, cancellationCoordinator, conversationWakeStore, conversationWakeSignal);
@@ -34,6 +34,7 @@ internal sealed class ExecJobWorker(
         var active = new HashSet<Task>();
         using var jobsLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         Exception? operationFailure = null;
+        Task<bool>? woken = null;
         try
         {
             await readiness.WaitAsync(stoppingToken);
@@ -43,6 +44,10 @@ internal sealed class ExecJobWorker(
             if (serverRecoveryReadiness is not null)
                 await serverRecoveryReadiness.WaitAsync(stoppingToken);
             lock (_adopted) _jobsLifetime = jobsLifetime.Token;
+            // Runtime reports keep the interval of this loop. The queue is read when a job can be there: after a signal,
+            // while jobs run (their slots become free), and on the slow pass.
+            var claimDue = true;
+            var claimedAt = 0L;
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ObserveRuntimeAsync(stoppingToken);
@@ -53,7 +58,9 @@ internal sealed class ExecJobWorker(
                     await completed;
                     active.Remove(completed);
                 }
-                while (active.Count < _scheduling.TotalConcurrency)
+                var claiming = claimDue || System.Diagnostics.Stopwatch.GetElapsedTime(claimedAt) >= wakeSignal.Idle(TimeSpan.Zero);
+                if (claiming) claimedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                while (claiming && active.Count < _scheduling.TotalConcurrency)
                 {
                     JobClaim? claim;
                     try { claim = await ClaimAsync(stoppingToken); }
@@ -79,8 +86,15 @@ internal sealed class ExecJobWorker(
                         if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Background job evidence capture is unavailable; eligible observations remain pending.");
                     }
                 }
-                if (active.Count == 0) await wakeSignal.WaitAsync(PollInterval, stoppingToken);
-                else await Task.WhenAny(active.Append(Task.Delay(PollInterval, stoppingToken)));
+                claimDue = active.Count > 0;
+                // Kept across passes until it ends: an abandoned wait would take the signal of a job queued later.
+                woken ??= wakeSignal.WaitAsync(PollInterval, stoppingToken);
+                await Task.WhenAny(active.Append(woken));
+                if (woken.IsCompleted)
+                {
+                    claimDue |= await woken;
+                    woken = null;
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

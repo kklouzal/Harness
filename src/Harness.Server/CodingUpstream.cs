@@ -31,12 +31,15 @@ internal sealed class CodingUpstreamDirectory(CodingStore store, GitEngine engin
             SELECT label FROM (
                 SELECT label, sequence FROM coding_checkpoints
                 WHERE conversation_id = @conversation AND kind IN ('turn', 'milestone') AND label IS NOT NULL
+                  AND label <> ALL(@branched)
                 ORDER BY sequence DESC LIMIT @limit) recent
             ORDER BY sequence;
             """, ownerDb.Connection))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
             command.Parameters.AddWithValue("limit", UpstreamService.MaximumTurnSummaries);
+            // Where a branched conversation started is no change.
+            command.Parameters.AddWithValue("branched", CodingService.BranchedLabels);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) summaries.Add(reader.GetString(0));
         }

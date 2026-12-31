@@ -899,7 +899,8 @@ internal sealed class UserNotificationWorker(
     WebPushSettings settings,
     ILogger<UserNotificationWorker> logger,
     HttpMessageHandler? pushHandler = null,
-    CompanionDeviceRouter? companions = null) : BackgroundService
+    CompanionDeviceRouter? companions = null,
+    UserNotificationWakeSignal? wake = null) : BackgroundService
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
@@ -908,6 +909,7 @@ internal sealed class UserNotificationWorker(
     // releases the transport takes the gate first, so the transport is never released under a send (a send is bounded
     // by the transport's 15-second timeout) and no send starts after the release.
     private readonly SemaphoreSlim _testGate = new(1, 1);
+    private readonly UserNotificationWakeSignal _wake = wake ?? new();
     private readonly OwnerRotation _rotation = new();
     // Who releases the push transport: nobody yet, the loop (it entered first), or already released.
     private const int TransportUnclaimed = 0, TransportOwnedByLoop = 1, TransportReleased = 2;
@@ -946,7 +948,7 @@ internal sealed class UserNotificationWorker(
                 {
                     if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception, "User notification worker iteration failed");
                 }
-                await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
+                await _wake.WaitAsync(_wake.Idle(TimeSpan.FromSeconds(1)), stoppingToken);
             }
         }
         finally

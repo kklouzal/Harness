@@ -1,5 +1,6 @@
 import { conversationKind, listedChats, withinLoadedPages, type ListedConversation } from './chatSelection.ts'
 import { conversationActivityTime } from './conversationCreation.ts'
+import { CONVERSATION_PAGE } from './conversationPaths.ts'
 import { isRecord } from './jsonValues.ts'
 
 // The conversations this page holds, across all agents (docs/api.md, GET /api/conversations). Chats arrive in pages by
@@ -36,19 +37,8 @@ export function decodeConversationDirectoryChange(data: unknown): ConversationDi
   return { change: value.change, agentId: value.agentId, conversationId: value.conversationId }
 }
 
-/** GET /api/conversations: one page of chats of all agents, or of one. */
-export function conversationPagePath({ limit, before = null, agentId = null }: { limit: number; before?: string | null; agentId?: string | null }): string {
-  const query = new URLSearchParams({ limit: String(limit) })
-  if (before !== null) query.set('before', before)
-  if (agentId !== null) query.set('agentId', agentId)
-  return `/api/conversations?${query.toString()}`
-}
-
 /** The server's bound on one ID read. */
 const MAX_ID_READ = 50
-export const conversationIdsPath = (ids: readonly string[]): string => `/api/conversations?ids=${ids.map(encodeURIComponent).join(',')}`
-
-const PAGE_SIZE = 50
 /** Rereading what is shown after a reconnect uses larger pages and stops here; older chats load again on demand. */
 const REREAD_PAGE_SIZE = 100
 const MAX_REREAD = 500
@@ -276,7 +266,7 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
     const started = ++generation
     publish({ status: 'loading', error: null })
     const needed = [...new Set(options.needed())].filter((id) => !find(id) && !gone.has(id))
-    const [page, rows] = await Promise.allSettled([options.readPage(null, PAGE_SIZE, signal), readIds(needed, signal)])
+    const [page, rows] = await Promise.allSettled([options.readPage(null, CONVERSATION_PAGE, signal), readIds(needed, signal)])
     if (signal.aborted || started !== generation) return
     // Needed conversations that could not be read stay unknown: opening one, or a reconnect, reads it again.
     if (rows.status === 'fulfilled') {
@@ -352,7 +342,7 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
       const started = generation
       publish({ older: { loading: true, error: null } })
       try {
-        const page = await options.readPage(nextCursor, PAGE_SIZE, signal)
+        const page = await options.readPage(nextCursor, CONVERSATION_PAGE, signal)
         if (signal.aborted || started !== generation) return
         publish({ conversations: merged(page.conversations, null, false), reachesBackTo: accept(page), older: { loading: false, error: null } })
       } catch (reason) {

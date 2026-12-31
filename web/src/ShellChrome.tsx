@@ -34,6 +34,8 @@ type ShellHeaderProps = {
   providerOutages: ProviderOutage[] | 'unavailable' | null
   currentUser: CurrentUser
   selectView: (view: WorkspaceViewId) => void
+  /** The pointer or the focus is on a view's button, which may open it next. */
+  prepareView: (view: WorkspaceViewId) => void
   /** Opening the status menu rereads provider status, whose server load is volatile. */
   refreshProviderStatus: () => void
   /** Opening the status menu reads the current provider outages. */
@@ -64,7 +66,7 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
  * collapses behind a menu button naming the current view; choosing a view, Escape or
  * a press outside the header closes it. */
 export const ShellHeader = memo(function ShellHeader({
-  activeView, views, attention, apiStatus, databaseStatus, providerStatus, providers, setup, administrator, openSetup, providerOutages, currentUser, selectView,
+  activeView, views, attention, apiStatus, databaseStatus, providerStatus, providers, setup, administrator, openSetup, providerOutages, currentUser, prepareView, selectView,
   refreshProviderStatus, refreshProviderOutages, openPalette, paletteShortcut,
 }: ShellHeaderProps) {
   // No provider is chosen for new conversations: not an outage, a setup step. The menu names it and where to do it.
@@ -140,6 +142,7 @@ export const ShellHeader = memo(function ShellHeader({
       <nav
         aria-label="Primary navigation"
         className={`primary-navigation${menuOpen ? ' open' : ''}`}
+        data-counts={attention.count > 0 || newFeedback > 0 || undefined}
         id="primary-navigation"
         ref={navigation}
       >
@@ -155,6 +158,8 @@ export const ShellHeader = memo(function ShellHeader({
               setMenuOpen(false)
               selectView(viewId)
             }}
+            onFocus={() => prepareView(viewId)}
+            onPointerEnter={() => prepareView(viewId)}
             title={workspaceViews[viewId].label}
             type="button"
           >

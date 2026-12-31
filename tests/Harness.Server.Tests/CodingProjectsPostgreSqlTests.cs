@@ -15,7 +15,7 @@ namespace Harness.Server.Tests;
 /// rewinds and redo, the DB-backed root source, mode changes, maintenance with a controlled clock
 /// and API validation.
 /// </summary>
-public sealed class CodingProjectsPostgreSqlTests
+public sealed partial class CodingProjectsPostgreSqlTests
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 

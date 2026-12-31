@@ -101,20 +101,19 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
     {
         using var tokenizer = LiveTokenizer.Require();
         var root = CodingSchema.BranchName("Lead", Guid.Parse("1c40031b-0000-4000-8000-000000000000"));
-        var member = SubagentWorktrees.MemberBranchName(root, "greeting-1");
-        CodingOverlayContext Context(string branch, string baseBranch, bool child, bool isolated, bool upstream = false) =>
-            new("Live team 5958fa", branch, baseBranch, Guid.Empty, child, HasUpstream: upstream, Member: isolated);
+        CodingOverlayContext Context(string baseBranch, bool child, bool isolated, bool upstream = false) =>
+            new("Live team 5958fa", baseBranch, Guid.Empty, child, HasUpstream: upstream, Member: isolated);
         var minimum = await tokenizer.CountAsync([HarnessMessage.Instruction(".")], []);
         async Task<int> Block(string text) => await tokenizer.CountAsync([HarnessMessage.Instruction(text)], []) - minimum;
         var blocks = new (string Name, string Text)[]
         {
             ("member block", SubagentTools.MemberSystemPrompt(false)),
             ("delegating member block", SubagentTools.MemberSystemPrompt(true)),
-            ("coding block root", CodingOverlay.Block(Context(root, "main", false, false))),
-            ("coding block root with upstream", CodingOverlay.Block(Context(root, "main", false, false, upstream: true))),
-            ("coding block shared member", CodingOverlay.Block(Context(root, "main", true, false))),
-            ("coding block shared member with upstream", CodingOverlay.Block(Context(root, "main", true, false, upstream: true))),
-            ("coding block isolated member", CodingOverlay.Block(Context(member, root, false, true))),
+            ("coding block root", CodingOverlay.Block(Context("main", false, false))),
+            ("coding block root with upstream", CodingOverlay.Block(Context("main", false, false, upstream: true))),
+            ("coding block shared member", CodingOverlay.Block(Context("main", true, false))),
+            ("coding block shared member with upstream", CodingOverlay.Block(Context("main", true, false, upstream: true))),
+            ("coding block isolated member", CodingOverlay.Block(Context(root, false, true))),
             ("standing guidance", HarnessTranscript.CompactionAwarenessInstruction),
         };
         var counts = new List<string>();

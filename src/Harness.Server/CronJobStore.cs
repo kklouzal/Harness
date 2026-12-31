@@ -482,7 +482,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
     internal async Task<CronRetirementAttempt?> RetireNextOneShotAsync(CronRetirementCursor? afterCursor,
         DateTime endedBefore, CancellationToken cancellationToken)
     {
-        foreach (var owner in await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken))
+        foreach (var owner in await AccountDirectory.OwnersWithCronJobsAsync(_connectionString, active: false, cancellationToken))
         {
             if (afterCursor is not null && owner.CompareTo(afterCursor.Owner) < 0) continue;
             Guid job;
@@ -1259,7 +1259,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         return runs;
     }
 
-    // Each active owner's next due time, the one statement an idle pass costs per owner. ProcessOneAsync
+    // The next due time of each active owner with a job, the one statement an idle pass costs per such owner. ProcessOneAsync
     // can act only on an owner whose time has come or with an occurrence pending; the rest are not visited.
     internal async Task<OwnerSchedule> ReadScheduleAsync(
         DateTime utcNow,
@@ -1268,7 +1268,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
     {
         var due = new List<Guid>();
         DateTime? earliest = null;
-        foreach (var ownerUserId in await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken))
+        foreach (var ownerUserId in await AccountDirectory.OwnersWithCronJobsAsync(_connectionString, active: true, cancellationToken))
         {
             var (next, pending) = await ReadOwnerScheduleAsync(ownerUserId, utcNow, cancellationToken);
             if (next is not null && (earliest is null || next < earliest)) earliest = next;

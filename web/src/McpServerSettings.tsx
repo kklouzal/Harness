@@ -904,7 +904,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
       description={saved ? `Revision ${saved.revision} · updated ${when(saved.updatedAt)}` : 'Remote servers only: Harness connects to an existing MCP server; it runs none itself.'} />
     {stale && <p className="storage-warning" role="status">This server changed after you started editing (revision {saved!.revision}), so saving will be refused.
       {' '}<button className="link-button" disabled={busy} type="button" onClick={() => { setBase(saved); setDraft(mcpServerDraft(saved!)); setErrors({}); onReload?.() }}>Discard your changes and load it</button></p>}
-    <form className="settings-form mcp-server-form" data-mcp-form={id} noValidate onSubmit={event => { event.preventDefault(); void submit() }}>
+    <form className="settings-form settings-columns mcp-server-form" data-mcp-form={id} noValidate onSubmit={event => { event.preventDefault(); void submit() }}>
       <fieldset className="settings-timeouts" disabled={busy}>
         <legend>Connection</legend>
         {saved ? <div className="mcp-fixed-name"><span>Name and tool prefix</span><code>{saved.name}</code>

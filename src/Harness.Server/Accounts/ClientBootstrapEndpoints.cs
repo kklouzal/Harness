@@ -8,8 +8,6 @@ using Npgsql;
 /// </summary>
 internal static class ClientBootstrapEndpoints
 {
-    private static readonly TimeSpan HttpsStatusBound = TimeSpan.FromSeconds(3);
-
     // Cookies stay: this entry is not a sign-out, and the session cookie never held another account's data.
     internal const string UpgradeClearSiteData = "\"cache\", \"storage\"";
     internal const int UpgradeGeneration = 1;
@@ -49,24 +47,10 @@ internal static class ClientBootstrapEndpoints
             .OrderBy(item => item.Generation)
             .Select(item => new RootView(item.Generation, TrustBundleDocument.RootFingerprint(item.RootPem)))
             .ToArray();
-        // Every sign-in waits for this response, so it never waits out a slow dependency: language packs report what
-        // is installed so far, and HTTPS facts are simply absent when the cluster does not answer in time.
-        HttpsView? httpsView = null;
-        using var httpsBound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        httpsBound.CancelAfter(HttpsStatusBound);
-        try
-        {
-            httpsView = ProjectHttps(await https.GetStatusAsync(httpsBound.Token), roots, identity.User.Role == AccountRoles.Administrator);
-        }
-        catch (HttpsAutomationUnavailableException)
-        {
-            // Nothing to announce without the status; Settings reports this read's failure to an Administrator.
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            // The same, for a status read that outlasted its bound.
-        }
-        var (instanceId, devices, providers) = await ReadFactsAsync(connectionString, identity.User.Id, httpsView?.Trust?.TransitionGeneration, cancellationToken);
+        // Every page load and sign-in waits for this response, so it waits for nothing outside Harness: language packs report
+        // what is installed so far, and HTTPS facts are the saved ones. Whether the cluster agrees is Settings' to show.
+        var httpsView = ProjectHttps(await https.GetKnownAsync(cancellationToken), roots, identity.User.Role == AccountRoles.Administrator);
+        var (instanceId, devices, providers) = await ReadFactsAsync(connectionString, identity.User.Id, httpsView.Trust?.TransitionGeneration, cancellationToken);
         return Results.Ok(new
         {
             instanceId,
@@ -84,10 +68,10 @@ internal static class ClientBootstrapEndpoints
 
     // The whole administrative status stays behind /api/https: addresses, certificates and rotator state are not here,
     // and a blocked transition's reason, which can name internals, reaches only an Administrator.
-    internal static HttpsView ProjectHttps(HttpsAutomationStatus status, IReadOnlyList<RootView> roots, bool administrator) => new(
-        status.Hostname,
-        status.HttpsUrl,
-        status.Trust is not { } trust ? null : new TrustView(
+    internal static HttpsView ProjectHttps(HttpsKnownState known, IReadOnlyList<RootView> roots, bool administrator) => new(
+        known.Hostname,
+        known.Hostname is null ? null : $"https://{known.Hostname}/",
+        known.Trust is not { } trust ? null : new TrustView(
             trust.Generation, trust.Phase, trust.TransitionGeneration, trust.TransitionCutoverAt, trust.RootNotAfter,
             trust.DownloadableGenerations, administrator ? trust.Failure : null),
         roots);

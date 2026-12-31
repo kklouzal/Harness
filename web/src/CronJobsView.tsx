@@ -1148,7 +1148,7 @@ export function CronJobsView({
               meta={selectedJob ? cronNextRunText(selectedJob, (value) => formatCronTimeWithInstance(value, selectedJob.instanceTimeZone)) : undefined}
               title={formMode === 'create' ? 'Add cron job' : 'Edit cron job'}
             />
-            <WorkspaceBody className="cron-editor-body">
+            <WorkspaceBody className="cron-editor-body with-prompt">
               {changedElsewhere && dirty && <section aria-label="Changed elsewhere" className="warning-notice" onClick={catchDroppedFocus}>
                 <p role="alert">This job was changed elsewhere after you opened it, so saving your edits is refused. They are kept here.</p>
                 <div className="settings-actions">

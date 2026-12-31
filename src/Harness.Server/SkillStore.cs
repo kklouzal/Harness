@@ -294,8 +294,9 @@ internal sealed class SkillStore
         CREATE TRIGGER messages_invalidate_skills AFTER UPDATE OR DELETE ON messages
             FOR EACH ROW EXECUTE FUNCTION invalidate_corrected_skills();
         DROP TRIGGER IF EXISTS tools_invalidate_skills ON tool_executions;
+        -- Schema 72: a skill is learned from completed calls only (SkillLearningStore.ToolSourceSql), so the start and the end of one correct none.
         CREATE TRIGGER tools_invalidate_skills AFTER UPDATE OR DELETE ON tool_executions
-            FOR EACH ROW EXECUTE FUNCTION invalidate_corrected_skills();
+            FOR EACH ROW WHEN (OLD.completed_at IS NOT NULL) EXECUTE FUNCTION invalidate_corrected_skills();
         DROP TRIGGER IF EXISTS jobs_invalidate_skills ON exec_jobs;
         CREATE TRIGGER jobs_invalidate_skills AFTER UPDATE OF learning_evidence OR DELETE ON exec_jobs
             FOR EACH ROW EXECUTE FUNCTION invalidate_corrected_skills();
@@ -732,9 +733,9 @@ internal sealed class SkillStore
 
     // The current revisions of the skills attached to a run's user message, in their order. A skill retired or
     // withdrawn since it was attached is left out.
-    internal async Task<IReadOnlyList<StoredSkill>> AttachedForRunAsync(Guid owner, Guid run, CancellationToken cancellationToken = default)
+    internal static async Task<IReadOnlyList<StoredSkill>> AttachedForRunAsync(NpgsqlConnection connection, Guid owner, Guid run,
+        CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT r.skill_id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason
             FROM messages m JOIN message_skill_attachments a ON a.message_id=m.id
@@ -742,7 +743,7 @@ internal sealed class SkillStore
             JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision AND r.body IS NOT NULL
             WHERE m.run_id=@run AND m.owner_user_id=@owner AND m.role='user'
             ORDER BY m.run_sequence,a.ordinal;
-            """, ownerDb.Connection);
+            """, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("run", run);
         return await ReadManyAsync(command, cancellationToken);
     }

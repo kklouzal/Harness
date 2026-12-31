@@ -123,7 +123,7 @@ public sealed class ToolTuningRequestLiveTests
             var agentPrompt = personaFile is not null && File.Exists(personaFile)
                 ? (await File.ReadAllTextAsync(personaFile, token)).TrimEnd('\n')
                 : "You are a helpful assistant.";
-            var coding = surface.Coding ? new CodingOverlayContext("demo-app", "harness/demo-app-1", "main", Guid.Empty, false) : null;
+            var coding = surface.Coding ? new CodingOverlayContext("demo-app", "main", Guid.Empty, false) : null;
             var systemPrompt = CodingOverlay.EffectiveSystemPrompt(agentPrompt, surface.Subagent, coding,
                 multiUserChannel: surface.MultiUser, delegates: surface.Delegates, voiceChannel: surface.Voice);
             var tools = ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(surface.Subagent, surface.Cloak, surface.Coding,

@@ -94,7 +94,7 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
     {message && <p className="workspace-success" role="status">{message}</p>}
     {busy && <p role="status">{data ? 'Processing Web Search request…' : 'Loading Web Search settings…'}</p>}
     {!data && !busy && <button type="button" onClick={keepFocusInSection(() => perform('load'))}>Reload Web Search settings</button>}
-    {data && <form className="settings-form" onSubmit={event => { event.preventDefault(); keepFocusInSection(() => perform('save'))() }}>
+    {data && <form className="settings-form settings-aside" onSubmit={event => { event.preventDefault(); keepFocusInSection(() => perform('save'))() }}>
       <fieldset className="settings-timeouts" disabled={busy}>
         <legend>Search access and defaults</legend>
         <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> Enable web_search for all agents</label>

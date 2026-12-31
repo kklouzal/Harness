@@ -182,6 +182,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         switch (task)
         {
             case "pack":
+                await service.KeepWaitingBranchesAsync(ownerUserId, projectId, cancellationToken);
                 await Engine.PackAsync(project, cancellationToken);
                 await ExecuteAsync(ownerUserId, "UPDATE projects SET snapshots_since_pack = 0 WHERE id = @project AND owner_user_id = @owner;", projectId, cancellationToken);
                 return null;
@@ -640,6 +641,15 @@ internal sealed class CodingMaintenanceWorker(CodingMaintenance maintenance, Cod
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        try
+        {
+            foreach (var owner in await AccountDirectory.AllOwnersAsync(coding.Store.ConnectionString, stoppingToken))
+                await coding.ResumePreparationsAsync(owner, stoppingToken);
+        }
+        catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Interrupted preparations of branched conversations could not be resumed");
+        }
         while (!stoppingToken.IsCancellationRequested)
         {
             var delay = IdleInterval;

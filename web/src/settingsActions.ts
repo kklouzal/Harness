@@ -68,15 +68,15 @@ export function createProviderListLoader<List = ProviderRecord[]>(environment: P
   const selectable = environment.selectableProviders ?? ((list: List) => list as ProviderRecord[])
   async function loadProviders(
     signal?: AbortSignal,
-    plugins: ProviderPluginDescriptor[] = providerPlugins,
+    plugins: ProviderPluginDescriptor[] | Promise<ProviderPluginDescriptor[]> = providerPlugins,
   ): Promise<boolean> {
     if (signal?.aborted) return false
     const isCurrent = latestRequestGuard(providerLoadGenerationRef, signal)
     setProvidersLoading(true)
     setProviderError(null)
     try {
-      const loaded = decodeProviderList(await api<unknown>(
-        providerListPath, signal ? { signal } : undefined), plugins)
+      const [value, descriptors] = await Promise.all([api<unknown>(providerListPath, signal ? { signal } : undefined), plugins])
+      const loaded = decodeProviderList(value, descriptors)
       if (!isCurrent()) return false
       setProviders(loaded)
       environment.setProvidersReadFailed?.(false)

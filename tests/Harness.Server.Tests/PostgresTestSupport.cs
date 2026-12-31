@@ -23,6 +23,22 @@ internal static class PostgresTestSupport
     internal const string CompactionProviderValues =
         "gen_random_uuid(),'Compaction','llama.cpp','http://provider.invalid/','summary-model',120";
 
+    /// <summary>
+    /// Lets a test of what a query reads insert just those rows into a schema of its own: no table refers to another any
+    /// more and no trigger of Harness runs. Run it last; a migration would put the references back.
+    /// </summary>
+    internal const string WithoutReferencesSql = """
+        DO $$ DECLARE item record; BEGIN
+            FOR item IN SELECT conrelid::regclass AS name, conname FROM pg_constraint
+                    WHERE contype='f' AND conparentid=0 AND connamespace=current_schema()::regnamespace LOOP
+                EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.name, item.conname);
+            END LOOP;
+            FOR item IN SELECT oid::regclass AS name FROM pg_class WHERE relkind='r' AND relnamespace=current_schema()::regnamespace LOOP
+                EXECUTE format('ALTER TABLE %s DISABLE TRIGGER USER', item.name);
+            END LOOP;
+        END $$;
+        """;
+
     internal static IConfiguration Configuration(
         string connectionString,
         string identityKey,

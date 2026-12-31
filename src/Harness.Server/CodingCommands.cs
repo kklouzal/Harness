@@ -14,7 +14,7 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
     private CodingService Service => services.GetRequiredService<CodingService>();
     private CodingStore Store => services.GetRequiredService<CodingStore>();
 
-    private CommandAvailability CodingConversation => async (route, _, token) =>
+    private async ValueTask<bool> CodingConversationAsync(CommandRoute route, CommandSurface surface, CancellationToken token) =>
         !route.IsSubagentChild && await Store.GetBranchAsync(route.OwnerUserId, route.ConversationId, token)
             is { ConversationExists: true };
 
@@ -25,17 +25,17 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
     [
         new("plan", "Switch this coding conversation to Plan mode", CommandKind.Control, PlanAsync,
             new("cancel", "cancel: also cancel running background commands and close open terminals", "[cancel]"),
-            Availability: CodingConversation, HelpSummary: "plan without changing files", LongRunning: true),
+            Availability: CodingConversationAsync, HelpSummary: "plan without changing files", LongRunning: true),
         new("build", "Switch this coding conversation to Build mode", CommandKind.Control, BuildAsync,
-            Availability: CodingConversation, HelpSummary: "allow changes again"),
+            Availability: CodingConversationAsync, HelpSummary: "allow changes again"),
         new("undo", "Rewind files and conversation to before the last turn", CommandKind.Control, UndoAsync,
-            Availability: CodingConversation, HelpSummary: "undo the last turn's changes", LongRunning: true),
+            Availability: CodingConversationAsync, HelpSummary: "undo the last turn's changes", LongRunning: true),
         new("redo", "Redo the last rewind before the next message", CommandKind.Control, RedoAsync,
-            Availability: CodingConversation, HelpSummary: "redo the last rewind", LongRunning: true),
+            Availability: CodingConversationAsync, HelpSummary: "redo the last rewind", LongRunning: true),
         new("checkpoints", "List this conversation's recent checkpoints", CommandKind.Control, CheckpointsAsync,
-            Availability: CodingConversation, HelpSummary: "list recent checkpoints"),
+            Availability: CodingConversationAsync, HelpSummary: "list recent checkpoints"),
         new("diff", "Summarize this branch's changes against its base", CommandKind.Control, DiffAsync,
-            Availability: CodingConversation, HelpSummary: "show changed files against the base", LongRunning: true),
+            Availability: CodingConversationAsync, HelpSummary: "show changed files against the base", LongRunning: true),
     ];
 
     // The route must still be the invoker's (a channel binding can rotate between listing and invoking).

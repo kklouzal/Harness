@@ -244,6 +244,19 @@ test('the live coding state names its conversation and plan path', () => {
     gitError: null, latestCheckpoint: null, pendingRewind: null, buildRequested: null, diagnostics: [] }, id(11)))
 })
 
+test('a branched conversation: its start, the plan it goes on with, and files that are not there yet', () => {
+  const start = checkpoint(4, { kind: 'turn', label: 'Branched here', branchStart: true })
+  assert.deepEqual(decodeCheckpointPage({ checkpoints: [start, checkpoint(3)], more: false }).checkpoints.map(item => item.branchStart), [true, false])
+  const state = (earlierPlanPath: unknown) => decodeCodingState({ conversation: branch(), base: 'main', planPath: `.harness/plans/${id(10)}.md`,
+    earlierPlanPath, gitError: null, git: null, latestCheckpoint: null, pendingRewind: null, buildRequested: null, diagnostics: [] }, id(10))
+  assert.equal(state(`.harness/plans/${id(9)}.md`).earlierPlanPath, `.harness/plans/${id(9)}.md`)
+  assert.equal(state(undefined).earlierPlanPath, null) // An older server omits it.
+  assert.throws(() => state('../secrets.md'))
+  assert.deepEqual([decodeCodingSnapshot(snapshot()).worktreeError, decodeCodingSnapshot(snapshot({ worktreeState: 'pending', worktreeError: 'The share is offline.' })).worktreeError],
+    [null, 'The share is offline.'])
+  assert.equal(isCodingSnapshot(snapshot({ worktreeError: 7 })), false)
+})
+
 test('isolated subagent branches: sub-branch names, squash syncs and parked branches decode', () => {
   const member = 'harness/sub/add-tests-0000/parser-fix-2'
   assert.equal(decodeCodingSnapshot(snapshot({ branch: member, syncOperation: 'squash', parkedBranches: 2 })).parkedBranches, 2)
@@ -617,7 +630,7 @@ test('the user\'s sync decodes its two outcomes strictly, and its conflict refus
 
 test('a saved milestone is a milestone checkpoint without a run; nothing to save carries the server\'s note', () => {
   const saved = { id: id(40), sequence: 7, kind: 'milestone', runId: null, runSequence: null, label: 'Parser works', commit: sha('c'), filesChanged: 2,
-    insertions: 5, deletions: 1, omittedFiles: [], available: true, createdAt: '2026-11-11T10:00:00Z' }
+    insertions: 5, deletions: 1, omittedFiles: [], available: true, branchStart: false, createdAt: '2026-11-11T10:00:00Z' }
   assert.deepEqual(decodeMilestoneSaved({ status: 'saved', checkpoint: saved, note: null }), { status: 'saved', checkpoint: saved })
   assert.deepEqual(decodeMilestoneSaved({ status: 'no_changes', checkpoint: null, note: 'Nothing changed since the last commit.' }),
     { status: 'no_changes', note: 'Nothing changed since the last commit.' })

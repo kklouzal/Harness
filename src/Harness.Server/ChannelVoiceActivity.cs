@@ -69,7 +69,8 @@ internal sealed class ChannelVoiceActivityWorker(
                     if (logger.IsEnabled(LogLevel.Warning))
                         logger.LogWarning(exception, "Voice activity state reconciliation storage failed; retrying");
                 }
-                await wakeSignal.WaitAsync(PollInterval, stoppingToken);
+                // A state that is shown is renewed and cleared on time; with none, there is only a new turn to wait for.
+                await wakeSignal.WaitAsync(_shown.Count + _retries.Count > 0 ? PollInterval : wakeSignal.Idle(PollInterval), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

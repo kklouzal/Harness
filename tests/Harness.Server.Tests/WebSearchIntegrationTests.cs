@@ -85,6 +85,45 @@ public sealed partial class RunWorkerPostgreSqlTests
         else Assert.NotEmpty(json.RootElement.GetProperty("results").EnumerateArray());
     }
 
+    [PostgreSqlFact]
+    public async Task SearchesOfOneTurnAreAtTheProviderTogetherOnceItReportedItsBurst()
+    {
+        var fixture = await CreateFixture();
+        using var search = new WebSearchServiceTests.Fixture();
+        try
+        {
+            await search.Configure();
+            search.Response = (query, _) => Task.FromResult(WebSearchServiceTests.Fixture.WithBurst(WebSearchServiceTests.Fixture.Success(query), 20));
+            await search.Service.ExecuteAsync(search.Owner, new("earlier"), TestContext.Current.CancellationToken);
+            var together = 0;
+            var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            search.Response = async (query, token) =>
+            {
+                if (Interlocked.Increment(ref together) == 4) all.TrySetResult();
+                // Answered only when all four are here: one after another they would never be.
+                await all.Task.WaitAsync(TimeSpan.FromSeconds(15), token);
+                return WebSearchServiceTests.Fixture.WithBurst(WebSearchServiceTests.Fixture.Success(query), 20);
+            };
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var turns = 0;
+            var executor = new DelegateTurnExecutor((_, request, _) =>
+            {
+                if (++turns == 1) return Task.FromResult(new HarnessTurnResult(null, null, null, null,
+                    [.. Enumerable.Range(0, 4).Select(index => new HarnessToolCall($"search-{index}", WebSearchTool.Name, $$"""{"query":"q{{index}}"}"""))],
+                    new(null, null, null), HarnessFinishReason.ToolCalls));
+                Assert.Equal(["search-0", "search-1", "search-2", "search-3"],
+                    request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult).Select(message => message.ToolCallId));
+                return Task.FromResult(new HarnessTurnResult(null, null, "done", null, [], new(null, null, null), HarnessFinishReason.Completed));
+            }, providerType: claim.ProviderType);
+            await RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString, Workspace(fixture), claim, executor, new WebMetrics(),
+                ProviderCapabilities.Chat | ProviderCapabilities.DeferredToolExecution, cancellationToken: TestContext.Current.CancellationToken,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100), webSearch: search.Service);
+            Assert.Equal(2, turns);
+            Assert.True(all.Task.IsCompletedSuccessfully);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
     private sealed class WebMetrics : IProviderPromptMetricsCapability
     {
         public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken token) => Task.FromResult(

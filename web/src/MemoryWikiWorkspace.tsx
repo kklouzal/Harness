@@ -1,4 +1,4 @@
-import { lazy, memo, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
+import { memo, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import type { WikiLinks } from './wikiNavigation.ts'
 import {
   startWikiDirectoryRead,
@@ -11,9 +11,9 @@ import { api } from './appApi.ts'
 import type { AgentPlaces } from './agentPlaces.ts'
 import type { Agent, MemoryMaintenanceStatus, MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
 import { resolveWikiAgentId } from './memoryWikiState.ts'
-import { LazyView } from './ViewLoading.tsx'
+import { LazyView, splitView } from './ViewLoading.tsx'
 
-const MemoryWikiPanel = lazy(() => import('./MemoryWikiPanel.tsx').then((module) => ({ default: module.MemoryWikiPanel })))
+export const MemoryWikiPanel = splitView(() => import('./MemoryWikiPanel.tsx').then((module) => module.MemoryWikiPanel))
 
 type MemoryWikiWorkspaceProps = {
   /** Whether the Memory Wiki view is shown. Requests run only while shown; the

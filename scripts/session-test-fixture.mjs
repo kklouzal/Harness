@@ -35,8 +35,41 @@ export const clientBootstrap = (overrides = {}) => ({
  */
 export const fixtureRoutes = (origin) => new RegExp(`^(?!${origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/(?!api/))`)
 
+/**
+ * Runs in the page (page.addInitScript). The App reads one window of a conversation's history from `…/history`, which the
+ * server composes of the window's start and four lists. A script's fixture serves those five, and this answers `…/history`
+ * from them as the server does (FeatureEndpoints.HistoryAsync), so each fixture keeps one source for its rows.
+ */
+export function installHistoryReads() {
+  const nativeFetch = window.fetch
+  window.fetch = async function (input, init = {}) {
+    const url = new URL(typeof input === 'string' ? input : input.url ?? input, location.href)
+    const conversation = /^(\/api\/conversations\/[^/]+)\/history$/.exec(url.pathname)?.[1]
+    if (!conversation) return nativeFetch.call(this, input, init)
+    const read = (list, query) => nativeFetch.call(this, `${conversation}/${list}${query.size > 0 ? `?${query}` : ''}`, init)
+    const query = url.searchParams
+    if (query.has('limit')) {
+      const start = await read('history-window', query)
+      if (!start.ok) return start
+      const { fromRunId, fromRunSequence } = await start.json()
+      query.delete('limit')
+      if (fromRunId) query.set('fromRunId', fromRunId)
+      if (fromRunSequence != null) query.set('fromRunSequence', fromRunSequence)
+    }
+    const lists = await Promise.all([['messages'], ['reasoning-messages', 'includeContent'], ['runs'], ['tool-executions', 'includeOutput']]
+      .map(([list, flag]) => read(list, new URLSearchParams([...(flag ? [[flag, 'false']] : []), ...query]))))
+    const refusal = lists.find((response) => !response.ok)
+    if (refusal) return refusal
+    const [messages, reasoningMessages, runs, toolExecutions] = await Promise.all(lists.map((response) => response.json()))
+    const sequence = query.get('fromRunSequence')
+    return Response.json({ fromRunId: query.get('fromRunId'), fromRunSequence: sequence === null ? null : Number(sequence),
+      messages, reasoningMessages, runs, toolExecutions })
+  }
+}
+
 /** Register after a script's catch-all route: Playwright consults the newest match first. */
 export async function installSessionRoutes(page, { auth = authState, bootstrap = clientBootstrap } = {}) {
+  await page.addInitScript(installHistoryReads)
   await page.route('**/api/auth/state', (route) => route.fulfill({ json: auth() }))
   await page.route('**/api/client/bootstrap', (route) => route.fulfill({ json: bootstrap() }))
   // Not offered here, so scripts keep one document per navigation; account-session-ui covers the real entry.

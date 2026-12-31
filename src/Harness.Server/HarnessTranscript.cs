@@ -396,6 +396,8 @@ internal sealed record HarnessTurnRequest(
     bool ContinueFinalMessage = false,
     // Whose usage statistics this call counts toward and why (docs/usage.md).
     ProviderCallAttribution? Attribution = null,
+    // Takes the write of a succeeded call's statistics, so that the caller can go on beside it; null: the call waits for it.
+    Action<Task>? StatisticsWrite = null,
     // ContinuationId is the thread of the conversation this one was branched from: the turn goes into a new thread that has
     // that one's turns up to this one (NativeThreads).
     string? ContinuationForkTurnId = null);
@@ -783,22 +785,20 @@ internal static class HarnessReasoningReplaySql
     // Native Codex analysis belongs to its app-server continuation and cannot be
     // reconstructed as a chat message without its encrypted/native item identity.
     internal const string MessageContent = "NULL::text";
-    internal const string MessageReference = """
-        (SELECT jsonb_build_object('id',reasoning.id,'utf8_bytes',octet_length(reasoning.content))::text FROM reasoning_messages reasoning
-         INNER JOIN runs reasoning_run ON reasoning_run.id=reasoning.run_id
-         WHERE @include_reasoning AND m.role='assistant' AND reasoning.run_id=m.run_id
-           AND reasoning.owner_user_id=m.owner_user_id AND reasoning.conversation_id=m.conversation_id
-           AND reasoning.run_sequence=m.run_sequence-1
-           AND reasoning_run.provider_type IN ('llama.cpp','vllm','tensorfold'))
-        """;
+    internal static readonly string MessageReference = Reference("m", "m.role='assistant'");
 
     internal const string ToolContent = "NULL::text";
-    internal static string ToolReference(string alias) => $"""
-        (SELECT jsonb_build_object('id',reasoning.id,'utf8_bytes',octet_length(reasoning.content))::text FROM reasoning_messages reasoning
+    internal static string ToolReference(string alias) => Reference(alias, $"{alias}.assistant_message_id IS NULL");
+
+    // The sequence before the row's comes from a subquery of its own: under the row policy an index condition may only use
+    // functions that are leakproof, which integer subtraction is not, and all reasoning of the conversation was read instead.
+    private static string Reference(string alias, string belongs) => $"""
+        (SELECT jsonb_build_object('id',reasoning.id,'utf8_bytes',octet_length(reasoning.content))::text
+         FROM (SELECT {alias}.run_sequence-1 AS run_sequence OFFSET 0) before
+         INNER JOIN reasoning_messages reasoning ON reasoning.run_id={alias}.run_id AND reasoning.run_sequence=before.run_sequence
          INNER JOIN runs reasoning_run ON reasoning_run.id=reasoning.run_id
-         WHERE @include_reasoning AND {alias}.assistant_message_id IS NULL AND reasoning.run_id={alias}.run_id
+         WHERE @include_reasoning AND {belongs}
            AND reasoning.owner_user_id={alias}.owner_user_id AND reasoning.conversation_id={alias}.conversation_id
-           AND reasoning.run_sequence={alias}.run_sequence-1
            AND reasoning_run.provider_type IN ('llama.cpp','vllm','tensorfold'))
         """;
 }

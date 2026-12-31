@@ -707,12 +707,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                 _ => new HttpResponseMessage(HttpStatusCode.NotFound)
             }))), ThinkingTestConfiguration.UnavailableMetadata());
 
-    private static TensorFoldProviderAdapter CreateTensorFoldTransportAdapter(IHttpClientFactory factory)
+    private static TensorFoldProviderAdapter CreateTensorFoldTransportAdapter(IHttpClientFactory factory, ProviderCallRecorder? recorder = null)
     {
         var discovery = ThinkingTestConfiguration.UnavailableMetadata();
         var context = new TensorFoldContextService(new OpenAiCompatibleContextService(factory, discovery), discovery);
         return new TensorFoldProviderAdapter(context, new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory, discovery));
+            new OpenAiChatTransport(factory, discovery), recorder);
     }
 
     private static async Task ExecuteClaimedRunAsync(
@@ -760,7 +760,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         ConversationCompactionMaintenance? conversationCompactionMaintenance = null,
         PromptTokenBounds? promptBounds = null,
         ForegroundCommands? foregroundCommands = null,
-        SkillStore? skillStore = null)
+        SkillStore? skillStore = null,
+        ContextStatusService? contextStatusService = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -805,7 +806,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             assistantAttachments: assistantAttachments, cloakTools: cloakTools,
             voiceOutboxWakeSignal: voiceOutboxWakeSignal, toolPolicy: toolPolicy, executionRoots: executionRoots,
             coding: coding, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses, activeMemory: activeMemory,
-            ownerRuntimes: ownerRuntimes, promptBounds: promptBounds, foregroundCommands: foregroundCommands, skillStore: skillStore);
+            ownerRuntimes: ownerRuntimes, promptBounds: promptBounds, foregroundCommands: foregroundCommands, skillStore: skillStore,
+            contextStatusService: contextStatusService);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
@@ -1666,7 +1668,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         public async Task TerminalAnswerCommitWakesVoiceWithDurableOutput(bool inline)
         {
             var fixture = await CreateFixture();
-            using var voiceWake = new ChannelVoiceOutboxWakeSignal();
+            using var textWake = new ChannelTransportWakeSignal();
+            using var voiceWake = new ChannelVoiceOutboxWakeSignal(textWake);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             Exception? primary = null;
             try
@@ -1689,6 +1692,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         : ProviderCapabilities.DeferredToolExecution,
                     voiceOutboxWakeSignal: voiceWake);
                 Assert.True(await voiceWake.WaitAsync(TimeSpan.Zero, deadline.Token));
+                Assert.True(await textWake.WaitAsync(TimeSpan.Zero, deadline.Token));
                 // A fresh connection must already see both halves of the same commit.
                 var durable = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
                 Assert.Equal("succeeded", durable.Status);
@@ -1710,7 +1714,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         public async Task FailureAndStartupRecoveryWakeVoiceOnlyAfterTerminalCommit(bool recovery)
         {
             var fixture = await CreateFixture();
-            using var voiceWake = new ChannelVoiceOutboxWakeSignal();
+            using var textWake = new ChannelTransportWakeSignal();
+            using var voiceWake = new ChannelVoiceOutboxWakeSignal(textWake);
             Exception? primary = null;
             try
             {
@@ -1721,6 +1726,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId, "failed",
                         voiceOutboxWakeSignal: voiceWake);
                 Assert.True(await voiceWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+                Assert.True(await textWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
                 Assert.Equal("failed", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
                 Assert.False(await voiceWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
             }
@@ -1731,6 +1737,98 @@ public sealed partial class RunWorkerPostgreSqlTests
                 catch (Exception cleanup) when (primary is not null)
                 { throw new AggregateException("Failure wake test and fixture cleanup failed.", primary, cleanup); }
             }
+        }
+
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TextWrittenBeforeATurnsToolsWakesTheTextOutboxBeforeTheTurnGoesOn(bool native)
+        {
+            var fixture = await CreateFixture();
+            if (native) await ConfigureCodexProvider(fixture);
+            using var textWake = new ChannelTransportWakeSignal();
+            using var voiceWake = new ChannelVoiceOutboxWakeSignal(textWake);
+            try
+            {
+                var steps = 0;
+                var read = new HarnessToolCall("read", "file_read", """{"path":"missing.txt"}""");
+                var executor = new DelegateTurnExecutor(async (_, request, token) =>
+                {
+                    if (native)
+                    {
+                        // A native CLI hands its text over by itself, or with the call that follows it.
+                        await request.OutputCompletedCallback!([new(false, "I will look.")], token);
+                        Assert.True(await textWake.WaitAsync(TimeSpan.Zero, token));
+                        await request.OrderedToolCallback!(new(read, [new(false, "Here first.")]), token);
+                    }
+                    else if (++steps == 1)
+                        return new HarnessTurnResult(null, null, "I will look.", null, [read],
+                            new HarnessTurnUsage(100, 3, null), HarnessFinishReason.ToolCalls);
+                    Assert.True(await textWake.WaitAsync(TimeSpan.Zero, token));
+                    return new HarnessTurnResult(native ? "wake-thread" : null, native ? "wake-turn" : null, "done", null, [], new HarnessTurnUsage(100, 3, null), HarnessFinishReason.Completed);
+                });
+                var claim = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                    cancellationToken: TestContext.Current.CancellationToken, providerTurnExecutor: executor,
+                    providerPromptMetrics: new RuntimeStatusPromptMetrics(), runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(10),
+                    providerCapabilities: native
+                        ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
+                        : ProviderCapabilities.DeferredToolExecution,
+                    voiceOutboxWakeSignal: voiceWake);
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task TheEnvironmentStartsAheadAfterATurnThatUsedItAndAsACallThatNeedsItBegins()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var claim = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
+                Assert.False(await RunWorker.LastTurnUsedRuntimeAsync(fixture.ConnectionString, claim, CancellationToken.None));
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync();
+                    foreach (var (tool, age) in new[] { (ExecTool.Name, 2), ("file_read", 1) })
+                    {
+                        await using var earlier = new NpgsqlCommand("""
+                            WITH r AS (INSERT INTO runs (id, owner_user_id, conversation_id, status, created_at, completed_at)
+                                VALUES (gen_random_uuid(), @owner, @conversation, 'succeeded', clock_timestamp() - make_interval(hours => @age), clock_timestamp()) RETURNING id)
+                            INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id, provider_turn_id, provider_tool_name, provider_arguments_json, command, status, exit_code, requested_at, started_at, completed_at)
+                            SELECT gen_random_uuid(), @owner, @agent, @conversation, r.id, 1, 1, 'call', gen_random_uuid(), @tool, '{}', 'x', 'succeeded', 0, now(), now(), now() FROM r;
+                            """, connection);
+                        earlier.Parameters.AddWithValue("owner", fixture.UserId);
+                        earlier.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                        earlier.Parameters.AddWithValue("agent", claim.AgentId);
+                        earlier.Parameters.AddWithValue("age", age);
+                        earlier.Parameters.AddWithValue("tool", tool);
+                        await earlier.ExecuteNonQueryAsync();
+                        // Only the last turn counts: the file read a turn later needs no environment.
+                        Assert.Equal(tool == ExecTool.Name, await RunWorker.LastTurnUsedRuntimeAsync(fixture.ConnectionString, claim, CancellationToken.None));
+                    }
+                }
+
+                var owners = new TestOwnerRuntimes();
+                var executor = new DelegateTurnExecutor(async (_, request, _) =>
+                {
+                    await request.ToolCallStartedCallback!(new("read", "file_read"));
+                    Assert.Equal(0, owners.StartsAhead);
+                    await request.ToolCallStartedCallback!(new("command", ExecTool.Name));
+                    Assert.Equal(1, owners.StartsAhead);
+                    // Its connection goes out from the environment.
+                    await request.ToolCallStartedCallback!(new("remote", SshTool.Name));
+                    Assert.Equal(2, owners.StartsAhead);
+                    return new HarnessTurnResult(null, null, "done", null, [], new HarnessTurnUsage(100, 3, null), HarnessFinishReason.Completed);
+                });
+                await RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString, Workspace(fixture), claim, executor,
+                    new RuntimeStatusPromptMetrics(), ProviderCapabilities.Chat | ProviderCapabilities.DeferredToolExecution,
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(10), ownerRuntimes: owners);
+                Assert.Equal(2, owners.StartsAhead);
+                Assert.Equal(0, owners.AcquireAttempts);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
         [PostgreSqlFact]

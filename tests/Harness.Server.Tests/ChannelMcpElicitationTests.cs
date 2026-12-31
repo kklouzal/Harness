@@ -55,8 +55,11 @@ public sealed class ChannelMcpElicitationTests
     public void TypedRepliesNameANumberOrLabelAndControlsALabelOrId()
     {
         var question = ChannelMcpElicitations.SimpleQuestion("form", [Enum("2", "1")])!;
-        // A typed number is the position in the numbered list, even when labels are numbers.
-        Assert.Equal("option-2", ChannelMcpElicitations.Match(question, " 2 ", selected: false)!.Id);
+        // A typed number is the position in the numbered list. When it is the label of another choice too, it names neither.
+        Assert.Null(ChannelMcpElicitations.Match(question, " 2 ", selected: false));
+        var ordered = ChannelMcpElicitations.SimpleQuestion("form", [Enum("1", "2", "50")])!;
+        Assert.Equal("option-2", ChannelMcpElicitations.Match(ordered, " 2 ", selected: false)!.Id);
+        Assert.Equal("option-3", ChannelMcpElicitations.Match(ordered, "50", selected: false)!.Id);
         Assert.Equal("cancel", ChannelMcpElicitations.Match(question, "4", selected: false)!.Id);
         Assert.Null(ChannelMcpElicitations.Match(question, "5", selected: false));
         Assert.Null(ChannelMcpElicitations.Match(question, "0", selected: false));
@@ -83,8 +86,8 @@ public sealed class ChannelMcpElicitationTests
         Assert.EndsWith("…\n\nTarget: Where to deploy", question.Prompt, StringComparison.Ordinal);
         Assert.False(question.AllowMultiple || question.AllowCustomResponse);
         Assert.Equal(["option-1", "option-2", "decline", "cancel"], question.Choices.Select(choice => choice.Id));
-        Assert.True(ChannelPresentationContract.QuestionFallback(question).Length <= ChannelMcpElicitations.MaxQuestionTextCharacters);
-        Assert.StartsWith(ChannelPresentationContract.QuestionFallback(question), projection.Content, StringComparison.Ordinal);
+        Assert.True(ChannelPresentationContract.QuestionFallback(question, channelMessage: true).Length <= ChannelMcpElicitations.MaxQuestionTextCharacters);
+        Assert.StartsWith(ChannelPresentationContract.QuestionFallback(question, channelMessage: true), projection.Content, StringComparison.Ordinal);
         Assert.Contains("If it is not answered by 14:32 UTC, it is declined.", projection.Content, StringComparison.Ordinal);
         Assert.Equal("Declined if not answered by 14:32 UTC", presentation.Footer);
     }

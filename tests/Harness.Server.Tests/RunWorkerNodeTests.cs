@@ -194,7 +194,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         return taken;
     }
 
-    private static (DeviceJobSupervisor Supervisor, ExecJobStore Store, ExecJobCancellationCoordinator Cancellations) JobRig(NodeRig rig, IHostApplicationLifetime? lifetime = null)
+    private static (DeviceJobSupervisor Supervisor, ExecJobStore Store, ExecJobCancellationCoordinator Cancellations) JobRig(NodeRig rig, IHostApplicationLifetime? lifetime = null,
+        DeviceJobWakeSignal? wake = null)
     {
         var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
         var signal = new ExecJobWakeSignal();
@@ -206,7 +207,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         readiness.MarkReady();
         var supervisor = new DeviceJobSupervisor(configuration, roots, signal, cancellations, readiness, broadcaster, rig.Router, TimeProvider.System,
             NullLogger<DeviceJobSupervisor>.Instance, wakes, null,
-            new NodeToolOptions { BackgroundReconnectGrace = TimeSpan.FromMilliseconds(100), PollInterval = TimeSpan.FromMilliseconds(10) }, lifetime);
+            new NodeToolOptions { BackgroundReconnectGrace = TimeSpan.FromMilliseconds(100), PollInterval = TimeSpan.FromMilliseconds(10) }, lifetime, wake);
         return (supervisor, new ExecJobStore(configuration, roots, signal, broadcaster, cancellations, wakes), cancellations);
     }
 
@@ -1876,6 +1877,34 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await stop.CancelAsync();
                 await supervisor.StopAsync(CancellationToken.None);
                 await rig.SqlAsync("DROP TRIGGER fail_first_job_end ON exec_jobs; DROP FUNCTION fail_first_job_end(); DROP SEQUENCE job_end_attempts;");
+            }
+        }
+
+        // Nothing signals a job that is still running: the watch signals only when the first one starts or the last one ends.
+        [PostgreSqlFact]
+        public async Task AJobWhoseFollowerEndedInAnOutageIsFollowedAgainAtTheNextPassAlthoughNothingSignals()
+        {
+            await using var rig = await NodeRigAsync();
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var session = await InsertSessionAsync(rig, claim.Id, "pty-follower-outage");
+            var (supervisor, store, _) = JobRig(rig, wake: new() { Watched = true });
+            var inspections = 0;
+            rig.Router.OnCall = (call, _) => call.Method != CompanionProtocol.Methods.ProcessInspect ? FakeDeviceRouter.Ok(call, new { })
+                : Interlocked.Increment(ref inspections) == 1 ? throw new TimeoutException("Synthetic outage")
+                : FakeDeviceRouter.Ok(call, Terminal("exited", exit: 0));
+            using var stop = new CancellationTokenSource();
+            await supervisor.StartAsync(stop.Token);
+            try
+            {
+                // Well before the slow pass of a watched worker (BackgroundWorkWatch.FallbackInterval).
+                Assert.Equal("succeeded", (await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, session, rig.Token),
+                    read => read.ObservedTerminal, "terminal session")).Status);
+            }
+            finally
+            {
+                await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
+                await stop.CancelAsync();
+                await supervisor.StopAsync(CancellationToken.None);
             }
         }
 

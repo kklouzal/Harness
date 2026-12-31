@@ -10,6 +10,7 @@ internal sealed class CloakSpoolOwnership(CloakAdapterSettings settings)
     private readonly Dictionary<Guid, string> _rejectedCleanup = [];
     internal int OwnerCount { get { lock (_gate) return _owners.Count; } }
     internal bool IsAccountClosed(Guid account) { lock (_gate) return _closedAccounts.Contains(account); }
+    internal bool HasClosedAccounts { get { lock (_gate) return _closedAccounts.Count > 0; } }
     internal int RejectedCleanupCount { get { lock (_gate) return _rejectedCleanup.Count; } }
 
     internal Lease Reserve(Guid account, string path, string extension, string format)

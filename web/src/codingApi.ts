@@ -492,6 +492,8 @@ export type CodingCheckpoint = {
   deletions: number
   omittedFiles: string[]
   available: boolean
+  /** Where this branched conversation started; the checkpoints before it came with the history. */
+  branchStart: boolean
   createdAt: string
 }
 
@@ -506,7 +508,7 @@ function decodeCheckpoint(value: unknown): CodingCheckpoint {
     id: value.id, sequence: value.sequence as number, kind: value.kind, runId: value.runId,
     runSequence: value.runSequence as number | null, label: value.label, commit: value.commit,
     filesChanged: value.filesChanged, insertions: value.insertions, deletions: value.deletions,
-    omittedFiles: value.omittedFiles, available: value.available, createdAt: value.createdAt,
+    omittedFiles: value.omittedFiles, available: value.available, branchStart: value.branchStart === true, createdAt: value.createdAt,
   }
 }
 
@@ -612,6 +614,8 @@ export type CodingSnapshot = {
   mode: CodingMode
   modeRevision: number
   worktreeState: WorktreeState
+  /** Why the worktree could not be made (it is tried again before the next turn), or null. */
+  worktreeError: string | null
   syncOperation: 'rebase' | 'merge' | 'squash' | null
   checkpointCount: number
   latestCheckpoint: CodingCheckpoint | null
@@ -634,6 +638,7 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
     || !(DEFAULT_BRANCH_PATTERN.test(value.base) || branchPattern.test(value.base)) || !optionalSha(value.mainCommit)
     || !isOneOf(modes, value.mode) || !Number.isSafeInteger(value.modeRevision)
     || (value.modeRevision as number) < 1 || worktreeState(value.worktreeState) === null
+    || !(value.worktreeError === undefined || optionalText(value.worktreeError, 4000))
     || !(value.syncOperation === null || isOneOf(syncOperations, value.syncOperation)) || !isCount(value.checkpointCount)
     || !Array.isArray(value.diagnostics) || value.diagnostics.length > 10
     || !Array.isArray(value.terminals) || value.terminals.length > MAX_CODING_TERMINALS
@@ -645,7 +650,8 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
   return {
     projectId: value.projectId, projectName: value.projectName, branch: value.branch, base: value.base,
     mainCommit: value.mainCommit as string | null, mode: value.mode,
-    modeRevision: value.modeRevision as number, worktreeState: worktreeState(value.worktreeState)!, syncOperation: value.syncOperation,
+    modeRevision: value.modeRevision as number, worktreeState: worktreeState(value.worktreeState)!,
+    worktreeError: (value.worktreeError as string | null | undefined) ?? null, syncOperation: value.syncOperation,
     checkpointCount: value.checkpointCount, latestCheckpoint, pendingRewind: decodePendingRewind(value.pendingRewind, label),
     buildRequested: decodeBuildRequest(value.buildRequested, label),
     diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),
@@ -677,6 +683,8 @@ export type CodingState = {
   conversation: CodingConversation
   base: string
   planPath: string
+  /** The plan file of the conversation this one was branched from, until this one writes its own. */
+  earlierPlanPath: string | null
   git: CodingGitState | null
   gitError: string | null
   latestCheckpoint: CodingCheckpoint | null
@@ -718,11 +726,15 @@ function decodeParkedBranch(value: unknown): ParkedBranch {
     unmerged: decodeUnmergedWork(value.unmerged, label) }
 }
 
+const earlierPlanPattern = /^\.harness\/plans\/[0-9a-f-]{36}\.md$/
+
 export function decodeCodingState(value: unknown, conversationId: string): CodingState {
   const label = 'The coding state'
   // An isolated subagent's base is its parent's branch.
   if (!isRecord(value) || typeof value.base !== 'string' || !(DEFAULT_BRANCH_PATTERN.test(value.base) || branchPattern.test(value.base))
     || typeof value.planPath !== 'string' || value.planPath !== `.harness/plans/${conversationId.toLowerCase()}.md`
+    || !(value.earlierPlanPath === undefined || value.earlierPlanPath === null
+      || typeof value.earlierPlanPath === 'string' && earlierPlanPattern.test(value.earlierPlanPath))
     || !optionalText(value.gitError, 4000)) invalid(label)
   const conversation = decodeCodingConversation(value.conversation)
   if (conversation.conversationId.toLowerCase() !== conversationId.toLowerCase()) invalid(label)
@@ -748,6 +760,7 @@ export function decodeCodingState(value: unknown, conversationId: string): Codin
   }
   return {
     conversation, base: value.base, planPath: value.planPath, git, gitError: value.gitError,
+    earlierPlanPath: value.earlierPlanPath ?? null,
     latestCheckpoint: value.latestCheckpoint === null ? null : decodeCheckpoint(value.latestCheckpoint),
     pendingRewind: decodePendingRewind(value.pendingRewind, label), buildRequested: decodeBuildRequest(value.buildRequested, label),
     diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),

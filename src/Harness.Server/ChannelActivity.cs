@@ -192,7 +192,8 @@ internal sealed class ChannelActivityWorker(
                         logger.LogWarning(exception,
                             "Channel activity reconciliation storage failed; retrying");
                 }
-                await wakeSignal.WaitAsync(RefreshInterval, stoppingToken);
+                // A reaction that is shown or to be retried follows its turn; with none, there is only a new turn to wait for.
+                await wakeSignal.WaitAsync(_applied.Count + _retries.Count > 0 ? RefreshInterval : wakeSignal.Idle(RefreshInterval), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

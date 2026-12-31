@@ -262,6 +262,9 @@ public sealed class CronJobRetirementWorkerTests
     [InlineData("delivery")]
     public Task AWorkerThatCouldNotListItsOwnersListsThemAgain(string consumer) => WithFixtureAsync(async fixture =>
     {
+        // Work for each of them, so that every listing has an owner to find.
+        await fixture.SeedCompletedAsync(1);
+        await fixture.ExecuteAsync("UPDATE cron_jobs SET deliver_to_origin=TRUE");
         await fixture.FailFirstOwnerListingAsync();
         var worker = consumer switch
         {

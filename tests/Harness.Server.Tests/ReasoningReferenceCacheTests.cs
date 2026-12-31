@@ -50,6 +50,67 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        // Under the row policy an index condition may use leakproof functions only, and "the sequence before this one" is not one:
+        // written as a condition of the join it had every call of a transcript read all reasoning of its run.
+        [PostgreSqlFact]
+        public async Task ATranscriptReadsOnlyTheReasoningBeforeEachOfItsRows()
+        {
+            const int Turns = 200;
+            var token = TestContext.Current.CancellationToken;
+            var fixture = await CreateFixture();
+            try
+            {
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync(token);
+                    await using var seed = new NpgsqlCommand("""
+                        UPDATE runs SET provider_type='vllm' WHERE id=@run;
+                        INSERT INTO reasoning_messages (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                        SELECT gen_random_uuid(), @owner, @conversation, @run, turn * 3, repeat('r', turn::int) FROM generate_series(1, @turns) turn;
+                        INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                        SELECT gen_random_uuid(), @owner, @conversation, @run, turn * 3 + 1, 'assistant', 'Working.' FROM generate_series(1, @turns) turn;
+                        INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id,
+                            provider_turn_id, provider_tool_name, provider_arguments_json, command, status)
+                        SELECT gen_random_uuid(), @owner, @agent, @conversation, @run, turn, turn * 3 + 2, 'call-' || turn, gen_random_uuid(), 'exec', '{}', 'ls', 'pending'
+                        FROM generate_series(1, @turns) turn;
+                        """, connection);
+                    seed.Parameters.AddWithValue("run", fixture.RunId);
+                    seed.Parameters.AddWithValue("owner", fixture.UserId);
+                    seed.Parameters.AddWithValue("agent", fixture.AgentId);
+                    seed.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                    seed.Parameters.AddWithValue("turns", Turns);
+                    await seed.ExecuteNonQueryAsync(token);
+                }
+
+                // After an assistant message its reasoning; a call's own is asked for the same way, and there is none right before these.
+                var (references, read) = await ReadAsync(HarnessReasoningReplaySql.MessageReference, "messages m");
+                Assert.Equal(Turns, references);
+                Assert.InRange(read, Turns, Turns + 10);
+                (references, read) = await ReadAsync(HarnessReasoningReplaySql.ToolReference("te"), "tool_executions te");
+                Assert.Equal(0, references);
+                Assert.InRange(read, 0, Turns + 10);
+
+                async Task<(int References, long RowsRead)> ReadAsync(string reference, string rows)
+                {
+                    await using var ownerDb = await OwnerDb.BeginAsync(fixture.ConnectionString, fixture.UserId, token);
+                    await using var command = new NpgsqlCommand($"""
+                        SET LOCAL enable_seqscan=off;
+                        SELECT {reference} FROM {rows} WHERE run_id=@run ORDER BY run_sequence;
+                        SELECT COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0) FROM pg_stat_xact_user_tables WHERE relid='reasoning_messages'::regclass;
+                        """, ownerDb.Connection, ownerDb.Transaction);
+                    command.Parameters.AddWithValue("run", fixture.RunId);
+                    command.Parameters.AddWithValue("include_reasoning", true);
+                    await using var reader = await command.ExecuteReaderAsync(token);
+                    var bytes = 0;
+                    while (await reader.ReadAsync(token))
+                        if (!reader.IsDBNull(0)) Assert.Contains($"\"utf8_bytes\": {++bytes}}}", reader.GetString(0), StringComparison.Ordinal);
+                    Assert.True(await reader.NextResultAsync(token) && await reader.ReadAsync(token));
+                    return (bytes, reader.GetInt64(0));
+                }
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         [PostgreSqlTheory]
         [InlineData(false)]
         [InlineData(true)]

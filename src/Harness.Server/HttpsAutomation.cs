@@ -156,9 +156,14 @@ internal readonly record struct CompanionHostnameUpdate(bool Specified, string? 
     internal static CompanionHostnameUpdate Set(string hostname) => new(true, hostname);
 }
 
+// What Harness holds itself about its HTTPS: the saved browser hostname and the loaded trust bundle.
+internal sealed record HttpsKnownState(string? Hostname, HttpsTrustStatus? Trust);
+
 internal interface IHttpsAutomation
 {
     Task<HttpsAutomationStatus> GetStatusAsync(CancellationToken cancellationToken = default);
+    // Asks PostgreSQL and memory only, never the cluster, so opening the application may wait for it.
+    Task<HttpsKnownState> GetKnownAsync(CancellationToken cancellationToken = default);
     Task<HttpsAutomationStatus> ConfigureAsync(
         string hostname,
         CompanionHostnameUpdate companion,
@@ -212,6 +217,13 @@ internal sealed class KubernetesHttpsAutomation(
             throw new HttpsAutomationUnavailableException(
                 "Automatic HTTPS status is temporarily unavailable.", exception);
         }
+    }
+
+    public async Task<HttpsKnownState> GetKnownAsync(CancellationToken cancellationToken = default)
+    {
+        if (!settings.Enabled) return new(null, null);
+        var instance = await state.GetInstanceAsync(cancellationToken);
+        return new(instance.ManagedHostname, ReadTrustStatus(instance, rootCertificate: null));
     }
 
     public async Task<HttpsAutomationStatus> ConfigureAsync(

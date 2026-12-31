@@ -229,8 +229,8 @@ function BranchButton({ message, onBranch }: { message: Message; onBranch: (mess
       if (branching) return
       setBranching(true)
       try { await onBranch(message) } finally { setBranching(false) }
-    }} title={reply ? 'Continue from the end of this turn in a new chat. This one stays as it is.'
-      : 'Go on from just before this message in a new chat, with its text ready to change. This one stays as it is.'}>{branching ? 'Branching…' : 'Branch'}</button>
+    }} title={reply ? 'Continue from the end of this turn in a new conversation. This one stays as it is.'
+      : 'Go on from just before this message in a new conversation, with its text ready to change. This one stays as it is.'}>{branching ? 'Branching…' : 'Branch'}</button>
 }
 
 /**

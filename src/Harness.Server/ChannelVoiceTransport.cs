@@ -1080,7 +1080,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                         : await store.ClaimAsync(stoppingToken, owners, delivering.Keys.ToArray(), liveReplies?.BegunRuns());
                     if (item is null)
                     {
-                        wake ??= wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
+                        wake ??= wakeSignal.WaitAsync(wakeSignal.Idle(TimeSpan.FromSeconds(1)), stoppingToken);
                         await Task.WhenAny(delivering.Values.Append(wake));
                         if (wake.IsCompleted)
                         {

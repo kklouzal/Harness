@@ -9,7 +9,7 @@ import {
   type LiveToolCallStart,
 } from './appState.ts'
 import type { Message, Run } from './appTypes.ts'
-import { historyListPath } from './historyWindow.ts'
+import { historyListPath } from './conversationPaths.ts'
 import { retainPartialAssistantForRun, type PartialAssistant } from './assistantDelta.ts'
 import {
   dispatchableHead,
@@ -39,6 +39,8 @@ export type QueuedTurnDispatchEnvironment = {
   pendingCompaction?: boolean
   /** The server queue accepted a message behind the active run: it is listed from the server from now on. */
   onQueued?: (conversationId: string, entry: ServerQueuedTurn) => void
+  /** This turn goes to the server as the next turn; null: it is queued there instead. */
+  onSending?: (turnId: string | null) => void
   /** An answer to this question was accepted: its card must not be offered again while attention state catches up. */
   onQuestionAnswered?: (questionExecutionId: string) => void
   /** Conversations with a dispatch in flight, including conflict recovery. */
@@ -129,6 +131,8 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
   }))
 
   const queueable = queueableTurn(turn)
+  const viaQueue = queueable && (Boolean(activeRun) || turn.answerToQuestionId !== undefined)
+  environment.onSending?.(viaQueue ? null : turn.id)
   const send = (viaQueue: boolean): Promise<void> => api<unknown>(
     `/api/conversations/${encodeURIComponent(conversationId)}/${viaQueue ? 'queue' : 'turns'}`,
     jsonRequest(createTurnRequest(turn)),
@@ -164,7 +168,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
           setRuns((current) => reconcileRuns(current, observedRuns))
         }
         // A run began before this page saw it: the message is queued behind it instead of waiting here.
-        if (!viaQueue && queueable && !wakePending && disposition.wait) return send(true)
+        if (!viaQueue && queueable && !wakePending && disposition.wait) { environment.onSending?.(null); return send(true) }
         return void setQueuedTurnsByConversation((current) => ({
           ...current,
           [conversationId]: updateQueuedTurn(
@@ -231,7 +235,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
     }
     return undefined
   })
-  void send(queueable && (Boolean(activeRun) || turn.answerToQuestionId !== undefined)).finally(() => {
+  void send(viaQueue).finally(() => {
     if (!dispatchingConversationIdsRef.current.has(conversationId)) return
     dispatchingConversationIdsRef.current.delete(conversationId)
   })

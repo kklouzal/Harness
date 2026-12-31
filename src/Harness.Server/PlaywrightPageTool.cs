@@ -40,6 +40,20 @@ internal static partial class PlaywrightPageTool
         "close"
     ];
 
+    /// <summary>How long after such an action another call of its session starts at the earliest. Left alone, the CLI
+    /// waits 500 ms after it and 500 ms more after requests it made; the image has it wait 200 (write-cli-config.cjs),
+    /// so what a look right after it saw may come up to twice 300 ms later. A look in the next response comes later anyway.</summary>
+    internal static readonly TimeSpan SettledAfterAction = TimeSpan.FromMilliseconds(600);
+
+    // The actions after which the pinned CLI waits for their effects (its waitForCompletion).
+    internal static bool Settles(Arguments arguments) => arguments.Action switch
+    {
+        "click" or "double_click" or "drag" or "drop" or "upload" or "dialog_accept" or "dialog_dismiss" or "evaluate" or "run_code" => true,
+        "fill" or "type" => arguments.Submit,
+        "press" => arguments.Key == "Enter",
+        _ => false
+    };
+
     private static readonly string[] MouseButtons = ["left", "middle", "right"];
     private static readonly string[] Modifiers =
         ["Alt", "Control", "ControlOrMeta", "Meta", "Shift"];

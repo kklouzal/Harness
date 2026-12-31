@@ -8,6 +8,7 @@ import type { CodingExecution, CodingProjects } from './codingHooks.ts'
 import { orderConversationsByActivity } from './conversationCreation.ts'
 import { Icon } from './icons.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { onMousePress } from './earlyReads.ts'
 import { catchDroppedFocus, focusableByScript, useFocusAfter } from './focusRestore.ts'
 
 /** The projects listed before "All projects": the ones used last. */
@@ -27,6 +28,8 @@ export type ProjectSectionProps = {
     needsInput: boolean
   } | null
   openConversation: (conversation: CodingConversation) => void
+  /** ConversationRail's, for a coding conversation's row. */
+  pressConversation: (conversationId: string) => void
   openSettings: (project: CodingProject) => void
   newConversation: (project: CodingProject) => void
   /** A project to expand once (a newly created one). */
@@ -42,7 +45,7 @@ export type ProjectSectionProps = {
  * no section; the list's New project button starts one.
  */
 export function ProjectSection({
-  agents, coding, execution, selectedConversationId, selected, openConversation, openSettings, newConversation, revealProjectId, expanded, setExpanded,
+  agents, coding, execution, selectedConversationId, selected, openConversation, pressConversation, openSettings, newConversation, revealProjectId, expanded, setExpanded,
 }: ProjectSectionProps) {
   const { projects, conversations, upstreams, storage, reloadProjects, reloadConversations, readUpstream, checkStorage } = coding
   // "Show finished": merged and abandoned conversations can be hidden; the choice is this account's, in this browser.
@@ -79,7 +82,8 @@ export function ProjectSection({
   // and its turns and questions, so the list's working and needs-input state is current when
   // another conversation is selected.
   const selectedKey = selected ? [selected.snapshot.modeRevision, selected.snapshot.checkpointCount, selected.snapshot.worktreeState,
-    selected.snapshot.pendingRewind?.rewindId ?? '', selected.snapshot.mainCommit ?? '', selected.running, selected.needsInput].join('|') : null
+    selected.snapshot.worktreeError ?? '', selected.snapshot.pendingRewind?.rewindId ?? '', selected.snapshot.mainCommit ?? '',
+    selected.running, selected.needsInput].join('|') : null
   const followed = useRef<{ projectId: string; key: string } | null>(null)
   useEffect(() => {
     if (!selectedProjectId || selectedKey === null) return
@@ -173,6 +177,7 @@ export function ProjectSection({
                 key={conversation.conversationId}
                 live={conversation.conversationId === selectedConversationId ? selected : null}
                 open={() => openConversation(conversation)}
+                press={() => pressConversation(conversation.conversationId)}
                 selected={conversation.conversationId === selectedConversationId}
               />)}
               {finishedHidden > 0 && <button className="project-finished-hidden" onClick={() => chooseShowFinished(true)} type="button"
@@ -196,13 +201,14 @@ export function AheadBehind({ ahead, behind, base }: { ahead: number; behind: nu
   </span>
 }
 
-function CodingConversationRow({ conversation, agentName, base, selected, live, open }: {
+function CodingConversationRow({ conversation, agentName, base, selected, live, open, press }: {
   conversation: CodingConversationRow
   agentName: string | null
   base: string
   selected: boolean
   live: ProjectSectionProps['selected']
   open: () => void
+  press: () => void
 }) {
   // The selected row shows its live state; the others show what the list read reported.
   const ahead = live?.state?.git ? { ahead: live.state.git.ahead, behind: live.state.git.behind }
@@ -212,8 +218,9 @@ function CodingConversationRow({ conversation, agentName, base, selected, live, 
   const mode = live ? live.mode : conversation.mode
   const running = live ? live.running : conversation.running
   const needsInput = live ? live.needsInput : conversation.needsInput
+  const worktree = live ? { state: live.snapshot.worktreeState, error: live.snapshot.worktreeError } : conversation.worktree
   return (
-    <button aria-current={selected ? 'true' : undefined} className={`${workspaceClasses.row} coding-row`} onClick={open} type="button">
+    <button aria-current={selected ? 'true' : undefined} className={`${workspaceClasses.row} coding-row`} onClick={open} onPointerDown={onMousePress(press)} type="button">
       <strong>{conversation.title ?? 'Untitled conversation'}</strong>
       <small className="coding-row-branch"><code>{conversation.branchName}</code>{agentName && <span>· {agentName}</span>}</small>
       <span className="coding-row-badges">
@@ -221,7 +228,9 @@ function CodingConversationRow({ conversation, agentName, base, selected, live, 
         {needsInput && <span className="tone-badge tone-warning" title="The agent asked a question and waits for your answer">Needs input</span>}
         {running && <span className="tone-badge tone-info" title="A turn is queued or running">Working</span>}
         {mode === 'plan' && <span className="tone-badge mode-badge" data-mode="plan">Plan</span>}
-        {conversation.worktree.state === 'pending' && <span className="tone-badge tone-warning">Worktree pending</span>}
+        {worktree.state === 'pending' && (worktree.error === null
+          ? <span className="tone-badge tone-info">Preparing the files…</span>
+          : <span className="tone-badge tone-warning">Files not ready</span>)}
         {ahead && <AheadBehind ahead={ahead.ahead} base={base} behind={ahead.behind} />}
       </span>
     </button>

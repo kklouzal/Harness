@@ -11,6 +11,8 @@ internal sealed partial class SkillContextSession
     private string? threadId;
     private string? lastCatalogVersion;
     private DateTimeOffset lastSelectionAt;
+    // How long a search's result holds for the same query while the library stays the same.
+    private static readonly TimeSpan SelectionLifetime = TimeSpan.FromMinutes(1);
     private SkillMode? lastMode;
     private string? lastTaskHash;
     private readonly Dictionary<SkillRevisionIdentity, InputSize> admissionBlocked = [];
@@ -73,10 +75,70 @@ internal sealed partial class SkillContextSession
     {
         internal Guid? Anchor => ToolId ?? MessageId;
     }
+
+    // Reads begun beside the run's other work. The next PrepareAsync takes each once, and waits for it no longer than for a read of
+    // its own.
+    private Task<List<(SkillGuidanceReference Reference, StoredSkill Skill)>>? retainedAhead;
+    private Task<(Boundary Boundary, IReadOnlyList<StoredSkill> Attached)>? boundaryAhead;
+    private LookupAhead? lookupAhead;
+    private sealed record LookupAhead(string Query, DateTimeOffset BegunAt, Task<(string Version, IReadOnlyList<StoredSkill> Skills)> Read);
+
+    /// <summary>
+    /// Begins to read the boundary the run has reached. Input that joins the run after this makes another one: begin it again.
+    /// </summary>
+    internal void BeginBoundary(CancellationToken token) => boundaryAhead = ReadSelectionAsync(token);
+
+    /// <summary>
+    /// The calls of a turn were accepted. What the boundary after them will search for is known, so the search runs beside them. A
+    /// boundary that asks something else, because input joined the run, searches itself.
+    /// </summary>
+    internal void CallsAccepted(IEnumerable<(string Tool, string? Command)> calls, CancellationToken token)
+    {
+        lookupAhead = null;
+        if (lastMode != SkillMode.Active || lastCatalogVersion is not { } version
+            || calls.LastOrDefault(call => call.Tool != SkillLookupTool.Name) is not { Tool: not null } last) return;
+        // As ReadBoundaryAsync describes the operation.
+        var operation = string.Concat($"{last.Tool}\n{last.Command}".EnumerateRunes().Take(384));
+        var query = RetrievalQuery(selectionBoundary?.Task ?? taskQuery, operation);
+        if (query != lastQuery) lookupAhead = new(query, clock.GetUtcNow(), SearchAsync());
+
+        async Task<(string Version, IReadOnlyList<StoredSkill> Skills)> SearchAsync() =>
+            (version, await store.LookupAsync(claim.OwnerUserId, agentId, query, token));
+    }
+
+    // version: the library's, read before the search that runs now, or that began ahead.
+    private async Task<IReadOnlyList<StoredSkill>> LookupAsync(string query, string version, CancellationToken token)
+    {
+        var ahead = lookupAhead;
+        lookupAhead = null;
+        if (ahead is { Read: { IsFaulted: false, IsCanceled: false } } && ahead.Query == query && clock.GetUtcNow() - ahead.BegunAt < SelectionLifetime)
+        {
+            var found = await ahead.Read.WaitAsync(token);
+            if (found.Version == version)
+            {
+                lastSelectionAt = ahead.BegunAt;
+                return found.Skills;
+            }
+        }
+        lastSelectionAt = clock.GetUtcNow();
+        return await store.LookupAsync(claim.OwnerUserId, agentId, query, token);
+    }
+
+    private async Task<(Boundary Boundary, IReadOnlyList<StoredSkill> Attached)> ReadSelectionAsync(CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        return (await ReadBoundaryAsync(ownerDb.Connection, token),
+            await SkillStore.AttachedForRunAsync(ownerDb.Connection, claim.OwnerUserId, claim.Id, token));
+    }
+
     private async Task<Boundary> ReadBoundaryAsync(CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
-        var connection = ownerDb.Connection;
+        return await ReadBoundaryAsync(ownerDb.Connection, token);
+    }
+
+    private async Task<Boundary> ReadBoundaryAsync(NpgsqlConnection connection, CancellationToken token)
+    {
         await using var command = new NpgsqlCommand("""
             SELECT settings.mode,COALESCE(catalog.version,'0:0'),scope.evidence_epoch,run.status='running',
                 input.id,anchor.message_id,anchor.tool_id,operation.description,input.task,input.hash

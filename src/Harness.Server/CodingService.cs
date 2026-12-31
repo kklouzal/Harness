@@ -781,22 +781,26 @@ internal sealed partial class CodingService(
         {
             var checkpoint = await Store.GetProjectCheckpointAsync(ownerUserId, project.Id, fork, cancellationToken)
                              ?? throw new KeyNotFoundException("The fork checkpoint was not found in this project.");
-            start = checkpoint.CommitSha;
+            var source = await Store.GetBranchAsync(ownerUserId, checkpoint.ConversationId, cancellationToken)
+                         ?? throw new KeyNotFoundException("The fork checkpoint was not found in this project.");
+            start = await StartCommitAsync(source, checkpoint, null, cancellationToken);
         }
-        else
-        {
-            // A default-branch rename holds the project's git lane while git renames the branch: wait for it (or
-            // finish one a crash left), then resolve the name it left rather than the one read before it.
-            await FinishInterruptedRenameAsync(ownerUserId, project.Id, cancellationToken);
-            var defaultBranch = (await Store.GetProjectAsync(ownerUserId, project.Id, cancellationToken))?.DefaultBranch
-                                ?? throw new KeyNotFoundException("The project was not found.");
-            start = await engine.ResolveAsync(ExecRootDescriptor.Project(project.OwnerUserId, agent, project.Id), $"refs/heads/{defaultBranch}",
-                        cancellationToken)
-                    ?? throw new InvalidOperationException($"The project's {defaultBranch} branch is missing.");
-        }
+        else start = await DefaultBranchTipAsync(ownerUserId, project.Id, agent, cancellationToken);
         var branch = await Store.InsertConversationAsync(ownerUserId, project, agent, title, start, forkFromCheckpointId,
             cancellationToken, subagentNumber);
         return await WithWorktreeAsync(branch, cancellationToken);
+    }
+
+    private async Task<string> DefaultBranchTipAsync(Guid ownerUserId, Guid projectId, Guid agentId, CancellationToken cancellationToken)
+    {
+        // A default-branch rename holds the project's git lane while git renames the branch: wait for it (or
+        // finish one a crash left), then resolve the name it left rather than the one read before it.
+        await FinishInterruptedRenameAsync(ownerUserId, projectId, cancellationToken);
+        var defaultBranch = (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))?.DefaultBranch
+                            ?? throw new KeyNotFoundException("The project was not found.");
+        return await engine.ResolveAsync(ExecRootDescriptor.Project(ownerUserId, agentId, projectId), $"refs/heads/{defaultBranch}",
+                   cancellationToken)
+               ?? throw new InvalidOperationException($"The project's {defaultBranch} branch is missing.");
     }
 
     // A failed worktree creation keeps the conversation: its next turn tries again (EnsureWorktreeAsync).
@@ -832,14 +836,18 @@ internal sealed partial class CodingService(
         }
         try
         {
-            var recorded = await Store.LatestCheckpointAsync(current.OwnerUserId, current.ConversationId, cancellationToken) is not null;
+            var latest = await Store.LatestCheckpointAsync(current.OwnerUserId, current.ConversationId, cancellationToken);
+            // A branch with messages has its first checkpoint from the start (CodingBranching.cs); its ref comes last, with the worktree.
+            var branched = latest is { RefName: null } ? latest : null;
+            var recorded = latest is not null && branched is null;
             if (!recorded) await RemoveInterruptedCreationAsync(current, cancellationToken);
             if (!Directory.Exists(Worktree(current).ServerAdministration))
                 await engine.AddWorktreeAsync(current.ProjectRoot, current.ConversationId, current.BranchName, current.BaseCommit,
                     cancellationToken);
-            var tree = await engine.TreeOfAsync(current.BuildRoot, current.BaseCommit, cancellationToken);
-            if (!recorded)
+            if (branched is not null) await FinishBranchedWorktreeAsync(current, branched, cancellationToken);
+            else if (!recorded)
             {
+                var tree = await engine.TreeOfAsync(current.BuildRoot, current.BaseCommit, cancellationToken);
                 var id = Guid.NewGuid();
                 var reference = GitEngine.CheckpointRef(current.ConversationId, id);
                 await engine.CreateRefAsync(current.BuildRoot, reference, current.BaseCommit, cancellationToken);
@@ -1132,7 +1140,7 @@ internal sealed partial class CodingService(
                    && start != checkpoint.CommitSha ? start : null;
         if (await engine.IsAncestorAsync(root, checkpoint.CommitSha, tip, cancellationToken)) return null;
         var replaced = checkpoint.Kind == CodingCheckpointKind.Snapshot ? null
-            : await engine.FindCommitByMessageAsync(root, tip, $"Harness-Checkpoint: {checkpoint.Id:D}", cancellationToken);
+            : await engine.FindCommitByMessageAsync(root, tip, $"Harness-Checkpoint: {checkpoint.OriginalId:D}", cancellationToken);
         return replaced ?? throw new CodingConflictException(
             $"Checkpoint {checkpoint.Sequence} was recorded before you synced this branch with {branch.BaseBranch}, and the synced branch has no commit of its own for it, " +
             "so restoring it would discard the sync. Restore the checkpoint of a finished turn instead, or ask the agent to revert the change in a turn.");

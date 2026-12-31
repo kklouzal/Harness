@@ -570,6 +570,8 @@ internal static class CodingEndpoints
             conversation = ToResponse(branch),
             @base = branch.BaseBranch,
             planPath = CodingOverlay.PlanPath(branch.ConversationId),
+            // A branched conversation's plan is the original's until it writes its own.
+            earlierPlanPath = await service.EarlierPlanAsync(branch, cancellationToken),
             git,
             gitError,
             latestCheckpoint = latest is null ? null : CheckpointResponse(latest),
@@ -723,6 +725,7 @@ internal static class CodingEndpoints
         checkpoint.Deletions,
         checkpoint.OmittedFiles,
         available = !checkpoint.RefDeleted,
+        branchStart = checkpoint.IsBranchStart,
         checkpoint.CreatedAt
     };
 
@@ -778,7 +781,8 @@ internal static class CodingEndpoints
                              ?? throw new KeyNotFoundException("The from checkpoint was not found in this conversation.");
             @base = "checkpoint";
         }
-        else if (checkpoint.Kind is CodingCheckpointKind.Turn or CodingCheckpointKind.Milestone)
+        // Where a branch started is counted from the last checkpoint that came with its history.
+        else if (checkpoint.Kind is CodingCheckpointKind.Turn or CodingCheckpointKind.Milestone && !checkpoint.IsBranchStart)
         {
             fromCommit = await service.Engine.ResolveAsync(root, checkpoint.CommitSha + "^1", cancellationToken)
                          ?? throw new CodingConflictException("The commit before this checkpoint is no longer available.");
@@ -1242,7 +1246,7 @@ internal static class CodingEndpoints
 internal static class CodingStateSnapshot
 {
     internal sealed record State(Guid ProjectId, string ProjectName, string Branch, string Base, string? MainCommit, string Mode,
-        long ModeRevision, string WorktreeState, string? SyncOperation, int CheckpointCount, object? LatestCheckpoint,
+        long ModeRevision, string WorktreeState, string? WorktreeError, string? SyncOperation, int CheckpointCount, object? LatestCheckpoint,
         object? PendingRewind, object? BuildRequested, IReadOnlyList<CodingDiagnostic> Diagnostics, IReadOnlyList<Terminal> Terminals,
         long? ProjectDiagnosticsRevision, int ParkedBranches);
 
@@ -1254,7 +1258,7 @@ internal static class CodingStateSnapshot
     {
         Guid projectId;
         string projectName, branch, baseBranch, mode, worktree;
-        string? sync, mainCommit;
+        string? sync, mainCommit, worktreeError;
         long revision;
         long? problemsRevision;
         int count, parked;
@@ -1265,7 +1269,8 @@ internal static class CodingStateSnapshot
                 (SELECT a.revision FROM project_diagnostic_analyses a WHERE a.conversation_id = b.conversation_id),
                 -- Isolated subagents' parked branches (GET .../coding lists them): a change re-reads that view.
                 (SELECT count(*)::int FROM project_branches parked WHERE parked.source_conversation_id = b.conversation_id
-                    AND parked.status = 'parked')
+                    AND parked.status = 'parked'),
+                b.worktree_error
             FROM coding_conversations cc
             JOIN project_branches b ON b.conversation_id = cc.conversation_id
             JOIN projects p ON p.id = b.project_id
@@ -1289,6 +1294,7 @@ internal static class CodingStateSnapshot
             mainCommit = reader.IsDBNull(9) ? null : reader.GetString(9);
             problemsRevision = reader.IsDBNull(10) ? null : reader.GetInt64(10);
             parked = reader.GetInt32(11);
+            worktreeError = reader.IsDBNull(12) ? null : reader.GetString(12);
         }
         object? latest = null;
         await using (var command = new NpgsqlCommand($"""
@@ -1317,7 +1323,7 @@ internal static class CodingStateSnapshot
             while (await reader.ReadAsync(cancellationToken))
                 terminals.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetDateTime(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
         }
-        return new(projectId, projectName, branch, baseBranch, mainCommit, mode, revision, worktree, sync, count, latest,
+        return new(projectId, projectName, branch, baseBranch, mainCommit, mode, revision, worktree, worktreeError, sync, count, latest,
             CodingEndpoints.PendingRewindResponse(pendingRewind), CodingEndpoints.BuildRequestedResponse(buildRequest), diagnostics, terminals,
             problemsRevision, parked);
     }

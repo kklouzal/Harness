@@ -1034,14 +1034,20 @@ internal sealed class ConversationWakeStore(
         var transaction = ownerDb.Transaction;
         // Status observation and native steering take this same run -> wake
         // lock order. A report is admitted through exactly one durable path.
+        // At most steps nothing is due: then the run is not locked, and there is nothing to commit.
         long messageBytes;
         await using (var run = new NpgsqlCommand("""
             SELECT (SELECT octet_length(content)::bigint FROM messages WHERE run_id=run.id AND role='user')
             FROM runs run WHERE run.id=@run_id AND run.owner_user_id=@owner_user_id
-                AND run.conversation_id=@conversation_id AND run.status='running' FOR UPDATE OF run;
+                AND run.conversation_id=@conversation_id AND run.status='running'
+                AND EXISTS (SELECT 1 FROM conversation_wakes wake
+                    WHERE wake.owner_user_id=@owner_user_id AND wake.conversation_id=@conversation_id
+                      AND wake.delivered_at IS NULL AND wake.wake_at <= @now)
+            FOR UPDATE OF run;
             """, connection, transaction))
         {
             AddRunIdentity(run, claim);
+            run.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
             if (await run.ExecuteScalarAsync(cancellationToken) is not long bytes) return null;
             messageBytes = bytes;
         }

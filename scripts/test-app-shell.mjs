@@ -1486,8 +1486,10 @@ try {
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
 
     await check('the conversation provider picker leaves out an Embeddings-only and a Reranking provider', async () => {
-      const options = await page.locator('#conversation-provider option').allTextContents()
-      assert.deepEqual(options, ['Fixture provider', 'Chat server'])
+      const options = page.locator('#conversation-provider option')
+      // The conversation can show before the provider list has arrived; its own provider is then the only choice.
+      await options.nth(1).waitFor({ state: 'attached' })
+      assert.deepEqual(await options.allTextContents(), ['Fixture provider', 'Chat server'])
     })
 
     await check('Settings shows Use for with plain labels and offers each provider only the roles it serves', async () => {
@@ -4408,7 +4410,7 @@ try {
 
   sections.add(async () => {
     // The queue head's dispatch starts in an effect, before its 'dispatching' phase renders.
-    // A Delete handled in that window (here clicked synchronously from the dispatch's fetch)
+    // A Delete handled in that window (here clicked as the dispatch writes its request, which it does synchronously)
     // still sees the pending row; it must neither drop the head nor delete its sent files.
     const file = uuid(501)
     const queued = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'queued-turn-2', content: 'With a file',
@@ -4417,15 +4419,15 @@ try {
       settingsRegistry: 'providers' })
     const { context, page, state, requested, gate } = await open({ storage: [[COMPOSER_SESSION_KEY, queued], [WORKSPACE_NAVIGATION_KEY, navigation]] })
     await page.addInitScript(() => {
-      const nativeFetch = window.fetch
-      window.__clickedDuringDispatch = false
-      window.fetch = function (input, init) {
-        if (String(input).endsWith('/turns') && init?.method === 'POST') {
+      const stringify = JSON.stringify
+      window.__clickedDuringDispatch = null
+      JSON.stringify = function (value, ...rest) {
+        if (value?.content === 'With a file' && !value.phase && window.__clickedDuringDispatch === null) {
           const button = document.querySelector('button[aria-label="Delete queued turn 1"]')
           window.__clickedDuringDispatch = Boolean(button)
           button?.click()
         }
-        return nativeFetch.call(this, input, init)
+        return stringify.call(this, value, ...rest)
       }
     })
     await page.goto(origin)
@@ -4450,8 +4452,9 @@ try {
       const hold = gate(/\/turns$/)
       try {
         await retry.click()
-        await row.getByText('Sending', { exact: true }).waitFor()
-        assert.equal(await retry.count(), 0)
+        // On its way it is a message of the transcript, and no longer one that waits.
+        await page.locator('.messages').getByRole('article', { name: 'user, sending' }).waitFor()
+        assert.equal(await row.count(), 0)
       } finally { hold() }
       await retry.waitFor()
       assert.equal(requested(/\/turns$/).length, 2)

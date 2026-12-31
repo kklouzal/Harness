@@ -4,7 +4,6 @@ import { createChatterSignals, transcriptRowTime, type ChatterChange } from './c
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage } from './accountStorage.ts'
 import {
-  lazy,
   memo,
   useCallback,
   useEffect,
@@ -24,9 +23,14 @@ import {
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
 import {
-  historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyListPath, historyRelease, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow,
-  type HistoryFloor, type HistoryList,
+  coversChange, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyRelease, readHistory, releasedHistoryFloor, withinHistoryWindow,
+  type HistoryFloor,
 } from './historyWindow.ts'
+import { isRecord } from './jsonValues.ts'
+import { execJobsPath, historyListPath, stagedAttachmentsPath } from './conversationPaths.ts'
+import { earlyReads, pressedConversation } from './earlyReads.ts'
+import { createKnownConversations } from './knownConversations.ts'
+import { useNewestRowsFirst } from './useNewestRowsFirst.ts'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
@@ -46,6 +50,7 @@ import {
   updateQueuedTurn,
   type QueuedTurn,
 } from './composerQueue.ts'
+import { hasArrived, sendingTurn, type SendingMessage } from './sendingMessage.ts'
 import { composerDraft, setComposerDraft } from './composerDrafts.ts'
 import {
   openQuestionTools,
@@ -65,7 +70,8 @@ import type { ComposerSessionState, QueueEdit } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
 import { applyAcceptedTurn, dispatchQueuedHead } from './queuedTurnDispatch.ts'
 import { beginTurnEdit, isEditableTurnMessage, turnEditPath, turnEditRequest, type TurnEdit } from './turnEdit.ts'
-import { branchPath, decodeBranch, isBranchableConversation } from './conversationBranch.ts'
+import { branchPath, decodeBranch, filesDiffer, isBranchableConversation, type BranchPlace } from './conversationBranch.ts'
+import { BranchFilesDialog } from './BranchFilesDialog.tsx'
 import { retryWhileSettling } from './settlingRetry.ts'
 import {
   commandExecutionPath,
@@ -116,7 +122,6 @@ import {
   execJobDetailRequestMatches,
   execJobDetailPath,
   execJobDetailRevision,
-  execJobsPath,
   reconcileExecJobs,
   type ExecJob,
   type ExecJobDetail,
@@ -168,11 +173,7 @@ import {
   conversationSelectionMatches,
   decodeRunProviderMetrics,
   decodeConversationMessages,
-  decodeConversationReasoning,
-  decodeConversationRuns,
-  decodeConversationToolExecutions,
   decodePendingQuestionReceipts,
-  decodeRunsProviderMetrics,
   decodeQueueDeletion,
   decodeServerQueuedTurn,
   decodeStagedAttachments,
@@ -217,11 +218,11 @@ import { channelConversationNote, useChannelConversations } from './channelConve
 import { useViewSwitch } from './viewSwitches.ts'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import { decodeCodingSnapshot, type InvariantViolation, type ParkedBranch, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
-import { rewindSummary, treeWait, withPreparedMessage } from './codingModel.ts'
+import { preparesFiles, rewindSummary, treeWait, withPreparedMessage } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingExecution, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
-import { LazyView } from './ViewLoading.tsx'
+import { LazyView, splitView } from './ViewLoading.tsx'
 import { ConversationSubagentsField, useConversationSubagentNumber } from './SubagentNumberControls.tsx'
 import { SubagentList, SubagentReadOnlyNote, SubagentTranscript } from './SubagentViews.tsx'
 import { PendingWakeNotice } from './PendingWakeNotice.tsx'
@@ -243,11 +244,11 @@ const EMPTY_PENDING_CARDS = { elicitations: [] as McpElicitation[], deviceConfir
 const ChatRuntimeInspector = memo(RuntimeInspector)
 // A coding conversation's views and the project dialogs are one lazily loaded chunk (CodingViews.tsx).
 const codingViews = () => import('./CodingViews.tsx')
-const CodingBar = lazy(() => codingViews().then(module => ({ default: module.CodingBar })))
-const CodingInspector = lazy(() => codingViews().then(module => ({ default: module.CodingInspector })))
-const NewProjectDialog = lazy(() => codingViews().then(module => ({ default: module.NewProjectDialog })))
-const CodingConversationDialog = lazy(() => codingViews().then(module => ({ default: module.CodingConversationDialog })))
-const ProjectSettingsDialog = lazy(() => codingViews().then(module => ({ default: module.ProjectSettingsDialog })))
+const CodingBar = splitView(() => codingViews().then(module => module.CodingBar))
+const CodingInspector = splitView(() => codingViews().then(module => module.CodingInspector))
+const NewProjectDialog = splitView(() => codingViews().then(module => module.NewProjectDialog))
+const CodingConversationDialog = splitView(() => codingViews().then(module => module.CodingConversationDialog))
+const ProjectSettingsDialog = splitView(() => codingViews().then(module => module.ProjectSettingsDialog))
 /** Consecutive invalid conversation snapshots tolerated before live updates stop. */
 const INVALID_SNAPSHOT_RECONNECTS = 3
 /** First reconnect delay after an invalid snapshot; doubles per consecutive one. */
@@ -331,6 +332,8 @@ type ChatWorkspaceProps = {
   /** A conversation this page does not hold is being read before it opens. */
   openingConversation: boolean
   providers: ProviderRecord[]
+  /** False until the provider list has been read: a provider that is not in it says nothing before that. */
+  providersLoaded: boolean
   providerPlugins: ProviderPluginDescriptor[]
   contextSettings: ContextSettings | null
   contextControlRevision: number
@@ -349,6 +352,16 @@ type ChatWorkspaceProps = {
   ref?: Ref<ChatWorkspaceHandle>
 }
 
+/** What a conversation left keeps beside its rows (knownConversations.ts): sections of the live state that move the page when they appear. */
+type KnownSections = {
+  compactions: ConversationCompaction[]
+  maintenanceFailures: MaintenanceFailure[]
+  taskLedger: TaskLedger | null
+  goal: ConversationGoal | null
+  codingSnapshot: { conversationId: string; value: CodingSnapshot } | null
+  subagentSnapshot: { conversationId: string; value: ListedSubagents | null } | null
+}
+
 type ChatDialog =
   | { kind: 'new-chat'; agentId: string }
   | { kind: 'create-project' }
@@ -362,7 +375,7 @@ type ChatDialog =
  */
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, directory: directoryView, selectedConversationId,
-  loadingAgents, loadingConversations, openingConversation, providers, providerPlugins, contextSettings, contextControlRevision, composerDrafts,
+  loadingAgents, loadingConversations, openingConversation, providers, providersLoaded, providerPlugins, contextSettings, contextControlRevision, composerDrafts,
   queuedTurnsByConversation, composerSession, editingQueuedTurn, agentsLoadFailed, setup, administrator, openSetup, attention, agentMutations, ref,
 }: ChatWorkspaceProps) {
   const {
@@ -441,6 +454,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     historyFollowUpRef.current = null
     start?.()
   }, [historyFollowUp])
+  // The conversations left last, shown again at once when they are opened (knownConversations.ts).
+  const [knownConversations] = useState(() => createKnownConversations<KnownSections>())
   const [compactions, setCompactionState] = useState<ConversationCompaction[]>([])
   const compactionsRef = useRef<ConversationCompaction[]>([])
   // Observed receipt authority advances synchronously before React publication,
@@ -524,6 +539,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [commandCatalog] = useState(() => createCommandCatalog(api))
   /** The command each conversation is running, with the handle that cancels its request. */
   const commandSubmissionsRef = useRef(new Map<string, { label: string; controller: AbortController }>())
+  /** A draft submitted before the choices of its context were known (submitComposer). */
+  const submitWithScopesRef = useRef<{ conversationId: string; content: string } | null>(null)
+  const [sending, setSending] = useState<SendingMessage | null>(null)
   /** Each conversation's latest command reply, so a reply that arrives while another conversation is shown waits there. */
   const [commandNotices, setCommandNotices] = useState<Readonly<Record<string, CommandNotice>>>({})
   const setCommandNotice = (conversationId: string, update: (current: CommandNotice | null) => CommandNotice | null) =>
@@ -622,6 +640,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [subagentSnapshot, setSubagentSnapshot] = useState<{ conversationId: string; value: ListedSubagents | null } | null>(null)
   // The conversation whose Team messages view is open under the composer (TeamMessages.tsx); it stays open while the team has no listed member.
   const [teamViewConversationId, setTeamViewConversationId] = useState<string | null>(null)
+  // The sections a conversation left keeps beside its rows.
+  const shownSectionsRef = useRef<Omit<KnownSections, 'compactions'>>({ maintenanceFailures, taskLedger, goal, codingSnapshot, subagentSnapshot })
+  useLayoutEffect(() => { shownSectionsRef.current = { maintenanceFailures, taskLedger, goal, codingSnapshot, subagentSnapshot } },
+    [maintenanceFailures, taskLedger, goal, codingSnapshot, subagentSnapshot])
   // The listed or looked-up child when known; a navigation to a child knows only its conversation.
   const [viewedSubagent, setViewedSubagent] = useState<{ parentConversationId: string; conversationId: string; subagent: Subagent | null } | null>(null)
   const [chatDialog, setChatDialog] = useState<ChatDialog | null>(null)
@@ -739,6 +761,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const queuedTurns = useMemo(
     () => composeQueueList(serverQueuedTurns, localQueuedTurns, editingServerEntryId ?? null, serverQueueBusy),
     [serverQueuedTurns, localQueuedTurns, editingServerEntryId, serverQueueBusy])
+  // The message on its way as the next turn stands in the transcript instead.
+  const sentTurn = sendingTurn(sending, localQueuedTurns)
+  const shownSentTurn = sending && sentTurn && !hasArrived(sentTurn, sending, messages) ? sentTurn : null
+  const listedQueuedTurns = useMemo(() => sentTurn ? queuedTurns.filter((turn) => turn.id !== sentTurn.id) : queuedTurns, [queuedTurns, sentTurn])
   if (selectedConversationId && liveConversationId !== selectedConversationId && (active || localQueuedTurns.length > 0))
     setLiveConversationId(selectedConversationId)
   const conversationLoadEnabled = selectedConversationId !== null && liveConversationId === selectedConversationId
@@ -798,6 +824,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const codingProjectsStatus = codingProjects.projects?.status ?? 'loading'
   const codingTreeWait = selectedCoding
     ? treeWait(codingProjectsStatus === 'loaded' ? codingStorageRemote : codingProjectsStatus === 'failed' ? false : null, codingStorage)
+      ?? (preparesFiles(selectedCoding) ? 'files' : null)
     : null
   const { checkStorage, reportStorageFailure } = codingProjects
   const reportCodingStorage = useStableCallback((failure: unknown) =>
@@ -994,10 +1021,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       && contextEstimateStatusIdentity.resumeRunId === contextResumeRunId
       ? contextEstimateStatus
       : 'pending',
-    queuedTurns.length,
+    listedQueuedTurns.length,
     failedQueuedTurn?.error ?? null,
     pausedRun ? 'Paused for the provider' : activeRun?.status === 'queued' ? 'Waiting to start' : activeRun ? 'Working'
-      : pendingCompaction || manualCompacting ? 'Compacting' : null,
+      : pendingCompaction || manualCompacting ? 'Compacting' : sentTurn ? 'Sending' : null,
     contextEstimateError,
   )
   const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
@@ -1044,11 +1071,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!current || current.phase !== 'editing') setEditingQueuedTurn(null)
   }, [editingQueuedTurn, queuedTurnsByConversation, setEditingQueuedTurn])
 
+  const transcriptKey = `${selectedConversationId ?? 'none'}:${conversationReload}`
   const transcriptRows = useMemo(() => prepareTranscript(
     messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic), successfulCompactions, !hasOlderHistory,
   ), [messages, toolExecutions, reasoningMessages, runs, successfulCompactions, hasOlderHistory])
   // While the reader follows the newest rows, older windows are let go again (historyWindow.ts), so a repair reads about
   // one window however long the conversation stays open. An open question whose run is let go is read by its receipt.
+  const [shownRows, showNewestRowsFirst] = useNewestRowsFirst(transcriptRows, transcriptKey, active)
   const releaseCheckedRef = useRef<{ held: typeof conversationRowsRef.current; floor: HistoryFloor | undefined } | null>(null)
   const releaseOlderHistory = () => {
     // History read back for a found message is not let go before that message is shown.
@@ -1074,7 +1103,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     ? { conversationId: selectedConversationId, floor: chatterFloor, signals: chatterSignals } : null,
   [chatterFloor, chatterReady, chatterSignals, selectedConversationId])
   const chatHistory = useChatHistory(
-    transcriptRows, `${selectedConversationId ?? 'none'}:${conversationReload}`,
+    shownRows, transcriptKey,
     hasOlderHistory,
     async (signal) => {
       if (!olderHistoryRef.current) throw new Error('Older history is no longer available. Reload the conversation.')
@@ -1082,6 +1111,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     },
     releaseOlderHistory,
   )
+  // The transcript leaves the page with this view. One that followed its newest rows comes back the way it opened; a
+  // reader further up gets every row back at once, which finds the place again.
+  useLayoutEffect(() => { if (!active && chatHistory.following) showNewestRowsFirst() }, [active])
   // A search hit opens its conversation at the message. The rail asks (openMessageHit); once the conversation is the
   // shown one and has been read, the message is shown if the held window has it. Otherwise the history from the hit's
   // run up to the held window is read first (one read: a hit can be far older than the newest window). A hit whose
@@ -1102,7 +1134,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (Date.now() - target.requestedAt > 10_000) foundMessageRef.current = null
       return
     }
-    if (loadingMessages || settledConversationId !== selectedConversationId || target.phase === 'extending') return
+    if (loadingMessages || settledConversationId !== selectedConversationId || shownRows !== transcriptRows || target.phase === 'extending') return
     if (chatHistory.reveal(`message:${target.messageId}`)) { foundMessageRef.current = null; return }
     const extend = olderHistoryRef.current
     // Its history could not be read (the page says so): the message is shown once a reload or the live state has it.
@@ -1130,7 +1162,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       else end(reason instanceof ApiError && reason.status === 404 ? gone
         : `The message found could not be loaded. ${reason instanceof Error ? reason.message : 'Search for it again.'}`)
     })
-  }, [foundMessageRequests, selectedConversationId, loadingMessages, settledConversationId, transcriptRows])
+  }, [foundMessageRequests, selectedConversationId, loadingMessages, settledConversationId, shownRows, transcriptRows])
   const shownPendingCards = pendingCards !== null && pendingCards.conversationId === selectedConversationId && shownSubagent === null
     ? pendingCards : EMPTY_PENDING_CARDS
   const mcpHostedTools = useMemo(() => hostedToolExecutionIds(transcriptRows), [transcriptRows])
@@ -1297,6 +1329,24 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!selectedConversationId || !conversationLoadEnabled) return
 
     const conversationId = selectedConversationId
+    // Seen before: its rows show at once, in the same commit, and the first read reconciles them like any held window.
+    // What can be acted on (questions, approvals, jobs, the queue) and live output wait for the server.
+    const known = knownConversations.find(conversationId)
+    if (known) {
+      historyFloorRef.current = known.floor
+      setHasOlderHistory(known.floor !== null)
+      conversationRowsRef.current = known
+      setMessages(known.messages)
+      setReasoningMessages(known.reasoningMessages)
+      setRuns(known.runs)
+      setToolExecutions(known.toolExecutions)
+      setCompactions(known.compactions)
+      setMaintenanceFailures(known.maintenanceFailures)
+      setTaskLedger(known.taskLedger)
+      setGoal(known.goal)
+      setCodingSnapshot(known.codingSnapshot)
+      setSubagentSnapshot(known.subagentSnapshot)
+    }
     const lifecycle = ++conversationLifecycleRef.current
     let fatalLiveFailure = false
     const isCurrentLifecycle = () =>
@@ -1322,6 +1372,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     let receivedConnectionSnapshot = false
     // Whether a history read began after the current connection opened (its baseline then precedes the read).
     let readSinceConnection = false
+    // The conversation's last change before the current connection, and what the last history read covers (coversChange).
+    let lastChangeBeforeConnection: string | null = null
+    let readVersion: string | null = null
+    let partialBaselineDuringRead = false
     let loadState = initialConversationLoad<ConversationState>()
     let reportedSetupFailure = false
     let invalidSnapshots = 0
@@ -1332,7 +1386,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     // A complete snapshot that arrived during a repair read, checked against that read when it lands.
     let completeSnapshotDuringRead: ConversationState | null = null
     let loadedRest = false
-    let firstHistoryRead = true
+    let firstHistoryRead = known === null
+    // The first read may have begun at the press on the conversation, or with the page (earlyReads.ts).
+    let request: typeof earlyReads.read = earlyReads.read
     let liveConnected = false
     const requestHistoryReconciliation = () => {
       if (!isCurrentLifecycle()) return
@@ -1477,7 +1533,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       // subscription. After it, a server advertising targeted invalidation explicitly signals uncovered changes.
       if (historyReadInFlight) {
         if (snapshot.coverage?.historyComplete === false) {
-          if (!receivedConnectionSnapshot || snapshot.targetedHistoryInvalidation !== true) historyReadRequested = true
+          if (snapshot.targetedHistoryInvalidation !== true) historyReadRequested = true
+          else if (!receivedConnectionSnapshot) partialBaselineDuringRead = true
         } else if (!loadState.initialRestPending) {
           if (snapshot.coverage?.historyComplete === true) completeSnapshotDuringRead = snapshot
           else historyReadRequested = true
@@ -1486,7 +1543,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       // The first read can also end before the stream first opens (a slow or refused connection). What changed between
       // the two was announced to nobody, and a partial baseline need not show it.
       const baselineAfterRead = !receivedConnectionSnapshot && !historyReadInFlight && loadedRest && !readSinceConnection
-        && snapshot.coverage?.historyComplete === false
+        && snapshot.coverage?.historyComplete === false && !coversChange(readVersion, lastChangeBeforeConnection)
       receivedConnectionSnapshot = true
       latestSnapshot = snapshot
       invalidSnapshots = 0
@@ -1577,6 +1634,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       sessionEventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true&targetedHistory=true`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
+        events.addEventListener('history-version', (event) => {
+          let value: unknown
+          try { value = JSON.parse((event as MessageEvent).data) } catch { value = null }
+          lastChangeBeforeConnection = isRecord(value) && value.conversationId === conversationId && typeof value.version === 'string'
+            ? value.version : null
+        })
         events.addEventListener('server-time', (event) => {
           const now = decodeServerTime((event as MessageEvent).data)
           if (now !== null) setServerClockOffset((current) => nextServerClockOffset(current, now, Date.now()))
@@ -1617,6 +1680,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         liveConnected = true
         receivedConnectionSnapshot = false
         readSinceConnection = false
+        lastChangeBeforeConnection = null
         resetPartial()
         // A reconnect may have missed any number of durable notifications, including
         // mutations outside the newly visible suffix. Reload once, with coalescing.
@@ -1665,38 +1729,25 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const readSignal = cancellation.controller.signal
       const abortRead = () => cancellation.controller.abort()
       signal.addEventListener('abort', abortRead, { once: true })
-      const reads: Promise<unknown>[] = []
       try {
         // A named run is a position of its own: everything from its start up to the held window, in one read.
-        const from = toRunId === undefined ? await readHistoryWindowStart(conversationId, floor, readSignal) : { runId: toRunId, runSequence: null }
-        const list = (path: HistoryList) => api<unknown>(historyListPath(conversationId, path, from, floor), { signal: readSignal })
-        const requests = [
-          list('messages').then((value) => decodeConversationMessages(value, conversationId)),
-          list('reasoning-messages?includeContent=false').then((value) => decodeConversationReasoning(value, conversationId)),
-          list('runs').then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
-          list('tool-executions?includeOutput=false').then((value) => decodeConversationToolExecutions(value, conversationId)),
-        ] as const
-        reads.push(...requests)
-        const [olderMessages, olderReasoning, olderRuns, olderTools] = await Promise.all(requests)
-        const next = historyFloorAfterRead(from, [...olderRuns, { id: floor.runId, createdAt: floor.createdAt }])
+        const older = await readHistory(conversationId,
+          { ...(toRunId === undefined ? {} : { from: { runId: toRunId, runSequence: null } }), before: floor }, readSignal)
+        const next = historyFloorAfterRead(older.from, [...older.runs, { id: floor.runId, createdAt: floor.createdAt }])
         const olderCompactions = await compactionReader.cover(next?.createdAt ?? null, readSignal)
         if (!isCurrentLifecycle() || historyFloorRef.current !== floor) return false
-        setMessages((current) => mergeOrdered(current, olderMessages))
-        setReasoningMessages((current) => mergeReasoningMessages(current, olderReasoning))
-        setRuns((current) => reconcileRuns(current, olderRuns))
-        setToolExecutions((current) => reconcileToolExecutions(current, olderTools))
+        setMessages((current) => mergeOrdered(current, older.messages))
+        setReasoningMessages((current) => mergeReasoningMessages(current, older.reasoningMessages))
+        setRuns((current) => reconcileRuns(current, older.runs))
+        setToolExecutions((current) => reconcileToolExecutions(current, older.toolExecutions))
         if (olderCompactions.length > 0) setCompactions((current) => mergeHistoricalCompactions(current, olderCompactions,
           compactionSnapshotRef.current?.items ?? null, compactionSnapshotRef.current?.complete))
         historyFloorRef.current = next
         setHasOlderHistory(next !== null)
         return true
-      } catch (reason) {
-        cancellation.controller.abort()
-        throw reason
       } finally {
         signal.removeEventListener('abort', abortRead)
         cancellation.dispose()
-        await Promise.allSettled(reads)
       }
     }
     olderHistoryRef.current = loadOlderHistory
@@ -1718,46 +1769,44 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const stagedAtStart = stagedAttachmentsRef.current
       // The window this read covers: the held one, or on the first successful read the newest.
       const floorAtStart = historyFloorRef.current
+      let floorCovered = floorAtStart
+      const send = request
+      request = api
       const readCancellation = createLinkedReadCancellation(controller.signal)
       const readController = readCancellation.controller
       const readSignal = readController.signal
       completeSnapshotDuringRead = null
+      partialBaselineDuringRead = false
       let readTasks: Promise<unknown>[] = []
       loadState = isBootstrap ? initialConversationLoad<ConversationState>()
         : { initialRestPending: false, pendingSnapshot: null, restFailed: false }
       try {
-        const windowStart = floorAtStart !== undefined ? Promise.resolve(floorAtStart)
-          : readHistoryWindowStart(conversationId, null, readSignal)
-        const list = (path: HistoryList) => windowStart.then((from) =>
-          api<unknown>(historyListPath(conversationId, path, from), { signal: readSignal }))
         const requests = [
-          list('messages').then((value) => decodeConversationMessages(value, conversationId)),
-          // Sizes only: text is read when a row opens (reasoningContent.ts).
-          list('reasoning-messages?includeContent=false').then((value) => decodeConversationReasoning(value, conversationId)),
-          // Metrics first: an invalid telemetry DTO keeps its specific error.
-          list('runs').then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
-          list('tool-executions?includeOutput=false').then((value) => decodeConversationToolExecutions(value, conversationId)),
-          api<unknown>(execJobsPath(conversationId), {
+          readHistory(conversationId, floorAtStart === undefined ? {} : { from: floorAtStart }, readSignal, send).catch((reason: unknown) => {
+            // The window of a conversation left a while ago can start at a run that is gone: the newest one replaces it.
+            if (!known || loadedRest || !(reason instanceof ApiError && reason.status === 404)) throw reason
+            floorCovered = undefined
+            return readHistory(conversationId, {}, readSignal)
+          }),
+          send<unknown>(execJobsPath(conversationId), {
             signal: readSignal,
           }).then(decodeExecJobsScheduling),
-          compactionReader.recent(readSignal),
-          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
+          compactionReader.recent(readSignal, send),
+          send<unknown>(stagedAttachmentsPath(conversationId), {
             signal: readSignal,
           }).then(decodeStagedAttachments),
-          windowStart,
         ] as const
         readTasks = [...requests]
-        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, recentCompactions, loadedAttachments,
-          loadedWindowStart] = await Promise.all(requests)
-        const floor = historyFloorAfterRead(loadedWindowStart, loadedRuns)
+        const [loaded, loadedExecJobs, recentCompactions, loadedAttachments] = await Promise.all(requests)
+        const floor = historyFloorAfterRead(loaded.from, loaded.runs)
         const loadedCompactions = [...await compactionReader.cover(floor?.createdAt ?? null, readSignal), ...recentCompactions]
         if (isCurrentLifecycle()) {
           // A first read sets the window; a later one covered the held window, which an older window's read may have
           // extended meanwhile. A snapshot that set the window during a first read leaves this read's rows another
           // window's: the held one is read again instead.
-          const windowSetMeanwhile = floorAtStart === undefined && historyFloorRef.current !== undefined
+          const windowSetMeanwhile = floorCovered === undefined && historyFloorRef.current !== floorAtStart
           if (windowSetMeanwhile) historyReadRequested = true
-          else if (floorAtStart === undefined) {
+          else if (floorCovered === undefined) {
             historyFloorRef.current = floor
             setHasOlderHistory(floor !== null)
           }
@@ -1776,10 +1825,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
           loadState = transition.state
           if (!windowSetMeanwhile) {
-            setMessages(current => reconcileReadMembership(mergeOrdered(current, loadedMessages), current, loadedMessages, messageVersions))
-            setReasoningMessages(current => reconcileReadMembership(mergeReasoningMessages(current, loadedReasoning), current, loadedReasoning, reasoningVersions))
-            setRuns(current => reconcileReadMembership(reconcileRuns(current, loadedRuns), current, loadedRuns, runVersions))
-            setToolExecutions(current => reconcileReadMembership(reconcileToolExecutions(current, loadedTools), current, loadedTools, toolVersions))
+            setMessages(current => reconcileReadMembership(mergeOrdered(current, loaded.messages), current, loaded.messages, messageVersions))
+            setReasoningMessages(current => reconcileReadMembership(mergeReasoningMessages(current, loaded.reasoningMessages), current, loaded.reasoningMessages, reasoningVersions))
+            setRuns(current => reconcileReadMembership(reconcileRuns(current, loaded.runs), current, loaded.runs, runVersions))
+            setToolExecutions(current => reconcileReadMembership(reconcileToolExecutions(current, loaded.toolExecutions), current, loaded.toolExecutions, toolVersions))
           }
           setCompactions(nextCompactions)
           setExecJobs(current => reconcileExecJobs(current, loadedExecJobs))
@@ -1802,10 +1851,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           }
           setExecJobsConversationId(conversationId)
           loadedRest = true
+          readVersion = loaded.version
+          // A connection's partial baseline does not show every change that no event announced; this read may.
+          if (partialBaselineDuringRead && !coversChange(readVersion, lastChangeBeforeConnection)) historyReadRequested = true
           // Rows this read returned that a newer complete snapshot no longer has (or compactions it adds) need one more read.
           const readOlderThan = (snapshot: ConversationState) =>
-            snapshotNeedsHistoryReconciliation({ messages: loadedMessages, reasoningMessages: loadedReasoning,
-              runs: loadedRuns, toolExecutions: loadedTools }, snapshot)
+            snapshotNeedsHistoryReconciliation(loaded, snapshot)
             || snapshot.coverage?.compactionsComplete === true
               && snapshot.compactions.some(row => !nextCompactions.some(known => known.id === row.id))
           if (completeSnapshotDuringRead && readOlderThan(completeSnapshotDuringRead)) historyReadRequested = true
@@ -1822,10 +1873,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         // A failed batch owns and cancels its remaining reads. They settle before
         // the one pending reconciliation may start, preventing hidden overlap.
         readController.abort()
-        // A complete snapshot that arrived meanwhile retries the failed read once.
-        if (completeSnapshotDuringRead) historyReadRequested = true
+        // A connection that opened meanwhile, or its complete snapshot, retries the failed read once.
+        if (completeSnapshotDuringRead || partialBaselineDuringRead) historyReadRequested = true
         completeSnapshotDuringRead = null
         if (!controller.signal.aborted && isCurrentLifecycle()) {
+          // The conversation is gone, or no longer this account's: so is what was remembered of it.
+          if (known && !loadedRest && reason instanceof ApiError && reason.status === 404) {
+            knownConversations.forget([conversationId])
+            clearConversationState()
+          }
           if (reason instanceof CompactionSnapshotProtocolError) {
             stopForProtocolFailure(reason)
             return
@@ -1865,6 +1921,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     void loadInitialState()
 
     return () => {
+      // Left for another one, a conversation that was read is kept as it was shown. A reload reads it anew.
+      const floor = historyFloorRef.current
+      if (selectedConversationIdRef.current === conversationId) knownConversations.forget([conversationId])
+      else if (loadedRest && !fatalLiveFailure && floor !== undefined)
+        knownConversations.keep(conversationId, conversationRowsRef.current, floor,
+          { ...shownSectionsRef.current, compactions: compactionsRef.current })
       window.clearTimeout(setupFailureTimer)
       if (invalidSnapshotRetry !== null) window.clearTimeout(invalidSnapshotRetry)
       controller.abort()
@@ -2082,35 +2144,47 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
-  /** Branches the open chat at `message` and opens the new one, with the text of a person's message as its draft. */
-  const branchRequest = useRef<{ messageId: string; requestId: string } | null>(null)
-  const branchFrom = useStableCallback(async (message: Message) => {
+  /** Branches the open conversation and opens the new one, with the text of a person's message as its draft. Returns why there is none, or null. */
+  const branchRequest = useRef<{ place: string; requestId: string } | null>(null)
+  const [branchQuestion, setBranchQuestion] = useState<{ conversationId: string; place: BranchPlace; skills: Message['skills']; reason: string } | null>(null)
+  const branchAt = useStableCallback(async (place: BranchPlace, skills?: Message['skills'], acceptFiles = false): Promise<string | null> => {
     const conversation = selectedConversation
-    if (!conversation || message.conversationId !== conversation.id || creatingConversationRef.current) return
+    if (!conversation || creatingConversationRef.current) return null
     const explicitNavigationGeneration = explicitNavigationGenerationRef.current
     // Asking again after an answer that never arrived opens the branch that was made.
-    const request = branchRequest.current?.messageId === message.id ? branchRequest.current
-      : branchRequest.current = { messageId: message.id, requestId: createRequestId() }
+    const key = JSON.stringify([conversation.id, place])
+    const { requestId } = branchRequest.current?.place === key ? branchRequest.current : branchRequest.current = { place: key, requestId: createRequestId() }
     creatingConversationRef.current = true
     setCreatingConversation(true)
-    setChannelError('mutation', null)
     try {
-      const branch = decodeBranch(await api<unknown>(branchPath(conversation.id), jsonRequest(request)), conversation.agentId)
+      const branch = decodeBranch(await api<unknown>(branchPath(conversation.id), jsonRequest({ ...place, requestId, acceptFiles })), conversation.agentId)
       branchRequest.current = null
       directory.put(branch.conversation)
+      if (branch.conversation.projectId) codingProjects.reloadConversations(branch.conversation.projectId)
       if (branch.draft !== null) {
         const { id } = branch.conversation, content = branch.draft
         setComposerDrafts((current) => setComposerDraft(current, id, content))
-        setStagedSkills(id, editedTurnSkills(message.skills).staged)
+        setStagedSkills(id, editedTurnSkills(skills).staged)
       }
       openCreatedConversation(explicitNavigationGeneration, branch.conversation.id)
-    } catch (reason) {
-      setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not branch the conversation.', { conversationId: conversation.id })
+      return null
+    } catch (failure) {
+      const reason = acceptFiles ? null : filesDiffer(failure)
+      if (reason === null) return failure instanceof Error ? failure.message : 'Could not branch the conversation.'
+      if (selectedConversationIdRef.current === conversation.id) setBranchQuestion({ conversationId: conversation.id, place, skills, reason })
+      return null
     } finally {
       creatingConversationRef.current = false
       setCreatingConversation(false)
     }
   })
+  const branchFrom = useStableCallback(async (message: Message) => {
+    if (message.conversationId !== selectedConversation?.id) return
+    setChannelError('mutation', null)
+    const refusal = await branchAt({ messageId: message.id }, message.skills)
+    if (refusal !== null) setChannelError('mutation', refusal, { conversationId: message.conversationId })
+  })
+  const branchAtCheckpoint = useStableCallback((checkpoint: CodingCheckpoint) => branchAt({ checkpointId: checkpoint.id }))
 
   // The list orders by the newest turn: a turn seen here moves its conversation up without reading it.
   useEffect(() => {
@@ -2220,6 +2294,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     controls.setComposerSkills((current) => removeConversationsFromComposerSession(
       { ...composerSessionRef.current, skills: current }, ids,
     ).skills ?? {})
+    knownConversations.forget(ids)
     directory.remove(ids)
   }
 
@@ -2761,7 +2836,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         || (!content.trim() && visibleStagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
     if (submitSlashCommand(conversationId, content, loaded)) return
-    if (!currentExecutionScopes) return
+    // Sent once the choices are known, unless the draft was changed by then.
+    if (!currentExecutionScopes) { submitWithScopesRef.current = { conversationId, content }; return }
     if (currentExecutionScopes.selectionRequired && !resumeRuns[conversationId]) {
       setChannelError('mutation', 'Choose the conversation or scheduled occurrence to continue.')
       return
@@ -2945,6 +3021,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     selectedConversationId, loadingMessages: loadingMessages || !conversationObserved, activeRun, latestRun, runs, olderRunsOmitted: hasOlderHistory, queuedTurns: localQueuedTurns,
     pendingCompaction: Boolean(pendingCompaction) || manualCompacting,
     onQueued: applyServerQueuedTurn,
+    onSending: (turnId) => setSending(turnId === null ? null : { turnId, newestMessageId: messages.at(-1)?.id ?? null }),
     onQuestionAnswered: questionSettled,
     dispatchingConversationIdsRef, selectedConversationIdRef, api, forceMessagesScrollToBottom,
     setQueuedTurnsByConversation, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
@@ -3649,6 +3726,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
   const stableUpdateConversation = useStableCallback(updateConversation)
+  // The press on a conversation begins its reads; the click that follows opens it and takes them.
+  const pressConversation = useStableCallback((conversationId: string) => {
+    if (conversationId !== selectedConversationId) pressedConversation(conversationId, knownConversations.find(conversationId)?.floor)
+  })
+  const pressCodingConversation = useStableCallback((conversationId: string) => {
+    CodingBar.prepare()
+    pressConversation(conversationId)
+  })
   const stableEditConversationTitle = useStableCallback((title: string) => {
     conversationTitleDraftGenerationRef.current += 1
     setEditConversationTitle(title)
@@ -3673,6 +3758,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   } : null, [buildRequestId, codingSession.mode?.mode, switchToBuild, switchingToBuild])
   const stablePostMessage = useStableCallback(postMessage)
   const stableSubmitComposer = useStableCallback(submitComposer)
+  useEffect(() => {
+    const submitted = submitWithScopesRef.current
+    if (!submitted || !currentExecutionScopes && !currentExecutionScopeRead?.error && submitted.conversationId === selectedConversationId) return
+    submitWithScopesRef.current = null
+    if (currentExecutionScopes?.conversationId === submitted.conversationId
+        && composerDraft(composerSessionRef.current.drafts, submitted.conversationId) === submitted.content) stableSubmitComposer(null)
+  }, [selectedConversationId, currentExecutionScopes, currentExecutionScopeRead])
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
   const stableUploadAttachments = useStableCallback(uploadAttachments)
   const stableRemoveStagedAttachment = useStableCallback(removeStagedAttachment)
@@ -3797,9 +3889,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   </div> : null, [codingNotice])
   const [expandedProjects, setExpandedProjects] = useState<ReadonlySet<string>>(() => new Set())
   const projectSection = useMemo(() => ({ coding: codingProjects, execution, expanded: expandedProjects, newConversation: openNewCodingConversation,
-    openConversation: openCodingConversation, openSettings: openProjectSettings, revealProjectId: revealedProjectId, selected: codingRailSelected,
+    openConversation: openCodingConversation, openSettings: openProjectSettings, pressConversation: pressCodingConversation, revealProjectId: revealedProjectId, selected: codingRailSelected,
     setExpanded: setExpandedProjects,
-  }), [codingProjects, codingRailSelected, execution, expandedProjects, openCodingConversation, openNewCodingConversation, openProjectSettings, revealedProjectId])
+  }), [codingProjects, codingRailSelected, execution, expandedProjects, openCodingConversation, openNewCodingConversation, openProjectSettings, pressCodingConversation, revealedProjectId])
   const showOlderChats = useCallback(() => { void directory.loadOlder() }, [directory])
   const codingRuntime = useMemo(() => <RuntimeInspectorBody
     cancellingJobId={cancellingExecJobId}
@@ -3977,6 +4069,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         openMemoryStatus={openMemoryStatus}
         openMessageHit={openMessageHit}
         openSetup={openSetup}
+        pressConversation={pressConversation}
         projects={projectSection}
         selectedConversationId={selectedConversationId}
         setup={setup}
@@ -4005,7 +4098,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <button aria-controls="conversation-settings" aria-expanded={conversationSettingsOpen} aria-haspopup="dialog"
               className="conversation-settings-toggle" onClick={() => setConversationSettingsOpen(true)} ref={conversationSettingsToggleRef}
               title="Provider, model, thinking, subagents and node of this conversation" type="button">
-              <Icon name="sliders" /><span className="visually-hidden">Conversation settings · </span><span>{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
+              <Icon name="sliders" /><span className="visually-hidden">Conversation settings · </span><span className="conversation-settings-name">{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
               {selectedReasoningEffort && <span className="conversation-settings-thinking">{selectedReasoningEffort}</span>}
             </button>
             {conversationSettingsOpen && <div aria-hidden="true" className="conversation-settings-backdrop" onClick={closeConversationSettings} />}
@@ -4028,7 +4121,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 title={selectedConversation.providerName + lockedHint}
                 value={selectedConversation.providerId}
               >
-                {!enabledProviders.some((provider) => provider.id === selectedConversation.providerId) && <option value={selectedConversation.providerId}>{selectedConversation.providerName} (disabled)</option>}
+                {!enabledProviders.some((provider) => provider.id === selectedConversation.providerId) && <option value={selectedConversation.providerId}>{selectedConversation.providerName}{providersLoaded ? ' (disabled)' : ''}</option>}
                 {enabledProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
               </select>
             </label>
@@ -4089,7 +4182,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               contextTokens={contextEstimateIdentity?.conversationId === selectedConversationId ? contextEstimate?.currentPromptTokens ?? null : null}
               onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId !== null} onClick={cancelRun} type="button"
-              aria-describedby={queuedTurns.length > 0 && !shownSubagent ? 'queue-explanation' : undefined}
+              aria-describedby={listedQueuedTurns.length > 0 && !shownSubagent ? 'queue-explanation' : undefined}
               aria-keyshortcuts={shownSubagent ? undefined : 'Escape'}
               title={`Stop ${shownSubagent ? 'the main run' : 'this response (Esc or /stop)'}. The next queued message follows.`}>
               {cancellingRunId === activeRun.id ? 'Stopping…' : shownSubagent ? 'Stop main' : <>Stop<kbd aria-hidden="true" className="stop-key">Esc</kbd></>}
@@ -4169,13 +4262,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                         <button aria-haspopup={agents.length > 1 ? 'dialog' : undefined} disabled={creationBlocked} onClick={startNewConversation} type="button"><Icon name="plus" />New conversation</button>
                       </WorkspaceEmptyState>
                       : <p className="muted">Choose a conversation to view its messages.</p>)}
-            {selectedConversation && loadingMessages && <p className="muted" role="status">Loading messages…</p>}
+            {selectedConversation && loadingMessages && transcriptRows.length === 0 && <p className="muted" role="status">Loading messages…</p>}
             {selectedConversation && foundMessageNotice?.conversationId === selectedConversation.id
               && <p className="muted found-message-notice" role="status">{foundMessageNotice.text}{' '}
                 <button className="link-button" onClick={() => setFoundMessageNotice(null)} type="button">Dismiss</button></p>}
             {selectedConversation && !loadingMessages && messages.length === 0
               && reasoningMessages.length === 0 && toolExecutions.length === 0
-              && visibleToolCallStarts.length === 0 && !hasOlderHistory
+              && visibleToolCallStarts.length === 0 && !hasOlderHistory && !shownSentTurn
               && (historyUnavailableFor === selectedConversation.id
                 ? <p className="muted" role="status">This conversation’s messages could not be loaded. <button onClick={stableReloadConversation} type="button">Reload conversation</button></p>
                 : <p className="muted">No messages yet. Write your first message below. Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line.</p>)}
@@ -4191,13 +4284,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               injections={showInjections ? contextInjections : null}
               chatter={chatterSource}
               compactionText={compactionText}
-              olderRowsHidden={hasOlderHistory}
+              olderRowsHidden={hasOlderHistory || shownRows !== transcriptRows}
               mcpResourceLinks={mcpResourceLinks}
               openQuestionIds={openQuestionIds}
               presentedQuestionIds={presentedQuestionIds}
               questionByTerminalMessageId={questionByTerminalMessageId}
               reasoningContent={reasoningContent}
-              rows={transcriptRows}
+              rows={shownRows}
               runs={runs}
               subagentLinks={subagentLinks}
               toolOutput={toolOutput}
@@ -4214,6 +4307,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               pausedRun={pausedRun}
               pendingCompaction={pendingCompaction}
               providerActivity={providerActivity}
+              sending={shownSentTurn}
               serverClockOffset={serverClockOffset}
               stepwise={stepwiseRun}
               takeBackSteering={takeBackSteering}
@@ -4225,7 +4319,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         <JumpToLatest following={chatHistory.following} jump={chatHistory.jumpToLatest} />
         </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock>}
         {!shownSubagent && <>
-        {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p className="conversation-context-loading" id="conversation-context-status" role="status">Loading conversation contexts…</p>}
+        {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p className="conversation-context-loading" id="conversation-context-status" role="status">{loadingMessages && transcriptRows.length > 0 ? 'Checking for newer messages…' : 'Loading conversation contexts…'}</p>}
         {selectedConversation && currentExecutionScopeRead?.error && <p id="conversation-context-status" role="status">
           Conversation contexts unavailable. {currentExecutionScopes ? 'Showing the last verified choices. ' : ''}{currentExecutionScopeRead.error}{' '}
           <button type="button" onClick={() => setExecutionScopeReload(revision => revision + 1)}>Retry contexts</button>
@@ -4289,7 +4383,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           messageLabel={messageLabel}
           pendingCompaction={Boolean(pendingCompaction)}
           postMessage={stablePostMessage}
-          queuedTurns={queuedTurns}
+          queuedTurns={listedQueuedTurns}
           queueHold={queueHold}
           queueBlocksIdleActions={queueBlocksIdleActions}
           editReplacesRewind={selectedCoding && codingSession.pendingRewind?.scope === 'files_and_conversation' ? codingSession.pendingRewind.sequence : null}
@@ -4384,6 +4478,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         conversationId={selectedConversationId}
         diagnostics={selectedCoding.diagnostics}
         execution={execution}
+        branchAt={selectedConversation && isBranchableConversation(selectedConversation) ? branchAtCheckpoint : null}
         fork={forkCodingConversation}
         milestoneAction={codingSession.milestone}
         mode={codingSession.mode?.mode ?? selectedCoding.mode}
@@ -4429,6 +4524,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       />}
     </WorkspaceFrame>
     {replaceEdit.dialog}
+    {branchQuestion?.conversationId === selectedConversationId && branchQuestion && <BranchFilesDialog close={() => setBranchQuestion(null)}
+      branch={() => branchAt(branchQuestion.place, branchQuestion.skills, true)} reason={branchQuestion.reason} />}
     {chatDialog?.kind === 'new-chat' && <NewConversationDialog agents={agents} close={closeChatDialog} create={createConversationFor}
       initialAgentId={chatDialog.agentId} lastAgentId={selectedAgentId} />}
     {chatDialog && chatDialog.kind !== 'new-chat' && <LazyView label="Coding dialog">

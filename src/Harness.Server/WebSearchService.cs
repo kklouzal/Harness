@@ -7,24 +7,35 @@ internal sealed record WebSearchSettingsResponse(WebSearchSettingsView Settings,
 
 internal sealed class WebSearchService
 {
-    internal const int MaximumWaiting = 16;
+    // A wave of one run brings up to eight searches, and several runs (subagents) search at once.
+    internal const int MaximumWaiting = 64;
     internal const int MaximumCacheEntries = 128;
     internal const int MaximumCacheBytes = 2 * 1024 * 1024;
     internal static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(15);
     internal static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(20);
+    // What the provider's burst is counted over: the only policy read is one of a second (BraveSearchClient.Rates).
+    private static readonly TimeSpan RateWindow = TimeSpan.FromSeconds(1);
     private readonly WebSearchSettingsStore store;
     private readonly BraveSearchClient client;
     private readonly TimeProvider clock;
-    private readonly SemaphoreSlim network = new(1, 1);
+    // One search at a time waits for room at the provider, in order; searches that have it run together.
+    private readonly SemaphoreSlim admission = new(1, 1);
     private readonly object sync = new();
     private readonly Dictionary<string, Cached> cache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Rate> rates = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, Observed> observations = [];
+    // The searches under way by cache key: an equal one waits for its result instead of sending the same request.
+    private readonly Dictionary<string, TaskCompletionSource> searching = new(StringComparer.Ordinal);
     private int cacheBytes;
     private int waiting;
+    private long admissions;
+    private volatile int concurrentRequests = 1;
 
     public WebSearchService(WebSearchSettingsStore store, BraveSearchClient client, TimeProvider clock)
     { this.store = store; this.client = client; this.clock = clock; }
+
+    /// <summary>How many searches the provider's last answer allows at once; one until an answer reported its limit.</summary>
+    internal int ConcurrentRequests => concurrentRequests;
 
     internal Task<WebSearchSettingsResponse> SettingsAsync(Guid owner, CancellationToken token) =>
         store.ReadAndUseAsync(config => Public(owner, config), token);
@@ -38,6 +49,7 @@ internal sealed class WebSearchService
             {
                 foreach (var key in cache.Keys.ToArray()) RemoveCache(key);
                 observations.Clear();
+                concurrentRequests = 1;
             }
         });
         return new(saved, new(saved.KeyConfigured ? saved.Enabled ? "configured" : "disabled" : "unconfigured", null, null, null));
@@ -67,16 +79,18 @@ internal sealed class WebSearchService
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(OperationTimeout);
         var ct = deadline.Token;
-        var entered = false;
+        long? order = null;
         var admitted = false;
+        string? cacheKey = null;
+        TaskCompletionSource? own = null;
         WebSearchConfiguration? config = null;
         void RecordFailure(WebSearchException failure)
         {
-            // Network-lane outcomes are ordered. A rejected stale/cache-only or
+            // Outcomes are ordered by admission. A rejected stale/cache-only or
             // pre-admission operation must not overwrite a newer configuration's
-            // observed request result after its own lane was released.
-            if (entered && config is not null && failure.Code != "settings_changed")
-                Observe(owner, config.Revision, failure.Code, failure.Message, failure.RetryAt);
+            // observed request result.
+            if (order is { } admittedAs && config is not null && failure.Code != "settings_changed")
+                Observe(owner, config.Revision, admittedAs, failure.Code, failure.Message, failure.RetryAt);
         }
         if (Interlocked.Increment(ref waiting) > MaximumWaiting)
         {
@@ -87,63 +101,54 @@ internal sealed class WebSearchService
         {
             config = await store.ReadAsync(ct);
             ValidateEnabled(config, testRevision);
-            var cacheKey = CacheKey(owner, config, args);
-            if (testRevision is null && !args.Refresh && CachedResult(cacheKey) is { } immediate)
+            cacheKey = CacheKey(owner, config, args);
+            if (testRevision is null)
             {
-                return await WithCurrentAsync(config.Revision,
-                    _ => BraveSearchResults.Serialize(immediate with { Cached = true }), ct);
+                WebSearchResult? cached;
+                while (EqualSearch(cacheKey, args.Refresh, out cached, out own) is { } earlier) await earlier.WaitAsync(ct);
+                if (cached is not null)
+                    return await WithCurrentAsync(config.Revision, _ => BraveSearchResults.Serialize(cached with { Cached = true }), ct);
             }
-            await network.WaitAsync(ct);
-            entered = true;
-            // Admission wait does not authorize an old key/configuration. Check
-            // before the first external write and again before publishing a result.
-            await RequireCurrent(config.Revision, ct);
-            ValidateEnabled(config, testRevision);
-            if (testRevision is null && !args.Refresh && CachedResult(cacheKey) is { } completedWhileWaiting)
+            var rate = RateOf(config.Key!);
+            await admission.WaitAsync(ct);
+            try
             {
-                return await WithCurrentAsync(config.Revision,
-                    _ => BraveSearchResults.Serialize(completedWhileWaiting with { Cached = true }), ct);
-            }
-            var credential = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(config.Key!)));
-            Rate rate;
-            lock (sync)
-            {
-                if (!rates.TryGetValue(credential, out rate!))
+                lock (sync) order = ++admissions;
+                // Waiting does not authorize an old key/configuration: it is checked before the first external write, and again
+                // before publishing a result.
+                while (true)
                 {
-                    if (rates.Count >= 64) rates.Remove(rates.MinBy(item => item.Value.LastUsed).Key);
-                    rates[credential] = rate = new();
+                    await RequireCurrent(config.Revision, ct);
+                    ct.ThrowIfCancellationRequested();
+                    if (RoomAt(rate, out var wait) is not { } answered) break;
+                    try { await answered.WaitAsync(wait, clock, ct); }
+                    catch (TimeoutException) { }
                 }
-                rate.LastUsed = clock.GetTimestamp();
             }
-            // Spacing and reset windows are monotonic deadlines (a wall-clock step must neither
-            // extend nor shorten them); wall time only renders the displayed retry_at.
-            var now = clock.GetTimestamp();
-            var notBefore = Math.Max(rate.BlockedUntil ?? long.MinValue, rate.Next);
-            var wait = notBefore <= now ? TimeSpan.Zero
-                : notBefore == long.MaxValue ? TimeSpan.MaxValue : clock.GetElapsedTime(now, notBefore);
-            if (wait > TimeSpan.FromSeconds(2))
-                throw new WebSearchException("rate_limited", "The Brave credential is in a reported rate/quota reset window. Respect retry_at rather than repeating the search.",
-                    BraveSearchClient.RetryAt(clock.GetUtcNow(), wait));
-            if (wait > TimeSpan.Zero) await Task.Delay(wait, clock, ct);
-            await RequireCurrent(config.Revision, ct);
-            ct.ThrowIfCancellationRequested();
+            finally { admission.Release(); }
             admitted = true;
-            rate.Next = Deadline(clock.GetTimestamp(), TimeSpan.FromSeconds(rate.IntervalSeconds));
-            var result = await client.SearchAsync(config, args, clock, observation =>
+            var counted = true;
+            WebSearchResult result;
+            try
             {
-                var received = clock.GetTimestamp();
-                rate.BlockedUntil = observation.BlockedFor is { } blocked ? Deadline(received, blocked) : null;
-                rate.IntervalSeconds = observation.MinimumIntervalSeconds;
-                // Gate remains held; other agents cannot burst through this window.
-                rate.Next = Deadline(received, TimeSpan.FromSeconds(observation.MinimumIntervalSeconds));
-            }, ct);
+                result = await client.SearchAsync(config, args, clock, observation =>
+                {
+                    counted = false;
+                    Answered(rate, observation);
+                }, ct);
+            }
+            finally
+            {
+                // No answer: the request may have reached the provider until now.
+                if (counted) Answered(rate, null);
+            }
             ct.ThrowIfCancellationRequested();
             var text = BraveSearchResults.Serialize(result);
             if (Encoding.UTF8.GetByteCount(text) > WebSearchTool.MaximumResultBytes) throw BraveSearchResults.Protocol();
             return await WithCurrentAsync(config.Revision, _ =>
             {
                 if (testRevision is null) Cache(cacheKey, result, text);
-                Observe(owner, config.Revision, "available", testRevision is not null ? "Explicit test succeeded for this saved configuration." : "A search succeeded for this saved configuration.", null);
+                Observe(owner, config.Revision, order!.Value, "available", testRevision is not null ? "Explicit test succeeded for this saved configuration." : "A search succeeded for this saved configuration.", null);
                 return text;
             }, ct);
         }
@@ -182,8 +187,83 @@ internal sealed class WebSearchService
         }
         finally
         {
-            if (entered) network.Release();
+            if (own is not null)
+            {
+                lock (sync) searching.Remove(cacheKey!);
+                own.SetResult();
+            }
             Interlocked.Decrement(ref waiting);
+        }
+    }
+
+    // The equal search to wait for, if any. Otherwise either its result is known, or this call sends the request itself and
+    // `own` tells the ones after it. A refresh always sends its own.
+    private Task? EqualSearch(string key, bool refresh, out WebSearchResult? cached, out TaskCompletionSource? own)
+    {
+        own = null;
+        lock (sync)
+        {
+            cached = refresh ? null : CachedResult(key);
+            if (cached is not null) return null;
+            if (searching.TryGetValue(key, out var other)) return refresh ? null : other.Task;
+            searching[key] = own = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return null;
+        }
+    }
+    private Rate RateOf(string key)
+    {
+        var credential = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)));
+        lock (sync)
+        {
+            if (!rates.TryGetValue(credential, out var rate))
+            {
+                if (rates.Count >= 64) rates.Remove(rates.MinBy(item => item.Value.LastUsed).Key);
+                rates[credential] = rate = new();
+            }
+            rate.LastUsed = clock.GetTimestamp();
+            return rate;
+        }
+    }
+    // Takes a place at the provider and returns null, or returns what to wait for: an answer, for at most `wait`. The provider
+    // counts a request at some moment between its sending and its answer. So while the requests under way and those answered
+    // within the last second are together no more than the burst, no second at the provider ever holds more than the burst.
+    private Task? RoomAt(Rate rate, out TimeSpan wait)
+    {
+        lock (sync)
+        {
+            // Spacing and reset windows are monotonic deadlines (a wall-clock step must neither
+            // extend nor shorten them); wall time only renders the displayed retry_at.
+            var now = clock.GetTimestamp();
+            if (rate.BlockedUntil > now)
+            {
+                wait = rate.BlockedUntil == long.MaxValue ? TimeSpan.MaxValue : clock.GetElapsedTime(now, rate.BlockedUntil);
+                if (wait > TimeSpan.FromSeconds(2))
+                    throw new WebSearchException("rate_limited", "The Brave credential is in a reported rate/quota reset window. Respect retry_at rather than repeating the search.",
+                        BraveSearchClient.RetryAt(clock.GetUtcNow(), wait));
+                return rate.Answered.Task;
+            }
+            while (rate.AnsweredAt.TryPeek(out var past) && clock.GetElapsedTime(past, now) >= RateWindow) rate.AnsweredAt.Dequeue();
+            wait = rate.AnsweredAt.TryPeek(out var oldest) ? RateWindow - clock.GetElapsedTime(oldest, now) : Timeout.InfiniteTimeSpan;
+            if (rate.InFlight + rate.AnsweredAt.Count >= rate.Burst) return rate.Answered.Task;
+            rate.InFlight++;
+            return null;
+        }
+    }
+    private void Answered(Rate rate, BraveRateObservation? observation)
+    {
+        lock (sync)
+        {
+            var now = clock.GetTimestamp();
+            rate.InFlight--;
+            rate.AnsweredAt.Enqueue(now);
+            if (observation is not null)
+            {
+                // Answers arrive in any order, so one without a block does not lift another's.
+                if (observation.BlockedFor is { } blocked) rate.BlockedUntil = Math.Max(rate.BlockedUntil, Deadline(now, blocked));
+                concurrentRequests = rate.Burst = observation.Burst;
+            }
+            rate.Answered.SetResult();
+            rate.Answered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
     }
 
@@ -198,13 +278,15 @@ internal sealed class WebSearchService
         // Availability is the outcome of an actual request; enabled is separate.
         return new(configuration.Public(), status);
     }
-    private void Observe(Guid owner, Guid revision, string state, string detail, DateTimeOffset? retryAt)
+    private void Observe(Guid owner, Guid revision, long order, string state, string detail, DateTimeOffset? retryAt)
     {
         lock (sync)
         {
+            // Searches overlap, and an earlier one may end last.
+            if (observations.TryGetValue(owner, out var newer) && newer.Order > order) return;
             if (observations.Count >= 64 && !observations.ContainsKey(owner))
                 observations.Remove(observations.MinBy(item => item.Value.Status.CheckedAt).Key);
-            observations[owner] = new(revision, new(state, clock.GetUtcNow(), detail, retryAt));
+            observations[owner] = new(revision, order, new(state, clock.GetUtcNow(), detail, retryAt));
         }
     }
     private Task RequireCurrent(Guid revision, CancellationToken token) =>
@@ -269,13 +351,17 @@ internal sealed class WebSearchService
     // The owner is part of the key (CacheKey), so one owner never reads another's results. StoredAt is a
     // monotonic timestamp (clock.GetTimestamp), so expiry ignores wall-clock steps.
     private sealed record Cached(long StoredAt, WebSearchResult Result, int Bytes);
-    private sealed record Observed(Guid Revision, WebSearchAvailability Status);
+    private sealed record Observed(Guid Revision, long Order, WebSearchAvailability Status);
     // Monotonic timestamps (clock.GetTimestamp); long.MaxValue is an indefinite block.
     private sealed class Rate
     {
-        internal long Next = long.MinValue;
-        internal long? BlockedUntil;
+        internal long BlockedUntil = long.MinValue;
         internal long LastUsed;
-        internal double IntervalSeconds = 1;
+        // Requests the provider takes in a second, as its last answer reported.
+        internal int Burst = 1;
+        internal int InFlight;
+        // When the requests of the last second were answered.
+        internal readonly Queue<long> AnsweredAt = new();
+        internal TaskCompletionSource Answered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

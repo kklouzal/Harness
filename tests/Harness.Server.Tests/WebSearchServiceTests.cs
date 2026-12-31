@@ -268,6 +268,134 @@ public sealed class WebSearchServiceTests
     }
 
     [Fact]
+    public async Task SearchesRunTogetherButNeverMoreThanTheReportedBurstInASecond()
+    {
+        using var f = new Fixture(); await f.Configure();
+        f.Response = (query, _) => Task.FromResult(Fixture.WithBurst(Fixture.Success(query), 3));
+        Assert.Equal(1, f.Service.ConcurrentRequests);
+        await f.Service.ExecuteAsync(f.Owner, new("first"), f.Token);
+        Assert.Equal(3, f.Service.ConcurrentRequests);
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Response = async (query, token) => { await release.Task.WaitAsync(token); return Fixture.WithBurst(Fixture.Success(query), 3); };
+        f.Calls = 0;
+        var searches = Enumerable.Range(0, 5).Select(index => f.Service.ExecuteAsync(f.Owner, new($"query {index}"), f.Token)).ToArray();
+        await f.WaitForCallsAsync(3);
+        release.TrySetResult();
+        await Task.WhenAll(searches[..3]);
+        // The three were answered at this moment, so the provider may have counted them within this second.
+        await Task.Delay(100, f.Token);
+        Assert.Equal(3, f.Calls);
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+        await Task.WhenAll(searches);
+        Assert.Equal(5, f.Calls);
+    }
+
+    [Fact]
+    public async Task WithoutAReportedBurstTheNextSearchWaitsForTheAnswerAndASecond()
+    {
+        using var f = new Fixture(); await f.Configure();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Response = async (query, token) => { await release.Task.WaitAsync(token); return Fixture.Success(query); };
+        var first = f.Service.ExecuteAsync(f.Owner, new("one"), f.Token);
+        await f.WaitForCallsAsync(1);
+        var second = f.Service.ExecuteAsync(f.Owner, new("two"), f.Token);
+        await Task.Delay(100, f.Token);
+        Assert.Equal(1, f.Calls);
+        release.TrySetResult();
+        await first;
+        await Task.Delay(100, f.Token);
+        Assert.Equal(1, f.Calls);
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+        await second;
+        Assert.Equal(2, f.Calls);
+    }
+
+    [Fact]
+    public async Task FullWavesOfSeveralRunsAreNotRefusedAsBusy()
+    {
+        using var f = new Fixture(); await f.Configure();
+        f.Response = (query, _) => Task.FromResult(Fixture.WithBurst(Fixture.Success(query), 50));
+        await f.Service.ExecuteAsync(f.Owner, new("first"), f.Token);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Response = async (query, token) => { await release.Task.WaitAsync(token); return Fixture.WithBurst(Fixture.Success(query), 50); };
+        f.Calls = 0;
+        const int runs = 3, wave = 8;
+        var searches = Enumerable.Range(0, runs * wave).Select(index => f.Service.ExecuteAsync(f.Owner, new($"query {index}"), f.Token)).ToArray();
+        await f.WaitForCallsAsync(runs * wave);
+        release.TrySetResult();
+        await Task.WhenAll(searches);
+    }
+
+    [Fact]
+    public async Task ALaterAnswerWithoutABlockDoesNotLiftTheBlockOfAnEarlierOne()
+    {
+        using var f = new Fixture(); await f.Configure();
+        f.Response = (query, _) => Task.FromResult(Fixture.WithBurst(Fixture.Success(query), 3));
+        await f.Service.ExecuteAsync(f.Owner, new("first"), f.Token);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Response = async (query, token) =>
+        {
+            if (query == "refused")
+            {
+                var refused = Fixture.WithBurst(new HttpResponseMessage(HttpStatusCode.TooManyRequests), 3);
+                refused.Headers.RetryAfter = new(TimeSpan.FromSeconds(30));
+                return refused;
+            }
+            await release.Task.WaitAsync(token);
+            return Fixture.WithBurst(Fixture.Success(query), 3);
+        };
+        var slow = f.Service.ExecuteAsync(f.Owner, new("slow"), f.Token);
+        await f.WaitForCallsAsync(2);
+        Assert.Equal("rate_limited", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("refused"), f.Token))).Code);
+        release.TrySetResult();
+        await slow;
+        var limited = await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("next"), f.Token));
+        Assert.Equal("rate_limited", limited.Code); Assert.Equal(f.Clock.GetUtcNow().AddSeconds(30), limited.RetryAt);
+        Assert.Equal(3, f.Calls);
+    }
+
+    [Fact]
+    public async Task CancellingASearchDoesNotEndTheEqualOneThatWaitsForIt()
+    {
+        using var f = new Fixture(); await f.Configure();
+        f.Response = async (_, token) => { await Task.Delay(Timeout.InfiniteTimeSpan, token); throw new InvalidOperationException(); };
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(f.Token);
+        var cancelled = f.Service.ExecuteAsync(f.Owner, new("same"), cancellation.Token);
+        await f.WaitForCallsAsync(1);
+        var waits = f.Service.ExecuteAsync(f.Owner, new("same"), f.Token);
+        f.Response = (query, _) => Task.FromResult(Fixture.Success(query));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+        using var result = JsonDocument.Parse(await waits);
+        Assert.False(result.RootElement.GetProperty("cached").GetBoolean());
+        Assert.Equal(2, f.Calls);
+    }
+
+    [Fact]
+    public async Task AnEarlierSearchThatEndsLastDoesNotHideANewerOutcome()
+    {
+        using var f = new Fixture(); await f.Configure();
+        f.Response = (query, _) => Task.FromResult(Fixture.WithBurst(Fixture.Success(query), 3));
+        await f.Service.ExecuteAsync(f.Owner, new("first"), f.Token);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Response = async (query, token) =>
+        {
+            if (query != "slow failure") return Fixture.WithBurst(Fixture.Success(query), 3);
+            await release.Task.WaitAsync(token);
+            return Fixture.WithBurst(new HttpResponseMessage(HttpStatusCode.InternalServerError), 3);
+        };
+        var slow = f.Service.ExecuteAsync(f.Owner, new("slow failure"), f.Token);
+        await f.WaitForCallsAsync(2);
+        await f.Service.ExecuteAsync(f.Owner, new("newer"), f.Token);
+        release.TrySetResult();
+        Assert.Equal("provider_unavailable", (await Assert.ThrowsAsync<WebSearchException>(() => slow)).Code);
+        Assert.Equal("available", (await f.Service.SettingsAsync(f.Owner, f.Token)).Availability.State);
+    }
+
+    [Fact]
     public async Task ConfigurationChangeWhileQueuedPreventsTheQueuedExternalRequest()
     {
         using var f = new Fixture(); var saved = await f.Configure();
@@ -397,18 +525,32 @@ public sealed class WebSearchServiceTests
             Store = createStore is null ? new(Root) : createStore(Root);
             client = new(new Handler(async (request, token) =>
             {
-                Calls++;
+                Interlocked.Increment(ref Calls);
                 Assert.Equal("https", request.RequestUri!.Scheme); Assert.Equal("api.search.brave.com", request.RequestUri.Host);
                 Assert.DoesNotContain(Key, request.RequestUri.ToString());
                 Assert.NotEmpty(request.Headers.GetValues("X-Subscription-Token"));
-                LastQuery = Uri.UnescapeDataString(request.RequestUri.Query.TrimStart('?').Split('&').Single(pair => pair.StartsWith("q=", StringComparison.Ordinal))[2..]);
+                // Searches overlap, so the shared field may already hold another one's query.
+                var query = LastQuery = Uri.UnescapeDataString(request.RequestUri.Query.TrimStart('?').Split('&').Single(pair => pair.StartsWith("q=", StringComparison.Ordinal))[2..]);
                 LastNoCache = request.Headers.CacheControl?.NoCache == true;
-                return await Response(LastQuery, token);
+                return await Response(query, token);
             }))
             { Timeout = Timeout.InfiniteTimeSpan };
             transport = new(client); Service = new(Store, transport, Clock);
         }
         internal Task<WebSearchSettingsResponse> Configure(bool enabled = true) => Service.UpdateAsync(new(Guid.Empty, enabled, "moderate", "US", "en", "replace", Key), Token);
+        internal async Task WaitForCallsAsync(int count)
+        {
+            for (var tries = 0; Volatile.Read(ref Calls) < count; tries++)
+            {
+                Assert.True(tries < 500, $"{Calls} of {count} requests were sent.");
+                await Task.Delay(10, Token);
+            }
+        }
+        internal static HttpResponseMessage WithBurst(HttpResponseMessage response, int burst)
+        {
+            response.Headers.TryAddWithoutValidation("X-RateLimit-Policy", $"{burst};w=1, 0;w=2592000");
+            return response;
+        }
         internal static HttpResponseMessage Success(string query) => new(HttpStatusCode.OK)
         {
             Content = new StringContent(JsonSerializer.Serialize(new
