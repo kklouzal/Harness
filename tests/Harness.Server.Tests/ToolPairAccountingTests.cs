@@ -28,6 +28,11 @@ public sealed class ToolPairAccountingTests
     public Task ResultsThatCannotMakeEnoughRoomAreLeftToTheConversationsCompaction(int assistantBytes, int resultBytes) =>
         CheckAsync(assistantBytes, resultBytes, expectedSummaries: 0);
 
+    // Without a compaction that works, the context would only grow until no request fits: some room is better than none.
+    [PostgreSqlFact]
+    public Task ResultsAreSummarizedAnywayWhenTheConversationsCompactionFailed() =>
+        CheckAsync(assistantBytes: 11_000, resultBytes: 2_500, expectedSummaries: 2, compactionFailed: true);
+
     // One of the two makes the room, so the other stays as it is.
     [PostgreSqlFact]
     public Task APassEndsWhenItHasMadeTheRoom() =>
@@ -142,7 +147,7 @@ public sealed class ToolPairAccountingTests
 
     private static async Task CheckAsync(
         int assistantBytes, int resultBytes, int expectedSummaries,
-        bool native = false, bool malformed = false)
+        bool native = false, bool malformed = false, bool compactionFailed = false)
     {
         var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -213,6 +218,13 @@ public sealed class ToolPairAccountingTests
                 await command.ExecuteNonQueryAsync();
             }
 
+            if (compactionFailed)
+            {
+                await using var scope = new NpgsqlCommand("SELECT execution_scope_id FROM runs WHERE id=@run", connection);
+                scope.Parameters.AddWithValue("run", activeRun);
+                await ConversationMaintenanceFailures.RecordAsync(connectionString, owner.Id, conversation, (Guid)(await scope.ExecuteScalarAsync())!,
+                    "conversation", "summarization", provider, new InvalidOperationException("No summary."), CancellationToken.None);
+            }
             await maintenance.MaintainConversationAsync(owner.Id, conversation,
                 native ? provider with { Type = "native-accounting" } : provider,
                 DateTime.UtcNow, CancellationToken.None);
