@@ -112,7 +112,7 @@ internal static class SkillLookupTool
     // part: the part of the one large skill to give. cards: a large skill among several matches is described, not given.
     internal static string Result(string status, IReadOnlyList<StoredSkill> skills, bool truncated = false,
         string? note = null, IReadOnlySet<Guid>? alreadyAvailable = null, int? part = null, bool cards = false) =>
-        JsonSerializer.Serialize(new
+        Serialize(new
         {
             status,
             skills = skills.Select(skill =>
@@ -147,7 +147,10 @@ internal static class SkillLookupTool
             }),
             truncated,
             note
-        }, skills.Any(skill => skill.IsLarge) ? LargeJson : null);
+        }, large: skills.Any(skill => skill.IsLarge));
+
+    private static string Serialize<T>(T result, bool large) =>
+        large ? JsonSerializer.Serialize(result, LargeJson) : ModelInputJson.SerializeStored(result);
 
     internal static HashSet<Guid> KnownPresent(IReadOnlyList<StoredSkill> selected, IReadOnlyList<HarnessMessage>? messages)
     {
