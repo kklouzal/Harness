@@ -1871,10 +1871,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         // A failed batch owns and cancels its remaining reads. They settle before
         // the one pending reconciliation may start, preventing hidden overlap.
         readController.abort()
-        // A complete snapshot that arrived meanwhile retries the failed read once.
-        if (completeSnapshotDuringRead) historyReadRequested = true
+        // A connection that opened meanwhile, or its complete snapshot, retries the failed read once.
+        if (completeSnapshotDuringRead || partialBaselineDuringRead) historyReadRequested = true
         completeSnapshotDuringRead = null
         if (!controller.signal.aborted && isCurrentLifecycle()) {
+          // The conversation is gone, or no longer this account's: so is what was remembered of it.
+          if (known && !loadedRest && reason instanceof ApiError && reason.status === 404) {
+            knownConversations.forget([conversationId])
+            clearConversationState()
+          }
           if (reason instanceof CompactionSnapshotProtocolError) {
             stopForProtocolFailure(reason)
             return

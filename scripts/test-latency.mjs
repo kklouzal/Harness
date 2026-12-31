@@ -149,6 +149,48 @@ try {
       await row(page, 0).click()
       await messages(page).getByText('Asked from another device').waitFor()
     })
+
+    await check('a chat seen before that is gone meanwhile shows nothing of it any more', async () => {
+      const answers = gate(), gone = '/api/conversations/' + chatId(1) + '/'
+      fixture.refuseStreams(true)
+      fixture.intercept(({ path }) => path.startsWith(gone) ? answers.opened : undefined)
+      await row(page, 1).click(); await shows(page, chatId(1))
+      answers.open({ status: 404, json: { error: 'Not found.' } })
+      await messages(page).getByText(lastReply(chatId(1))).waitFor({ state: 'detached' })
+      await row(page, 0).click(); await shows(page, chatId(0))
+      const again = gate()
+      fixture.intercept(({ path }) => path.startsWith(gone) ? again.opened : undefined)
+      await row(page, 1).click(); await messages(page).getByText(lastReply(chatId(0))).waitFor({ state: 'detached' })
+      assert.equal(await messages(page).getByText(lastReply(chatId(1))).count(), 0)
+      again.open(); fixture.intercept(null); fixture.refuseStreams(false)
+      await row(page, 0).click(); await shows(page, chatId(0))
+    })
+    assert.deepEqual(errors, [])
+    await close()
+  }
+
+  {
+    const id = chatId(4)
+    const { page, errors, close } = await newPage()
+    await check('a first read that fails is asked again once when the connection has opened', async () => {
+      const reply = gate(), from = fixture.requests.length
+      await page.addInitScript(() => {
+        const decode = TextDecoder.prototype.decode
+        window.__received = ''
+        TextDecoder.prototype.decode = function (...input) { const text = decode.apply(this, input); window.__received += text; return text }
+      })
+      // The read begun with the page, and the one the chat then sends itself.
+      let refusals = 2
+      fixture.intercept(({ path }) => path === `/api/conversations/${id}/history` && refusals > 0 ? (refusals--, reply.opened) : undefined)
+      await page.goto(fixture.origin + '/?conversation=' + id)
+      // Its baseline is partial: only a read brings the rest of the chat.
+      await page.waitForFunction((id) => window.__received.includes('event: conversation-state') && window.__received.split('event: conversation-state').at(-1).includes(id), id)
+      reply.open({ status: 503, json: { error: 'Fixture outage.' } })
+      await shows(page, id); await quiet(page)
+      assert.equal(tails(id, from).filter((tail) => tail === 'history').length, 3)
+      assert.equal(await page.getByText(/Full conversation history could not be loaded/).count(), 0)
+      fixture.intercept(null)
+    })
     assert.deepEqual(errors, [])
     await close()
   }
