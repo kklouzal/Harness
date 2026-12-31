@@ -433,12 +433,12 @@ public sealed class TextualToolCallTests
             (DsmlBlock(DsmlInvoke(ExecTool.Name, DsmlParameter("command", "ls")), DsmlInvoke("nope")), "nope", [ExecTool.Name]),
             ("Let me check.\n\n" + DsmlBlock(DsmlInvoke("nope", DsmlParameter("note", DsmlRead))), "nope", []),
         })
-        foreach (var reply in new[] { content, V4(content) })
-        {
-            var detection = Assert.IsType<TextualToolCall.Detection>(Detect(reply));
-            Assert.Equal((true, unknown), (detection.Dsml, detection.UnknownTool));
-            Assert.Equal(names, detection.ToolNames);
-        }
+            foreach (var reply in new[] { content, V4(content) })
+            {
+                var detection = Assert.IsType<TextualToolCall.Detection>(Detect(reply));
+                Assert.Equal((true, unknown), (detection.Dsml, detection.UnknownTool));
+                Assert.Equal(names, detection.ToolNames);
+            }
     }
 
     [Fact]
