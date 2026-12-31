@@ -168,7 +168,6 @@ public sealed partial class RunWorkerPostgreSqlTests
                 string Text() => $"<text {++texts}>" + string.Concat(Enumerable.Range(0, random.Next(0, 5))
                     .Select(_ => new[] { "🙂", "é", "\n\n", "漢字", " ", "[User steering follow-up]\n" }[random.Next(6)])) + "end";
                 using var broadcaster = new AssistantDeltaBroadcaster();
-                using var notifications = new UserNotificationBroadcaster();
                 using var cancellation = new RunCancellationCoordinator();
                 using var wakeSignal = new ConversationWakeSignal();
                 var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wakeSignal);
