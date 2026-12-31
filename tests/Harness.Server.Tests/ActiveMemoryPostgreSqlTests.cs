@@ -202,6 +202,12 @@ public sealed class ActiveMemoryPostgreSqlTests
         await TranscriptAsync(scene, provider, scene.Conversation, text + " Current.");
         await TranscriptAsync(scene, provider, multiUser, text + " Other people.");
         await TranscriptAsync(scene, provider, child, text + " Child.");
+        var heartbeat = await scene.ConversationAsync("Heartbeat");
+        await TranscriptAsync(scene, provider, heartbeat, text + " A beat.");
+        await Execute(scene.Cs, """
+            INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, isolated, next_run_at, kind)
+            VALUES (gen_random_uuid(), @owner, @agent, @conversation, 'Look around.', 3600, 600, TRUE, clock_timestamp(), 'heartbeat')
+            """, ("owner", scene.Owner), ("agent", scene.Agent), ("conversation", heartbeat));
         var hidden = await TranscriptAsync(scene, provider, hiddenConversation, text + " Hidden.");
         var suppressed = await TranscriptAsync(scene, provider, eligible, text + " Suppressed.");
         var pending = await TranscriptAsync(scene, provider, eligible, text + " Pending.");

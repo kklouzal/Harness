@@ -123,6 +123,8 @@ internal sealed class MemoryRecallSearch(string connectionString)
                 JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
                 WHERE sc.owner_user_id = @owner AND b.multi_user
             UNION SELECT task.conversation_id FROM team_members task WHERE task.owner_user_id = @owner
+            -- Beats that were indexed before the index left them out (AgentHeartbeat.ConversationSql).
+            UNION SELECT heartbeat.conversation_id FROM cron_jobs heartbeat WHERE heartbeat.owner_user_id = @owner AND heartbeat.kind = 'heartbeat'
         ), held AS MATERIALIZED (
             -- What a branch took over from its original is in its context already, like its own messages.
             SELECT copied_from_id AS id FROM messages WHERE conversation_id = @current AND copied_from_id IS NOT NULL

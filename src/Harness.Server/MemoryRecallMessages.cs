@@ -110,10 +110,10 @@ internal sealed partial class MemoryStore
     /// the one place for these conditions, used by memory_search with and without embeddings and by memory_get. The
     /// conversations of multi-user channels belong to it: lookups made inside such a channel are refused before any search
     /// (harness_memory_lookups_blocked), while the owner's private conversations find its messages. The agent's heartbeat
-    /// does not (<see cref="AgentHeartbeat.ConversationSql"/>).
+    /// does not (<see cref="AgentHeartbeat.ConversationSql"/>), nor what a branch copied: its original is found.
     /// </summary>
     internal static string RecallableSql(string alias) => $"""
-        ({alias}.owner_user_id = @owner_user_id AND {alias}.role IN ('user', 'assistant')
+        ({alias}.owner_user_id = @owner_user_id AND {alias}.role IN ('user', 'assistant') AND {alias}.copied_from_id IS NULL
          AND EXISTS (SELECT 1 FROM conversations own WHERE own.id = {alias}.conversation_id AND {RecallableConversationSql})
          AND {TranscriptVisibility.MessageSql(alias)}
          AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
@@ -127,9 +127,11 @@ internal sealed partial class MemoryStore
         own.owner_user_id = @owner_user_id AND own.agent_id = @agent_id AND NOT {AgentHeartbeat.ConversationSql("own.id")}
         """;
 
-    // MessagesInContext, by @in_context, @current_run and @loaded_through (AddInContext).
+    // MessagesInContext, by @in_context, @current_run and @loaded_through (AddInContext). In a branch the original of a copy that
+    // is in context counts as in context too.
     private static string NotInContextSql(string alias) => $"""
         ({alias}.id NOT IN (SELECT unnest(@in_context))
+         AND {alias}.id NOT IN (SELECT held.copied_from_id FROM messages held WHERE held.id = ANY(@in_context) AND held.copied_from_id IS NOT NULL)
          AND ({alias}.run_id = @current_run AND {alias}.run_sequence > @loaded_through) IS NOT TRUE)
         """;
 

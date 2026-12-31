@@ -150,7 +150,9 @@ public sealed class MemoryRecallToolPostgreSqlTests
         const string text = "The harbour lamp stays green";
         async Task<Guid> Said(string what, Guid? agent = null, Guid? owner = null, Guid? run = null, Guid? conversation = null, int sequence = 0) =>
             await scene.MessageAsync($"{text} {what}.", conversation ?? await scene.ConversationAsync(what, agent, owner), sequence == 0 ? "user" : "assistant", run, sequence);
-        await Said("plainly");
+        var plainly = await Said("plainly");
+        // A branch's copy: the original is found.
+        await scene.ExecuteAsync("UPDATE messages SET copied_from_id=@original WHERE id=@id", ("original", plainly), ("id", await Said("copied")));
         await Said("elsewhere", agent: await scene.AgentAsync(scene.Owner));
         var stranger = await scene.OwnerAsync();
         await Said("abroad", await scene.AgentAsync(stranger), stranger);
@@ -203,7 +205,7 @@ public sealed class MemoryRecallToolPostgreSqlTests
                 .Select(snippet => snippet[(text.Length + 1)..].TrimEnd('.')).Order(StringComparer.Ordinal));
         // The same condition holds for reading one of them by its id.
         foreach (var (what, readable) in new[] { ("plainly", true), ("inshore", true), ("elsewhere", false), ("abroad", false), ("rewound", false),
-            ("undone", false), ("afterwards", false), ("forgotten", false), ("withdrawn", false), ("unasked", false) })
+            ("undone", false), ("afterwards", false), ("forgotten", false), ("withdrawn", false), ("unasked", false), ("copied", false) })
         {
             var id = await scene.ScalarAsync<Guid>("SELECT id FROM messages WHERE content LIKE '%' || @what || '.'", ("what", what));
             Assert.Equal(readable, (await scene.GetAsync(MemoryTools.StableId(id))).GetProperty("found").GetBoolean());
@@ -261,9 +263,13 @@ public sealed class MemoryRecallToolPostgreSqlTests
         var earlier = await scene.ConversationAsync("Earlier");
         await scene.MessageAsync("What about the orchard gate?", earlier);
         await scene.MessageAsync("The orchard gate was painted in May.", earlier, "assistant");
+        // In a branch the context holds a copy, whose original says nothing new.
+        var original = await scene.MessageAsync("The orchard gate squeaks.", earlier);
+        var copy = await scene.MessageAsync("What the branch took over.");
+        await scene.ExecuteAsync("UPDATE messages SET copied_from_id=@original WHERE id=@id", ("original", original), ("id", copy));
         HarnessDurableMessage Held(Guid id, Guid? runId, int? sequence, string content) => new(id, runId, sequence, "user", content, DateTime.UtcNow);
         var context = new MessagesInContext(run, [Held(visible, null, null, "The orchard gate has a brass handle."),
-            Held(question, run, 0, "What about the orchard gate?")], []);
+            Held(question, run, 0, "What about the orchard gate?"), Held(copy, null, null, "What the branch took over.")], []);
         foreach (var embeddings in new[] { true, false })
         {
             Assert.Equal(["The orchard gate opens inwards.", "The orchard gate was painted in May."],
