@@ -666,7 +666,7 @@ cmd_install() {
   [[ -z $installed || $version == "$installed" ]] \
     || die "release $installed is installed; to move to another, with a backup: sudo harness upgrade --to $version"
   preflight
-  step "A few questions (Enter keeps the suggestion)"
+  if [[ ${HARNESS_YES:-} != 1 ]]; then step "A few questions (Enter keeps the suggestion)"; fi
   [[ -n $address ]] || address=$(ask "This machine's LAN address" "$(site_get ADDRESS || default_address)")
   [[ -n $hostname ]] || hostname=$(ask "Name to open Harness at" "$(site_get HOSTNAME || echo "$(machine_name).local")")
   [[ $hostname =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || die "not a DNS name: $hostname"

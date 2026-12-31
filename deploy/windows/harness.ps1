@@ -458,6 +458,10 @@ function Add-SshKey {
     Protect-Folder $Private
     $made = Invoke-Program $SshKeygen @('-q', '-t', 'ed25519', '-N', '', '-C', 'harness', '-f', $SshKey)
     if ($made.ExitCode) { throw "The SSH key could not be made: $($made.Errors)" }
+    # ssh-keygen lets the user read it without an administrator's permission. A new file follows the rules of its folder.
+    $text = [IO.File]::ReadAllText($SshKey)
+    [IO.File]::Delete($SshKey)
+    [IO.File]::WriteAllText($SshKey, $text)
     # ssh reads quoted paths, with forward slashes.
     $place = $Private.Replace('\', '/')
     [IO.File]::WriteAllText($SshConfig, (@('Host harness', '  User root', "  IdentityFile ""$place/ssh_key""", '  IdentitiesOnly yes', '  BatchMode yes',
