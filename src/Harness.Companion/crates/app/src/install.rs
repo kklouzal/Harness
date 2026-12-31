@@ -583,12 +583,15 @@ fn remove_install_tree(_paths: &Paths) -> Result<(), Failure> {
     let copy = std::env::temp_dir().join(format!("harness-companion-uninstall-{}.exe", std::process::id()));
     std::fs::copy(current_exe()?, &copy).map_err(|e| Failure::io("uninstall helper copy", e))?;
     platform::delete_at_next_signin(&copy);
-    std::process::Command::new(&copy).arg("uninstall-finish").spawn().map_err(|e| Failure::io("uninstall helper", e))?;
+    let mut finisher = std::process::Command::new(&copy).arg("uninstall-finish").stdin(std::process::Stdio::piped()).spawn().map_err(|e| Failure::io("uninstall helper", e))?;
+    // Closed by this process's end, which the copy waits for: the last message stays until the person has read it.
+    std::mem::forget(finisher.stdin.take());
     Ok(())
 }
 
-/// The temporary copy's job: wait for the launcher to exit, then remove the tree.
+/// The temporary copy's job: wait for the uninstaller to exit, then remove the tree.
 pub fn uninstall_finish() -> Result<(), Failure> {
+    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
     let paths = Paths::for_user()?;
     let until = Instant::now() + Duration::from_secs(30);
     loop {
