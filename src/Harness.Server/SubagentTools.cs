@@ -40,6 +40,7 @@ internal static partial class SubagentTools
     private const string SystemPromptEnd = """
 
         file_edit returns the diff; reread only text you have not seen.
+        If you have memory_search, it finds what the user has told or decided before; put facts worth keeping in your report.
         End each activation with a complete, focused and self-contained report for your parent, which gets all of it: the result first; what you did and verified, with evidence and tests actually run; changed files and branch; what is uncertain or not done; decisions it must make. Never claim unperformed work. You may be continued later.
         """;
 
