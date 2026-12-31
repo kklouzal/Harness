@@ -92,7 +92,7 @@ The [installation guide](docs/install.md) covers trusting the certificate on eac
 | Area | Included |
 |---|---|
 | **Models** | llama.cpp, vLLM, TensorFold, native Codex and Claude Code; separate defaults for chat, compaction, memory, skills, embeddings, reranking, speech, images and audio. A missing capability is reported, never silently swapped for another model. |
-| **Agents and work** | Durable transcripts, cancellation, parallel read-only tool calls, background jobs, timers, Cron schedules, subagent teams, and automatic pause and resume when a model server goes down. |
+| **Agents and work** | Durable transcripts, new chats branched from any earlier message, cancellation, parallel read-only tool calls, background jobs, timers, Cron schedules, subagent teams, and automatic pause and resume when a model server goes down. |
 | **Workspace tools** | Shell commands and interactive terminals, confined file operations, Playwright browser sessions, web search (Brave) and page fetch, attachments, and persistent per-agent files. |
 | **Coding** | Per-conversation branches and worktrees, checkpoints and rewinds, local or NFS/SMB project storage, GitHub upstream and pull requests, language packs with diagnostics, slash commands and templates. |
 | **Integrations** | Remote MCP servers (tools, prompts and resources) with OAuth, SSH hosts, the desktop companion, ESPHome voice satellites, the Cloak chat and voice channel, and web push notifications. |
