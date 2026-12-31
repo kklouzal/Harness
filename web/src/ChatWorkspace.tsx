@@ -4136,6 +4136,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                   || conversationModelCatalog.models.length === 0}
                 id="conversation-model"
                 onChange={(event) => switchConversationModel(event.target.value)}
+              // A press on its own text or space focuses the sheet itself, not the page behind it.
+              tabIndex={conversationSettingsOpen ? -1 : undefined}
                 title={(selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel) + lockedHint}
                 value={selectedConversation.selectedModel}
               >
