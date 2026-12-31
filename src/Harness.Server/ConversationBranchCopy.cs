@@ -27,7 +27,7 @@ internal static class ConversationBranchCopy
     private const string Through = "LEAST(r.visible_through_sequence, CASE WHEN r.id=@cut_run THEN @cut_sequence END, 2147483647)";
 
     private static readonly string[] MessageColumns = ["role", "created_at", "owner_user_id", "run_sequence", "completion_tokens",
-        "cumulative_completion_tokens", "goal_ledger_changed_at"];
+        "cumulative_completion_tokens"];
 
     private static Table Messages(string from) => new("messages", "m", from,
         [
@@ -40,7 +40,8 @@ internal static class ConversationBranchCopy
                     WHERE (listed.part->>1)::integer < @cut_offset) ELSE ({DeliveredInput.VisiblePartsSql})::jsonb END
                 """)
         ],
-        MessageColumns, Left: ["transcript_hidden_by"]);
+        // Skill learning's own time, set at every insert; it reads no copy.
+        MessageColumns, Left: ["transcript_hidden_by", "goal_ledger_changed_at"]);
 
     // In this order: a row comes after what it refers to.
     internal static readonly Table[] Tables =
@@ -95,8 +96,9 @@ internal static class ConversationBranchCopy
             ["owner_user_id", "agent_id", "sequence", "run_sequence", "provider_call_id", "provider_tool_name", "provider_arguments_json",
                 "provider_result_content", "raw_payload_retired_at", "provider_received_tool_name", "provider_received_arguments_json",
                 "provider_correction_note", "command", "status", "stdout", "stderr", "error", "exit_code", "requested_at", "started_at",
-                "completed_at", "goal_ledger_changed_at"],
-            Left: []),
+                "completed_at"],
+            // As for messages.
+            Left: ["goal_ledger_changed_at"]),
         new("reasoning_messages", "rm", $"""
             FROM reasoning_messages rm JOIN runs r ON r.id=rm.run_id WHERE rm.run_id=ANY(@runs) AND rm.run_sequence<={Through}
             """,

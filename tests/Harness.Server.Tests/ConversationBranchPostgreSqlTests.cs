@@ -27,7 +27,8 @@ public sealed class ConversationBranchPostgreSqlTests
                 string[] named = [.. table.Set.Select(column => column.Column), .. table.Same, .. table.Left];
                 Assert.Equal(named.Length, named.Distinct().Count());
                 Assert.True(real.ToHashSet().SetEquals(named),
-                    $"{table.Name}: not decided on: {string.Join(", ", real.Except(named))}; not there: {string.Join(", ", named.Except(real))}");
+                    $"{table.Name}: ConversationBranchCopy does not say what a branch's copy has in {string.Join(", ", real.Except(named))} (Set: its own value, Same: the original's, "
+                    + $"Left: its default, with the reason); no longer in the table: {string.Join(", ", named.Except(real))}.");
             }
         }
     }
@@ -144,6 +145,14 @@ public sealed class ConversationBranchPostgreSqlTests
         // Found once: in the original, and in the branch when the original is gone.
         var hit = Assert.Single(await fixture.GetAsync("/api/conversations/message-search?q=kettle"));
         Assert.Equal(fixture.Conversation, hit.GetProperty("conversationId").GetGuid());
+        // Nor does a scheduled job's chat, which the search leaves out, hide what a branch of it has.
+        await fixture.ExecuteAsync("""
+            INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,max_run_duration_seconds,next_run_at)
+            VALUES(gen_random_uuid(),@owner,@agent,@conversation,'Boil it',3600,60,clock_timestamp()+interval '1 hour');
+            """, ("agent", fixture.Agent));
+        hit = Assert.Single(await fixture.GetAsync("/api/conversations/message-search?q=kettle"));
+        Assert.Equal(branch, hit.GetProperty("conversationId").GetGuid());
+        await fixture.ExecuteAsync("DELETE FROM cron_jobs WHERE conversation_id=@conversation");
         await fixture.DeleteAsync(fixture.Conversation);
         hit = Assert.Single(await fixture.GetAsync("/api/conversations/message-search?q=kettle"));
         Assert.Equal(branch, hit.GetProperty("conversationId").GetGuid());

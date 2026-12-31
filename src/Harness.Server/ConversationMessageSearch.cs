@@ -90,6 +90,14 @@ internal static class ConversationMessageSearch
             .Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "''", StringComparison.Ordinal)}':*";
     }
 
+    // Whether the search lists the messages row: in a conversation that the rails list, and not hidden by a rewind.
+    private static string ListedSql(string message) => $"""
+        ({message}.transcript_hidden_by IS NULL
+            AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id={message}.run_id AND r.transcript_hidden_by IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id={message}.conversation_id)
+            AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id={message}.conversation_id))
+        """;
+
     internal static void MapConversationMessageSearch(this WebApplication app) =>
         app.MapGet("/api/conversations/message-search", async (
             string? q, int? limit, IConfiguration configuration, CurrentIdentity identity, CancellationToken token) =>
@@ -104,7 +112,7 @@ internal static class ConversationMessageSearch
             // The newest matching messages first (found through the index, then ordered), their snippets only for the
             // rows returned. Each hit names its run (null for a message without one), which is the history position
             // a page opens the conversation at (docs/api.md "History windows"). The same conversations the rails list (no cron-job conversations, no subagent children),
-            // nothing a rewind hid, and a branch's copy only when its original is gone.
+            // nothing a rewind hid, and a branch's copy only when its original is not found.
             var sql = $"""
                 WITH query AS (SELECT to_tsquery('simple', @query) AS terms),
                 found AS (
@@ -112,12 +120,9 @@ internal static class ConversationMessageSearch
                     FROM messages m, query
                     WHERE m.owner_user_id=@owner
                       AND {IndexedVector("m.")} @@ query.terms
-                      AND m.transcript_hidden_by IS NULL
+                      AND {ListedSql("m")}
                       AND (m.copied_from_id IS NULL OR NOT EXISTS (SELECT 1 FROM messages original
-                          WHERE original.id=m.copied_from_id AND {TranscriptVisibility.MessageSql("original")}))
-                      AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=m.run_id AND r.transcript_hidden_by IS NOT NULL)
-                      AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=m.conversation_id)
-                      AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=m.conversation_id)
+                          WHERE original.id=m.copied_from_id AND {ListedSql("original")}))
                     ORDER BY m.created_at DESC, m.id
                     LIMIT @limit)
                 -- A match only in what reached the agent later in the turn names that message (DeliveredMessages).
