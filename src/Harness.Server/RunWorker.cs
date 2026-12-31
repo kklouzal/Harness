@@ -2026,6 +2026,7 @@ internal sealed class RunWorker(
                     deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id,
                         kept: nonterminalNotice == OutputLimitContinuation.Notice);
                     deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                    voiceOutboxWakeSignal?.RunCommitted();
                     messages.Add(HarnessMessage.Assistant(turn.AssistantContent, reasoningContent:
                         replayPolicy == ProviderReasoningReplayPolicy.Unknown
                             || string.IsNullOrWhiteSpace(turn.ReasoningContent) ? null : turn.ReasoningContent)
@@ -2670,6 +2671,7 @@ internal sealed class RunWorker(
                         if (assistant is not null) completedAssistantContent = assistant.Content;
                         deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
                         deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                        if (assistant is not null) voiceOutboxWakeSignal?.RunCommitted();
                         return true;
                     }
                     finally { callbackGate.Release(); }
@@ -2751,6 +2753,7 @@ internal sealed class RunWorker(
                         claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
+                    if (precedingOutput.Any(item => !item.Reasoning)) voiceOutboxWakeSignal?.RunCommitted();
 
                     if (parsedCall.ArgumentError is not null)
                     {

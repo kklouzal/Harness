@@ -1737,6 +1737,47 @@ public sealed partial class RunWorkerPostgreSqlTests
             }
         }
 
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TextWrittenBeforeATurnsToolsWakesTheTextOutboxBeforeTheTurnGoesOn(bool native)
+        {
+            var fixture = await CreateFixture();
+            if (native) await ConfigureCodexProvider(fixture);
+            using var textWake = new ChannelTransportWakeSignal();
+            using var voiceWake = new ChannelVoiceOutboxWakeSignal(textWake);
+            try
+            {
+                var steps = 0;
+                var read = new HarnessToolCall("read", "file_read", """{"path":"missing.txt"}""");
+                var executor = new DelegateTurnExecutor(async (_, request, token) =>
+                {
+                    if (native)
+                    {
+                        // A native CLI hands its text over by itself, or with the call that follows it.
+                        await request.OutputCompletedCallback!([new(false, "I will look.")], token);
+                        Assert.True(await textWake.WaitAsync(TimeSpan.Zero, token));
+                        await request.OrderedToolCallback!(new(read, [new(false, "Here first.")]), token);
+                    }
+                    else if (++steps == 1)
+                        return new HarnessTurnResult(null, null, "I will look.", null, [read],
+                            new HarnessTurnUsage(100, 3, null), HarnessFinishReason.ToolCalls);
+                    Assert.True(await textWake.WaitAsync(TimeSpan.Zero, token));
+                    return new HarnessTurnResult(native ? "wake-thread" : null, native ? "wake-turn" : null, "done", null, [], new HarnessTurnUsage(100, 3, null), HarnessFinishReason.Completed);
+                });
+                var claim = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                    cancellationToken: TestContext.Current.CancellationToken, providerTurnExecutor: executor,
+                    providerPromptMetrics: new RuntimeStatusPromptMetrics(), runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(10),
+                    providerCapabilities: native
+                        ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
+                        : ProviderCapabilities.DeferredToolExecution,
+                    voiceOutboxWakeSignal: voiceWake);
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         [PostgreSqlFact]
         public async Task TheEnvironmentStartsAheadAfterATurnThatUsedItAndAsACallThatNeedsItBegins()
         {
