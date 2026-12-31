@@ -111,12 +111,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         private static async Task<CountingRun> StartAsync(Fixture fixture, CountingServer server, ConversationWakeStore wakes, int? room)
         {
             var run = await CountingRun.CreateAsync(fixture, server);
-            await ExecuteAsync(fixture.ConnectionString, """
-                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
-                    SELECT @id, NULL, 'Summaries '||@id, type, base_url, model, request_timeout_seconds, TRUE, 90, configuration FROM providers WHERE id=@value;
-                INSERT INTO provider_defaults (owner_user_id) VALUES (NULL) ON CONFLICT DO NOTHING;
-                UPDATE provider_defaults SET default_compaction_provider_id=@id WHERE owner_user_id IS NULL;
-                """, Guid.NewGuid(), await ScalarAsync<Guid>(fixture.ConnectionString, "SELECT provider_id FROM runs WHERE id=@id", fixture.RunId));
+            await run.UseForSummariesAsync();
             await run.ExecuteAsync();
             run.Wakes = wakes;
             var fixedPart = CountingServer.Tokens(Assert.Single(Chats(server)));

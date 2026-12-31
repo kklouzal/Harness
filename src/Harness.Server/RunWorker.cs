@@ -1097,31 +1097,35 @@ internal sealed class RunWorker(
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
             if (!usesInlineTools) longEvents = notice?.Withheld ?? [];
         }
-        // Load the main-model context after maintenance. A resumed run already did
-        // its start-of-run maintenance; boundary maintenance still applies.
-        if (toolPairCompactionMaintenance is not null && resume is null)
-        {
-            await toolPairCompactionMaintenance.TryMaintainConversationAsync(
-                claim.OwnerUserId,
-                claim.ConversationId,
-                provider,
-                maintenanceAsOf ?? DateTime.UtcNow,
-                cancellationToken, claim.Id, claim.OmitCompactedPayloads);
-        }
+        // A resumed run already did its start-of-run maintenance; boundary maintenance still applies.
+        var maintains = resume is null && (toolPairCompactionMaintenance is not null || conversationCompactionMaintenance is not null);
         var compactedAtStart = false;
-        if (conversationCompactionMaintenance is not null && resume is null)
+        if (maintains && toolPairCompactionMaintenance is not null)
+            await ToolPairCompactionMaintenance.RetireExpiredRawPayloadsAsync(connectionString, claim.OwnerUserId, claim.ConversationId,
+                maintenanceAsOf ?? DateTime.UtcNow, cancellationToken);
+        RunContext context;
+        try { context = await LoadAsync(); }
+        catch (Exception exception) when (maintains && exception is not OperationCanceledException)
         {
-            compactedAtStart = await conversationCompactionMaintenance.TryMaintainConversationAsync(
-                claim.OwnerUserId,
-                claim.ConversationId,
-                claim.Id,
-                provider,
-                cancellationToken, claim.OmitCompactedPayloads);
+            // Larger than a request may be: only maintenance can change that.
+            await MaintainAtStartAsync();
+            context = await LoadAsync();
         }
-        var context = await LoadContextAsync(connectionString, claim, cancellationToken,
+        Task<RunContext> LoadAsync() => LoadContextAsync(connectionString, claim, cancellationToken,
             omitCompactedPayloads: claim.OmitCompactedPayloads || compactedAtStart,
             replayPolicy: replayPolicy,
             maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes((providerCapabilities & ProviderCapabilities.NativeContinuation) != 0));
+        // Each pass reads the whole conversation again.
+        async Task MaintainAtStartAsync()
+        {
+            maintains = false;
+            if (toolPairCompactionMaintenance is not null)
+                await toolPairCompactionMaintenance.TryMaintainConversationAsync(claim.OwnerUserId, claim.ConversationId, provider,
+                    maintenanceAsOf ?? DateTime.UtcNow, cancellationToken, claim.Id, claim.OmitCompactedPayloads);
+            if (conversationCompactionMaintenance is not null)
+                compactedAtStart = await conversationCompactionMaintenance.TryMaintainConversationAsync(claim.OwnerUserId,
+                    claim.ConversationId, claim.Id, provider, cancellationToken, claim.OmitCompactedPayloads);
+        }
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, replayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
         var contextTools = new ContextToolSession(contextStatusService, context,
@@ -1147,6 +1151,35 @@ internal sealed class RunWorker(
             toolCatalog.OwnWorktree = codingSession.Worktree.ConversationId == claim.ConversationId;
             await toolCatalog.RefreshAsync(cancellationToken);
             contextTools.Coding = codingSession;
+        }
+        var bounds = new RunPromptBounds(promptBounds ?? new(),
+            PromptTokenBounds.Identity.From(context.ScopeId, provider, claim.ProviderReasoningEffort, replayPolicy),
+            () => toolCatalog.Tools, conversationCompactionMaintenance is null ? null : conversationCompactionMaintenance.IsUnderPressure, claim.Id);
+        // At most starts the loaded context is known to have room, and neither pass has anything to do.
+        if (maintains && !await HasRoomAtStartAsync())
+        {
+            await MaintainAtStartAsync();
+            context = await LoadAsync();
+        }
+        // By the last exact count and what came since, else by a count of its own. A provider that cannot be asked, or that has
+        // no counts, is left to maintenance and to the request's admission.
+        async Task<bool> HasRoomAtStartAsync()
+        {
+            if (context.MaintenanceFailed || conversationCompactionMaintenance is null || usesNativeContinuation
+                || providerPromptMetrics is null || runtimeSettingsAccessor is null) return false;
+            try
+            {
+                var maximum = await ReadContextMaximumAsync(providerPromptMetrics, provider, cancellationToken);
+                var reserved = (await runtimeSettingsAccessor.GetAsync(cancellationToken)).ReservedCompletionTokens;
+                if (bounds.HasRoom(context.Messages, maximum, reserved)) return true;
+                var counted = context.Messages.ToList();
+                await PrepareReasoningAsync(counted, cancellationToken);
+                var tokens = ProviderResultContract.ValidatePromptTokenCount(await providerPromptMetrics.CountPromptTokensAsync(provider, counted,
+                    HarnessToolChoice.Auto, toolCatalog.Tools, new HarnessPromptMeasurementOptions(claim.ProviderReasoningEffort), cancellationToken));
+                bounds.Record(counted, tokens);
+                return !conversationCompactionMaintenance.IsUnderPressure(tokens, maximum, reserved);
+            }
+            catch (Exception error) when (IsProviderReadFailure(error, cancellationToken)) { return false; }
         }
         // Active memory first: its note is the innermost frame of the run's input, so the other frames wrap it.
         if (activeMemory is not null && resume is null)
@@ -1281,9 +1314,6 @@ internal sealed class RunWorker(
         var promptMetrics = providerPromptMetrics
             ?? throw new UnsupportedProviderCapabilityException(
                 provider.Type, nameof(IProviderPromptMetricsCapability));
-        var bounds = new RunPromptBounds(promptBounds ?? new(),
-            PromptTokenBounds.Identity.From(context.ScopeId, provider, claim.ProviderReasoningEffort, replayPolicy),
-            () => toolCatalog.Tools, conversationCompactionMaintenance is null ? null : conversationCompactionMaintenance.IsUnderPressure, claim.Id);
         var guidanceSystemRole = await GuidanceSystemRoleAsync(provider, runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken);
         // A run that resumes in the middle has sent its input message already: a skill chosen now comes after its latest work.
         if (skillSession is not null)
@@ -6198,7 +6228,9 @@ internal sealed class RunWorker(
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit, cc.completed_at, scope.id, {CompactedHistoryPayload.OmitSql("scope.id")},
-                   scope.provider_continuation_fork_turn_id
+                   scope.provider_continuation_fork_turn_id,
+                   EXISTS (SELECT 1 FROM conversation_maintenance_failures failure
+                       WHERE failure.execution_scope_id=scope.id AND failure.state='failed')
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -6317,6 +6349,7 @@ internal sealed class RunWorker(
         var scopeId = reader.GetGuid(15);
         var omitNext = reader.GetBoolean(16);
         var providerContinuationForkTurnId = reader.IsDBNull(17) ? null : reader.GetString(17);
+        var maintenanceFailed = reader.GetBoolean(18);
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -6378,7 +6411,7 @@ internal sealed class RunWorker(
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
             agentSystemPrompt, SystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true },
-            mcpChange, firstOfBranch, subagents, openQuestions);
+            mcpChange, firstOfBranch, subagents, openQuestions, maintenanceFailed);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -7876,7 +7909,9 @@ internal sealed class RunWorker(
         // The user's number of subagents (SubagentNumber); null for a subagent and without the subagent tool.
         SubagentNumber.State? Subagents = null,
         // Which of its questions the user has not answered (PendingUserQuestionStore.NoticeAsync).
-        string? OpenQuestions = null)
+        string? OpenQuestions = null,
+        // An earlier maintenance failure is still open (ConversationMaintenanceFailures): the next pass that succeeds resolves it.
+        bool MaintenanceFailed = false)
     {
         internal int SubagentLimit => Subagents?.Current ?? SubagentNumber.Automatic;
         internal bool Lead => MainAgent && SubagentLimit != 0;

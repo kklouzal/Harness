@@ -25,6 +25,9 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
     private readonly Lock _gate = new();
     // Per scope: the last count of a run's own prompt, and the last one made beside runs for the context estimate.
     private readonly Dictionary<(Guid ScopeId, bool Beside), Entry> _entries = [];
+    // Per provider and its settings (an identity without a scope): whether what it reported for a counted prompt was the count. True
+    // of one conversation's prompts, it is true of another's, and every counted prompt checks it again.
+    private readonly Dictionary<Identity, bool> _reports = [];
     // Per run: the prompt of its latest request, for the context estimate.
     private readonly Dictionary<Guid, (SentPrompt Prompt, long SentAt)> _sent = [];
 
@@ -40,8 +43,7 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
                 reasoningEffort, replayPolicy);
     }
 
-    // Reports: with its reply, the provider reported exactly what it had counted for that prompt.
-    private sealed record Entry(Identity Identity, IReadOnlyList<HarnessToolDefinition> Tools, SentMessage[] Messages, int Tokens, long CountedAt, bool Reports);
+    private sealed record Entry(Identity Identity, IReadOnlyList<HarnessToolDefinition> Tools, SentMessage[] Messages, int Tokens, long CountedAt);
 
     // One message of a counted prompt: a digest of everything but its reasoning, which a later prompt may leave out.
     private readonly record struct SentMessage(UInt128 Digest, int ReasoningBytes);
@@ -56,11 +58,19 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
         lock (_gate)
         {
             var key = (identity.ScopeId, beside);
-            var earlier = _entries.GetValueOrDefault(key);
-            if (earlier is null && _entries.Count >= MaximumEntries)
+            if (!_entries.ContainsKey(key) && _entries.Count >= MaximumEntries)
                 _entries.Remove(_entries.MinBy(pair => pair.Value.CountedAt).Key);
-            _entries[key] = new(identity, tools, sent, tokens, _clock.GetTimestamp(), earlier?.Identity == identity && earlier.Reports);
+            _entries[key] = new(identity, tools, sent, tokens, _clock.GetTimestamp());
         }
+    }
+
+    private bool Reports(Identity identity) => _reports.GetValueOrDefault(identity with { ScopeId = Guid.Empty });
+
+    private void SetReports(Identity identity, bool value)
+    {
+        var provider = identity with { ScopeId = Guid.Empty };
+        if (!_reports.ContainsKey(provider) && _reports.Count >= MaximumEntries) _reports.Clear();
+        _reports[provider] = value;
     }
 
     /// <summary>
@@ -77,16 +87,16 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
             if (_entries.GetValueOrDefault(key) is not { } last || last.Identity != identity) return null;
             if (last.Messages.AsSpan().SequenceEqual(sent) && HarnessToolCatalog.StructurallyEqual(last.Tools, tools))
             {
-                _entries[key] = last with { Reports = tokens == last.Tokens };
+                SetReports(identity, tokens == last.Tokens);
                 return null;
             }
             // More than any tokenizer can make of the prompt, or nothing: no count, and the next request makes its own.
-            if (!last.Reports || tokens is not > 0 || tokens > most || most is null)
+            if (!Reports(identity) || tokens is not > 0 || tokens > most || most is null)
             {
-                _entries[key] = last with { Reports = false };
+                SetReports(identity, false);
                 return null;
             }
-            _entries[key] = new(identity, tools, sent, (int)tokens, _clock.GetTimestamp(), Reports: true);
+            _entries[key] = new(identity, tools, sent, (int)tokens, _clock.GetTimestamp());
             return (int)tokens;
         }
     }
@@ -99,7 +109,7 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
         int contextMaximum, int reservedTokens)
     {
         lock (_gate)
-            if (_entries.GetValueOrDefault((identity.ScopeId, false)) is not { Reports: true } last || last.Identity != identity) return null;
+            if (!Reports(identity) || _entries.GetValueOrDefault((identity.ScopeId, false))?.Identity != identity) return null;
         if (Compare(identity, tools, messages, Lifetime) is not { } added) return null;
         var most = added.Tokens + PromptMargin + added.Bytes;
         var room = (long)contextMaximum - reservedTokens - added.Tokens;

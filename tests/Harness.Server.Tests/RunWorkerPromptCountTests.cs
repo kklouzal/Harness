@@ -5,6 +5,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
+using Sql = Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
@@ -98,9 +99,11 @@ public sealed partial class RunWorkerPostgreSqlTests
     // One conversation on a TensorFold provider, with the services a deployed run has.
     private sealed class CountingRun(Fixture fixture, CountingServer server)
     {
-        private readonly TensorFoldProviderAdapter _adapter = CreateTensorFoldTransportAdapter(server);
+        private readonly TensorFoldProviderAdapter _adapter = CreateTensorFoldTransportAdapter(server,
+            new(Configuration(fixture.ConnectionString), NullLogger<ProviderCallRecorder>.Instance));
         private readonly RuntimeContextStatusService _status = new();
-        internal PromptTokenBounds Bounds { get; } = new();
+        internal ManualTimeProvider Clock { get; } = new(DateTimeOffset.UnixEpoch);
+        internal PromptTokenBounds Bounds => field ??= new(Clock);
         internal RecordingExecRuntime Runtime { get; } = new(Workspace(fixture));
         internal ConversationWakeStore? Wakes { get; set; }
         internal RunProviderPauses? Pauses { get; set; }
@@ -119,6 +122,15 @@ public sealed partial class RunWorkerPostgreSqlTests
             await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
             return new(fixture, server);
         }
+
+        /// <summary>The run's provider, for everyone, is also the one that writes summaries.</summary>
+        internal Task UseForSummariesAsync() => Sql.ExecuteAsync(fixture.ConnectionString, """
+            INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
+                SELECT @id, NULL, 'Summaries '||@id, type, base_url, model, request_timeout_seconds, TRUE, 90, configuration
+                FROM providers WHERE id=(SELECT provider_id FROM runs WHERE id=@run);
+            INSERT INTO provider_defaults (owner_user_id) VALUES (NULL) ON CONFLICT DO NOTHING;
+            UPDATE provider_defaults SET default_compaction_provider_id=@id WHERE owner_user_id IS NULL;
+            """, ("id", Guid.NewGuid()), ("run", fixture.RunId));
 
         internal async Task ExecuteAsync(CompactionPolicySettings? policy = null)
         {
@@ -375,6 +387,130 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal([1, 0, 1, 0, 0, 1, 0], steps.Select(step => Math.Min(1, step.Before.Length)));
                 AssertCountsOnlyWhatItSends(steps[2]);
                 AssertCountsOnlyWhatItSends(steps[5]);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // Three times before: once for each kind of maintenance, which then mostly had nothing to do, and once for the run.
+        [PostgreSqlFact]
+        public async Task ARunWithRoomReadsItsConversationOnceAndIsCountedOnceAnew()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var server = new CountingServer(chat => chat is 3 or 4 or 5 ? TextStream("Done.") : Command(chat)) { Reports = tokens => tokens };
+                var run = await CountingRun.CreateAsync(fixture, server);
+                async Task<(int Reads, int Counts)> ExecuteAsync(CountingRun next)
+                {
+                    using var usage = new NpgsqlUsage();
+                    await next.ExecuteAsync();
+                    return (usage.Operations.Count(statement => statement.Contains(HarnessReasoningReplaySql.ToolReference("te"), StringComparison.Ordinal)
+                            || statement.Contains(HarnessReasoningReplaySql.ToolReference("tool_executions"), StringComparison.Ordinal)),
+                        server.Take().Count(call => call.Kind == CountingServer.Count));
+                }
+
+                // The second count is of the prompt with the run's status, until the provider's reports are known to be its counts.
+                Assert.Equal((1, 2), await ExecuteAsync(run));
+                await run.QueueAsync("And then?");
+                Assert.Equal((1, 0), await ExecuteAsync(run));
+
+                // Nothing is known of the conversation any more, as after an hour: one count, and the reports still stand.
+                run.Clock.Advance(TimeSpan.FromMinutes(61));
+                await run.QueueAsync("And now?");
+                Assert.Equal((1, 1), await ExecuteAsync(run));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task ARunWhoseConversationNeedsMaintenanceStillStartsWithIt()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                // Runs of three commands with much output and a reply.
+                var server = new CountingServer(chat => chat % 4 == 0 ? TextStream("Done.") : Command(chat)) { Reports = tokens => tokens };
+                var run = await CountingRun.CreateAsync(fixture, server);
+                await run.ExecuteAsync();
+
+                // A failure of an earlier maintenance is resolved by the next one that has nothing to do.
+                var scope = await Sql.ScalarAsync<Guid>(fixture.ConnectionString, "SELECT execution_scope_id FROM runs WHERE id=@id", ("id", fixture.RunId));
+                foreach (var kind in new[] { "toolPair", "conversation" })
+                    await ConversationMaintenanceFailures.RecordAsync(fixture.ConnectionString, fixture.UserId, fixture.ConversationId, scope, kind,
+                        "summarization", null, new InvalidOperationException("The summary was empty."), TestContext.Current.CancellationToken);
+                await run.QueueAsync("And then?");
+                await run.ExecuteAsync();
+                Assert.Equal(2L, await Sql.ScalarAsync<long>(fixture.ConnectionString,
+                    "SELECT count(*) FROM conversation_maintenance_failures WHERE execution_scope_id=@id AND state='resolved'", ("id", scope)));
+                await run.QueueAsync("And after that?");
+                await run.ExecuteAsync();
+                var requests = Chats();
+                Assert.All(requests, request => Assert.Contains("\"stream\":true", request, StringComparison.Ordinal));
+
+                // At the trigger: the history is summarized before the run's first request, which has the summary.
+                await Sql.ExecuteAsync(fixture.ConnectionString,
+                    "UPDATE tool_executions SET provider_result_content=repeat('word ', 8000) WHERE conversation_id=@id", ("id", fixture.ConversationId));
+                var trigger = 9 * 8000 * 5 / 4;
+                await run.UseForSummariesAsync();
+                server.Window = trigger * 10 / 7;
+                run = await CountingRun.CreateAsync(fixture, server);
+                await run.QueueAsync("And now?");
+                await run.ExecuteAsync();
+                requests = Chats();
+                Assert.DoesNotContain("\"stream\":true", requests[0], StringComparison.Ordinal);
+                var first = requests.First(request => request.Contains("\"stream\":true", StringComparison.Ordinal));
+                Assert.Contains("The user asked for work and reports arrived.", first, StringComparison.Ordinal);
+                Assert.True(CountingServer.Tokens(first) < trigger);
+
+                string[] Chats() => [.. server.Take().Where(call => call.Kind == CountingServer.Chat).Select(call => call.Body!)];
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // Whoever changes the run's row (a steering message, a cancellation) then holds up no step, and the step writes nothing.
+        [PostgreSqlFact]
+        public async Task AStepWithNothingDueDoesNotLockTheRun()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+                deadline.CancelAfter(TimeSpan.FromSeconds(20));
+                using var signal = new ConversationWakeSignal();
+                var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), signal);
+                await using var other = new NpgsqlConnection(fixture.ConnectionString);
+                await other.OpenAsync(deadline.Token);
+                await using var transaction = await other.BeginTransactionAsync(deadline.Token);
+                await using var hold = new NpgsqlCommand("SELECT id FROM runs WHERE id=@id FOR UPDATE", other, transaction);
+                hold.Parameters.AddWithValue("id", claim.Id);
+                Assert.Equal(claim.Id, await hold.ExecuteScalarAsync(deadline.Token));
+                Assert.Null(await wakes.TryDeliverAtProviderBoundaryAsync(claim, DateTime.UtcNow, deadline.Token));
+                Assert.Null(await RunSteeringStore.DeliverAtBoundaryAsync(fixture.ConnectionString, claim, deadline.Token));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // The statistics of a call are written beside the run, and an ended run has all of them.
+        [PostgreSqlFact]
+        public async Task AnEndedRunHasTheStatisticsAndTheUsageOfAllItsCalls()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var server = new CountingServer(chat => chat == 4 ? TextStream("Done.") : Command(chat)) { Reports = tokens => tokens };
+                var run = await CountingRun.CreateAsync(fixture, server);
+                var saved = new List<long>();
+                server.OnChat = async _ => saved.Add(await Sql.ScalarAsync<long>(fixture.ConnectionString,
+                    "SELECT COALESCE(prompt_tokens, 0) FROM runs WHERE id=@id", ("id", fixture.RunId)));
+                await run.ExecuteAsync();
+                var prompts = server.Take().Where(call => call.Kind == CountingServer.Chat).Select(call => (long)CountingServer.Tokens(call.Body!)).ToArray();
+                Assert.Equal(4, prompts.Length);
+                Assert.Equal([0, prompts[0], prompts[0] + prompts[1], prompts[0] + prompts[1] + prompts[2]], saved);
+                Assert.Equal(prompts.Sum(), await Sql.ScalarAsync<long>(fixture.ConnectionString,
+                    "SELECT prompt_tokens FROM runs WHERE id=@id", ("id", fixture.RunId)));
+                Assert.Equal(prompts.Sum(), await Sql.ScalarAsync<decimal>(fixture.ConnectionString,
+                    "SELECT sum(input_tokens) FROM provider_calls WHERE owner_user_id=@id AND outcome='succeeded'", ("id", fixture.UserId)));
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }

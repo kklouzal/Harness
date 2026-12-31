@@ -707,12 +707,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                 _ => new HttpResponseMessage(HttpStatusCode.NotFound)
             }))), ThinkingTestConfiguration.UnavailableMetadata());
 
-    private static TensorFoldProviderAdapter CreateTensorFoldTransportAdapter(IHttpClientFactory factory)
+    private static TensorFoldProviderAdapter CreateTensorFoldTransportAdapter(IHttpClientFactory factory, ProviderCallRecorder? recorder = null)
     {
         var discovery = ThinkingTestConfiguration.UnavailableMetadata();
         var context = new TensorFoldContextService(new OpenAiCompatibleContextService(factory, discovery), discovery);
         return new TensorFoldProviderAdapter(context, new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory, discovery));
+            new OpenAiChatTransport(factory, discovery), recorder);
     }
 
     private static async Task ExecuteClaimedRunAsync(
