@@ -101,6 +101,8 @@ try {
       await row(page, 0).click()
       await shows(page, chatId(0))
       assert.equal(await messages(page).getByText(lastReply(chatId(1))).count(), 0)
+      // What it shows may be old: it says so while the answer is not there.
+      await page.getByText('Checking for newer messages…').waitFor()
       answers.open({ status: 503, json: { error: 'Fixture outage.' } })
       await page.getByText(/Full conversation history could not be loaded/).waitFor()
       fixture.intercept(null)
