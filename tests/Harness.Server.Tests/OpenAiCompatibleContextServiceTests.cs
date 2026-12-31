@@ -362,6 +362,7 @@ public sealed class OpenAiCompatibleContextServiceTests
             ImageGenerateTool.Name,
             ImageEditTool.Name,
             ImageUpscaleTool.Name,
+            VideoGenerateTool.Name,
             MediaViewTool.Name,
             SkillLookupTool.Name,
             SkillSaveTool.Name,

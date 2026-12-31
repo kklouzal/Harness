@@ -25,6 +25,11 @@ internal sealed class MovableExecRuntime(Func<ExecRootDescriptor, string> workin
     public Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token) =>
         Files.CancelAndJoinAsync(fence, id, token);
 
+    public Task<ExecFileResult> ExecuteBackgroundAsync(ExecRootDescriptor root, Guid id, ExecFileFence fence, string command, string stdoutPath, string stderrPath,
+        TimeSpan? timeout, CancellationToken token) =>
+        Files.DispatchAsync(fence, id, (owner, lifetime) => ExecFileExecution.ExecuteAsync(command, workingDirectory(root), stdoutPath, stderrPath, timeout,
+            lifetime, false, owner), CancellationToken.None).WaitAsync(token);
+
     public async Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
         ForegroundRequest request, int maximumOutputBytes)
     {

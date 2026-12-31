@@ -491,6 +491,36 @@ public sealed class MediaLimitsTests
         Assert.NotNull(result.Video);
     }
 
+    // As the video server makes them: H.264 with AAC sound, and the whole request in the metadata (docs/media.md#video-generation).
+    [Theory]
+    [InlineData("0")]
+    [InlineData("+faststart")]
+    public async Task AGeneratedVideoLosesItsMetadataAndIsShownWithItsSound(string flags)
+    {
+        const string request = "a secret harbour";
+        var made = await FfmpegAsync(".mp4", "-f", "lavfi", "-i", "testsrc2=s=320x192:r=24:d=3", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-metadata", $"prompt={request}",
+            "-movflags", "use_metadata_tags" + (flags == "0" ? "" : flags));
+        var stored = made.ToArray();
+        GeneratedVideoSanitizer.ClearMetadata(stored);
+
+        Assert.True(made.AsSpan().IndexOf("a secret harbour"u8) >= 0);
+        Assert.Equal((made.Length, -1), (stored.Length, stored.AsSpan().IndexOf("a secret harbour"u8)));
+        using var rig = new Rig();
+        MediaAdmissionRequest Request(byte[] bytes) => new(TestWorkspaces.Owner, "video.mp4", bytes, Limits(MiB), true, true, true, null, Guid.NewGuid());
+        var (before, after) = (await rig.Admission.AdmitAsync(Request(made), TestContext.Current.CancellationToken),
+            await rig.Admission.AdmitAsync(Request(stored), TestContext.Current.CancellationToken));
+        Assert.NotNull(after.Video);
+        Assert.Equal(before.Audio!.Data, after.Audio!.Data); // The same sound: every offset in the file is still right.
+        Assert.InRange((double)JsonNode.Parse(after.Content)!["duration_seconds"]!, 2.9, 3.2);
+        for (var length = 0; length < stored.Length; length += Math.Max(1, stored.Length / 97))
+        {
+            // Cut off anywhere, it is refused or still whole boxes; it never reads past its end.
+            try { GeneratedVideoSanitizer.ClearMetadata(made.AsSpan(0, length).ToArray()); }
+            catch (IOException) { }
+        }
+    }
+
     [Fact]
     public async Task AVideoOverTheDurationLimitIsRefusedWithoutAJob()
     {
