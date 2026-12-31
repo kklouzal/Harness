@@ -154,6 +154,15 @@ public sealed class DeploymentConfigurationTests
             init);
     }
 
+    // Docker gives a container 64 MB. Connections that ran a query in parallel keep some of it, so a server with many busy
+    // ones was refused queries ("could not resize shared memory segment").
+    [Fact]
+    public void EveryShippedPostgreSqlHasSharedMemoryForAFullConnectionPool()
+    {
+        Assert.Matches(@"(?m)^    shm_size: 256m$", File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml")));
+        Assert.Matches(@"- name: shm\s+emptyDir:\s+medium: Memory\s+sizeLimit: 256Mi", Deploy("kubernetes/components/single-node/postgres.yaml"));
+    }
+
     [Fact]
     public void ExecutionRuntimeProvidesPortableEnvironmentAndGeneralPurposeTools()
     {
