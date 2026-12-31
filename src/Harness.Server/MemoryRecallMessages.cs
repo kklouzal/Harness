@@ -52,10 +52,11 @@ internal sealed partial record MessageSource(Guid ConversationId, string Title, 
     internal string From(string text, int position)
     {
         position = Math.Clamp(position, 0, text.Length);
+        var places = Places(text);
         var part = PartAt(position);
         if (part is { Harness: true }) return "Harness";
         if (part is null && Writer is not null) return Writer;
-        if (!Labelled) return (part is null || part.Channel ? Person : null) ?? User;
+        if (!Labelled) return Person is not null && part is null or { Channel: true } ? Named(Person) : User;
         // The label before these words is their writer's; words before the first label are introduced by it.
         string? name = null;
         foreach (Match label in Label().Matches(text))
@@ -64,22 +65,31 @@ internal sealed partial record MessageSource(Guid ConversationId, string Title, 
             if (name is not null && label.Index > position) break;
             name = label.Groups[1].Value;
         }
-        return name ?? User;
+        return name is null ? User : Named(name);
 
-        Part? PartAt(int index)
-        {
-            if (Parts.Count == 0) return null;
-            var at = 0;
-            foreach (var _ in text.AsSpan(0, index).EnumerateRunes()) at++;
-            return Parts.FirstOrDefault(candidate => at >= candidate.Start && at < candidate.End);
-        }
+        Part? PartAt(int index) => places.FirstOrDefault(place => index >= place.Start && index < place.End).Part;
     }
+
+    // The parts' places in the text. They are stored in code points, in the order of the text.
+    private (Part Part, int Start, int End)[] Places(string text)
+    {
+        var (at, points) = (0, 0);
+        int Index(int point)
+        {
+            for (; points < point && at < text.Length; points++) at += char.IsSurrogatePair(text, at) ? 2 : 1;
+            return at;
+        }
+        return [.. Parts.Select(part => (part, Index(part.Start), Index(part.End)))];
+    }
+
+    // A person may be called what Harness calls another writer.
+    private static string Named(string name) => name.ToLowerInvariant() is User or "agent" or "harness" or "scheduled job" ? $"{User} \"{name}\"" : name;
 
     /// <summary>Everyone who wrote the message, for a reader of the whole text.</summary>
     internal string From(string text)
     {
         if (!Labelled || Writer is not null) return From(text, 0);
-        var names = Label().Matches(text).Select(label => label.Groups[1].Value).Distinct(StringComparer.Ordinal).ToArray();
+        var names = Label().Matches(text).Select(label => Named(label.Groups[1].Value)).Distinct(StringComparer.Ordinal).ToArray();
         return names.Length == 0 ? User : string.Join(", ", names.Take(MaximumNames)) + (names.Length > MaximumNames ? " and others" : "");
     }
 
@@ -99,18 +109,22 @@ internal sealed partial class MemoryStore
     /// Whether the <c>messages</c> row <paramref name="alias"/> may be recalled by the agent (@owner_user_id, @agent_id):
     /// the one place for these conditions, used by memory_search with and without embeddings and by memory_get. The
     /// conversations of multi-user channels belong to it: lookups made inside such a channel are refused before any search
-    /// (harness_memory_lookups_blocked), while the owner's private conversations find its messages.
+    /// (harness_memory_lookups_blocked), while the owner's private conversations find its messages. The agent's heartbeat
+    /// does not (<see cref="AgentHeartbeat.ConversationSql"/>).
     /// </summary>
     internal static string RecallableSql(string alias) => $"""
         ({alias}.owner_user_id = @owner_user_id AND {alias}.role IN ('user', 'assistant')
-         AND EXISTS (SELECT 1 FROM conversations recall_conversation WHERE recall_conversation.id = {alias}.conversation_id
-             AND recall_conversation.owner_user_id = @owner_user_id AND recall_conversation.agent_id = @agent_id)
+         AND EXISTS (SELECT 1 FROM conversations own WHERE own.id = {alias}.conversation_id AND {RecallableConversationSql})
          AND {TranscriptVisibility.MessageSql(alias)}
          AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
              WHERE suppression.owner_user_id = @owner_user_id AND suppression.agent_id = @agent_id
                AND suppression.memory_id IN ({alias}.id,
                    (SELECT indexed.memory_id FROM agent_memories indexed WHERE indexed.source_message_id = {alias}.id),
                    (SELECT retired.memory_id FROM memory_index_retirements retired WHERE retired.source_message_id = {alias}.id))))
+        """;
+
+    private static string RecallableConversationSql => $"""
+        own.owner_user_id = @owner_user_id AND own.agent_id = @agent_id AND NOT {AgentHeartbeat.ConversationSql("own.id")}
         """;
 
     // MessagesInContext, by @in_context, @current_run and @loaded_through (AddInContext).
@@ -141,8 +155,7 @@ internal sealed partial class MemoryStore
     internal static readonly string WordSearchSql = $"""
         WITH hits AS MATERIALIZED (
             SELECT hit.search, hit.message_id, hit.created_at
-            FROM harness_find_messages(@searches, ARRAY(SELECT own.id FROM conversations own
-                WHERE own.owner_user_id = @owner_user_id AND own.agent_id = @agent_id), {WordHits}) hit
+            FROM harness_find_messages(@searches, ARRAY(SELECT own.id FROM conversations own WHERE {RecallableConversationSql}), {WordHits}) hit
         ), found AS MATERIALIZED (
             SELECT asked.position, count(hits.message_id) AS messages
             FROM generate_subscripts(@searches, 1) asked(position) LEFT JOIN hits ON hits.search = asked.position
@@ -203,7 +216,7 @@ internal sealed partial class MemoryStore
         var conversations = new Dictionary<Guid, int>();
         foreach (var candidate in candidates)
         {
-            if (!texts.Add(NormalizeForDiversity(candidate.Content)) || inContext?.HasText(candidate.Content) == true) continue;
+            if (!texts.Add(MemoryRecallSearch.NormalizeBody(candidate.Content)) || inContext?.HasText(candidate.Content) == true) continue;
             conversations.TryGetValue(candidate.ConversationId, out var count);
             if (count >= 2) continue;
             conversations[candidate.ConversationId] = count + 1;

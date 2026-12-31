@@ -15,6 +15,9 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
     // How a waiting change is about the query: it has half of its words.
     private const double WaitingShare = 0.5;
 
+    // A question about something said a moment ago finds nothing else: that is no proof that nothing was said.
+    internal const string InContextNote = "No message outside your context was found; those still in it are not listed.";
+
     internal const string WaitingNote = "requested_changes were asked for and are not applied yet: they overrule what the memories above say.";
 
     private sealed record Found(double? Score, MemoryRecallSearch.PageHit? Page = null, MemoryStore.MemorySearchResult? Message = null);
@@ -65,6 +68,7 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
                     (found, words) = await messages.SearchWordsAsync(owner, agent, words, arguments.Limit, inContext, cancellationToken);
                     note = unavailable!.Message + " Everything was searched by words only: try other words before concluding that nothing is known.";
                 }
+                if (found.Count == 0 && inContext is not null) note = ToolResultNote.Join(note, InContextNote);
             }
             catch (Exception exception) when (!cancellationToken.IsCancellationRequested && (pages.Count > 0 || IsTimeout(exception)))
             {

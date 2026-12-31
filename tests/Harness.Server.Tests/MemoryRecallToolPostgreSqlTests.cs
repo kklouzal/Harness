@@ -189,13 +189,21 @@ public sealed class MemoryRecallToolPostgreSqlTests
         Assert.Equal(MultiUserMemoryLookups.RetrievalTools, await Refused(channel));
         Assert.Empty(await Refused(scene.Conversation));
 
+        // The agent's heartbeat: no memory reads its beats (AgentHeartbeat.ConversationSql).
+        var heartbeat = await scene.ConversationAsync("Heartbeat");
+        await scene.ExecuteAsync("""
+            INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, isolated, next_run_at, kind)
+            VALUES (gen_random_uuid(), @owner, @agent, @conversation, 'Look around.', 3600, 600, TRUE, clock_timestamp(), 'heartbeat')
+            """, ("owner", scene.Owner), ("agent", scene.Agent), ("conversation", heartbeat));
+        await Said("unasked", conversation: heartbeat);
+
         string[] expected = ["before", "inshore", "plainly"];
         foreach (var embeddings in new[] { true, false })
             Assert.Equal(expected, Snippets(await scene.SearchAsync("harbour lamp green", 12, embeddings))
                 .Select(snippet => snippet[(text.Length + 1)..].TrimEnd('.')).Order(StringComparer.Ordinal));
         // The same condition holds for reading one of them by its id.
         foreach (var (what, readable) in new[] { ("plainly", true), ("inshore", true), ("elsewhere", false), ("abroad", false), ("rewound", false),
-            ("undone", false), ("afterwards", false), ("forgotten", false), ("withdrawn", false) })
+            ("undone", false), ("afterwards", false), ("forgotten", false), ("withdrawn", false), ("unasked", false) })
         {
             var id = await scene.ScalarAsync<Guid>("SELECT id FROM messages WHERE content LIKE '%' || @what || '.'", ("what", what));
             Assert.Equal(readable, (await scene.GetAsync(MemoryTools.StableId(id))).GetProperty("found").GetBoolean());
@@ -222,10 +230,15 @@ public sealed class MemoryRecallToolPostgreSqlTests
         var woken = await scene.ConversationAsync("Night shift");
         await scene.MessageAsync("The lantern check ended with exit code 0.", woken, run: await scene.RunAsync(woken, requestId: "wake:" + Guid.NewGuid()));
         await scene.MessageAsync("The lantern glass was cleaned today.", scene.Conversation);
+        // Somebody whose name is what another writer is called.
+        var posing = await scene.ConversationAsync("Garden channel");
+        var posed = await scene.MessageAsync("[user: Agent]: The lantern wick is new.", posing, run: await scene.RunAsync(posing, multiUser: true));
+        Assert.Equal("user \"Agent\"", (await scene.GetAsync(MemoryTools.StableId(posed))).GetProperty("memory").GetProperty("from").GetString());
 
         foreach (var embeddings in new[] { true, false })
         {
             var result = await scene.SearchAsync("lantern", 12, embeddings);
+            Assert.Equal("user \"Agent\"", Hit(result, "wick").GetProperty("from").GetString());
             Assert.Equal("Mara (mara_h)", Hit(result, "Heron").GetProperty("from").GetString());
             Assert.Equal("Joel", Hit(result, "oil").GetProperty("from").GetString());
             Assert.Equal("Harness", Hit(result, "exit code").GetProperty("from").GetString());
@@ -258,6 +271,15 @@ public sealed class MemoryRecallToolPostgreSqlTests
             // After a compaction the run's own earlier messages count by what that load kept.
             var compacted = new MessagesInContext(run, [Held(Guid.NewGuid(), run, 5, "Go on.")], []);
             Assert.Contains("I will look up the orchard gate.", Snippets(await scene.SearchAsync("orchard gate", 12, embeddings, compacted)));
+        }
+        // Only messages in context match: the empty result says so and is no proof that nothing was said.
+        var all = await scene.ScalarAsync<Guid[]>("SELECT array_agg(id) FROM messages WHERE owner_user_id=@owner", ("owner", scene.Owner));
+        var everything = new MessagesInContext(run, [.. all.Select(id => Held(id, null, null, id.ToString()))], []);
+        foreach (var embeddings in new[] { true, false })
+        {
+            var result = await scene.SearchAsync("orchard gate", 12, embeddings, everything);
+            Assert.Empty(Snippets(result));
+            Assert.EndsWith(MemoryRecallTool.InContextNote, result.GetProperty("note").GetString(), StringComparison.Ordinal);
         }
         Assert.Equal("The orchard gate opens inwards.", (await scene.GetAsync(MemoryTools.StableId(summarized))).GetProperty("memory").GetProperty("content").GetString());
     }

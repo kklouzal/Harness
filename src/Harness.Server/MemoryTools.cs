@@ -860,7 +860,7 @@ internal sealed partial class MemoryStore
                 WHERE job.quarantined_at IS NULL
                   AND m.role IN ('user', 'assistant')
                   AND m.run_id IS DISTINCT FROM @exclude_run_id
-                  AND {TranscriptVisibility.MessageSql("m")}
+                  AND {TranscriptVisibility.MessageSql("m")} AND NOT {AgentHeartbeat.ConversationSql("m.conversation_id")}
                 LIMIT @cap
             ) pending;
             """;
@@ -1244,8 +1244,8 @@ internal sealed partial class MemoryStore
         try
         {
             var source = await LoadSourceAsync(job, workToken);
-            // A rewound (hidden) message is never recalled, so it is not embedded either; an index
-            // row it already has stays, unrecalled (docs/context.md "Rewind").
+            // A rewound (hidden) message and an agent's heartbeat are never recalled, so they are not embedded either; an
+            // index row such a message already has stays, unrecalled (docs/context.md "Rewind").
             if (source is null || !source.Visible)
             {
                 await CompleteIndexJobAsync(job, workToken);
@@ -1415,7 +1415,7 @@ internal sealed partial class MemoryStore
             SELECT m.id, m.owner_user_id, c.agent_id, m.conversation_id, m.role, m.content, m.created_at,
                    am.content_hash, am.embedding_provider, am.embedding_model,
                    am.embedding_dimensions, am.index_version, am.content,am.embedding_provider_fingerprint,
-                   {TranscriptVisibility.MessageSql("m")}
+                   {TranscriptVisibility.MessageSql("m")} AND NOT {AgentHeartbeat.ConversationSql("m.conversation_id")}
             FROM messages m
             JOIN conversations c
               ON c.id = m.conversation_id
@@ -1660,10 +1660,6 @@ internal sealed partial class MemoryStore
         builder.Append(']');
         return builder.ToString();
     }
-
-    private static string NormalizeForDiversity(string content) =>
-        string.Join(' ', content.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
-            .ToLowerInvariant();
 
     internal sealed record MemorySearchResult(
         Guid Id,

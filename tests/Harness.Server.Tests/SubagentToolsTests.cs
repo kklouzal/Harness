@@ -17,7 +17,7 @@ public sealed class SubagentToolsTests
             "the same parent; your status and team board (without message) name them: send one still working what you change or find that its " +
             "part relies on, at once, and nothing else. Post findings for everyone on the board. No user access or ask_user.";
         const string end = "\nfile_edit returns the diff; reread only text you have not seen.\nIf you have memory_search, it finds what the user " +
-            "has told or decided before; put facts worth keeping in your report.\nEnd each activation with a complete, focused and " +
+            "has said or decided before; put facts worth keeping in your report.\nEnd each activation with a complete, focused and " +
             "self-contained report for your parent, which gets all of it: the result first; what you did and verified, with evidence and tests actually " +
             "run; changed files and branch; what is uncertain or not done; decisions it must make. Never claim unperformed work. You may be " +
             "continued later.";

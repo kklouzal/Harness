@@ -5894,7 +5894,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 using var search = JsonDocument.Parse(executions[0].ProviderResultContent!);
                 var results = search.RootElement.GetProperty("results").EnumerateArray().ToArray();
                 // A saved memory says when it was last changed; a message says when, by whom and in which conversation it was
-                // written, so that the model can tell the two apart and weigh them (owner's coordinator, 2026-12-31). What
+                // written, so that the model can tell the two apart and weigh them. What
                 // stays hidden: which table or index a hit comes from, scores, and curation's internal states.
                 Assert.Equal(4, results.Length);
                 Assert.All(results, result =>
@@ -5995,7 +5995,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 using var search = JsonDocument.Parse(executions[0].ProviderResultContent!);
                 Assert.Equal(MemoryTools.StableId(page.Id),
                     Assert.Single(search.RootElement.GetProperty("results").EnumerateArray()).GetProperty("id").GetString());
-                Assert.Equal(WordsOnlyNote, search.RootElement.GetProperty("note").GetString());
+                Assert.Equal($"{WordsOnlyNote} {MemoryRecallTool.InContextNote}", search.RootElement.GetProperty("note").GetString());
                 Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
             }
             finally
@@ -6039,7 +6039,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 using var search = JsonDocument.Parse(executions[0].ProviderResultContent!);
                 Assert.Empty(search.RootElement.GetProperty("results").EnumerateArray());
                 Assert.Equal("Search by meaning is unavailable: no usable embedding provider is configured (the owner can set one in Settings). " +
-                    "Everything was searched by words only: try other words before concluding that nothing is known.",
+                    $"Everything was searched by words only: try other words before concluding that nothing is known. {MemoryRecallTool.InContextNote}",
                     search.RootElement.GetProperty("note").GetString());
                 using var get = JsonDocument.Parse(executions[1].ProviderResultContent!);
                 Assert.True(get.RootElement.GetProperty("found").GetBoolean());
@@ -6132,7 +6132,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // prompt is already in context and is not counted.
                 Assert.Equal(
                     "{\"results\":[],\"note\":\"2 conversation messages are still being indexed and are not searchable yet; " +
-                    "retry later if older conversation details may matter.\"}",
+                    "retry later if older conversation details may matter. " + MemoryRecallTool.InContextNote + "\"}",
                     executions[0].ProviderResultContent);
                 Assert.Equal("{\"found\":false}", executions[1].ProviderResultContent);
             }
@@ -6152,7 +6152,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // The fixture's two earlier messages are queued for indexing; that coverage
                 // note is part of the durable receipt and must survive reload byte-exactly.
                 const string expectedResult = "{\"results\":[],\"note\":\"2 conversation messages are still being " +
-                    "indexed and are not searchable yet; retry later if older conversation details may matter.\"}";
+                    "indexed and are not searchable yet; retry later if older conversation details may matter. " + MemoryRecallTool.InContextNote + "\"}";
                 var requests = new List<JsonDocument>();
                 using var client = new HttpClient(new StubHandler(async request =>
                 {
