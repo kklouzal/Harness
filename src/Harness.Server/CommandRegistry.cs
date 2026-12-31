@@ -313,9 +313,18 @@ internal sealed class CommandRegistry
         CommandRoute route, CommandSurface surface, CancellationToken cancellationToken)
     {
         var available = new List<CommandDefinition>();
+        // Commands that share one availability check (the six coding commands) have it asked once per listing.
+        var answers = new Dictionary<CommandAvailability, bool>();
         foreach (var definition in _builtIns)
-            if (await IsAvailableAsync(definition, route, surface, cancellationToken))
-                available.Add(definition);
+        {
+            if (definition.Availability is { } check)
+            {
+                if (!answers.TryGetValue(check, out var answer))
+                    answers.Add(check, answer = await check(route, surface, cancellationToken));
+                if (!answer) continue;
+            }
+            available.Add(definition);
+        }
         if (route.IsSubagentChild) return new(available, []);
         var templates = await _templates.LoadAsync(route, this, cancellationToken);
         foreach (var template in templates.Templates)

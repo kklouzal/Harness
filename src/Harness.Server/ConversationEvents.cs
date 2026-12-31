@@ -599,8 +599,6 @@ internal static class ConversationEvents
               AND attachment.message_id IN (SELECT id FROM ({{messageWindowSql}}) selected_messages)
             ORDER BY attachment.message_id, attachment.ordinal;
 
-            {{MessageSkillChips.MessagesSql(id => $"{id} IN (SELECT id FROM ({messageWindowSql}) selected_messages WHERE role='user')")}}
-
             SELECT id, conversation_id, run_id, run_sequence, {{(liveWindow ? "octet_length(content)" : "content")}}, created_at,
                    NOT {{TranscriptVisibility.ToolSql("recent_reasoning")}}
             FROM (
@@ -771,13 +769,6 @@ internal static class ConversationEvents
 
         await reader.NextResultAsync(cancellationToken);
         var attachments = await AttachmentMetadata.ReadByMessageAsync(reader, cancellationToken);
-        await reader.NextResultAsync(cancellationToken);
-        var skills = await MessageSkillChips.ReadAsync(reader, cancellationToken);
-        messages = messages.Select(message => message with
-        {
-            Attachments = attachments.GetValueOrDefault(message.Id) ?? [],
-            Skills = skills.GetValueOrDefault(message.Id)
-        }).ToList();
 
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -823,14 +814,23 @@ internal static class ConversationEvents
         }
 
         await reader.DisposeAsync();
+        var parts = await ReadOptionalPartsAsync(connection, transaction, ownerUserId, conversationId,
+            messages.Where(message => message.Role == "user").Select(message => message.Id).ToArray(), cancellationToken);
+        messages = messages.Select(message => message with
+        {
+            Attachments = attachments.GetValueOrDefault(message.Id) ?? [],
+            Skills = parts.Skills?.GetValueOrDefault(message.Id)
+        }).ToList();
         var maintenanceFailures = await ConversationMaintenanceFailures.ReadAsync(
             connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         var coding = await CodingStateSnapshot.ReadAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
-        var subagents = await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var subagents = parts.Subagents
+            ? await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken) : null;
         var subagentNumber = await SubagentNumber.ReadOwnAsync(connection, transaction, conversationId, cancellationToken);
         var taskLedger = coding is null ? null
             : await TaskLedgerStore.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
-        var goal = await ConversationGoals.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var goal = parts.Goal
+            ? await ConversationGoals.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken) : null;
         var elicitations = await McpElicitationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var deviceConfirmations = await DeviceConfirmationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var pendingSteering = await RunSteeringStore.ReadPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
@@ -878,6 +878,32 @@ internal static class ConversationEvents
             InteractiveSessionsAvailable: listedInteractiveSessions is not null,
             ServerTime: serverTime,
             Coverage: coverage);
+    }
+
+    /// <summary>
+    /// The skills on the window's user messages, and whether the conversation has listed subagents and a goal. Most conversations
+    /// have none of the three, and planning the statements that read them cost more than all the rest of a snapshot: one cheap
+    /// statement asks first, and each is read only where there is something to read.
+    /// </summary>
+    private static async Task<(Dictionary<Guid, List<MessageSkillChip>>? Skills, bool Subagents, bool Goal)> ReadOptionalPartsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid conversationId, Guid[] userMessages,
+        CancellationToken cancellationToken)
+    {
+        bool skills, subagents, goal;
+        await using (var probe = new NpgsqlCommand($"""
+            SELECT {MessageSkillChips.AnySql},
+                EXISTS (SELECT 1 FROM team_members WHERE team_conversation_id=@conversation_id AND retired_at IS NULL)
+                    OR EXISTS (SELECT 1 FROM team_members WHERE parent_conversation_id=@conversation_id AND retired_at IS NULL),
+                EXISTS (SELECT 1 FROM conversation_goals WHERE conversation_id=@conversation_id AND status<>'stopped');
+            """, connection, transaction))
+        {
+            probe.Parameters.AddWithValue("conversation_id", conversationId);
+            probe.Parameters.AddWithValue("messages", userMessages);
+            await using var reader = await probe.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            (skills, subagents, goal) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2));
+        }
+        return (skills ? await MessageSkillChips.ReadPresentAsync(connection, ownerUserId, userMessages, cancellationToken) : null, subagents, goal);
     }
 
     private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(

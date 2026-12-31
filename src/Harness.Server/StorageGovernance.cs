@@ -162,16 +162,14 @@ internal sealed class StorageGovernanceStore
     {
         var sql = $"""
             SELECT pg_database_size(current_database()),
-              (SELECT count(*) FROM messages WHERE owner_user_id=@owner),
-              (SELECT COALESCE(sum(octet_length(content)), 0) FROM messages WHERE owner_user_id=@owner),
+              stored.count, stored.bytes,
               (SELECT count(*) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NOT NULL),
               (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NOT NULL AND content_of IS NULL),
               (SELECT count(*) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL),
               (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL AND content_of IS NULL),
               (SELECT count(*) FROM message_attachments attachment WHERE owner_user_id=@owner AND {StagedEligibilitySql}),
               (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments attachment WHERE owner_user_id=@owner AND {StagedEligibilitySql}),
-              (SELECT count(*) FROM agent_memories WHERE owner_user_id=@owner),
-              (SELECT COALESCE(sum(pg_column_size(memory)), 0) FROM agent_memories memory WHERE owner_user_id=@owner),
+              indexed.count, indexed.bytes,
               (SELECT count(*) FROM agent_memories memory
                  JOIN messages message ON message.id=memory.source_message_id
                  JOIN conversations conversation ON conversation.id=message.conversation_id
@@ -193,10 +191,7 @@ internal sealed class StorageGovernanceStore
                   AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
                     WHERE receipt.source_message_id=message.id AND receipt.stage=1
                       AND receipt.projection_version=@projection_version)),
-              (SELECT count(*) FROM channel_inbound_events
-                WHERE owner_user_id=@owner AND content IS NOT NULL),
-              (SELECT COALESCE(sum(octet_length(content) + COALESCE(octet_length(content_markup), 0)), 0)
-                FROM channel_inbound_events WHERE owner_user_id=@owner AND content IS NOT NULL),
+              payloads.count, payloads.bytes,
               (SELECT count(*) FROM channel_inbound_events event
                 WHERE event.owner_user_id=@owner AND event.content IS NOT NULL
                   AND event.created_at < @cutoff
@@ -209,7 +204,20 @@ internal sealed class StorageGovernanceStore
                     OR {SteeredCopySql})),
               (SELECT count(*) FROM managed_attachment_retirements WHERE owner_user_id=@owner AND completed_at IS NULL),
               (SELECT count(*) FROM managed_attachment_retirements WHERE owner_user_id=@owner
-                AND completed_at IS NULL AND (automatic_attempts>=8 OR last_error_code IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed')));
+                AND completed_at IS NULL AND (automatic_attempts>=8 OR last_error_code IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed')))
+            -- The three large tables are read once each, for their count and their bytes together.
+            FROM (SELECT count(*) AS count, COALESCE(sum(octet_length(content)), 0) AS bytes FROM messages WHERE owner_user_id=@owner) stored
+            CROSS JOIN (
+                -- The size of the columns that vary, as stored, and about 128 bytes for the rest. The size of the whole row would
+                -- first read every vector back in.
+                SELECT count(*) AS count, COALESCE(sum(128 + pg_column_size(content) + pg_column_size(embedding)
+                    + COALESCE(pg_column_size(search_vector), 0) + COALESCE(pg_column_size(content_hash), 0)
+                    + pg_column_size(embedding_provider) + pg_column_size(embedding_model)
+                    + COALESCE(pg_column_size(embedding_provider_fingerprint), 0)), 0) AS bytes
+                FROM agent_memories WHERE owner_user_id=@owner) indexed
+            CROSS JOIN (
+                SELECT count(*) AS count, COALESCE(sum(octet_length(content) + COALESCE(octet_length(content_markup), 0)), 0) AS bytes
+                FROM channel_inbound_events WHERE owner_user_id=@owner AND content IS NOT NULL) payloads;
             """;
         var cutoff = Cutoff();
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);

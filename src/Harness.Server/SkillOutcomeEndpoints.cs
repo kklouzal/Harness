@@ -30,22 +30,36 @@ internal static class SkillOutcomeEndpoints
         var connection = ownerDb.Connection;
         var skills = new List<object>();
         await using (var command = new NpgsqlCommand("""
+            -- The uses and the observations are read once each and grouped, not once per skill and number.
+            WITH used AS (
+                SELECT skill_id,
+                    count(*) FILTER(WHERE evaluated_at IS NOT NULL) AS uses,
+                    count(*) FILTER(WHERE evaluated_at IS NOT NULL AND triage='clean') AS clean,
+                    count(*) FILTER(WHERE evaluated_at IS NOT NULL AND triage='learnable') AS learnable,
+                    count(*) FILTER(WHERE evaluated_at IS NOT NULL AND triage='ignored') AS ignored,
+                    count(*) FILTER(WHERE evaluated_at IS NOT NULL AND corrected) AS corrected,
+                    count(*) FILTER(WHERE pitfall_hit) AS pitfalls
+                FROM skill_uses WHERE owner_user_id=@owner GROUP BY skill_id),
+            observed AS (
+                SELECT skill_id,
+                    count(*) FILTER(WHERE kind='missed') AS missed,
+                    count(*) FILTER(WHERE kind='recurrence' AND confirmation<>'pending') AS recurrences,
+                    count(*) FILTER(WHERE kind='recurrence' AND confirmation='pending') AS pending_recurrences,
+                    count(*) FILTER(WHERE kind='procedure' AND delivered) AS with_runs,
+                    avg(tool_calls) FILTER(WHERE kind='procedure' AND delivered) AS with_calls,
+                    avg(errors) FILTER(WHERE kind='procedure' AND delivered) AS with_errors,
+                    count(*) FILTER(WHERE kind='procedure' AND NOT delivered) AS without_runs,
+                    avg(tool_calls) FILTER(WHERE kind='procedure' AND NOT delivered) AS without_calls,
+                    avg(errors) FILTER(WHERE kind='procedure' AND NOT delivered) AS without_errors
+                FROM skill_observations WHERE owner_user_id=@owner GROUP BY skill_id)
             SELECT s.id,s.owner_verdict,
-                count(u.id) AS uses,
-                count(u.id) FILTER(WHERE u.triage='clean'),count(u.id) FILTER(WHERE u.triage='learnable'),
-                count(u.id) FILTER(WHERE u.triage='ignored'),count(u.id) FILTER(WHERE u.corrected),
-                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='missed'),
-                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='recurrence' AND o.confirmation<>'pending'),
-                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='recurrence' AND o.confirmation='pending'),
-                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND o.delivered),
-                (SELECT avg(o.tool_calls) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND o.delivered),
-                (SELECT avg(o.errors) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND o.delivered),
-                (SELECT count(*) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND NOT o.delivered),
-                (SELECT avg(o.tool_calls) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND NOT o.delivered),
-                (SELECT avg(o.errors) FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='procedure' AND NOT o.delivered),
-                (SELECT count(*) FROM skill_uses p WHERE p.skill_id=s.id AND p.pitfall_hit)
-            FROM skills s LEFT JOIN skill_uses u ON u.skill_id=s.id AND u.evaluated_at IS NOT NULL
-            WHERE s.owner_user_id=@owner GROUP BY s.id,s.owner_verdict ORDER BY s.id;
+                COALESCE(u.uses,0),COALESCE(u.clean,0),COALESCE(u.learnable,0),COALESCE(u.ignored,0),COALESCE(u.corrected,0),
+                COALESCE(o.missed,0),COALESCE(o.recurrences,0),COALESCE(o.pending_recurrences,0),
+                COALESCE(o.with_runs,0),o.with_calls,o.with_errors,
+                COALESCE(o.without_runs,0),o.without_calls,o.without_errors,
+                COALESCE(u.pitfalls,0)
+            FROM skills s LEFT JOIN used u ON u.skill_id=s.id LEFT JOIN observed o ON o.skill_id=s.id
+            WHERE s.owner_user_id=@owner ORDER BY s.id;
             """, connection))
         {
             command.Parameters.AddWithValue("owner", owner);
@@ -104,7 +118,8 @@ internal static class SkillOutcomeEndpoints
             SELECT 'calls',count(*) FROM skill_learning_calls c JOIN skill_learning_jobs j ON j.id=c.job_id
             JOIN execution_scopes s ON s.id=j.scope_id
             WHERE s.owner_user_id=@owner AND c.created_at>=@since AND c.status<>'deferred'
-              AND (jsonb_typeof(j.state->'Confirm')='object' OR jsonb_typeof(j.state->'Usage')='object')
+              -- One path, because every use of the stored state decompresses it again.
+              AND jsonb_path_exists(j.state, '$ ? (@.Confirm.type()=="object" || @.Usage.type()=="object")')
             """)).GetValueOrDefault("calls");
         return new
         {
