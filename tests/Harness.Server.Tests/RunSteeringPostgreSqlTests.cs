@@ -163,10 +163,6 @@ public sealed class RunSteeringPostgreSqlTests
                 connectionString, owner.Id, conversation.Id, turn.Run.Id, "codex");
 
             var coordinator = factory.Services.GetRequiredService<RunSteeringCoordinator>();
-            var notificationBroadcaster = factory.Services
-                .GetRequiredService<UserNotificationBroadcaster>();
-            using var notificationSubscription = notificationBroadcaster.Subscribe(owner.Id);
-            Assert.NotNull(notificationSubscription);
             var pendingExecutionId = await InsertPendingQuestionAsync(
                 connectionString, owner.Id, conversation.Id, conversation.AgentId);
             using var registration = coordinator.Register(turn.Run.Id);
@@ -192,16 +188,14 @@ public sealed class RunSteeringPostgreSqlTests
                 Assert.Equal("steered",
                     body.RootElement.GetProperty("disposition").GetString());
             }
-            Assert.Null(await ScalarOrDefaultAsync<Guid>(connectionString,
+            // A message is not the answer: the open question and its notification stay.
+            Assert.Equal(pendingExecutionId, await ScalarAsync<Guid>(connectionString,
                 "SELECT tool_execution_id FROM pending_user_questions WHERE conversation_id=@id",
                 conversation.Id));
-            Assert.False(await ScalarAsync<bool>(connectionString, """
+            Assert.True(await ScalarAsync<bool>(connectionString, """
                 SELECT EXISTS (SELECT 1 FROM user_notification_events
                                WHERE question_execution_id=@id);
                 """, pendingExecutionId));
-            var attention = await notificationSubscription!.Reader.ReadAsync()
-                .AsTask().WaitAsync(TimeSpan.FromSeconds(2));
-            Assert.True(attention.AttentionChanged);
 
             using (var replay = await client.PostAsJsonAsync(
                        $"/api/runs/{turn.Run.Id}/steer",
@@ -398,10 +392,10 @@ public sealed class RunSteeringPostgreSqlTests
                 SELECT count(*) FROM run_steering_requests
                 WHERE run_id=@id AND disposition='next_turn' AND delivery_status='delivered' AND promoted_run_id IS NOT NULL;
                 """, turn.Run.Id));
-            // New user input supersedes the question, as for any admitted turn.
-            Assert.Null(await ScalarOrDefaultAsync<Guid>(cs,
+            // None of them answers the question that is open meanwhile.
+            Assert.Equal(pendingQuestion, await ScalarAsync<Guid>(cs,
                 "SELECT tool_execution_id FROM pending_user_questions WHERE conversation_id=@id", conversation.Id));
-            Assert.False(await ScalarAsync<bool>(cs,
+            Assert.True(await ScalarAsync<bool>(cs,
                 "SELECT EXISTS (SELECT 1 FROM user_notification_events WHERE question_execution_id=@id)", pendingQuestion));
 
             // A replay after promotion names the next turn; it never sends twice.
@@ -638,18 +632,6 @@ public sealed class RunSteeringPostgreSqlTests
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", id);
         return (T)(await command.ExecuteScalarAsync())!;
-    }
-
-    private static async Task<T?> ScalarOrDefaultAsync<T>(
-        string connectionString,
-        string sql,
-        Guid id) where T : struct
-    {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync();
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", id);
-        return await command.ExecuteScalarAsync() is T value ? value : null;
     }
 
     private static int Count(string value, string fragment) =>

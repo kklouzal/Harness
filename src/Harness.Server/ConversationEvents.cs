@@ -957,7 +957,7 @@ internal static class ConversationEvents
         // Messages waiting for the active run to end, in the order they will be sent (ConversationTurnQueueService); omitted when none waits.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         IReadOnlyList<QueuedTurnView>? QueuedTurns,
-        // "question" or "stopped" while those messages are held with no run working (ConversationTurnQueueService.ReadHoldAsync); omitted otherwise.
+        // "stopped" while those messages are held with no run working (ConversationTurnQueueService.ReadHoldAsync); omitted otherwise.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         string? QueueHold,
         [property: System.Text.Json.Serialization.JsonIgnore]

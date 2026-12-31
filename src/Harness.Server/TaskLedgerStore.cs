@@ -156,11 +156,13 @@ internal static class TaskLedgerStore
 
     /// <summary>
     /// Whether something continues the conversation without a follow-up: a waiting message of the user, a subagent that works or
-    /// has yet to report, a background job, a wait or an undelivered event. A job without a time limit is a server or a watcher:
+    /// has yet to report, a background job, a wait or an undelivered event; or an open question, whose answer does: until then
+    /// the agent waits for the user, whatever else ended a turn meanwhile. A job without a time limit is a server or a watcher:
     /// its end may never come, so it continues nothing. Requires @conversation and @owner.
     /// </summary>
     internal static readonly string ResumedElsewhereSql = $"""
         (EXISTS (SELECT 1 FROM team_waits WHERE conversation_id=@conversation)
+         OR EXISTS (SELECT 1 FROM pending_user_questions WHERE conversation_id=@conversation)
          OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND status IN ('queued','running') AND timeout_seconds<>-1)
          -- Becomes the next turn when this transaction commits (promote_pending_run_steering).
          OR EXISTS (SELECT 1 FROM run_steering_requests WHERE conversation_id=@conversation AND delivery_status='pending'
@@ -175,8 +177,8 @@ internal static class TaskLedgerStore
     /// <summary>
     /// Sends a lead on that ended its turn with parts it could go on with and nobody at work: records a follow-up in the
     /// transaction that completes the run, delivered like a subagent's report. Not in Plan mode; not when something else
-    /// resumes the conversation (a waiting message of the user, a subagent that works or has yet to report, a background job,
-    /// a wait, an undelivered event); not when the lead did not touch the ledger since the user's last message, so a question
+    /// resumes the conversation (a waiting message of the user, an open question, a subagent that works or has yet to report, a
+    /// background job, a wait, an undelivered event); not when the lead did not touch the ledger since the user's last message, so a question
     /// beside the task stays a question; and at most the setting's number of times in a row without progress. A Stop revokes
     /// the follow-up and a later run replaces it
     /// (<see cref="ConversationWakeStore.UnsuppressedWakeSql"/>).

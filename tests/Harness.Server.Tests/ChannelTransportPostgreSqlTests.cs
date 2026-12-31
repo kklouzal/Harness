@@ -801,11 +801,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(1, await ScalarAsync<int>(connectionString,
                     "SELECT count(*)::integer FROM runs WHERE conversation_id=@id", conversation.Id));
 
-                // A web/plain-text turn clears the pending question under the same
-                // conversation lock. A delayed click must be rejected even while that
-                // newer turn is active, rather than queued for eventual re-admission.
+                // An answer in the web ends the question under the same conversation lock. A delayed
+                // click must be rejected even while that newer turn is active, rather than queued
+                // for eventual re-admission.
                 var webAnswer = await factory.Services.GetRequiredService<ConversationTurnAdmissionService>()
-                    .AdmitAsync(owner.Id, conversation.Id, "Answered in web", "web-answer", null, CancellationToken.None);
+                    .AdmitAsync(owner.Id, conversation.Id, "Answered in web", "web-answer", null, CancellationToken.None, questionId);
                 Assert.Equal(ConversationTurnAdmissionStatus.Admitted, webAnswer.Status);
                 var late = await ReplyAsync("late-card", questionId);
                 Assert.Equal("stale_question", await ScalarAsync<string>(connectionString,
@@ -846,12 +846,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     """, raceQuestion);
                 var clickTask = ReplyAsync("racing-click", raceQuestion);
                 var webTask = factory.Services.GetRequiredService<ConversationTurnAdmissionService>()
-                    .AdmitAsync(owner.Id, conversation.Id, "Concurrent web answer", "racing-web", null, CancellationToken.None);
+                    .AdmitAsync(owner.Id, conversation.Id, "Concurrent web answer", "racing-web", null, CancellationToken.None, raceQuestion);
                 await Task.WhenAll(clickTask, webTask);
                 var clickDisposition = await ScalarAsync<string>(connectionString,
                     "SELECT status FROM channel_inbound_events WHERE id=@id", clickTask.Result.Id);
                 Assert.True(clickDisposition == "admitted"
-                    ? webTask.Result.Status == ConversationTurnAdmissionStatus.Busy
+                    ? webTask.Result.Status is ConversationTurnAdmissionStatus.Busy or ConversationTurnAdmissionStatus.StaleQuestion
                     : clickDisposition == "ignored" && webTask.Result.Status == ConversationTurnAdmissionStatus.Admitted);
                 Assert.Equal(4, await ScalarAsync<int>(connectionString,
                     "SELECT count(*)::integer FROM runs WHERE conversation_id=@id", conversation.Id));
@@ -2690,8 +2690,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     "Which environments should I deploy?\n\n" +
                     "1. Staging — Internal validation\n" +
                     "2. Production\n\n" +
-                    "Reply with one or more numbers separated by commas.\n" +
-                    "You may instead reply with a custom response.",
+                    "Answer with one or more numbers separated by commas, or reply to this message in your own words.",
                     interruptedDelivery.Delivery.Content);
                 Assert.Equal(ChannelPresentationKind.Question,
                     interruptedDelivery.Delivery.Presentation!.Kind);

@@ -5396,8 +5396,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "Where should this deploy?\n\n" +
                     "1. Staging\n" +
                     "2. Production\n\n" +
-                    "Reply with one number.\n" +
-                    "You may instead reply with a custom response.",
+                    "Answer with one number, or in your own words.",
                     state.Messages[^1]);
                 Assert.NotNull(
                     await ReadPendingQuestionId(fixture.ConnectionString, fixture.ConversationId));
@@ -5595,7 +5594,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "Choose a release lane.\n\n" +
                     "1. Canary\n" +
                     "2. Stable\n\n" +
-                    "Reply with one number.",
+                    "Answer with one number, or in your own words.",
                     state.Messages[^1]);
                 Assert.NotNull(
                     await ReadPendingQuestionId(fixture.ConnectionString, fixture.ConversationId));

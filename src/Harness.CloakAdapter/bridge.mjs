@@ -743,8 +743,10 @@ function validatePresentation(presentation) {
         || !trimStableString(question.prompt, 2_000)
         || typeof question.allowMultiple !== 'boolean'
         || typeof question.allowCustomResponse !== 'boolean'
-        || !Array.isArray(question.choices) || question.choices.length < 2
-        || question.choices.length > 12
+        || question.allowSkip != null && typeof question.allowSkip !== 'boolean'
+        || !Array.isArray(question.choices) || question.choices.length > 12
+        // A question without choices is answered in the user's own words.
+        || question.choices.length < 2 && !(question.choices.length === 0 && question.allowCustomResponse)
         || question.choices.some((choice) => !choice || typeof choice !== 'object'
           || !trimStableString(choice.id, 50)
           || !trimStableString(choice.label, 200)
@@ -3970,23 +3972,25 @@ function withEllipsis(value, maximum) {
   return `${value.slice(0, end)}…`
 }
 
+// The same words as Core's fallback text (ChannelPresentationContract.QuestionFallback), except
+// that a card has a button where the text explains "skip".
 function questionDescription(question) {
+  if (question.choices.length === 0)
+    return `${question.prompt}\n\nReply to this message with your answer, or use the button below.`
   const lines = [question.prompt, '']
   question.choices.forEach((choice, index) => {
     lines.push(`${index + 1}. ${choice.label}${choice.description == null
       ? '' : ` — ${choice.description}`}`)
   })
-  lines.push('', question.allowMultiple
-    ? 'Reply with one or more numbers separated by commas.'
-    : 'Reply with one number.')
-  if (question.allowCustomResponse)
-    lines.push('You may instead reply with a custom response.')
+  const numbers = question.allowMultiple ? 'one or more numbers separated by commas' : 'one number'
+  lines.push('', question.allowCustomResponse
+    ? `Answer with ${numbers}, or reply to this message in your own words.` : `Reply with ${numbers}.`)
   return lines.join('\n')
 }
 
 function questionComponents(question) {
   const selectionId = `harness:q:${question.allowMultiple ? 'many' : 'one'}:${question.id}`
-  const rows = [{
+  const rows = question.choices.length === 0 ? [] : [{
     type: 'row',
     components: [{
       type: 'select',
@@ -4002,11 +4006,12 @@ function questionComponents(question) {
       })),
     }],
   }]
-  if (question.allowCustomResponse) rows.push({
-    type: 'row',
-    components: [{ type: 'button', style: 'secondary', label: 'Custom response',
-      customId: `harness:q:custom:${question.id}` }],
-  })
+  const buttons = []
+  if (question.allowCustomResponse) buttons.push({ type: 'button', style: 'secondary', label: 'Type an answer',
+    customId: `harness:q:custom:${question.id}` })
+  if (question.allowSkip) buttons.push({ type: 'button', style: 'secondary', label: 'Skip',
+    customId: `harness:q:skip:${question.id}` })
+  if (buttons.length > 0) rows.push({ type: 'row', components: buttons })
   return rows
 }
 
@@ -4162,7 +4167,7 @@ export function interactionInboundEnvelope(interaction, content, activeClient) {
   const clicker = interaction.user != null && validString(interaction.user.id)
     && normalizedCloakId(interaction.user.id) === normalizedCloakId(interaction.userId)
   const questionId = typeof interaction.customId === 'string'
-    ? /^harness:q:(?:one|many|modal):([0-9a-f]{12}[1-5][0-9a-f]{3}[89ab][0-9a-f]{15}|[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
+    ? /^harness:q:(?:one|many|modal|skip):([0-9a-f]{12}[1-5][0-9a-f]{3}[89ab][0-9a-f]{15}|[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
       .exec(interaction.customId)?.[1] : null
   if (interaction.customId != null && !questionId)
     throw inboundError('Cloak did not provide a valid Harness question identity.')
@@ -4206,14 +4211,14 @@ export function questionTextContent(fields) {
   return answer
 }
 
-// The free-text answer form of a question card's custom-response button.
+// The free-text answer form of a question card's "Type an answer" button.
 async function showCustomResponseModal(interaction, customId) {
   const questionId = customId.slice('harness:q:custom:'.length)
   if (!validString(questionId, 50)) throw inboundError('Invalid question interaction.')
   await interaction.showModal({
-    title: 'Custom response',
+    title: 'Your answer',
     customId: `harness:q:modal:${questionId}`,
-    inputs: [{ customId: 'answer', label: 'Your response', style: 'paragraph',
+    inputs: [{ customId: 'answer', label: 'Answer', style: 'paragraph',
       required: true, minLength: 1, maxLength: 4_000 }],
   })
 }
@@ -6819,9 +6824,11 @@ async function start(raw) {
       const selection = interaction?.kind === 'select'
         && (customId.startsWith('harness:q:one:')
           || customId.startsWith('harness:q:many:'))
+      const skip = interaction?.kind === 'button'
+        && customId.startsWith('harness:q:skip:')
       const modal = interaction?.kind === 'modal'
         && customId.startsWith('harness:q:modal:')
-      if (!customButton && !selection && !modal) {
+      if (!customButton && !selection && !skip && !modal) {
         await interaction.ephemeral({ content: 'This Harness control is no longer supported.' })
         return
       }
@@ -6867,6 +6874,9 @@ async function start(raw) {
         }
         content = questionSelectionContent(
           interaction.values, customId, ownCard)
+      } else if (skip) {
+        // Core reads the word as leaving this question out (ChannelQuestions.Skip).
+        content = 'skip'
       } else if (modal) {
         const questionId = customId.slice('harness:q:modal:'.length)
         if (!validString(questionId, 50))

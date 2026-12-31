@@ -47,8 +47,7 @@ internal sealed class RunSteeringService(
     ProviderPluginDescriptorCatalog providerPlugins,
     RunSteeringCoordinator steeringCoordinator,
     RunCancellationCoordinator cancellationCoordinator,
-    AssistantDeltaBroadcaster broadcaster,
-    UserNotificationBroadcaster notificationBroadcaster)
+    AssistantDeltaBroadcaster broadcaster)
 {
     private const int MaxTranscriptBytes = 1_048_576;
     private const string NativeSteeringPreface = "The user sent an additional instruction while this run was in progress. "
@@ -79,10 +78,6 @@ internal sealed class RunSteeringService(
 
         const string stateSql = """
             SELECT r.conversation_id, r.status, COALESCE(r.provider_type, p.type),
-                   (SELECT question.tool_execution_id
-                    FROM pending_user_questions question
-                    WHERE question.owner_user_id=r.owner_user_id
-                      AND question.conversation_id=r.conversation_id),
                    EXISTS (SELECT 1 FROM team_members WHERE conversation_id=r.conversation_id)
                    OR EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
                    OR EXISTS (SELECT 1 FROM execution_scopes scope
@@ -98,7 +93,6 @@ internal sealed class RunSteeringService(
         Guid conversationId;
         string runStatus;
         string providerType;
-        Guid? pendingQuestionExecutionId;
         bool restartOnly;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
@@ -110,8 +104,7 @@ internal sealed class RunSteeringService(
             conversationId = reader.GetGuid(0);
             runStatus = reader.GetString(1);
             providerType = reader.GetString(2);
-            pendingQuestionExecutionId = reader.IsDBNull(3) ? null : reader.GetGuid(3);
-            restartOnly = reader.GetBoolean(4);
+            restartOnly = reader.GetBoolean(3);
         }
 
         // A queue that was held when this run began joins it here (under the run's row lock), so the request finds
@@ -278,7 +271,7 @@ internal sealed class RunSteeringService(
             // Release this connection before waiting for the provider. Settlement uses its own.
             await ownerDb.DisposeAsync();
             return await DeliverNativeAsync(ownerUserId, conversationId, runId, requestId, content,
-                queued || expectedQueueVersion is not null, pendingQuestionExecutionId);
+                queued || expectedQueueVersion is not null);
         }
         finally
         {
@@ -287,7 +280,7 @@ internal sealed class RunSteeringService(
     }
 
     private async Task<RunSteeringRequestOutcome> DeliverNativeAsync(Guid ownerUserId, Guid conversationId, Guid runId,
-        string requestId, string content, bool queued, Guid? pendingQuestionExecutionId)
+        string requestId, string content, bool queued)
     {
         bool accepted;
         using (var delivery = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
@@ -316,13 +309,9 @@ internal sealed class RunSteeringService(
         // The native provider acknowledged the exact active turn. Finish its
         // durable receipt even if the HTTP client disconnected during handoff.
         using var deliveryCommit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var clearedPendingQuestion = await MarkDeliveredAsync(
-            ownerUserId, conversationId, runId, requestId, content,
-            pendingQuestionExecutionId, deliveryCommit.Token);
+        await MarkDeliveredAsync(ownerUserId, conversationId, runId, requestId, content, deliveryCommit.Token);
         broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
         steeringCoordinator.NotifyMessageAccepted(runId);
-        if (clearedPendingQuestion)
-            notificationBroadcaster.NotifyAttentionChanged(ownerUserId);
         new ContextInjectionRecorder(_connectionString, ownerUserId, conversationId, runId, null).CaptureWireText(
             new("steering", "Native steering preface", "native_steer", NativeSteeringPreface.TrimEnd(), "after"));
         return new(RunSteeringRequestStatus.Steered, conversationId);
@@ -426,13 +415,12 @@ internal sealed class RunSteeringService(
             throw new InvalidOperationException("Pending steering request could not return to the queue.");
     }
 
-    private async Task<bool> MarkDeliveredAsync(
+    private async Task MarkDeliveredAsync(
         Guid ownerUserId,
         Guid conversationId,
         Guid runId,
         string requestId,
         string content,
-        Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -472,19 +460,8 @@ internal sealed class RunSteeringService(
             if (await replay.ExecuteScalarAsync(cancellationToken) is not true)
                 throw new InvalidOperationException(
                     "Steering delivery could not be committed to the transcript.");
-            await transaction.CommitAsync(cancellationToken);
-            return false;
         }
-
-        // A provider-acknowledged steering follow-up is durable user activity just
-        // like a newly admitted turn. Clear an older ask_user in the same atomic
-        // receipt so a crash cannot leave the conversation stuck as needing input.
-        var clearedPendingQuestion = pendingQuestionExecutionId is not null
-            && await PendingUserQuestionStore.ClearAsync(
-                connection, transaction, ownerUserId, conversationId,
-                pendingQuestionExecutionId, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return clearedPendingQuestion;
     }
 
     private static async Task ConvertPendingToRestartAsync(

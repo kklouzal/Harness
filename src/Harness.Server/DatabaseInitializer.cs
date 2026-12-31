@@ -2748,6 +2748,7 @@ internal sealed class DatabaseInitializer(
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         -- Retirement of a presented question card once its request is no longer pending
         -- (ChannelMcpElicitationCardWorker): settled when retired, unrecoverable or out of attempts.
+        -- Schema 66 (PendingUserQuestionStore.SchemaSql) allows it for the card of an ask_user question too.
         ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS elicitation_retired_at timestamp with time zone;
         ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS elicitation_retirement_attempts integer NOT NULL DEFAULT 0;
         ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS elicitation_retirement_error text;
@@ -3274,20 +3275,22 @@ internal sealed class DatabaseInitializer(
             byte_length, sha256, content OR DELETE ON message_attachments
         FOR EACH ROW EXECUTE FUNCTION harness_enqueue_attachment_memory_index();
 
-        -- Questions are interaction state, not merely a projection of the newest run.
-        -- Keeping one durable row per conversation prevents internal wake/event runs from
-        -- silently superseding an unanswered ask_user call.
+        -- Questions are interaction state, not merely a projection of the newest run: one row for each unanswered
+        -- ask_user call, which no other turn removes (PendingUserQuestionStore). channel_answers holds the answers a
+        -- channel has collected for a call of several questions, one element per question so far, null for a skipped one
+        -- (ChannelQuestions); the call is answered when the last one is.
         CREATE UNIQUE INDEX IF NOT EXISTS tool_executions_question_scope_idx
             ON tool_executions (id, owner_user_id, conversation_id, run_id);
         CREATE TABLE IF NOT EXISTS pending_user_questions (
-            conversation_id uuid PRIMARY KEY,
+            conversation_id uuid NOT NULL,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             run_id uuid NOT NULL,
-            tool_execution_id uuid NOT NULL UNIQUE,
+            tool_execution_id uuid PRIMARY KEY,
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             reminder_due_at timestamp with time zone NOT NULL
                 DEFAULT (clock_timestamp() + interval '900 seconds'),
             reminded_at timestamp with time zone,
+            channel_answers jsonb NOT NULL DEFAULT '[]'::jsonb,
             FOREIGN KEY (conversation_id, owner_user_id)
                 REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
             FOREIGN KEY (run_id, owner_user_id, conversation_id)
@@ -3462,7 +3465,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 65;
+    internal const int SchemaVersion = 66;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3914,6 +3917,9 @@ internal sealed class DatabaseInitializer(
             await wordingCause.ExecuteNonQueryAsync(cancellationToken);
         if (installedVersion is > 0 and < 65)
             await MemoryWikiWording.CleanStoredPagesAsync(connection, transaction, cancellationToken);
+        // Schema 66: a conversation can have several unanswered questions (PendingUserQuestionStore.SchemaSql).
+        await using (var openQuestions = new NpgsqlCommand(PendingUserQuestionStore.SchemaSql, connection, transaction))
+            await openQuestions.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

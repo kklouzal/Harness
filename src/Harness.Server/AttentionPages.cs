@@ -5,9 +5,10 @@ using Npgsql;
 
 // Bounded attention delivery (docs/api.md, "Attention and push"). Instead of every retained
 // question, this owned protocol returns one keyset page plus the exact total, the IDs of the
-// conversations that wait (for the list's badges) and the selected conversation's question, so a
-// browser never materializes the whole retained set.
-internal sealed record AttentionSelected(Guid ConversationId, PendingUserQuestion? PendingQuestion);
+// conversations that wait (for the list's badges) and the selected conversation's questions, so a
+// browser never materializes the whole retained set. A question here is one ask_user call, however
+// many questions it asks; a conversation can have several (PendingUserQuestionStore).
+internal sealed record AttentionSelected(Guid ConversationId, IReadOnlyList<PendingUserQuestion> PendingQuestions);
 
 internal sealed record AttentionPage(
     string Protocol,
@@ -73,7 +74,7 @@ internal static class AttentionPages
 {
     internal const string Protocol = "attention-pages-v1";
     internal const int PageSize = 50;
-    // Conversations with a question whose list row can show it: the newest questions, far beyond what a person leaves open.
+    // Conversations with a question whose list row can show it: those of the newest questions, far beyond what a person leaves open.
     internal const int MaxPendingConversations = 1000;
     // Characters of a failed memory request shown in its attention row.
     internal const int MemoryRequestSnippetLength = 120;
@@ -121,11 +122,11 @@ internal static class AttentionPages
         page.Parameters.AddWithValue("at", cursor?.CreatedAt ?? DateTime.UnixEpoch);
         page.Parameters.AddWithValue("execution", cursor?.ExecutionId ?? Guid.Empty);
         batch.BatchCommands.Add(page);
-        // One question at most per conversation: the table is keyed by it.
         batch.BatchCommands.Add(Command($"""
             SELECT q.conversation_id FROM pending_user_questions q
             WHERE q.owner_user_id=@owner
-            ORDER BY q.created_at DESC, q.tool_execution_id DESC
+            GROUP BY q.conversation_id
+            ORDER BY max(q.created_at) DESC, q.conversation_id
             LIMIT {MaxPendingConversations}
             """, owner));
         if (conversationId is { } conversation)
@@ -135,6 +136,7 @@ internal static class AttentionPages
             var selected = Command($"""
                 SELECT {QuestionColumns} FROM {QuestionSource}
                 WHERE q.owner_user_id=@owner AND q.conversation_id=@conversation
+                ORDER BY q.created_at, q.tool_execution_id
                 """, owner);
             selected.Parameters.AddWithValue("conversation", conversation);
             batch.BatchCommands.Add(selected);
@@ -181,7 +183,7 @@ internal static class AttentionPages
         var confirmations = new List<AttentionDeviceConfirmationConversation>();
         var rows = new List<PendingUserQuestion>(PageSize + 1);
         var pendingConversations = new List<Guid>();
-        PendingUserQuestion? selectedQuestion = null;
+        var selectedQuestions = new List<PendingUserQuestion>();
         await using (var reader = await batch.ExecuteReaderAsync(cancellationToken))
         {
             if (!await reader.ReadAsync(cancellationToken))
@@ -194,7 +196,7 @@ internal static class AttentionPages
             if (conversationId is not null)
             {
                 await reader.NextResultAsync(cancellationToken);
-                if (await reader.ReadAsync(cancellationToken)) selectedQuestion = ReadQuestion(reader);
+                while (await reader.ReadAsync(cancellationToken)) selectedQuestions.Add(ReadQuestion(reader));
             }
             await reader.NextResultAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
@@ -232,7 +234,7 @@ internal static class AttentionPages
         }
         await transaction.CommitAsync(cancellationToken);
         return new(Protocol, total, rows, previous, next, pendingConversations,
-            conversationId is { } requested ? new(requested, selectedQuestion) : null,
+            conversationId is { } requested ? new(requested, selectedQuestions) : null,
             new(confirmationTotal, confirmations), new(memoryTotal, failedMemory));
 
         NpgsqlBatchCommand Command(string sql, Guid ownerUserId)
@@ -259,9 +261,9 @@ internal static class AttentionPages
     }
 
     /// <summary>
-    /// GET /api/conversations/{id}/pending-question: the exact tool receipt of the conversation's
-    /// current pending question (the row its card renders and answers), or null. The chat reads it when
-    /// that question's run is outside its loaded history window. 404 for a conversation the owner does
+    /// GET /api/conversations/{id}/pending-question: the exact tool receipts of the conversation's open
+    /// ask_user calls (the rows their cards render and answer), oldest first. The chat reads them when
+    /// a call's run is outside its loaded history window. 404 for a conversation the owner does
     /// not have. Output columns follow the history reader (ToolOutputColumns, sizes when omitted).
     /// </summary>
     internal static async Task<IResult> GetPendingQuestionReceiptAsync(
@@ -285,7 +287,8 @@ internal static class AttentionPages
                 AND te.conversation_id=q.conversation_id AND te.run_id=q.run_id
             WHERE q.owner_user_id=@owner AND q.conversation_id=@conversation
               AND te.status='succeeded' AND te.provider_tool_name='ask_user'
-              AND {TranscriptVisibility.ToolSql("te")};
+              AND {TranscriptVisibility.ToolSql("te")}
+            ORDER BY q.created_at, q.tool_execution_id;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
@@ -296,15 +299,14 @@ internal static class AttentionPages
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         await reader.NextResultAsync(cancellationToken);
-        ToolExecutionResponse? question = null;
-        if (await reader.ReadAsync(cancellationToken))
+        var questions = new List<ToolExecutionResponse>();
+        while (await reader.ReadAsync(cancellationToken))
         {
             var row = ToolExecutionResponse.Read(reader);
-            // A row whose arguments no longer project a question cannot be answered.
-            // pending_user_questions is keyed by conversation: there is at most one row.
-            if (row.Question is not null) question = row;
+            // A row whose arguments no longer project questions cannot be answered.
+            if (row.Questions is not null) questions.Add(row);
         }
-        return Results.Ok(new { question });
+        return Results.Ok(new { questions });
     }
 
     private static PendingUserQuestion ReadQuestion(NpgsqlDataReader reader) => new(

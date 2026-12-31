@@ -193,7 +193,8 @@ internal sealed record ToolExecutionResponse(
     DateTime RequestedAt,
     DateTime? StartedAt,
     DateTime? CompletedAt,
-    UserQuestion? Question,
+    // An ask_user call's questions, in order.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<UserQuestion>? Questions,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? StdoutBytes = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? StderrBytes = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Rewound = false,
@@ -230,7 +231,7 @@ internal sealed record ToolExecutionResponse(
             reader.GetDateTime(17),
             reader.IsDBNull(18) ? null : reader.GetDateTime(18),
             reader.IsDBNull(19) ? null : reader.GetDateTime(19),
-            AskUserTool.ProjectQuestion(
+            AskUserTool.ProjectQuestions(
                 executionId,
                 providerToolName,
                 status,

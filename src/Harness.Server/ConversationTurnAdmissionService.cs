@@ -514,8 +514,10 @@ internal sealed class ConversationTurnAdmissionService(
 
         var runId = Guid.NewGuid();
         var messageId = Guid.NewGuid();
-        _ = await PendingUserQuestionStore.ClearAsync(
-            connection, transaction, ownerUserId, conversationId, null, cancellationToken, executionScopeId);
+        // Only the question this turn answers ends; any other stays open (PendingUserQuestionStore).
+        if (expectedQuestionId is not null)
+            _ = await PendingUserQuestionStore.ClearAsync(
+                connection, transaction, ownerUserId, conversationId, expectedQuestionId, cancellationToken);
         await using (var run = new NpgsqlCommand(runSql, connection, transaction))
         {
             run.Parameters.AddWithValue("id", runId);

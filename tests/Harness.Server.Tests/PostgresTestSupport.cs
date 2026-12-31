@@ -300,7 +300,7 @@ internal sealed record ToolExecutionResponse(
     DateTime RequestedAt,
     DateTime? StartedAt,
     DateTime? CompletedAt,
-    UserQuestionResponse? Question);
+    IReadOnlyList<UserQuestionResponse>? Questions);
 internal sealed record UserQuestionResponse(
     string Id,
     string Prompt,

@@ -18,43 +18,6 @@ internal sealed record PendingUserQuestion(
     DateTime CreatedAt,
     DateTime ReminderDueAt);
 
-internal static class PendingUserQuestionStore
-{
-    internal static async Task<bool> ClearAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        Guid ownerUserId,
-        Guid conversationId,
-        Guid? executionId,
-        CancellationToken cancellationToken,
-        Guid? executionScopeId = null)
-    {
-        const string sql = """
-            WITH cleared AS (
-                DELETE FROM pending_user_questions
-                WHERE owner_user_id=@owner AND conversation_id=@conversation
-                  AND (NOT @require_execution OR tool_execution_id=@execution)
-                  AND (NOT @require_scope OR EXISTS (SELECT 1 FROM runs r
-                      WHERE r.id=pending_user_questions.run_id AND r.execution_scope_id=@scope))
-                RETURNING tool_execution_id
-            ), discarded_notifications AS (
-                DELETE FROM user_notification_events event USING cleared
-                WHERE event.owner_user_id=@owner
-                  AND event.question_execution_id=cleared.tool_execution_id
-            )
-            SELECT EXISTS (SELECT 1 FROM cleared);
-            """;
-        await using var command = new NpgsqlCommand(sql, connection, transaction);
-        command.Parameters.AddWithValue("owner", ownerUserId);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        command.Parameters.AddWithValue("require_execution", executionId is not null);
-        command.Parameters.AddWithValue("require_scope", executionScopeId is not null);
-        command.Parameters.AddWithValue("scope", executionScopeId ?? Guid.Empty);
-        command.Parameters.AddWithValue("execution", executionId ?? Guid.Empty);
-        return await command.ExecuteScalarAsync(cancellationToken) is true;
-    }
-}
-
 internal sealed record UserNotification(
     long Id,
     [property: JsonIgnore] Guid OwnerUserId,
@@ -1195,8 +1158,9 @@ internal sealed class UserNotificationWorker(
                     TimeToLive = RemainingTimeToLive(notification),
                     Urgency = notification.Kind.StartsWith("needs_input", StringComparison.Ordinal)
                         ? PushMessageUrgency.High : PushMessageUrgency.Normal,
+                    // A reminder replaces its question's undelivered notification; another question of the conversation does not.
                     Topic = notification.Kind.StartsWith("needs_input", StringComparison.Ordinal)
-                        ? $"{notification.ConversationId:N}" : null
+                        ? $"{notification.QuestionExecutionId ?? notification.ConversationId:N}" : null
                 };
                 await _push!.Client.RequestPushMessageDeliveryAsync(
                     subscription, message, cancellationToken);

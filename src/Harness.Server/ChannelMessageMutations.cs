@@ -144,8 +144,9 @@ internal sealed class ChannelMessageMutationService(
         var discardAllAttachments = false;
         var stateChanged = false;
         // An utterance carried by a combined voice turn is final: rewriting or cancelling that turn
-        // for one of its utterances would lose the others.
-        var disposition = source.SharedRun ? "combined_voice_turn" : "too_late";
+        // for one of its utterances would lose the others. So is an answer whose turn also holds the questions and the
+        // other answers (ChannelQuestions), which end with it.
+        var disposition = source.ComposedAnswer ? "answered_question" : source.SharedRun ? "combined_voice_turn" : "too_late";
         var mutationStatus = "ignored";
 
         // A message recorded as not addressed to the agent holds text a later turn may carry (ChannelAddressedTurns).
@@ -530,7 +531,9 @@ internal sealed class ChannelMessageMutationService(
         const string sql = """
             SELECT r.status, r.provider_type,
                    EXISTS (SELECT 1 FROM channel_inbound_events other
-                       WHERE other.run_id=r.id AND other.owner_user_id=r.owner_user_id AND other.id<>@source)
+                       WHERE other.run_id=r.id AND other.owner_user_id=r.owner_user_id AND other.id<>@source),
+                   r.request_answer_to_question_id IS NOT NULL AND EXISTS (SELECT 1 FROM messages asked
+                       WHERE asked.run_id=r.id AND asked.role='user' AND asked.run_sequence=0 AND NOT starts_with(asked.content, @projected))
             FROM runs r
             WHERE r.id=@run_id AND r.owner_user_id=@owner
             FOR UPDATE OF r;
@@ -539,13 +542,15 @@ internal sealed class ChannelMessageMutationService(
         command.Parameters.AddWithValue("run_id", runId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("source", source.Id);
+        command.Parameters.AddWithValue("projected", ProjectContent(source.ModelContent ?? "", source));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? source with
             {
                 RunStatus = reader.GetString(0),
                 ProviderType = reader.IsDBNull(1) ? null : reader.GetString(1),
-                SharedRun = reader.GetBoolean(2)
+                SharedRun = reader.GetBoolean(2) || reader.GetBoolean(3),
+                ComposedAnswer = reader.GetBoolean(3) && !reader.GetBoolean(2)
             }
             : source;
     }
@@ -860,7 +865,9 @@ internal sealed class ChannelMessageMutationService(
         bool SharedRun = false,
         Guid? HistoricalChatterConversationId = null,
         // What the admitted user message was projected from: a voice transcript's emphasis markup, else Content.
-        string? ModelContent = null);
+        string? ModelContent = null,
+        // The run's message is the whole answer to an ask_user call, which this message only completed.
+        bool ComposedAnswer = false);
 
     private async Task<bool> IsCurrentGenerationAsync(ChannelSourceGeneration generation, CancellationToken token)
     {

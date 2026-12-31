@@ -157,13 +157,14 @@ public sealed class ConversationReadModelsTests
         {
             var result = global::ToolExecutionResponse.Read(reader);
             Assert.Equal(id, result.Id);
-            Assert.Equal(hasQuestion, result.Question is not null);
+            Assert.Equal(hasQuestion ? 1 : null, result.Questions?.Count);
             Assert.Null(result.Command);
             Assert.Null(result.ProviderTurnId);
             Assert.Equal("stderr", result.Stderr);
-            Fields(result, "id", "ownerUserId", "agentId", "conversationId", "runId", "sequence", "runSequence",
+            string[] fields = ["id", "ownerUserId", "agentId", "conversationId", "runId", "sequence", "runSequence",
                 "providerCallId", "providerTurnId", "providerToolName", "command", "status", "stdout", "stderr", "error",
-                "exitCode", "requestedAt", "startedAt", "completedAt", "question");
+                "exitCode", "requestedAt", "startedAt", "completedAt"];
+            Fields(result, hasQuestion ? [.. fields, "questions"] : fields);
         });
     }
 

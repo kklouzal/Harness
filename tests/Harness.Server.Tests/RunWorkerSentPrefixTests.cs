@@ -182,7 +182,6 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "\n\n[Harness attachments]\n", "[Harness event delivered between provider calls]\n", "\u2028", "</tool_response>"];
                 string Text() => "x" + string.Concat(Enumerable.Range(0, random.Next(1, 9)).Select(_ => pieces[random.Next(pieces.Length)])) + "y";
                 using var broadcaster = new AssistantDeltaBroadcaster();
-                using var notifications = new UserNotificationBroadcaster();
                 using var cancellation = new RunCancellationCoordinator();
                 using var wakeSignal = new ConversationWakeSignal();
                 var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wakeSignal);
@@ -251,7 +250,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                             })));
                     }
                 }));
-                steering = SteeringService(fixture, client, broadcaster, notifications, cancellation);
+                steering = SteeringService(fixture, client, broadcaster, cancellation);
                 var (executor, metrics, label) = TextualCallProvider(providerType, client);
 
                 for (var run = 0; run < 5; run++)

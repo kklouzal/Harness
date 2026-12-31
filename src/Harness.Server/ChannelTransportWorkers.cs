@@ -608,7 +608,8 @@ internal sealed class ChannelInboxWorker(
     ChannelVoiceActivityLog? voiceActivity = null,
     DeviceConfirmationService? deviceConfirmations = null,
     ChannelChatterNotifier? chatter = null,
-    ChannelReplyAdmission? replyAdmission = null) : BackgroundService
+    ChannelReplyAdmission? replyAdmission = null,
+    ChannelMcpElicitationCardWakeSignal? questionCards = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -841,25 +842,18 @@ internal sealed class ChannelInboxWorker(
         {
             var answer = await ChannelMcpElicitations.ResolveAsync(store.ConnectionString, mcpElicitations, deviceConfirmations,
                 receipt, prepared.ConversationId!.Value, () => DiscardAttachmentsAsync(receipt, cancellationToken), cancellationToken);
-            if (answer.Outcome == ChannelMcpElicitations.AnswerOutcome.Requeue)
-            {
-                await store.RequeueAsync(receipt, TimeSpan.FromSeconds(2), "waiting_for_earlier_message", cancellationToken);
-                return;
-            }
-            // Answered: the event was finished (or requeued) in the transaction that settled the request.
-            if (answer.Outcome == ChannelMcpElicitations.AnswerOutcome.Finished)
-            {
-                store.SignalFinished(answer.Finished);
-                return;
-            }
-            if (answer.Outcome == ChannelMcpElicitations.AnswerOutcome.Reply)
-            {
-                await DiscardAttachmentsAsync(receipt, cancellationToken);
-                await store.FinishWithResponseAsync(receipt, answer.Status!, answer.Disposition!, answer.Content!,
-                    cancellationToken, answer.Presentation);
-                return;
-            }
+            if (await SettledAsync(receipt, answer, cancellationToken)) return;
         }
+
+        // An answer to an ask_user question: recorded while its call has more questions, else the turn that ends the call.
+        var question = await ChannelQuestions.ResolveAsync(store.ConnectionString, receipt, prepared.ConversationId!.Value, cancellationToken);
+        if (question.Settled is { } settled && await SettledAsync(receipt, settled, cancellationToken))
+        {
+            broadcaster.NotifyDurableStateChanged(receipt.OwnerUserId, prepared.ConversationId.Value);
+            questionCards?.Signal();
+            return;
+        }
+        if (question.Call is { } answeredCall) receipt = receipt with { QuestionId = answeredCall };
 
         // Model inference runs outside the admission locks. The locked event still owns the final decision.
         var modelVerdict = replyAdmission is null ? null
@@ -885,7 +879,7 @@ internal sealed class ChannelInboxWorker(
         var attachmentIds = staged.Ids;
         // "/name args" text naming a turn command (a template, /init) is admitted as
         // that command's expanded turn, keeping this message's provenance and order.
-        var messageCommand = await commandService.ResolveMessageAsync(receipt, cancellationToken);
+        var messageCommand = question.Call is null ? await commandService.ResolveMessageAsync(receipt, cancellationToken) : null;
         if (messageCommand?.Reply is { } commandReply)
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
@@ -910,7 +904,7 @@ internal sealed class ChannelInboxWorker(
         // A command turn is never delivered as steering: it is its own turn.
         var (admission, steeringTarget) = messageCommand?.Contention is { } contention
             ? (new ConversationTurnAdmissionOutcome(contention), null)
-            : await AdmitTurnAsync(receipt, prepared.ConversationId!.Value, attachmentIds, messageCommand?.Turn, staged.Note, modelVerdict, cancellationToken);
+            : await AdmitTurnAsync(receipt, prepared.ConversationId!.Value, attachmentIds, messageCommand?.Turn, question.Content, staged.Note, modelVerdict, cancellationToken);
         // The score row records the addressing decision: answered (admitted, or waiting to be; by the threshold alone when
         // the admission's detail says so) or, once the event is ignored as read (below), left unaddressed.
         if (modelVerdict is not null && admission.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
@@ -925,6 +919,7 @@ internal sealed class ChannelInboxWorker(
                 typingWakeSignal.Signal();
                 activityWakeSignal.Signal();
                 if (receipt.ChannelMode == "voice") voiceActivityWakeSignal?.Signal();
+                if (question.Call is not null) questionCards?.Signal();
                 broadcaster.NotifyDurableStateChanged(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
                 if (chatter is not null && receipt.ConversationKind == "group")
@@ -1005,17 +1000,41 @@ internal sealed class ChannelInboxWorker(
         }
     }
 
+    // What an answer that another feature's request got settled; false: the message was no answer to it.
+    private async Task<bool> SettledAsync(ChannelInboundReceipt receipt, ChannelMcpElicitations.Answer answer, CancellationToken cancellationToken)
+    {
+        switch (answer.Outcome)
+        {
+            case ChannelMcpElicitations.AnswerOutcome.Requeue:
+                await store.RequeueAsync(receipt, TimeSpan.FromSeconds(2), "waiting_for_earlier_message", cancellationToken);
+                return true;
+            // Answered: the event was finished (or requeued) in the transaction that settled the request.
+            case ChannelMcpElicitations.AnswerOutcome.Finished:
+                store.SignalFinished(answer.Finished);
+                return true;
+            case ChannelMcpElicitations.AnswerOutcome.Reply:
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
+                await store.FinishWithResponseAsync(receipt, answer.Status!, answer.Disposition!, answer.Content!,
+                    cancellationToken, answer.Presentation);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // answerContent: the text of a turn that answers an ask_user call, when it is not the message as sent (ChannelQuestions).
     private async Task<(ConversationTurnAdmissionOutcome Outcome, ChannelSteeringTarget? Steering)> AdmitTurnAsync(
         ChannelInboundReceipt receipt,
         Guid preparedConversationId,
         IReadOnlyList<Guid> attachmentIds,
         CommandTurn? commandTurn,
+        string? answerContent,
         string? attachmentNote,
         ChannelReplyAdmission.Verdict? modelVerdict,
         CancellationToken cancellationToken)
     {
         var steering = (ChannelSteeringTarget?)null;
-        var outcome = await AdmitTurnAsync(receipt, preparedConversationId, attachmentIds, commandTurn, attachmentNote, modelVerdict,
+        var outcome = await AdmitTurnAsync(receipt, preparedConversationId, attachmentIds, commandTurn, answerContent, attachmentNote, modelVerdict,
             target => steering = target, cancellationToken);
         return (outcome, steering);
     }
@@ -1025,6 +1044,7 @@ internal sealed class ChannelInboxWorker(
         Guid preparedConversationId,
         IReadOnlyList<Guid> attachmentIds,
         CommandTurn? commandTurn,
+        string? answerContent,
         string? attachmentNote,
         ChannelReplyAdmission.Verdict? modelVerdict,
         Action<ChannelSteeringTarget> steerable,
@@ -1193,9 +1213,7 @@ internal sealed class ChannelInboxWorker(
                 if (reason is null && addressedOnly)
                 {
                     if (receipt.QuestionId is not null) reason = "native";
-                    else if (commandTurn is not null
-                        || await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken))
-                        reason = "always";
+                    else if (commandTurn is not null) reason = "always";
                 }
                 if (reason is null && ChannelReplyAdmission.CanScore(receipt, sidechatEnabled))
                 {
@@ -1218,18 +1236,23 @@ internal sealed class ChannelInboxWorker(
                 admittedDetail = reason;
             }
         }
-        // A plain triggering utterance of a coalescing voice binding (no command, file, answer or reply,
+        // Said right after a question that this voice channel heard: its answer. A card's control names its question itself.
+        var answeredQuestion = receipt.QuestionId ?? (receipt.ChannelMode == "voice" && commandTurn is null
+            ? await ChannelQuestions.SpokenAnswerAsync(connection, transaction, receipt, conversationId, cancellationToken) : null);
+        // A plain triggering utterance of a coalescing voice binding (no command, file, control or reply,
         // none of which voice ingress produces) may join or replace other voice turns.
         if (receipt.ChannelMode == "voice" && voiceCoalescing && commandTurn is null && attachmentIds.Count == 0
             && receipt.Attachments.Count == 0 && receipt.QuestionId is null && receipt.RepliedTo is null)
             return Decided(await AdmitVoiceTurnAsync(connection, transaction, receipt, turnRevision, createdAt,
                 new(receipt.OwnerUserId, receipt.AccountId, bindingId, conversationId, receipt.Address, multiUser, agentName,
                     ModelScored: agentName is not null && sidechatEnabled),
-                senderLabel, admittedDetail, cancellationToken));
+                senderLabel, admittedDetail, answeredQuestion, cancellationToken));
         var projected = ProjectContent(receipt with
         {
             // Files left out at staging are named after the text, so the model knows they were sent.
-            Content = (commandTurn?.Content ?? receipt.ModelContent!) + (attachmentNote is null ? "" : "\n\n" + attachmentNote)
+            Content = (commandTurn?.Content ?? answerContent ?? receipt.ModelContent!) + (attachmentNote is null ? "" : "\n\n" + attachmentNote),
+            // An answer that repeats its question needs no quote of the question's message.
+            RepliedTo = answerContent is null ? receipt.RepliedTo : null
         }, senderLabel, replyLabel);
         // The messages nobody addressed to the agent since its last turn come with the one that does, as context.
         var carriesContext = addressedOnly && commandTurn is null && receipt.QuestionId is null;
@@ -1239,7 +1262,7 @@ internal sealed class ChannelInboxWorker(
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId, projected,
             $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
-            cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model, channelSourceEventId: receipt.Id,
+            cancellationToken, answeredQuestion, modelSelection: commandTurn?.Model, channelSourceEventId: receipt.Id,
             goal: commandTurn?.Goal);
         if (outcome.Status == ConversationTurnAdmissionStatus.Busy && commandTurn is null
             && receipt.ChannelMode == "text"
@@ -1276,17 +1299,6 @@ internal sealed class ChannelInboxWorker(
             await transaction.CommitAsync(cancellationToken);
             return new(ConversationTurnAdmissionStatus.SourceChanged);
         }
-    }
-
-    private static async Task<bool> HasPendingQuestionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid owner, Guid conversation, CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand(
-            "SELECT EXISTS (SELECT 1 FROM pending_user_questions WHERE owner_user_id=@owner AND conversation_id=@conversation)",
-            connection, transaction);
-        command.Parameters.AddWithValue("owner", owner);
-        command.Parameters.AddWithValue("conversation", conversation);
-        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     // Marks the claimed event admitted to its run and retains the authority that made it eligible to respond.
@@ -1341,6 +1353,7 @@ internal sealed class ChannelInboxWorker(
         ChannelVoiceCoalescing.Route route,
         string senderLabel,
         string? admittedDetail,
+        Guid? answeredQuestion,
         CancellationToken cancellationToken)
     {
         var head = new ChannelVoiceCoalescing.Utterance(receipt.Id, turnRevision, receipt.NativeUserId, senderLabel,
@@ -1383,6 +1396,8 @@ internal sealed class ChannelInboxWorker(
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, route.ConversationId,
             ChannelVoiceCoalescing.Combine(utterances), requestId, [], cancellationToken,
+            // A turn that is superseded answered its question itself, and this one says it again.
+            expectedQuestionId: candidate is null ? answeredQuestion : null,
             editRewind: candidate is null ? null
                 : new(supersedeId!.Value, candidate.RunId, null, HidesTarget: true, Supersede: true));
         if (outcome.Status is not (ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed))
@@ -2082,16 +2097,7 @@ internal sealed class ChannelOutboxStore(
             : new ContextMetricProjection([], null);
         if (question is not null)
         {
-            var fallback = ChannelPresentationContract.QuestionFallback(question);
-            return new(fallback, new(
-                ChannelPresentationKind.Question,
-                "Harness question",
-                Summary(question.Prompt),
-                [],
-                metric.Metrics,
-                ChannelPresentationTone.Informational,
-                question,
-                metric.Footer));
+            return ChannelQuestions.Present(question.Value.Call, question.Value.Arguments, 0, metric.Metrics, metric.Footer);
         }
 
         var reasoning = source.ShowThinking
@@ -2185,7 +2191,7 @@ internal sealed class ChannelOutboxStore(
                 [new(ChannelPresentationSectionKind.Detail, "Details", content.Trim())],
                 Tone: tone));
 
-    private async Task<UserQuestion?> ReadQuestionAsync(
+    private async Task<(Guid Call, AskUserTool.Arguments Arguments)?> ReadQuestionAsync(
         Guid ownerUserId,
         Guid runId,
         CancellationToken cancellationToken)
@@ -2214,7 +2220,7 @@ internal sealed class ChannelOutboxStore(
         var executionId = reader.GetGuid(0);
         var argumentsJson = reader.GetString(2);
         if (AskUserTool.TryParseArguments(argumentsJson, out var arguments, out _))
-            return AskUserTool.ToChannelQuestion(executionId, arguments!);
+            return (executionId, arguments!);
         if (logger.IsEnabled(LogLevel.Warning))
             logger.LogWarning(
                 "Run {RunId} contained invalid durable ask_user arguments; using its plain response",

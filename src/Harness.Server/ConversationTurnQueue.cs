@@ -7,8 +7,10 @@ internal sealed record QueuedTurnView(
 
 internal enum TurnQueueStatus
 {
-    // Held behind the conversation's active run, or in the queue an open question holds (Entry).
+    // Held behind the conversation's active run, or in a queue that is held (Entry).
     Queued,
+    // The answer to a question, accepted while a run works: the run gets it, or the turn after it (AnswerAsync).
+    Answered,
     // No run was active (or the request already is a turn): admitted like POST /turns (Admission).
     Turn,
     // Turn admission refused it (Admission), exactly as POST /turns would have.
@@ -41,17 +43,18 @@ internal sealed record TurnQueueOutcome(
 /// The conversation's server-side message queue: a message sent while a run is active is kept (a pending
 /// <c>queued</c> row of <see cref="RunSteeringStore"/>, attached to that run) and becomes a turn of its own when the
 /// run ends, in the commit of that transition (<c>promote_pending_run_steering()</c>), whether or not any client is
-/// connected. With no run active and nothing waiting the message is admitted at once. The queue is held, on the run
-/// that ended, while the conversation waits for the person: nothing is sent while it has an open question (the queued
-/// messages were written before it and do not answer it), and the removal of the question sends the queue on, in
-/// order (<see cref="RunSteeringStore.QueueSchemaSql"/>). The row lock of the run an entry is attached to orders
-/// every change here with the transaction that sends it, so an entry is either changed before it is sent or found
-/// gone, never both.
+/// connected. With no run active and nothing waiting the message is admitted at once. An open question does not hold the
+/// queue: no message ends a question, so a queued message is an ordinary turn (<see cref="RunSteeringStore.QueueSchemaSql"/>).
+/// The queue is held, on the run that ended, only after a run was stopped for a deletion that was then refused. The row lock
+/// of the run an entry is attached to orders every change here with the transaction that sends it, so an entry is either
+/// changed before it is sent or found gone, never both.
 /// </summary>
 internal sealed class ConversationTurnQueueService(
     IConfiguration configuration,
     ConversationTurnAdmissionService turnAdmission,
-    AssistantDeltaBroadcaster broadcaster)
+    RunSteeringCoordinator steeringCoordinator,
+    AssistantDeltaBroadcaster broadcaster,
+    UserNotificationBroadcaster notificationBroadcaster)
 {
     /// <summary>
     /// Messages one conversation may hold; each is at most a turn's 20,000 characters and six files, so the bound caps
@@ -94,32 +97,7 @@ internal sealed class ConversationTurnQueueService(
             {
                 var connection = ownerDb.Connection;
                 var transaction = ownerDb.Transaction;
-                // FOR UPDATE as steering takes it (RunSteeringService): a run that ends while this waits is no
-                // longer returned, and the message is then admitted as a turn below.
-                Guid? activeRun = null;
-                var ordinary = false;
-                var delegated = false;
-                await using (var active = new NpgsqlCommand("""
-                    SELECT r.id,
-                           NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
-                           AND EXISTS (SELECT 1 FROM execution_scopes scope
-                               WHERE scope.id=r.execution_scope_id AND scope.kind='ordinary'),
-                           EXISTS (SELECT 1 FROM team_members WHERE conversation_id=r.conversation_id)
-                    FROM runs r
-                    WHERE r.conversation_id=@conversation AND r.owner_user_id=@owner AND r.status IN ('queued','running')
-                    FOR UPDATE OF r;
-                    """, connection, transaction))
-                {
-                    active.Parameters.AddWithValue("conversation", conversationId);
-                    active.Parameters.AddWithValue("owner", ownerUserId);
-                    await using var reader = await active.ExecuteReaderAsync(cancellationToken);
-                    if (await reader.ReadAsync(cancellationToken))
-                    {
-                        activeRun = reader.GetGuid(0);
-                        ordinary = reader.GetBoolean(1);
-                        delegated = reader.GetBoolean(2);
-                    }
-                }
+                var (activeRun, ordinary, delegated) = await LockActiveRunAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
                 if (activeRun is null && await LockHolderAsync(connection, transaction, ownerUserId, conversationId, cancellationToken) is { } holder)
                 {
                     // A run began, or the held queue was sent, while the holder's lock was awaited: look again.
@@ -158,12 +136,137 @@ internal sealed class ConversationTurnQueueService(
     }
 
     /// <summary>
-    /// With no run active: the ended run a message joins instead of becoming a turn, locked. That is the run whose
-    /// queue is held (the newest waiting entry's), or, with nothing waiting yet, the run whose question is open: a
-    /// message sent to the queue was written before that question was seen, so it waits for the answer like the rest.
-    /// The transaction that sends a waiting queue on locks the run it waits on, so the message is in the queue before
-    /// that happens or finds it moved (stale). With nothing waiting that transaction locks no run, only the question it
-    /// removes, so the question's row lock comes first here. Null: nothing holds a queue here, and the message is
+    /// The answer to an open question. With no run active it is admitted as the turn that answers it, whatever else is open or
+    /// waits. While a run works it is accepted at once, and the question ends in that commit, so the answer can be neither
+    /// refused nor lost: it is a pending steering row, which a run of a Harness-owned tool loop gets at its next tool-group
+    /// boundary, and which otherwise forms the next turn, before every queued message (RunSteeringStore). A native agent gets
+    /// it that way too: its own steering can end in stopping the run, which an answer must not cause.
+    /// </summary>
+    internal async Task<TurnQueueOutcome> AnswerAsync(Guid ownerUserId, Guid conversationId, string content, string requestId,
+        Guid questionId, CancellationToken cancellationToken)
+    {
+        ConversationTurnAdmissionOutcome? admission = null;
+        for (var attempt = 0; attempt < Attempts; attempt++)
+        {
+            await using (var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken))
+            {
+                var connection = ownerDb.Connection;
+                var transaction = ownerDb.Transaction;
+                var (activeRun, ordinary, delegated) = await LockActiveRunAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+                if (await AnswerReplayAsync(connection, transaction, ownerUserId, conversationId, content, requestId, cancellationToken) is { } replay)
+                    return replay;
+                if (activeRun is { } runId)
+                {
+                    if (delegated) return new(TurnQueueStatus.AdmissionRefused, Admission: new(ConversationTurnAdmissionStatus.SubagentReadOnly));
+                    var outcome = await AnswerDuringAsync(connection, transaction, ownerUserId, conversationId, runId, ordinary, content,
+                        requestId, questionId, cancellationToken);
+                    if (outcome.Status == TurnQueueStatus.Answered)
+                    {
+                        await transaction.CommitAsync(cancellationToken);
+                        broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+                        notificationBroadcaster.NotifyAttentionChanged(ownerUserId);
+                        steeringCoordinator.NotifyMessageAccepted(runId);
+                    }
+                    return outcome;
+                }
+            }
+            admission = await turnAdmission.AdmitAsync(ownerUserId, conversationId, content, requestId, [], cancellationToken, questionId);
+            // A run began between the two transactions: it gets the answer.
+            if (admission.Status != ConversationTurnAdmissionStatus.Busy) break;
+        }
+        return admission!.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
+            ? new(TurnQueueStatus.Turn, Admission: admission)
+            : new(TurnQueueStatus.AdmissionRefused, Admission: admission);
+    }
+
+    // The answer was accepted already: as a turn, or for a run that worked then, whether that run has it by now or not. The
+    // question is gone since, so without this a repeated request would read as an answer to a question that is not open.
+    private static async Task<TurnQueueOutcome?> AnswerReplayAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
+        Guid conversationId, string content, string requestId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT r.request_content_sha256 IS NOT DISTINCT FROM sha256(convert_to(@content, 'UTF8')), r.id AS run, m.id
+            FROM runs r JOIN messages m ON m.run_id=r.id AND m.role='user' AND m.run_sequence=0
+            WHERE r.conversation_id=@conversation AND r.owner_user_id=@owner AND r.request_id=@request
+            UNION ALL
+            SELECT s.content=@content, NULL, NULL FROM run_steering_requests s
+            WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner AND s.request_id=@request
+            ORDER BY run NULLS LAST LIMIT 1;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("request", requestId);
+        command.Parameters.AddWithValue("content", content);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        return !reader.GetBoolean(0) ? new(TurnQueueStatus.ContentConflict)
+            : reader.IsDBNull(1) ? new(TurnQueueStatus.Answered)
+            : new(TurnQueueStatus.Turn, Admission: new(ConversationTurnAdmissionStatus.Replayed, conversationId, reader.GetGuid(2), reader.GetGuid(1)));
+    }
+
+    private static async Task<TurnQueueOutcome> AnswerDuringAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
+        Guid conversationId, Guid runId, bool ordinary, string content, string requestId, Guid questionId, CancellationToken cancellationToken)
+    {
+        await using (var question = new NpgsqlCommand("""
+            SELECT asking.execution_scope_id=working.execution_scope_id
+            FROM pending_user_questions question
+            JOIN runs asking ON asking.id=question.run_id
+            JOIN runs working ON working.id=@run
+            WHERE question.tool_execution_id=@question AND question.conversation_id=@conversation AND question.owner_user_id=@owner
+            FOR UPDATE OF question;
+            """, connection, transaction))
+        {
+            question.Parameters.AddWithValue("run", runId);
+            question.Parameters.AddWithValue("question", questionId);
+            question.Parameters.AddWithValue("conversation", conversationId);
+            question.Parameters.AddWithValue("owner", ownerUserId);
+            if (await question.ExecuteScalarAsync(cancellationToken) is not bool sameContext)
+                return new(TurnQueueStatus.AdmissionRefused, Admission: new(ConversationTurnAdmissionStatus.StaleQuestion));
+            // The run that works never knew of this question, or nothing of the ordinary conversation can follow it.
+            if (!sameContext || !ordinary) return new(TurnQueueStatus.NotQueueable);
+        }
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO run_steering_requests (id, owner_user_id, conversation_id, run_id, request_id, content, disposition, delivery_status)
+            VALUES (gen_random_uuid(), @owner, @conversation, @run, @request, @content, 'boundary', 'pending');
+            """, connection, transaction))
+        {
+            insert.Parameters.AddWithValue("owner", ownerUserId);
+            insert.Parameters.AddWithValue("conversation", conversationId);
+            insert.Parameters.AddWithValue("run", runId);
+            insert.Parameters.AddWithValue("request", requestId);
+            insert.Parameters.AddWithValue("content", content);
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await PendingUserQuestionStore.ClearAsync(connection, transaction, ownerUserId, conversationId, questionId, cancellationToken);
+        return new(TurnQueueStatus.Answered);
+    }
+
+    // The conversation's active run under its row lock, whether an ordinary turn can follow it, and whether the conversation is a
+    // subagent's. FOR UPDATE as steering takes it (RunSteeringService): a run that ends while this waits is no longer returned,
+    // and the message is then admitted as a turn.
+    private static async Task<(Guid? RunId, bool Ordinary, bool Delegated)> LockActiveRunAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var active = new NpgsqlCommand("""
+            SELECT r.id,
+                   NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
+                   AND EXISTS (SELECT 1 FROM execution_scopes scope
+                       WHERE scope.id=r.execution_scope_id AND scope.kind='ordinary'),
+                   EXISTS (SELECT 1 FROM team_members WHERE conversation_id=r.conversation_id)
+            FROM runs r
+            WHERE r.conversation_id=@conversation AND r.owner_user_id=@owner AND r.status IN ('queued','running')
+            FOR UPDATE OF r;
+            """, connection, transaction);
+        active.Parameters.AddWithValue("conversation", conversationId);
+        active.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await active.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? (reader.GetGuid(0), reader.GetBoolean(1), reader.GetBoolean(2)) : (null, false, false);
+    }
+
+    /// <summary>
+    /// With no run active: the ended run whose queue is held (the newest waiting entry's), locked, which a message joins
+    /// instead of becoming a turn. The transaction that sends a waiting queue on locks the run it waits on, so the message is
+    /// in the queue before that happens or finds it moved (stale). Null: nothing holds a queue here, and the message is
     /// admitted as a turn.
     /// </summary>
     private static async Task<(Guid RunId, bool Stale)?> LockHolderAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -171,18 +274,10 @@ internal sealed class ConversationTurnQueueService(
     {
         Guid holder;
         await using (var find = new NpgsqlCommand("""
-            WITH question AS (
-                SELECT q.run_id FROM pending_user_questions q
-                WHERE q.owner_user_id=@owner AND q.conversation_id=@conversation FOR UPDATE)
-            SELECT COALESCE(
-                (SELECT s.run_id FROM run_steering_requests s
-                 WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner
-                   AND s.disposition='queued' AND s.delivery_status='pending'
-                 ORDER BY s.created_at DESC, s.id DESC LIMIT 1),
-                (SELECT r.id FROM question JOIN runs r ON r.id=question.run_id
-                 JOIN execution_scopes scope ON scope.id=r.execution_scope_id AND scope.kind='ordinary'
-                 WHERE NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
-                   AND NOT EXISTS (SELECT 1 FROM team_members WHERE conversation_id=r.conversation_id)));
+            SELECT s.run_id FROM run_steering_requests s
+            WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner
+              AND s.disposition='queued' AND s.delivery_status='pending'
+            ORDER BY s.created_at DESC, s.id DESC LIMIT 1;
             """, connection, transaction))
         {
             find.Parameters.AddWithValue("owner", ownerUserId);
@@ -195,9 +290,8 @@ internal sealed class ConversationTurnQueueService(
         await using var hold = new NpgsqlCommand("""
             SELECT 1 FROM runs WHERE id=@run AND owner_user_id=@owner AND conversation_id=@conversation FOR UPDATE;
             SELECT NOT EXISTS (SELECT 1 FROM runs active WHERE active.conversation_id=@conversation AND active.status IN ('queued','running'))
-               AND (EXISTS (SELECT 1 FROM run_steering_requests s
+               AND EXISTS (SELECT 1 FROM run_steering_requests s
                         WHERE s.run_id=@run AND s.disposition='queued' AND s.delivery_status='pending')
-                    OR EXISTS (SELECT 1 FROM pending_user_questions q WHERE q.conversation_id=@conversation))
             WHERE EXISTS (SELECT 1 FROM runs r WHERE r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=@conversation);
             """, connection, transaction);
         hold.Parameters.AddWithValue("run", holder);
@@ -629,20 +723,15 @@ internal sealed class ConversationTurnQueueService(
 
     /// <summary>
     /// Why a conversation with waiting messages is not sending them although no run is working, for the live state:
-    /// <c>question</c> (it has an open question: they are sent once it is answered or dismissed) or <c>stopped</c>
-    /// (the run before them was stopped for a deletion that was then refused: they follow the next turn). Null while a
-    /// run is working.
+    /// <c>stopped</c> (the run before them was stopped for a deletion that was then refused: they follow the next turn). Null
+    /// while a run is working.
     /// </summary>
     internal static async Task<string?> ReadHoldAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT CASE
-                WHEN EXISTS (SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner
-                    AND status IN ('queued','running')) THEN NULL
-                WHEN EXISTS (SELECT 1 FROM pending_user_questions WHERE conversation_id=@conversation AND owner_user_id=@owner)
-                    THEN 'question'
-                ELSE 'stopped' END;
+            SELECT CASE WHEN EXISTS (SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner
+                AND status IN ('queued','running')) THEN NULL ELSE 'stopped' END;
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -653,7 +742,7 @@ internal sealed class ConversationTurnQueueService(
 internal static class ConversationTurnQueueEndpoints
 {
     internal sealed record EnqueueRequest(string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds,
-        IReadOnlyList<Guid>? SkillIds = null);
+        IReadOnlyList<Guid>? SkillIds = null, Guid? AnswerToQuestionId = null);
 
     // SkillIds, like AttachmentIds, replaces the entry's skills when given and keeps them when absent.
     internal sealed record EditRequest(string? Content, IReadOnlyList<Guid>? AttachmentIds, IReadOnlyList<Guid>? SkillIds = null);
@@ -692,12 +781,18 @@ internal static class ConversationTurnQueueEndpoints
         if (request.RequestId is null) return Results.BadRequest(new { error = "A queued message needs a request ID." });
         if (FeatureEndpoints.TurnRequestError(content, request.RequestId) is { } invalid)
             return Results.BadRequest(new { error = invalid });
-        var outcome = await queue.EnqueueAsync(identity.User.Id, conversationId, content!, request.RequestId, attachmentIds,
-            cancellationToken, request.SkillIds);
+        // An answer is text: the question's controls attach nothing.
+        if (request.AnswerToQuestionId is not null && (attachmentIds.Length > 0 || request.SkillIds is { Count: > 0 }))
+            return Results.BadRequest(new { error = "The answer to a question carries no files or skills." });
+        var outcome = request.AnswerToQuestionId is { } questionId
+            ? await queue.AnswerAsync(identity.User.Id, conversationId, content!, request.RequestId, questionId, cancellationToken)
+            : await queue.EnqueueAsync(identity.User.Id, conversationId, content!, request.RequestId, attachmentIds,
+                cancellationToken, request.SkillIds);
         return outcome.Status switch
         {
             TurnQueueStatus.Queued => Results.Json(new { disposition = "queued", entry = outcome.Entry },
                 statusCode: StatusCodes.Status202Accepted),
+            TurnQueueStatus.Answered => Results.Json(new { disposition = "answered" }, statusCode: StatusCodes.Status202Accepted),
             TurnQueueStatus.Turn => Results.Json(new
             {
                 disposition = "turn",

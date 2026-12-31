@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 internal enum ChannelPresentationKind
 {
     TurnUpdate,
@@ -47,7 +49,9 @@ internal sealed record UserQuestion(
     string Prompt,
     IReadOnlyList<UserQuestionChoice> Choices,
     bool AllowMultiple = false,
-    bool AllowCustomResponse = false);
+    bool AllowCustomResponse = false,
+    // One of several questions of a call, which a channel shows one by one: it can be left out.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool AllowSkip = false);
 
 // Core describes what a message means. Adapters decide whether that becomes a
 // card, blocks, an embed, a keyboard, or the canonical plain-text fallback.
@@ -120,7 +124,8 @@ internal static class ChannelPresentationContract
                 || !Valid(supplied.Id, MaxChoiceIdCharacters)
                 || !Valid(supplied.Prompt, MaxQuestionPromptCharacters)
                 || supplied.Choices is null
-                || supplied.Choices.Count is < 2 or > MaxQuestionChoices)
+                // Without choices only a typed answer is possible, so it must be allowed.
+                || supplied.Choices.Count is < 2 or > MaxQuestionChoices && !(supplied.Choices.Count == 0 && supplied.AllowCustomResponse))
                 throw Invalid();
             var ids = new HashSet<string>(StringComparer.Ordinal);
             var choices = new List<UserQuestionChoice>(supplied.Choices.Count);
@@ -149,9 +154,19 @@ internal static class ChannelPresentationContract
         };
     }
 
-    internal static string QuestionFallback(UserQuestion question)
+    /// <summary>
+    /// A question as plain text. <paramref name="channelMessage"/>: it is sent as a message of a text channel, where words of
+    /// one's own are an answer only as a reply to that message (docs/channels.md#answering-a-question), so it says so.
+    /// </summary>
+    internal static string QuestionFallback(UserQuestion question, bool channelMessage = false)
     {
-        var lines = new List<string> { question.Prompt, "" };
+        var lines = new List<string> { question.Prompt };
+        if (question.Choices.Count == 0)
+        {
+            if (channelMessage) lines.AddRange(["", "Reply to this message with your answer." + SkipHint()]);
+            return string.Join('\n', lines);
+        }
+        lines.Add("");
         for (var index = 0; index < question.Choices.Count; index++)
         {
             var choice = question.Choices[index];
@@ -159,12 +174,13 @@ internal static class ChannelPresentationContract
                       (choice.Description is null ? string.Empty : $" — {choice.Description}"));
         }
         lines.Add("");
-        lines.Add(question.AllowMultiple
-            ? "Reply with one or more numbers separated by commas."
-            : "Reply with one number.");
-        if (question.AllowCustomResponse)
-            lines.Add("You may instead reply with a custom response.");
+        var numbers = question.AllowMultiple ? "one or more numbers separated by commas" : "one number";
+        lines.Add(!question.AllowCustomResponse ? $"Reply with {numbers}."
+            : channelMessage ? $"Answer with {numbers}, or reply to this message in your own words.{SkipHint()}"
+            : $"Answer with {numbers}, or in your own words.");
         return string.Join('\n', lines);
+
+        string SkipHint() => question.AllowSkip ? $" Send \"{ChannelQuestions.Skip}\" to leave this question out." : "";
     }
 
     private static bool Valid(string? value, int maximum) =>

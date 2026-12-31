@@ -2132,7 +2132,7 @@ internal sealed class RunWorker(
                     await PersistSuccessAsync(
                         connectionString, claim, runSequence,
                         result.TerminalContent,
-                        result.Question is null ? null : parsedCall.ExecutionId,
+                        result.Asked ? parsedCall.ExecutionId : null,
                         cancellationToken, voiceOutboxWakeSignal);
                     return;
                 }
@@ -2195,7 +2195,6 @@ internal sealed class RunWorker(
                 if (notificationBroadcaster is not null && steered.Chatter is { } chatter)
                     foreach (var change in chatter)
                         notificationBroadcaster.NotifyChannelChatter(claim.OwnerUserId, change.ConversationId, change.EventId);
-                if (steered.ClearedPendingQuestion) notificationBroadcaster?.NotifyAttentionChanged(claim.OwnerUserId);
                 return true;
             }
             if (contextTools.Pending is null) contextTools.PreviousNoOp = null;
@@ -2306,17 +2305,22 @@ internal sealed class RunWorker(
         }
         var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
         using var mediaLeases = new MediaMemoryLeases();
-        // Such an agent gets no runtime status, so what was switched among its MCP tools since its last turn goes with its input.
-        // Its tool list changed with it, so its thread starts anew either way: this changes nothing that was sent.
-        List<HarnessMessage> WithMcpChange(List<HarnessMessage> input)
+        // Such an agent gets no runtime status, so what was switched among its MCP tools since its last turn, and which of its
+        // questions are still open, go with its input. That input is new: this changes nothing that was sent.
+        List<HarnessMessage> WithTurnNotices(List<HarnessMessage> input)
         {
-            if (context.McpChange is { } change && input.FindIndex(message => message.Kind == HarnessMessageKind.User
+            var notices = string.Join("\n\n", new[]
+            {
+                context.McpChange is { } change ? McpToolNotice.InputBlock(change) : null,
+                context.OpenQuestions is { } open ? PendingUserQuestionStore.InputBlock(open) : null
+            }.OfType<string>());
+            if (notices.Length > 0 && input.FindIndex(message => message.Kind == HarnessMessageKind.User
                     && message.SourceMessageId == context.StatusAnchor) is >= 0 and var at)
-                input[at] = input[at].WithContent(McpToolNotice.InputBlock(change) + "\n\n" + input[at].Content);
+                input[at] = input[at].WithContent(notices + "\n\n" + input[at].Content);
             return input;
         }
         var messages = supportsNativeContinuation
-            ? WithMcpChange(SelectNativeTurnMessages(context.Messages,
+            ? WithTurnNotices(SelectNativeTurnMessages(context.Messages,
                 [.. unseen?.Messages ?? [], .. RuntimeStatusFrames.ProjectInstructionsOnly(context.CurrentRunMessages, context.Frames)], continuationId))
             : context.Messages.ToList();
         if (skillStore is not null)
@@ -2332,7 +2336,7 @@ internal sealed class RunWorker(
         // skills of that window.
         async Task PrepareFreshInputAsync()
         {
-            messages = WithMcpChange(context.Messages.ToList());
+            messages = WithTurnNotices(context.Messages.ToList());
             if (skillStore is not null)
             {
                 skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
@@ -2698,9 +2702,7 @@ internal sealed class RunWorker(
                     if (toolResult.TerminalContent is not null)
                     {
                         pendingTerminalContent = toolResult.TerminalContent;
-                        pendingQuestionExecutionId = toolResult.Question is null
-                            ? null
-                            : parsedCall.ExecutionId;
+                        pendingQuestionExecutionId = toolResult.Asked ? parsedCall.ExecutionId : null;
                     }
                     activityTracker?.ProviderProgress(claim.Id);
                     if (parsedCall.ContextCompact is null) contextTools.PreviousNoOp = null;
@@ -4786,8 +4788,9 @@ internal sealed class RunWorker(
                 error = result.Error;
             }
             else if (call.AskUser is not null
-                     && AskUserTool.IntentRefusal(call.AskUser, context.Coding is not null,
-                         context.Root.Mode) is { } refusal)
+                     && (AskUserTool.IntentRefusal(call.AskUser, context.Coding is not null, context.Root.Mode)
+                         ?? (await PendingUserQuestionStore.IsFullAsync(context.ConnectionString, context.Claim.OwnerUserId,
+                             context.Claim.ConversationId, cancellationToken) ? PendingUserQuestionStore.TooMany : null)) is { } refusal)
             {
                 content = ModelInputJson.Serialize(new { status = "refused", error = refusal });
                 status = "execution_failed";
@@ -4795,7 +4798,7 @@ internal sealed class RunWorker(
             }
             else if (call.AskUser is not null)
             {
-                // The question itself is durable in provider_arguments_json.
+                // The questions themselves are durable in provider_arguments_json.
                 // Channel and first-party UI projections can render it without
                 // holding this run open or coupling tool execution to a provider.
                 content = AskUserTool.ProviderResult(call.AskUser.Note);
@@ -4831,14 +4834,12 @@ internal sealed class RunWorker(
                 cancellationToken,
                 observedExecJobId);
             NotifyChanged();
-            var question = status == "succeeded" && call.AskUser is not null
-                ? AskUserTool.ToQuestion(call.ExecutionId, call.AskUser)
-                : null;
             return new(
                 content,
                 status == "succeeded",
-                question,
-                question is null ? null : AskUserTool.AssistantContent(question));
+                status == "succeeded" && call.AskUser is not null
+                    ? AskUserTool.AssistantContent(AskUserTool.ToQuestions(call.ExecutionId, call.AskUser)) : null,
+                Asked: status == "succeeded" && call.AskUser is not null);
         }
         catch (OperationCanceledException exception)
         {
@@ -5589,8 +5590,8 @@ internal sealed class RunWorker(
         if (lastAssistantSequence is int usageSequence)
             await CaptureAssistantUsageAsync(connection, transaction, claim, usageSequence, cancellationToken);
 
-        await PersistPendingQuestionAsync(
-            connection, transaction, claim, pendingQuestionExecutionId, cancellationToken);
+        if (pendingQuestionExecutionId is { } asked)
+            await PendingUserQuestionStore.AddAsync(connection, transaction, claim, asked, cancellationToken);
 
         await using (var command = new NpgsqlCommand("""
             UPDATE runs SET status = 'succeeded',
@@ -5857,6 +5858,7 @@ internal sealed class RunWorker(
             if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
             if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
             if (statusSink.McpLine is { } mcpChange) status = RuntimeContextStatusService.WithTeam(status, mcpChange);
+            if (statusSink.QuestionLine is { } openQuestions) status = RuntimeContextStatusService.WithTeam(status, openQuestions);
             if (!RuntimeStatusFrames.TryProject(
                     messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
             var projectedTokens = counted is null ? (int?)null : await CountPromptAsync(projected);
@@ -6348,6 +6350,9 @@ internal sealed class RunWorker(
         var voiceChannel = await VoiceChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.IsSubagent, cancellationToken, claim.Id);
         var mcpChange = await McpRunSelection.SinceLastRunAsync(connection, ownerDb.Transaction, claim, cancellationToken);
+        // A subagent asks its parent, never the user.
+        var openQuestions = claim.IsSubagent ? null
+            : await PendingUserQuestionStore.NoticeAsync(connection, ownerDb.Transaction, claim, cancellationToken);
         var subagents = await SubagentNumber.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
             cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, ownerDb.Transaction);
@@ -6435,7 +6440,7 @@ internal sealed class RunWorker(
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
             agentSystemPrompt, SystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true },
-            mcpChange, subagents);
+            mcpChange, subagents, openQuestions);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -7309,8 +7314,8 @@ internal sealed class RunWorker(
         await InsertNativeOutputAsync(connection, transaction, claim, runSequence, content, reasoning: false, cancellationToken);
         await CaptureAssistantUsageAsync(connection, transaction, claim, runSequence, cancellationToken);
 
-        await PersistPendingQuestionAsync(
-            connection, transaction, claim, pendingQuestionExecutionId, cancellationToken);
+        if (pendingQuestionExecutionId is { } asked)
+            await PendingUserQuestionStore.AddAsync(connection, transaction, claim, asked, cancellationToken);
 
         await using (var complete = new NpgsqlCommand(completeSql, connection, transaction))
         {
@@ -7388,42 +7393,6 @@ internal sealed class RunWorker(
         if (await attach.ExecuteNonQueryAsync(cancellationToken) != pending.Count)
             throw new InvalidOperationException(
                 "Pending assistant attachments changed while being associated.");
-    }
-
-    private static async Task PersistPendingQuestionAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        RunClaim claim,
-        Guid? executionId,
-        CancellationToken cancellationToken)
-    {
-        if (executionId is null) return;
-        _ = await PendingUserQuestionStore.ClearAsync(
-            connection, transaction, claim.OwnerUserId, claim.ConversationId,
-            null, cancellationToken);
-        const string sql = """
-            INSERT INTO pending_user_questions (
-                conversation_id, owner_user_id, run_id, tool_execution_id)
-            SELECT conversation_id, owner_user_id, run_id, id
-            FROM tool_executions
-            WHERE id=@execution_id AND run_id=@run_id
-              AND owner_user_id=@owner_user_id
-              AND conversation_id=@conversation_id
-              AND provider_tool_name='ask_user' AND status='succeeded'
-            ON CONFLICT (conversation_id) DO UPDATE
-            SET owner_user_id=EXCLUDED.owner_user_id,
-                run_id=EXCLUDED.run_id,
-                tool_execution_id=EXCLUDED.tool_execution_id,
-                created_at=clock_timestamp(),
-                reminder_due_at=clock_timestamp() + interval '900 seconds',
-                reminded_at=NULL;
-            """;
-        await using var command = new NpgsqlCommand(sql, connection, transaction);
-        AddActiveRunParameters(command, claim);
-        command.Parameters.AddWithValue("execution_id", executionId.Value);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException(
-                "The completed ask_user call could not be made pending.");
     }
 
     private static void LogProviderTurn(ILogger<RunWorker>? logger, Guid runId, HarnessTurnResult turn)
@@ -7943,7 +7912,9 @@ internal sealed class RunWorker(
         // What the user switched among the MCP tools since the last run (McpRunSelection.SinceLastRunAsync).
         string? McpChange = null,
         // The user's number of subagents (SubagentNumber); null for a subagent and without the subagent tool.
-        SubagentNumber.State? Subagents = null)
+        SubagentNumber.State? Subagents = null,
+        // Which of its questions the user has not answered (PendingUserQuestionStore.NoticeAsync).
+        string? OpenQuestions = null)
     {
         internal int SubagentLimit => Subagents?.Current ?? SubagentNumber.Automatic;
         internal bool Lead => MainAgent && SubagentLimit != 0;
@@ -7955,7 +7926,7 @@ internal sealed class RunWorker(
                 token => SubagentStore.TeamStatusAsync(connectionString, claim, MainAgent, Ledger, token, SubagentLimit),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
-                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange, datesPrompt);
+                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange, datesPrompt, OpenQuestions);
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,
@@ -8017,13 +7988,14 @@ internal sealed class RunWorker(
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
-        UserQuestion? Question = null,
         string? TerminalContent = null,
         HarnessImageInput? Image = null,
         HarnessVideoInput? Video = null,
         HarnessAudioInput? Audio = null,
         // Its command goes on as a background job; the rest of its step does not start (AfterMovedCommand).
-        bool Moved = false);
+        bool Moved = false,
+        // It asked the user: the run ends, and the call waits for its answer (PendingUserQuestionStore).
+        bool Asked = false);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record ToolExecutionContext(
         string ConnectionString,

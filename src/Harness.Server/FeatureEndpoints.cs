@@ -9,7 +9,7 @@ internal static class FeatureEndpoints
     private const int MaxAgentNameLength = 100;
     internal const int MaxSystemPromptBytes = 48 * 1024;
     private const int MaxConversationTitleLength = 200;
-    private const int MaxMessageLength = 20_000;
+    internal const int MaxMessageLength = 20_000;
     private const int MaxTurnRequestIdLength = 200;
 
     internal static void MapHarnessFeatures(this WebApplication app)
@@ -2330,6 +2330,7 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
+        UserNotificationBroadcaster notificationBroadcaster,
         IPendingConversationRewindSource pendingRewinds,
         CancellationToken cancellationToken)
     {
@@ -2459,8 +2460,12 @@ internal static class FeatureEndpoints
             if (await advanceCommand.ExecuteScalarAsync(cancellationToken) is not Guid)
                 throw new InvalidOperationException("Conversation context changed while it was being cleared.");
         }
+        // The agent no longer knows what it asked in this context, so nothing could use the answer.
+        var endedQuestions = await PendingUserQuestionStore.ClearAsync(connection, transaction, currentIdentity.User.Id, conversationId,
+            null, cancellationToken, scopeId);
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        if (endedQuestions) notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Ok(new { status = "cleared", contextResetId = resetId });
     }
 
@@ -2662,7 +2667,7 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "Cannot delete a conversation while it has an active run or queued, running, or process-unsettled background exec job." });
             if (reader.GetBoolean(1) && phase != DeletionPhase.BeforeStop)
                 return Results.Conflict(new { error = "Delegated task transcripts are retained with their parent. Parent deletion requires all child execution and background jobs to be settled." });
-            // Messages that wait unsent (a queue held for a question or behind a stopped run) go only by choice.
+            // Messages that wait unsent (a queue held behind a stopped run) go only by choice.
             if (reader.GetBoolean(2) && !discardQueue)
                 return Results.Conflict(new
                 {
@@ -2726,7 +2731,6 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
-        UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Content) || !TextBounds.IsPersistable(request.Content) || request.Content.Length > MaxMessageLength)
@@ -2780,10 +2784,6 @@ internal static class FeatureEndpoints
             }
         }
 
-        _ = await PendingUserQuestionStore.ClearAsync(
-            connection, transaction, currentIdentity.User.Id, conversationId,
-            null, cancellationToken);
-
         MessageResponse response;
         await using (var insertCommand = new NpgsqlCommand(insertSql, connection, transaction))
         {
@@ -2805,7 +2805,6 @@ internal static class FeatureEndpoints
 
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
-        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Json(response, statusCode: StatusCodes.Status201Created);
     }
 

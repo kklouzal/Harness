@@ -47,7 +47,7 @@ public sealed class ToolAdvertisingTests
             ("cron_list", "schedules", "{}"),
             ("cron_edit", "recurring work", "{\"action\":\"create\",\"prompt\":\"Perform the requested daily report.\",\"interval_seconds\":86400}"),
             ("yield_until", "future check", "{\"delay_seconds\":60,\"reason\":\"Check the requested remote result.\"}"),
-            ("ask_user", "blocking choice", "{\"prompt\":\"Which deployment scope is authorized?\",\"choices\":[{\"label\":\"Test only\"},{\"label\":\"Do not deploy\"}],\"allow_custom_response\":true}"),
+            ("ask_user", "blocking choice", "{\"questions\":[{\"prompt\":\"Which deployment scope is authorized?\",\"choices\":[{\"label\":\"Test only\"},{\"label\":\"Do not deploy\"}]}]}"),
             ("subagent", "scoped work", "{\"action\":\"create\",\"title\":\"Review parser\",\"prompt\":\"Read the parser and its tests; report edge cases without editing files.\"}"),
             ("team", "final call", "{\"action\":\"wait\",\"for\":\"all\"}")
         ];

@@ -610,7 +610,9 @@ internal sealed class ToolPairCompactionMaintenance(
               AND provider_pair_summary IS NOT NULL
               AND provider_pair_compacted_at IS NOT NULL
               AND raw_payload_retired_at IS NULL
-              AND @as_of >= provider_pair_compacted_at + interval '120 days';
+              AND @as_of >= provider_pair_compacted_at + interval '120 days'
+              -- A question that still waits is shown and answered from its arguments.
+              AND NOT EXISTS (SELECT 1 FROM pending_user_questions question WHERE question.tool_execution_id=tool_executions.id);
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;

@@ -2309,17 +2309,17 @@ public sealed class FeatureEndpointTests
             Assert.DoesNotContain("providerArgumentsJson", json, StringComparison.Ordinal);
             var execution = Assert.Single(
                 (await response.Content.ReadFromJsonAsync<ToolExecutionResponse[]>())!);
-            Assert.Equal(executionId.ToString("N"), execution.Question?.Id);
-            Assert.Equal("Where should this deploy?", execution.Question?.Prompt);
-            Assert.Equal(["Staging", "Production"],
-                execution.Question?.Choices.Select(choice => choice.Label));
-            Assert.True(execution.Question!.AllowCustomResponse);
+            var question = Assert.Single(execution.Questions!);
+            Assert.Equal(executionId.ToString("N"), question.Id);
+            Assert.Equal("Where should this deploy?", question.Prompt);
+            Assert.Equal(["Staging", "Production"], question.Choices.Select(choice => choice.Label));
+            Assert.True(question.AllowCustomResponse);
 
             var conversationExecutions = await client.GetFromJsonAsync<ToolExecutionResponse[]>(
                 $"/api/conversations/{conversation.Id}/tool-executions");
-            var conversationQuestion = Assert.Single(conversationExecutions!).Question;
-            Assert.Equal(execution.Question.Id, conversationQuestion?.Id);
-            Assert.Equal(execution.Question.Prompt, conversationQuestion?.Prompt);
+            var conversationQuestion = Assert.Single(Assert.Single(conversationExecutions!).Questions!);
+            Assert.Equal(question.Id, conversationQuestion.Id);
+            Assert.Equal(question.Prompt, conversationQuestion.Prompt);
         }
         finally
         {

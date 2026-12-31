@@ -24,7 +24,6 @@ public sealed partial class RunWorkerPostgreSqlTests
         private readonly Random _random = new(seed);
         private readonly PauseHarness _harness = new(fixture.ConnectionString);
         private readonly AssistantDeltaBroadcaster _broadcaster = new();
-        private readonly UserNotificationBroadcaster _notifications = new();
         private readonly RunCancellationCoordinator _cancellation = new();
         private readonly ConversationWakeSignal _wakeSignal = new();
         private readonly WorkspaceSettings _workspace = Workspace(fixture);
@@ -158,7 +157,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var factory = new StubHttpClientFactory(_server);
             var adapter = Adapter(providerType, factory, new ThinkingControlDiscovery(factory));
             var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), _wakeSignal);
-            _steering = SteeringService(fixture, client, _broadcaster, _notifications, _cancellation);
+            _steering = SteeringService(fixture, client, _broadcaster, _cancellation);
             var skills = new SkillStore(fixture.ConnectionString);
             await skills.SetModeAsync(fixture.UserId, SkillMode.Active, Token);
             await skills.CreateUserSkillAsync(fixture.UserId, SkillContractTests.Example, Token);
@@ -259,7 +258,6 @@ public sealed partial class RunWorkerPostgreSqlTests
         public void Dispose()
         {
             _broadcaster.Dispose();
-            _notifications.Dispose();
             _cancellation.Dispose();
             _wakeSignal.Dispose();
         }

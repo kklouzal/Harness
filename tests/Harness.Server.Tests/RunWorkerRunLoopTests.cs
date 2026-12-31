@@ -151,13 +151,13 @@ public sealed partial class RunWorkerPostgreSqlTests
     // ---- Boundary steering --------------------------------------------------------
 
     private static RunSteeringService SteeringService(Fixture fixture, HttpClient client,
-        AssistantDeltaBroadcaster broadcaster, UserNotificationBroadcaster notifications, RunCancellationCoordinator cancellation)
+        AssistantDeltaBroadcaster broadcaster, RunCancellationCoordinator cancellation)
     {
         var factory = new FixedClientFactory(client);
         var plugin = new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
             new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         return new RunSteeringService(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-            new ProviderPluginDescriptorCatalog([plugin]), new RunSteeringCoordinator(), cancellation, broadcaster, notifications);
+            new ProviderPluginDescriptorCatalog([plugin]), new RunSteeringCoordinator(), cancellation, broadcaster);
     }
 
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
@@ -664,9 +664,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                         : TextStream("Checked the tests as well."));
                 }));
                 using var broadcaster = new AssistantDeltaBroadcaster();
-                using var notifications = new UserNotificationBroadcaster();
                 using var cancellation = new RunCancellationCoordinator();
-                var steering = SteeringService(fixture, client, broadcaster, notifications, cancellation);
+                var steering = SteeringService(fixture, client, broadcaster, cancellation);
                 var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
                 var workspace = Workspace(fixture);
                 RunSteeringRequestOutcome? accepted = null;
@@ -720,9 +719,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     return Sse(HttpStatusCode.OK, TextStream("Checked the tests as well."));
                 }));
                 using var broadcaster = new AssistantDeltaBroadcaster();
-                using var notifications = new UserNotificationBroadcaster();
                 using var cancellation = new RunCancellationCoordinator();
-                var steering = SteeringService(fixture, client, broadcaster, notifications, cancellation);
+                var steering = SteeringService(fixture, client, broadcaster, cancellation);
                 var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
                 var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
                 Assert.Equal(RunSteeringRequestStatus.Pending, (await steering.ApplyAsync(fixture.UserId, fixture.RunId, "steer-early",
@@ -806,10 +804,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                     });
                 }));
                 using var broadcaster = new AssistantDeltaBroadcaster();
-                using var notifications = new UserNotificationBroadcaster();
                 using var cancellation = new RunCancellationCoordinator();
                 using var wakeSignal = new ConversationWakeSignal();
-                var steering = SteeringService(fixture, client, broadcaster, notifications, cancellation);
+                var steering = SteeringService(fixture, client, broadcaster, cancellation);
                 var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wakeSignal);
                 var (executor, metrics, label) = TextualCallProvider(providerType, client);
                 var workspace = Workspace(fixture);
@@ -892,9 +889,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     return Sse(HttpStatusCode.OK, TextStream("All done."));
                 }));
                 using var broadcaster = new AssistantDeltaBroadcaster();
-                using var notifications = new UserNotificationBroadcaster();
                 using var cancellation = new RunCancellationCoordinator();
-                steering = SteeringService(fixture, client, broadcaster, notifications, cancellation);
+                steering = SteeringService(fixture, client, broadcaster, cancellation);
                 var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
                 await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client,
                     await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp), providerTurnExecutor: executor,

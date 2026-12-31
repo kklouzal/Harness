@@ -1143,16 +1143,15 @@ public sealed partial class ConversationEventsTests
                     ["ask_user", "file_read", "write_memory"],
                     initial.GetProperty("toolExecutions").EnumerateArray()
                         .Select(tool => tool.GetProperty("providerToolName").GetString()!).ToArray());
-                var projectedQuestion = initial.GetProperty("toolExecutions")[0]
-                    .GetProperty("question");
+                var projectedQuestion = Assert.Single(initial.GetProperty("toolExecutions")[0]
+                    .GetProperty("questions").EnumerateArray());
                 Assert.Equal("Choose an environment.",
                     projectedQuestion.GetProperty("prompt").GetString());
                 Assert.Equal(["Staging", "Production"],
                     projectedQuestion.GetProperty("choices").EnumerateArray()
                         .Select(choice => choice.GetProperty("label").GetString()).ToArray());
                 Assert.True(projectedQuestion.GetProperty("allowCustomResponse").GetBoolean());
-                Assert.Equal(JsonValueKind.Null,
-                    initial.GetProperty("toolExecutions")[1].GetProperty("question").ValueKind);
+                Assert.False(initial.GetProperty("toolExecutions")[1].TryGetProperty("questions", out _));
                 Assert.All(initial.GetProperty("toolExecutions").EnumerateArray(), tool =>
                     Assert.False(tool.TryGetProperty("providerArgumentsJson", out _)));
 

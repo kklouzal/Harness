@@ -146,8 +146,7 @@ public sealed class CodingProjectsPostgreSqlTests
             VALUES (@execution, @owner, @agent, @conversation, @run, 1, 1, 'pending-question', @turn, 'ask_user', @arguments,
                 '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0, clock_timestamp() - interval '1 second', clock_timestamp());
             INSERT INTO pending_user_questions (conversation_id, owner_user_id, run_id, tool_execution_id)
-            VALUES (@conversation, @owner, @run, @execution)
-            ON CONFLICT (conversation_id) DO UPDATE SET run_id = EXCLUDED.run_id, tool_execution_id = EXCLUDED.tool_execution_id;
+            VALUES (@conversation, @owner, @run, @execution);
             """, connection);
         insert.Parameters.AddWithValue("run", run);
         insert.Parameters.AddWithValue("owner", harness.Owner.Id);
@@ -2263,13 +2262,19 @@ public sealed class CodingProjectsPostgreSqlTests
                 Assert.Equal(HttpStatusCode.OK, plan.StatusCode);
             var question = await InsertPendingQuestionAsync(harness, agent, conversation,
                 """{"prompt":"Switch to Build mode?","choices":[{"label":"Yes"},{"label":"Not yet"}],"intent":"request_build_mode"}""");
-            Assert.Equal(question, (await GetJsonAsync(harness, $"/api/conversations/{conversation}/coding"))
-                .GetProperty("buildRequested").GetProperty("questionId").GetGuid());
+            async Task<Guid> BuildRequestAsync() => (await GetJsonAsync(harness, $"/api/conversations/{conversation}/coding"))
+                .GetProperty("buildRequested").GetProperty("questionId").GetGuid();
+            Assert.Equal(question, await BuildRequestAsync());
             Assert.NotNull((await SnapshotAsync(harness, conversation)).BuildRequested);
-            await InsertPendingQuestionAsync(harness, agent, conversation, """{"prompt":"Which parser?","choices":["A","B"]}""");
-            Assert.Null((await SnapshotAsync(harness, conversation)).BuildRequested);
+            // Another question opens beside it and changes nothing; a revised plan's request takes the control over.
+            await InsertPendingQuestionAsync(harness, agent, conversation, """{"questions":[{"prompt":"Which parser?","choices":["A","B"]}]}""");
+            Assert.Equal(question, await BuildRequestAsync());
+            var revised = await InsertPendingQuestionAsync(harness, agent, conversation,
+                """{"questions":[{"prompt":"Switch to Build mode with the revised plan?","choices":["Yes","Not yet"]}],"intent":"request_build_mode"}""");
+            Assert.Equal(revised, await BuildRequestAsync());
             using (var build = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "build" }, Token))
                 Assert.Equal(HttpStatusCode.OK, build.StatusCode);
+            Assert.Null((await SnapshotAsync(harness, conversation)).BuildRequested);
 
             // The default branch of a local-only project renames (ref, HEAD and every conversation's base) while idle.
             var current = (await harness.Store.GetProjectAsync(harness.Owner.Id, project, Token))!;
