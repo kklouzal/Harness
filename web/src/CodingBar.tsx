@@ -5,7 +5,7 @@ import {
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
 } from './codingApi.ts'
 import {
-  ARCHIVED_WORKTREE_TITLE, aheadBehindLabel, syncRequestText, archivedWorktreeDetail, checksPresentation, modeSwitchBusyText, pullRequestPresentation,
+  ARCHIVED_WORKTREE_TITLE, aheadBehindLabel, syncRequestText, archivedWorktreeDetail, checksPresentation, modeSwitchBusyText, preparesFiles, pullRequestPresentation,
   SYNC_CONFLICTS_SHOWN, syncDisabledReason, syncOutcomeText, type ModeSwitch, type ProjectStorageView, type SyncOutcome,
 } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
@@ -128,6 +128,9 @@ export const CodingBar = memo(function CodingBar({
         </div>
       </div>
       {syncHint && <p className="coding-bar-hint" id={syncHintId}>{syncHint}</p>}
+      {preparesFiles(snapshot) && <p className="coding-bar-hint" role="status">Preparing the files… You can write your message already.</p>}
+      {snapshot.worktreeState === 'pending' && snapshot.worktreeError !== null && !offline && <p className="coding-notice warning compact" role="status">
+        The files are not ready: {snapshot.worktreeError} Harness tries again before the next turn.</p>}
       {offline && <StorageOfflineNotice check={checkStorage} storage={storage} />}
       <StorageAnnouncement storage={storage} />
       {issuesOpen && issueCount > 0 && <div className="coding-issues" id={issuesId}>
@@ -169,7 +172,7 @@ export const CodingBar = memo(function CodingBar({
       </div>}
       {pending && <p className="visually-hidden" role="status">Switching to {modeSwitch.target === 'plan' ? 'Plan' : 'Build'} mode…</p>}
       {planOpen && project && <PlanDialog archived={snapshot.worktreeState === 'removed'} branch={snapshot.branch} close={() => setPlanOpen(false)}
-        planPath={state?.planPath ?? null}
+        planPath={state?.earlierPlanPath ?? state?.planPath ?? null}
         project={project} readError={readError} retryRead={retryState} />}
     </section>
   )

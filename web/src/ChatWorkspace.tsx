@@ -65,7 +65,8 @@ import type { ComposerSessionState, QueueEdit } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
 import { applyAcceptedTurn, dispatchQueuedHead } from './queuedTurnDispatch.ts'
 import { beginTurnEdit, isEditableTurnMessage, turnEditPath, turnEditRequest, type TurnEdit } from './turnEdit.ts'
-import { branchPath, decodeBranch, isBranchableConversation } from './conversationBranch.ts'
+import { branchPath, decodeBranch, filesDiffer, isBranchableConversation, type BranchPlace } from './conversationBranch.ts'
+import { BranchFilesDialog } from './BranchFilesDialog.tsx'
 import { retryWhileSettling } from './settlingRetry.ts'
 import {
   commandExecutionPath,
@@ -217,7 +218,7 @@ import { channelConversationNote, useChannelConversations } from './channelConve
 import { useViewSwitch } from './viewSwitches.ts'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import { decodeCodingSnapshot, type InvariantViolation, type ParkedBranch, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
-import { rewindSummary, treeWait, withPreparedMessage } from './codingModel.ts'
+import { preparesFiles, rewindSummary, treeWait, withPreparedMessage } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingExecution, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
@@ -798,6 +799,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const codingProjectsStatus = codingProjects.projects?.status ?? 'loading'
   const codingTreeWait = selectedCoding
     ? treeWait(codingProjectsStatus === 'loaded' ? codingStorageRemote : codingProjectsStatus === 'failed' ? false : null, codingStorage)
+      ?? (preparesFiles(selectedCoding) ? 'files' : null)
     : null
   const { checkStorage, reportStorageFailure } = codingProjects
   const reportCodingStorage = useStableCallback((failure: unknown) =>
@@ -2082,35 +2084,47 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
-  /** Branches the open chat at `message` and opens the new one, with the text of a person's message as its draft. */
-  const branchRequest = useRef<{ messageId: string; requestId: string } | null>(null)
-  const branchFrom = useStableCallback(async (message: Message) => {
+  /** Branches the open conversation and opens the new one, with the text of a person's message as its draft. Returns why there is none, or null. */
+  const branchRequest = useRef<{ place: string; requestId: string } | null>(null)
+  const [branchQuestion, setBranchQuestion] = useState<{ conversationId: string; place: BranchPlace; skills: Message['skills']; reason: string } | null>(null)
+  const branchAt = useStableCallback(async (place: BranchPlace, skills?: Message['skills'], acceptFiles = false): Promise<string | null> => {
     const conversation = selectedConversation
-    if (!conversation || message.conversationId !== conversation.id || creatingConversationRef.current) return
+    if (!conversation || creatingConversationRef.current) return null
     const explicitNavigationGeneration = explicitNavigationGenerationRef.current
     // Asking again after an answer that never arrived opens the branch that was made.
-    const request = branchRequest.current?.messageId === message.id ? branchRequest.current
-      : branchRequest.current = { messageId: message.id, requestId: createRequestId() }
+    const key = JSON.stringify([conversation.id, place])
+    const { requestId } = branchRequest.current?.place === key ? branchRequest.current : branchRequest.current = { place: key, requestId: createRequestId() }
     creatingConversationRef.current = true
     setCreatingConversation(true)
-    setChannelError('mutation', null)
     try {
-      const branch = decodeBranch(await api<unknown>(branchPath(conversation.id), jsonRequest(request)), conversation.agentId)
+      const branch = decodeBranch(await api<unknown>(branchPath(conversation.id), jsonRequest({ ...place, requestId, acceptFiles })), conversation.agentId)
       branchRequest.current = null
       directory.put(branch.conversation)
+      if (branch.conversation.projectId) codingProjects.reloadConversations(branch.conversation.projectId)
       if (branch.draft !== null) {
         const { id } = branch.conversation, content = branch.draft
         setComposerDrafts((current) => setComposerDraft(current, id, content))
-        setStagedSkills(id, editedTurnSkills(message.skills).staged)
+        setStagedSkills(id, editedTurnSkills(skills).staged)
       }
       openCreatedConversation(explicitNavigationGeneration, branch.conversation.id)
-    } catch (reason) {
-      setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not branch the conversation.', { conversationId: conversation.id })
+      return null
+    } catch (failure) {
+      const reason = acceptFiles ? null : filesDiffer(failure)
+      if (reason === null) return failure instanceof Error ? failure.message : 'Could not branch the conversation.'
+      if (selectedConversationIdRef.current === conversation.id) setBranchQuestion({ conversationId: conversation.id, place, skills, reason })
+      return null
     } finally {
       creatingConversationRef.current = false
       setCreatingConversation(false)
     }
   })
+  const branchFrom = useStableCallback(async (message: Message) => {
+    if (message.conversationId !== selectedConversation?.id) return
+    setChannelError('mutation', null)
+    const refusal = await branchAt({ messageId: message.id }, message.skills)
+    if (refusal !== null) setChannelError('mutation', refusal, { conversationId: message.conversationId })
+  })
+  const branchAtCheckpoint = useStableCallback((checkpoint: CodingCheckpoint) => branchAt({ checkpointId: checkpoint.id }))
 
   // The list orders by the newest turn: a turn seen here moves its conversation up without reading it.
   useEffect(() => {
@@ -4384,6 +4398,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         conversationId={selectedConversationId}
         diagnostics={selectedCoding.diagnostics}
         execution={execution}
+        branchAt={selectedConversation && isBranchableConversation(selectedConversation) ? branchAtCheckpoint : null}
         fork={forkCodingConversation}
         milestoneAction={codingSession.milestone}
         mode={codingSession.mode?.mode ?? selectedCoding.mode}
@@ -4429,6 +4444,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       />}
     </WorkspaceFrame>
     {replaceEdit.dialog}
+    {branchQuestion?.conversationId === selectedConversationId && branchQuestion && <BranchFilesDialog close={() => setBranchQuestion(null)}
+      branch={() => branchAt(branchQuestion.place, branchQuestion.skills, true)} reason={branchQuestion.reason} />}
     {chatDialog?.kind === 'new-chat' && <NewConversationDialog agents={agents} close={closeChatDialog} create={createConversationFor}
       initialAgentId={chatDialog.agentId} lastAgentId={selectedAgentId} />}
     {chatDialog && chatDialog.kind !== 'new-chat' && <LazyView label="Coding dialog">

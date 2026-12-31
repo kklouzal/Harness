@@ -1,13 +1,18 @@
 import type { Conversation, Message } from './appTypes.ts'
+import { ApiError } from './appApi.ts'
 import { COMPOSER_MAX_LENGTH } from './appState.ts'
 import { isRecord } from './jsonValues.ts'
 import { decodeConversation } from './workspaceContracts.ts'
 
-// Branch (POST /api/conversations/{id}/branch): a new chat that goes on from an earlier message; the original stays as it is.
+// Branch (POST /api/conversations/{id}/branch): a new conversation that goes on from an earlier message, in a project with the
+// files of that point; the original stays as it is.
 
-/** A coding conversation's project cannot be branched with it, and a subagent's transcript belongs to the chat it works for. */
-export const isBranchableConversation = (conversation: Pick<Conversation, 'projectId' | 'parentConversationId'>): boolean =>
-  conversation.projectId === null && conversation.parentConversationId === null
+/** Where to branch: at a message, or a project's conversation at one of its checkpoints. */
+export type BranchPlace = { messageId: string } | { checkpointId: string }
+
+/** A subagent's transcript belongs to the chat it works for. */
+export const isBranchableConversation = (conversation: Pick<Conversation, 'parentConversationId'>): boolean =>
+  conversation.parentConversationId === null
 
 /**
  * A message a chat can branch at: a person's (also one that reached the agent while it worked) or a reply, whose turn has
@@ -18,9 +23,13 @@ export const isBranchableMessage = (message: Message, unsettledRunId: string | n
   message.rewound !== true && (message.runId === null || message.runId !== unsettledRunId)
   && (message.role === 'assistant' || message.content.length <= COMPOSER_MAX_LENGTH)
 
+/** Why the branch cannot have exactly the files of its point, which the person is asked about before anything is created; else null. */
+export const filesDiffer = (failure: unknown): string | null =>
+  failure instanceof ApiError && failure.code === 'files_differ' ? failure.message : null
+
 export const branchPath = (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}/branch`
 
-/** What the new chat's composer starts with: the text of the person's message it was branched at; null at a reply. */
+/** What the new conversation's composer starts with: the text of the person's message it was branched at; null at a reply. */
 export function decodeBranch(value: unknown, agentId: string): { conversation: Conversation; draft: string | null } {
   if (!isRecord(value) || !(value.draft === null || isRecord(value.draft) && typeof value.draft.content === 'string'))
     throw new Error('Branch data is invalid.')

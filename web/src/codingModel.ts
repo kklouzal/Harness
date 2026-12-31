@@ -18,14 +18,14 @@ export type CheckpointGroup = {
 
 /**
  * Groups checkpoints (newest first, as the API pages them) by the run that recorded them.
- * Checkpoints without a run (the branch start, user milestones) stand alone. A run split
+ * Checkpoints without a run (the branch start, user milestones) stand alone, and so does the point a conversation was branched at. A run split
  * across a page boundary stays one group because later pages append to its end.
  */
 export function groupCheckpoints(checkpoints: readonly CodingCheckpoint[]): CheckpointGroup[] {
   const groups: CheckpointGroup[] = []
   const byRun = new Map<string, CheckpointGroup>()
   for (const checkpoint of checkpoints) {
-    if (checkpoint.runId === null) {
+    if (checkpoint.runId === null || checkpoint.branchStart) {
       groups.push({ key: checkpoint.id, runId: null, turn: checkpoint.kind === 'turn' ? checkpoint : null, items: [checkpoint] })
       continue
     }
@@ -54,7 +54,7 @@ export function checkpointGroupTitle(group: CheckpointGroup, activeRunId: string
 export function checkpointLabel(checkpoint: CodingCheckpoint, group: CheckpointGroup): string {
   switch (checkpoint.kind) {
     case 'base': return 'Branch start'
-    case 'turn': return 'Turn commit'
+    case 'turn': return checkpoint.branchStart && checkpoint.label ? checkpoint.label : 'Turn commit'
     case 'milestone': return checkpoint.label ? `Milestone: ${checkpoint.label}` : 'Milestone'
     // The server's label names the branch ("Synced with main") or the subagent a squash merged.
     case 'sync': return checkpoint.label ?? 'Synced with the base branch'
@@ -410,6 +410,10 @@ export function treeWait(remote: boolean | null, storage: ProjectStorageView | n
   if (storage?.state === 'offline') return 'offline'
   return storage?.settled ? null : 'share'
 }
+
+/** A new branch can be read, and written to, while git makes its files; the panes that read them wait. */
+export const preparesFiles = (snapshot: Pick<CodingSnapshot, 'worktreeState' | 'worktreeError'>): boolean =>
+  snapshot.worktreeState === 'pending' && snapshot.worktreeError === null
 
 export function storageUsage(report: StorageReport): { usedBytes: number | null; ratio: number | null; overQuota: boolean } {
   const measurement = report.measurement

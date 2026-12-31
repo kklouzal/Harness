@@ -221,7 +221,9 @@ function CodingConversationRow({ conversation, agentName, base, selected, live, 
         {needsInput && <span className="tone-badge tone-warning" title="The agent asked a question and waits for your answer">Needs input</span>}
         {running && <span className="tone-badge tone-info" title="A turn is queued or running">Working</span>}
         {mode === 'plan' && <span className="tone-badge mode-badge" data-mode="plan">Plan</span>}
-        {conversation.worktree.state === 'pending' && <span className="tone-badge tone-warning">Worktree pending</span>}
+        {conversation.worktree.state === 'pending' && (conversation.worktree.error === null
+          ? <span className="tone-badge tone-info">Preparing the files…</span>
+          : <span className="tone-badge tone-warning">Files not ready</span>)}
         {ahead && <AheadBehind ahead={ahead.ahead} base={base} behind={ahead.behind} />}
       </span>
     </button>
