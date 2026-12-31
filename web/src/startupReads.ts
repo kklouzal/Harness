@@ -19,11 +19,11 @@ export function beginStartupReads(userId: string, page: { location: Pick<Locatio
   const opened = linked || navigation?.conversationId
   if (opened) earlyReads.begin(conversationIdsPath([opened]))
   if (!linked && (viewFromRouteHash(page.location.hash) ?? navigation?.view ?? 'chat') !== 'chat') return
-  if (opened) beginConversationReads(opened, undefined)
+  if (opened) beginConversationReads(opened)
   else list?.then((value) => {
     const newest = isRecord(value) && Array.isArray(value.conversations)
       ? listedChats(value.conversations as ListedConversation[], null, null)[0] : undefined
-    if (newest) beginConversationReads(newest.id, undefined)
+    if (newest) beginConversationReads(newest.id)
   }).catch(() => undefined)
 }
 

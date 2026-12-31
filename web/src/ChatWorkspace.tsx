@@ -28,7 +28,7 @@ import {
 } from './historyWindow.ts'
 import { isRecord } from './jsonValues.ts'
 import { execJobsPath, historyListPath, stagedAttachmentsPath } from './conversationPaths.ts'
-import { beginConversationReads, earlyReads } from './earlyReads.ts'
+import { earlyReads, pressedConversation } from './earlyReads.ts'
 import { createKnownConversations } from './knownConversations.ts'
 import { useNewestRowsFirst } from './useNewestRowsFirst.ts'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
@@ -3709,7 +3709,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableUpdateConversation = useStableCallback(updateConversation)
   // The press on a conversation begins its reads; the click that follows opens it and takes them.
   const pressConversation = useStableCallback((conversationId: string) => {
-    if (conversationId !== selectedConversationId) beginConversationReads(conversationId, knownConversations.find(conversationId)?.floor)
+    if (conversationId !== selectedConversationId) pressedConversation(conversationId, knownConversations.find(conversationId)?.floor)
   })
   const pressCodingConversation = useStableCallback((conversationId: string) => {
     CodingBar.prepare()

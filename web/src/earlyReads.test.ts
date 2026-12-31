@@ -95,6 +95,12 @@ test('an answer that nobody takes is not kept', async (context) => {
   context.mock.timers.tick(30_000)
   void reads.read('/a')
   assert.equal(sent.length, 2)
+  // A press opens nothing when it ends elsewhere: its answer is let go of much sooner.
+  reads.begin('/b', 2_000)
+  sent[2]!.answer('old')
+  context.mock.timers.tick(2_000)
+  void reads.read('/b')
+  assert.equal(sent.length, 4)
 })
 
 test('only the press of a mouse’s main button counts: a touch may be the start of a scroll', () => {
