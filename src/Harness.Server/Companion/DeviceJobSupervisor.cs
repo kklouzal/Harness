@@ -50,8 +50,8 @@ internal sealed class DeviceJobSupervisor(
         var connection = scope.Connection;
         await using var insert = new NpgsqlCommand("""
             INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command,
-                timeout_policy, timeout_seconds, steer_on_complete, moved, yielded, status, started_at, process_settled_at, device_id, stdout_path, stderr_path, pty_rows, pty_columns)
-            VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command, @policy, @timeout, @steer, @yields, @yields, 'running',
+                timeout_policy, timeout_seconds, steer_on_complete, status, started_at, process_settled_at, device_id, stdout_path, stderr_path, pty_rows, pty_columns)
+            VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command, @policy, @timeout, @steer, 'running',
                 clock_timestamp(), clock_timestamp(), @device, @stdout, @stderr, @rows, @columns);
             """, connection);
         insert.Parameters.AddWithValue("id", id);
@@ -64,7 +64,6 @@ internal sealed class DeviceJobSupervisor(
         insert.Parameters.AddWithValue("policy", timeoutPolicy);
         insert.Parameters.AddWithValue("timeout", timeoutSeconds);
         insert.Parameters.AddWithValue("steer", steerOnComplete);
-        insert.Parameters.AddWithValue("yields", yields);
         insert.Parameters.AddWithValue("device", deviceId);
         insert.Parameters.AddWithValue("stdout", ExecJobStore.JobOutputPath(claim.ConversationId, id, "stdout.log"));
         insert.Parameters.AddWithValue("stderr", ExecJobStore.JobOutputPath(claim.ConversationId, id, "stderr.log"));
@@ -74,13 +73,15 @@ internal sealed class DeviceJobSupervisor(
         return id;
     }
 
-    internal async Task AttachAsync(Guid ownerId, Guid jobId, string deviceJobId, CancellationToken token)
+    /// <param name="yields">The turn ends to wait for the job. Not before it has started: a start without an answer leaves the turn to go on.</param>
+    internal async Task AttachAsync(Guid ownerId, Guid jobId, string deviceJobId, bool yields, CancellationToken token)
     {
         await using (var scope = await OwnerDb.ScopeAsync(_connectionString, ownerId, token))
         await using (var update = new NpgsqlCommand(
-            "UPDATE exec_jobs SET device_job_id=@device_job WHERE id=@id AND owner_user_id=@owner AND device_id IS NOT NULL;", scope.Connection, scope.Transaction))
+            "UPDATE exec_jobs SET device_job_id=@device_job, moved=@yields, yielded=@yields WHERE id=@id AND owner_user_id=@owner AND device_id IS NOT NULL;", scope.Connection, scope.Transaction))
         {
             update.Parameters.AddWithValue("device_job", deviceJobId);
+            update.Parameters.AddWithValue("yields", yields);
             update.Parameters.AddWithValue("id", jobId);
             update.Parameters.AddWithValue("owner", ownerId);
             await update.ExecuteNonQueryAsync(token);

@@ -215,6 +215,24 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.False(await rig.WakeAsync());
         }
 
+        // The result is there before the turn has ended, and still comes once, in the turn that it starts.
+        [PostgreSqlFact]
+        public async Task AResultThatIsThereBeforeTheTurnHasEndedStartsTheNextTurnOnce()
+        {
+            await using var rig = await BackgroundRig.StartAsync();
+            rig.Pictures.Finish();
+            var first = await rig.TurnAsync(Call(PictureCall(0, "picture", background: true, yields: true), ExecCall(1, "other", "sleep 1.5")));
+            Assert.Equal(1L, await rig.Moves.NoticesAsync());
+            Assert.DoesNotContain(await rig.AttachedAsync(), file => file.Run is not null);
+
+            await rig.FinishAsync();
+            Assert.True(await rig.WakeAsync());
+            var second = await rig.TurnAsync(Say("Here it is."));
+            Assert.Equal([(second, 1)], await rig.AttachedAsync());
+            Assert.NotEqual(first, second);
+            Assert.False(await rig.WakeAsync());
+        }
+
         [PostgreSqlFact]
         public async Task ACommandCanEndTheTurnAndItsResultGoesOn()
         {

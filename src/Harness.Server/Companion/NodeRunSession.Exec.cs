@@ -229,7 +229,7 @@ internal sealed partial class NodeRunSession
         }
         try
         {
-            await supervisor.AttachAsync(Claim.OwnerUserId, row, job.JobId, CancellationToken.None);
+            await supervisor.AttachAsync(Claim.OwnerUserId, row, job.JobId, yields, CancellationToken.None);
         }
         catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException or InvalidOperationException)
         {
