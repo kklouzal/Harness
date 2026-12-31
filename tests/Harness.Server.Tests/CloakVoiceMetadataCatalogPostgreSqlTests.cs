@@ -259,7 +259,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 fixture.RegisterRuntime();
                 await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
                 await connection.OpenAsync();
-                await using (var text = new NpgsqlCommand("UPDATE channel_bindings SET channel_mode='text' WHERE id=@id", connection))
+                await using (var text = new NpgsqlCommand("UPDATE channel_bindings SET channel_mode='text', voice_coalescing=FALSE WHERE id=@id", connection))
                 {
                     text.Parameters.AddWithValue("id", fixture.Binding);
                     Assert.Equal(1, await text.ExecuteNonQueryAsync());
