@@ -21,9 +21,10 @@ internal static class BackgroundWorkSchema
     /// <summary>
     /// Rewrites the tables that hold eight times more pages than rows. A row never needs more than one page, so nothing but
     /// space left by updates and deletes looks like that; ordinary vacuum keeps such space in the table, and every scan reads
-    /// it. A migration is the moment for it: it needs the table to itself, and nobody is served yet. It copies at most
-    /// 8,192 rows of a table, reads at most 512 MB of one and 1 GB in all, and waits at most three seconds for a lock; what it
-    /// leaves is looked at again by the next migration.
+    /// it. A migration is the moment for it: it needs the table to itself, and nobody is served yet. It reads, and at most
+    /// writes again, 512 MB of one table (its large values included) and 1 GB in all, and waits at most three seconds for a
+    /// lock. The migration does not depend on it: a table that cannot be rewritten now (in use, a deadlock with a server that
+    /// still runs, no space left) keeps its space with a warning and is looked at again by the next migration.
     /// </summary>
     internal const string ShrinkSql = """
         DO $shrink$
@@ -34,12 +35,12 @@ internal static class BackgroundWorkSchema
         BEGIN
             PERFORM set_config('lock_timeout', '3s', TRUE);
             FOR bloated IN
-                SELECT entry.oid::regclass::text AS name, key.relname AS identity, pg_relation_size(entry.oid) AS bytes
+                SELECT entry.oid::regclass::text AS name, key.relname AS identity, pg_table_size(entry.oid) AS bytes
                 FROM pg_class entry
                 JOIN pg_index identity ON identity.indrelid=entry.oid AND identity.indisprimary
                 JOIN pg_class key ON key.oid=identity.indexrelid
                 WHERE entry.relnamespace=current_schema()::regnamespace AND entry.relkind='r' AND entry.reltuples>=0
-                  AND pg_relation_size(entry.oid) BETWEEN 524288 AND 536870912
+                  AND pg_relation_size(entry.oid) >= 524288 AND pg_table_size(entry.oid) <= 536870912
                   AND pg_relation_size(entry.oid)/current_setting('block_size')::bigint > 8*entry.reltuples
                 ORDER BY 3 DESC
             LOOP
@@ -48,8 +49,8 @@ internal static class BackgroundWorkSchema
                 BEGIN
                     EXECUTE format('CLUSTER %s USING %I', bloated.name, bloated.identity);
                     EXECUTE format('ALTER TABLE %s SET WITHOUT CLUSTER', bloated.name);
-                EXCEPTION WHEN lock_not_available OR object_in_use THEN
-                    RAISE WARNING 'Table % keeps its unused space for now: it is in use.', bloated.name;
+                EXCEPTION WHEN OTHERS THEN
+                    RAISE WARNING 'Table % keeps its unused space for now: %', bloated.name, SQLERRM;
                 END;
             END LOOP;
             PERFORM set_config('lock_timeout', waited, TRUE);

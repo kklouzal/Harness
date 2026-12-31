@@ -64,6 +64,26 @@ public sealed class SchemaVersionSeventyPostgreSqlTests
         Assert.Equal(size, await ScalarAsync<long>(cs, SizeSql));
     }
 
+    // Any failure of the rewrite: here an index that can no longer be built, as it would be with no space left on the disk.
+    [PostgreSqlFact]
+    public async Task ATableThatCannotBeRewrittenKeepsItsSpaceAndDoesNotFailTheMigration()
+    {
+        await using var schema = new PrivatePostgresSchema();
+        var (_, owner, conversation) = await SeedAsync(schema);
+        var cs = schema.ConnectionString;
+        await ExecuteAsync(cs, BloatSql, ("owner", owner), ("conversation", conversation));
+        await ExecuteAsync(cs, """
+            CREATE FUNCTION index_fault(value uuid) RETURNS uuid LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN value; END $$;
+            CREATE INDEX index_fault_idx ON messages (index_fault(id));
+            CREATE OR REPLACE FUNCTION index_fault(value uuid) RETURNS uuid LANGUAGE plpgsql IMMUTABLE AS
+                $$ BEGIN RAISE EXCEPTION 'Synthetic fault' USING ERRCODE='53100'; END $$;
+            """);
+        var size = await ScalarAsync<long>(cs, SizeSql);
+        await ExecuteAsync(cs, BackgroundWorkSchema.ShrinkSql);
+        Assert.Equal(size, await ScalarAsync<long>(cs, SizeSql));
+        Assert.Equal(3L, await ScalarAsync<long>(cs, "SELECT count(*) FROM messages"));
+    }
+
     private static async Task<(Microsoft.Extensions.Configuration.IConfiguration Configuration, Guid Owner, Guid Conversation)> SeedAsync(PrivatePostgresSchema schema)
     {
         await schema.InitializeAsync();
