@@ -102,10 +102,7 @@ internal static class OwnerDb
     // role the way production logs in as it. Unset in production, where the login role is already restricted.
     internal static string? TestAssumedRole { get; set; }
 
-    internal static string Resolve(string connectionString) =>
-        TestAssumedRole is null || connectionString.Contains("Options=", StringComparison.OrdinalIgnoreCase)
-            ? connectionString
-            : $"{connectionString};Options=-c role={TestAssumedRole}";
+    internal static string Resolve(string connectionString) => DatabaseConnections.Resolve(connectionString, TestAssumedRole);
 
     /// <summary>
     /// A transaction for <paramref name="ownerUserId"/> that rolls back unless committed. Use this for

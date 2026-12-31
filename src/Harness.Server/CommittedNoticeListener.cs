@@ -49,8 +49,9 @@ internal abstract class CommittedNoticeListener(
 
     private async Task ListenAsync(CancellationToken cancellationToken)
     {
-        // Instance context: the notices carry identifiers only, and the connection reads no owner's rows.
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        // Instance context: the notices carry identifiers only, and the connection reads no owner's rows. Not pooled: a
+        // returned connection keeps its session (DatabaseConnections), and this one would go on listening for whoever takes it.
+        await using var connection = await SystemDb.OpenAsync($"{_connectionString};Pooling=false", cancellationToken);
         connection.Notification += (_, notice) => Apply(notice.Payload);
         await using (var listen = new NpgsqlCommand($"LISTEN {channel}", connection))
             await listen.ExecuteNonQueryAsync(cancellationToken);
