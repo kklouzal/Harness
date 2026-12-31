@@ -624,8 +624,9 @@ function Get-AnnouncedName { if ($script:Setting.Name -like '*.local') { $script
 # there is no other. Without the second, Apple devices wait seconds for an IPv6 address. $Short: for a simple client, as in
 # Android, which wants its question back and the answer to itself.
 function ConvertTo-NameAnswer([byte[]]$Question, [string[]]$HostName, [string]$Address, [switch]$Short) {
-    if ($Question.Length -lt 17 -or ($Question[2] -band 0xF8)) { return } # an answer, or not an ordinary question
+    if ($Question.Length -lt 17 -or $Question.Length -gt 9000 -or ($Question[2] -band 0xF8)) { return } # an answer, or not an ordinary question
     $at = 12
+    $done = @() # one answer each, however often a packet asks
     for ($number = $Question[4] * 256 + $Question[5]; $number -gt 0; $number--) {
         $start = $at
         $label = @()
@@ -633,6 +634,7 @@ function ConvertTo-NameAnswer([byte[]]$Question, [string[]]$HostName, [string]$A
             if ($at + $Question[$at] -ge $Question.Length) { return }
             $label += [Text.Encoding]::UTF8.GetString($Question, $at + 1, $Question[$at])
             $at += $Question[$at] + 1
+            if ($at - $start -gt 255) { return } # no name is longer
         }
         if ($at -ge $Question.Length) { return }
         # A name may end with a reference to an earlier one. Ours never does: it is asked for whole.
@@ -642,7 +644,8 @@ function ConvertTo-NameAnswer([byte[]]$Question, [string[]]$HostName, [string]$A
         $type = $Question[$at] * 256 + $Question[$at + 1]
         $end = $at + 4
         $asked = $label -join '.'
-        if ($whole -and $HostName -contains $asked -and $type -in 1, 28, 255) {
+        if ($whole -and $HostName -contains $asked -and $type -in 1, 28, 255 -and $done -notcontains "$asked $type") {
+            $done += "$asked $type"
             $name = [byte[]]$Question[$start..($at - 1)]
             $class, $life = if ($Short) { 0, 10 } else { 0x80, 120 }
             $own = [byte[]](0, 1, $class, 1, 0, 0, 0, $life, 0, 4) + ([Net.IPAddress]$Address).GetAddressBytes()

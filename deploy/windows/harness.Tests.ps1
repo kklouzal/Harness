@@ -139,6 +139,14 @@ Describe 'the answers to devices that look for the name' {
         @{ Case = 'an answer'; Make = { $q = Get-Question 'harness.local' 1; $q[2] = 0x84; $q } }, @{ Case = 'a question cut short'; Make = { (Get-Question 'harness.local' 1)[0..20] } }
         @{ Case = 'a label longer than the packet'; Make = { $q = Get-Question 'harness.local' 1; $q[12] = 60; $q } }, @{ Case = 'nothing'; Make = { , [byte[]]@() } }
     ) { (Get-Answer (& $Make)).Count | Should -Be 0 }
+    It 'answers a packet that asks the same a hundred times once, and looks at no packet or name longer than they may be' {
+        $one = Get-Question 'harness.local' 1
+        $many = [byte[]]($one[0..11] + (1..100 | ForEach-Object { $one[12..($one.Length - 1)] })); $many[5] = 100
+        (Get-Answer $many).Count | Should -Be 1
+        (Get-Answer ([byte[]]($one + (New-Object byte[] 9000)))).Count | Should -Be 0
+        $long = Get-Question ((@('a' * 60) * 5 + 'local') -join '.') 1
+        (Get-Answer ([byte[]]($long[0..4] + 2 + $long[6..($long.Length - 1)] + $one[12..($one.Length - 1)]))).Count | Should -Be 0
+    }
     It 'knows which of its addresses is on the network of the one who asks' {
         Test-SameNetwork -One '192.168.1.20' -Other '192.168.1.200' -Prefix 24 | Should -BeTrue
         Test-SameNetwork -One '192.168.1.20' -Other '192.168.2.20' -Prefix 24 | Should -BeFalse
