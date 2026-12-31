@@ -42,22 +42,29 @@ internal sealed record BranchPointFiles(DateTime Before, bool Now, Guid? NextTur
             ), {CodingStore.FilesAtTargetSql}, chosen AS (
                 SELECT k.id, k.created_at FROM coding_checkpoints k
                 WHERE k.id = COALESCE(@checkpoint, (SELECT id FROM files)) AND k.conversation_id = @conversation
+            ), told AS (
+                SELECT array_agg(f.window_key) AS windows FROM runtime_status_frames f JOIN target ON f.run_id = target.id
             )
             SELECT target.before, (SELECT id FROM following), chosen.id, (SELECT synced_commit FROM files WHERE @checkpoint IS NULL),
                    CASE WHEN target.before = 'infinity' THEN COALESCE((SELECT max(sequence) FROM coding_checkpoints WHERE conversation_id = @conversation), 0) ELSE 0 END,
                    (SELECT id FROM coding_rewinds WHERE conversation_id = @conversation AND state <> 'redone' ORDER BY created_at DESC LIMIT 1),
                    (SELECT safety_commit FROM held), (SELECT previous_tip FROM held),
-                   -- What the turns were told goes with their window; it is needed only for a mode that has changed since.
-                   CASE WHEN target.created_at = 'infinity' OR cc.mode_changed_at IS NULL OR cc.mode_changed_at < target.before THEN cc.mode ELSE COALESCE((
-                       SELECT f.mode FROM coding_frames f JOIN runs r ON r.id = f.run_id
-                       WHERE r.conversation_id = @conversation AND r.transcript_hidden_by IS NULL AND (r.created_at, r.id) <= (target.created_at, target.id)
-                       ORDER BY r.created_at DESC, r.id DESC LIMIT 1), 'build') END,
+                   -- A mode that has changed since. Its only change: the other one (a branch's copied turns are older than its first mode).
+                   -- Else the last notice in the context window of that turn, where no notice means Build (CodingOverlay.FrameContent).
+                   -- The notices go with their window; then nobody knows, and Plan changes no file.
+                   CASE WHEN target.created_at = 'infinity' OR cc.mode_changed_at IS NULL OR cc.mode_changed_at < target.before THEN cc.mode
+                       WHEN cc.mode_revision = 2 AND c.branched_from_message_id IS NULL THEN CASE cc.mode WHEN 'plan' THEN 'build' ELSE 'plan' END
+                       ELSE COALESCE((
+                           SELECT f.mode FROM coding_frames f JOIN runs r ON r.id = f.run_id
+                           WHERE r.conversation_id = @conversation AND r.transcript_hidden_by IS NULL AND (r.created_at, r.id) <= (target.created_at, target.id)
+                             AND (told.windows IS NULL OR f.window_key = ANY(told.windows))
+                           ORDER BY r.created_at DESC, r.id DESC LIMIT 1), CASE WHEN told.windows IS NULL THEN 'plan' ELSE 'build' END) END,
                    b.worktree_state, @checkpoint IS NULL AND target.cap < target.before, cc.moved_from_chat_at,
                    -- One row stands for a failure and its repetitions until a checkpoint succeeds.
                    EXISTS(SELECT 1 FROM coding_diagnostics d WHERE d.conversation_id = @conversation AND d.kind = 'snapshot_failed'
                        AND d.last_seen_at > chosen.created_at AND d.created_at < target.before AND (d.resolved_at IS NULL OR d.resolved_at > target.before))
-            FROM target JOIN coding_conversations cc ON cc.conversation_id = @conversation
-            JOIN project_branches b ON b.conversation_id = @conversation LEFT JOIN chosen ON TRUE;
+            FROM target JOIN coding_conversations cc ON cc.conversation_id = @conversation JOIN conversations c ON c.id = @conversation
+            JOIN project_branches b ON b.conversation_id = @conversation CROSS JOIN told LEFT JOIN chosen ON TRUE;
             """, connection, transaction);
         // A reply, or a note of the person's without a turn, has the files that the next turn found. Any other point is in a turn.
         var follows = point.CheckpointId is null && (point.RunId is null || point.KeepsRun && point.Part is null);

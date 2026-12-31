@@ -41,7 +41,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(conversation, claim.ConversationId);
             await ExecuteClaimedRunAsync(fixture.ConnectionString, null, rig.Workspaces, client, claim,
                 providerContextService: CreateProviderContextService(contextMaximum: 65_536), execRuntime: rig.Runtime,
-                executionRoots: rig.Roots, coding: rig.Hooks);
+                executionRoots: rig.Roots, coding: rig.Hooks, runtimeContextStatusService: new RuntimeContextStatusService(),
+                providerRuntimeSystemMessage: new RuntimeStatusCapability(true));
             await rig.Hooks.CommitTurnAsync(claim, Token);
             return requests;
         }
@@ -385,6 +386,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await rig.ReadAsync(planned.ConversationId, plan)));
             Assert.Equal(plan, await service.EarlierPlanAsync(planned, Token));
             Assert.Null(await service.EarlierPlanAsync((await rig.Rig.Store.GetBranchAsync(owner, original, Token))!, Token));
+            // Before Plan nothing said Build, and nothing does in a new context window that begins in Build.
+            Assert.Equal(CodingMode.Build, (await rig.BranchAsync(original, turns[0].Reply)).Mode);
+            await rig.ExecuteAsync("""
+                DELETE FROM coding_frames WHERE run_id=@run;
+                UPDATE runtime_status_frames SET window_key='after a compaction' WHERE run_id=@run;
+                """, ("run", turns[3].Run));
+            await rig.Rig.Store.SetModeAsync(owner, original, CodingMode.Plan, null, Token);
+            Assert.Equal(CodingMode.Build, (await rig.BranchAsync(original, turns[2].Reply)).Mode);
+            await rig.Rig.Store.SetModeAsync(owner, original, CodingMode.Build, null, Token);
 
             // A rewind that waits hides the last turns with the next message. Until then they are there, with the files from before it.
             await File.WriteAllTextAsync(rig.PathOf(original, "notes.txt"), "mine\n", Token);
@@ -392,7 +402,11 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Null(await rig.ReadAsync(original, "built.txt"));
             var kept = await rig.BranchAsync(original, turns[3].Reply);
             Assert.Equal(("built\n", "mine\n"), (await rig.ReadAsync(kept.ConversationId, "built.txt"), await rig.ReadAsync(kept.ConversationId, "notes.txt")));
-            Assert.Equal(4, (await rig.TurnsAsync(kept.ConversationId)).Count);
+            var copied = await rig.TurnsAsync(kept.ConversationId);
+            Assert.Equal(4, copied.Count);
+            // The first change of a branch's own mode says nothing about the turns it was given.
+            await rig.Rig.Store.SetModeAsync(owner, kept.ConversationId, CodingMode.Plan, null, Token);
+            Assert.Equal(CodingMode.Plan, (await rig.BranchAsync(kept.ConversationId, copied[1].Reply)).Mode);
             await using var connection = await rig.OpenAsync();
             Assert.Null(await CodingStore.PendingRewindAsync(connection, null!, kept.ConversationId, Token));
             Assert.NotNull(await CodingStore.PendingRewindAsync(connection, null!, original, Token));
@@ -546,9 +560,15 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(CodingMode.Build, middle.Mode);
 
             // The notes that say Plan go a day after the window they belong to; the mode has not changed since.
-            await rig.ExecuteAsync("DELETE FROM coding_frames f USING runs r WHERE r.id=f.run_id AND r.conversation_id=@id", ("id", original));
+            await rig.ExecuteAsync("""
+                DELETE FROM coding_frames f USING runs r WHERE r.id=f.run_id AND r.conversation_id=@id;
+                DELETE FROM runtime_status_frames f USING runs r WHERE r.id=f.run_id AND r.conversation_id=@id;
+                """, ("id", original));
             var planned = await rig.BranchAsync(original, turns[2].Reply);
             Assert.Equal(CodingMode.Plan, planned.Mode);
+            // It has changed since, so nothing says what it was: Plan, which changes no file.
+            await rig.Rig.Store.SetModeAsync(owner, original, CodingMode.Build, null, Token);
+            Assert.Equal(CodingMode.Plan, (await rig.BranchAsync(original, turns[2].Reply)).Mode);
 
             // What the original's running turn records meanwhile does not make an older point another one.
             var (_, _, run) = turns[0];
