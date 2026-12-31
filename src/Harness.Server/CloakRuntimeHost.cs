@@ -745,6 +745,8 @@ internal sealed class CloakRuntimeHost(
     // missing channel names, which a background worker fills in.
     private async Task AccountReadyAsync(Guid accountId)
     {
+        // The bridge drops the targets it is sent while it still logs in: they are sent again now.
+        wakeSignal.Signal();
         cardWake?.AccountConnected(accountId);
         if (nameBackfill is not null)
         {
@@ -1053,13 +1055,15 @@ internal sealed class CloakRuntimeHost(
         {
             while (!stoppingToken.IsCancellationRequested)
             {
+                var failed = false;
                 try { await SynchronizeAsync(stoppingToken); }
                 catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
                 {
+                    failed = true;
                     if (logger.IsEnabled(LogLevel.Warning))
                         logger.LogWarning(exception, "Cloak account synchronization failed");
                 }
-                await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken);
+                await WaitForWorkAsync(failed, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

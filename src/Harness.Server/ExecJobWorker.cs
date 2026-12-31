@@ -43,6 +43,10 @@ internal sealed class ExecJobWorker(
             if (serverRecoveryReadiness is not null)
                 await serverRecoveryReadiness.WaitAsync(stoppingToken);
             lock (_adopted) _jobsLifetime = jobsLifetime.Token;
+            // Runtime reports keep the interval of this loop. The queue is read when a job can be there: after a signal,
+            // while jobs run (their slots become free), and on the slow pass.
+            var claimDue = true;
+            var claimedAt = 0L;
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ObserveRuntimeAsync(stoppingToken);
@@ -53,7 +57,9 @@ internal sealed class ExecJobWorker(
                     await completed;
                     active.Remove(completed);
                 }
-                while (active.Count < _scheduling.TotalConcurrency)
+                var claiming = claimDue || System.Diagnostics.Stopwatch.GetElapsedTime(claimedAt) >= wakeSignal.Idle(TimeSpan.Zero);
+                if (claiming) claimedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                while (claiming && active.Count < _scheduling.TotalConcurrency)
                 {
                     JobClaim? claim;
                     try { claim = await ClaimAsync(stoppingToken); }
@@ -79,8 +85,9 @@ internal sealed class ExecJobWorker(
                         if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Background job evidence capture is unavailable; eligible observations remain pending.");
                     }
                 }
-                if (active.Count == 0) await wakeSignal.WaitAsync(PollInterval, stoppingToken);
-                else await Task.WhenAny(active.Append(Task.Delay(PollInterval, stoppingToken)));
+                claimDue = active.Count > 0;
+                if (claimDue) await Task.WhenAny(active.Append(Task.Delay(PollInterval, stoppingToken)));
+                else claimDue = await wakeSignal.WaitAsync(PollInterval, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

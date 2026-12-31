@@ -334,7 +334,7 @@ internal sealed class CronDelivery(
     }
 
     internal Task<IReadOnlyList<Guid>> OwnersAsync(CancellationToken cancellationToken) =>
-        AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken);
+        AccountDirectory.OwnersWithUndecidedCronRunsAsync(_connectionString, cancellationToken);
 }
 
 /// <summary>Runs <see cref="CronDelivery"/> after cron runs end (the cron wake signal) and at a short fallback interval,

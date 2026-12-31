@@ -630,7 +630,7 @@ internal sealed class ChannelInboxWorker(
                 }
                 if (receipt is null)
                 {
-                    await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken);
+                    await wakeSignal.WaitAsync(wakeSignal.Idle(TimeSpan.FromSeconds(2)), stoppingToken);
                     continue;
                 }
                 // A message naming a command may run template shell interpolation for up
@@ -1625,7 +1625,8 @@ internal sealed class ChannelTypingWorker(
                         logger.LogWarning(exception,
                             "Channel typing reconciliation storage failed; retrying");
                 }
-                await wakeSignal.WaitAsync(RefreshInterval, stoppingToken);
+                // An indicator that is shown is renewed; with none, there is only a new turn to wait for.
+                await wakeSignal.WaitAsync(_active.Count > 0 ? RefreshInterval : wakeSignal.Idle(RefreshInterval), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
@@ -3032,7 +3033,7 @@ internal sealed class ChannelOutboxWorker(
                 }
                 if (item is null)
                 {
-                    await wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
+                    await wakeSignal.WaitAsync(wakeSignal.Idle(TimeSpan.FromSeconds(1)), stoppingToken);
                     continue;
                 }
                 inFlight.Add(DispatchAsync(item, lifetime.Token));

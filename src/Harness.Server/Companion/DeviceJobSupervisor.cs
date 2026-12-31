@@ -24,7 +24,8 @@ internal sealed class DeviceJobSupervisor(
     ConversationWakeStore? conversationWakeStore = null,
     ConversationWakeSignal? conversationWakeSignal = null,
     NodeToolOptions? options = null,
-    IHostApplicationLifetime? lifetime = null) : BackgroundService
+    IHostApplicationLifetime? lifetime = null,
+    DeviceJobWakeSignal? wake = null) : BackgroundService
 {
     private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan TerminalBytesInterval = TimeSpan.FromSeconds(2);
@@ -36,7 +37,7 @@ internal sealed class DeviceJobSupervisor(
     private readonly ConcurrentDictionary<Guid, Task> _following = new();
     private readonly ConcurrentDictionary<Guid, byte> _endedWithRun = new();
     private readonly ConcurrentDictionary<Guid, byte> _fenced = new();
-    private readonly SemaphoreSlim _attached = new(0);
+    private readonly DeviceJobWakeSignal _wake = wake ?? new();
 
     private sealed record DeviceJob(Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command, Guid DeviceId, string? DeviceJobId, Guid ToolExecutionId, int TimeoutSeconds,
         bool Interactive, bool RunActive);
@@ -86,7 +87,7 @@ internal sealed class DeviceJobSupervisor(
             update.Parameters.AddWithValue("owner", ownerId);
             await update.ExecuteNonQueryAsync(token);
         }
-        _attached.Release();
+        _wake.Signal();
     }
 
     /// <summary>
@@ -150,7 +151,9 @@ internal sealed class DeviceJobSupervisor(
                         _fenced.TryRemove(id, out _);
                         _endedWithRun.TryRemove(id, out _);
                     }
-                await _attached.WaitAsync(ScanInterval, stoppingToken);
+                // While a job is followed, each pass also looks at its run and account. With none, a started job, one that is
+                // running, or a changed account signals.
+                await _wake.WaitAsync(_following.IsEmpty ? _wake.Idle(ScanInterval) : ScanInterval, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

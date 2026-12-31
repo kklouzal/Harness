@@ -266,6 +266,25 @@ internal static class AccountDirectory
     internal static Task<IReadOnlyList<Guid>> OwnersWithSubagentWorkAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM harness_owners_with_subagent_work() AS id ORDER BY id", cancellationToken);
 
+    /// <summary>
+    /// The same for slower workers: active owners with a project on remote storage, with upstream work that is due, and with
+    /// an ended scheduled run whose delivery is undecided.
+    /// </summary>
+    internal static Task<IReadOnlyList<Guid>> OwnersWithRemoteProjectsAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_remote_projects() AS id ORDER BY id", cancellationToken);
+
+    internal static Task<IReadOnlyList<Guid>> OwnersWithDueUpstreamWorkAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_due_upstream_work() AS id ORDER BY id", cancellationToken);
+
+    internal static Task<IReadOnlyList<Guid>> OwnersWithUndecidedCronRunsAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_undecided_cron_runs() AS id ORDER BY id", cancellationToken);
+
+    /// <summary>Owners in any state with a scheduled job, or only the active ones, whose jobs may start.</summary>
+    internal static Task<IReadOnlyList<Guid>> OwnersWithCronJobsAsync(string connectionString, bool active, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, active
+            ? "SELECT u.id FROM harness_owners_with_cron_jobs() AS job(id) JOIN users u ON u.id=job.id WHERE u.state='active' ORDER BY u.id"
+            : "SELECT id FROM harness_owners_with_cron_jobs() AS id ORDER BY id", cancellationToken);
+
     internal static Task<IReadOnlyList<Guid>> OwnersWithEnabledEsphomeVoiceAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM harness_owners_with_enabled_esphome_voice() AS id ORDER BY id", cancellationToken);
 
@@ -374,14 +393,14 @@ internal sealed class OwnerRotation
     }
 
     /// <summary>
-    /// Claims up to <paramref name="limit"/> items across active owners: an equal share each, then another
-    /// round among owners who filled theirs, so an idle pass costs one claim per owner.
+    /// Claims up to <paramref name="limit"/> items across <paramref name="candidates"/>, the active owners who may have some:
+    /// an equal share each, then another round among owners who filled theirs, so a pass costs one claim per owner.
     /// </summary>
     internal async Task<IReadOnlyList<T>> ClaimUpToAsync<T>(
-        string connectionString, int limit, Func<Guid, int, CancellationToken, Task<IReadOnlyList<T>>> claim,
+        IReadOnlyList<Guid> candidates, int limit, Func<Guid, int, CancellationToken, Task<IReadOnlyList<T>>> claim,
         CancellationToken cancellationToken)
     {
-        IReadOnlyList<Guid> owners = Order(await AccountDirectory.ActiveOwnersAsync(connectionString, cancellationToken));
+        IReadOnlyList<Guid> owners = Order(candidates);
         var claimed = new List<T>();
         var share = Math.Max(1, limit / Math.Max(1, owners.Count));
         while (owners.Count > 0 && claimed.Count < limit)

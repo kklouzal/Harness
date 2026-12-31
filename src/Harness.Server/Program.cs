@@ -348,6 +348,7 @@ builder.Services.AddSingleton<NodeDirectory>();
 builder.Services.AddSingleton<IDeviceCallJournal, PostgresDeviceCallJournal>();
 builder.Services.AddSingleton<MediaMemoryGate>(_ => new MediaMemoryGate());
 builder.Services.AddSingleton<MediaAdmission>();
+builder.Services.AddSingleton<DeviceJobWakeSignal>();
 builder.Services.AddSingleton<DeviceJobSupervisor>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceJobSupervisor>());
 builder.Services.AddSingleton<DeviceConfirmationService>();
@@ -412,6 +413,7 @@ builder.Services.AddHostedService<CronJobWorker>();
 builder.Services.AddHostedService<CronJobRetirementWorker>();
 builder.Services.AddHostedService<CronDeliveryWorker>();
 // One instance, hosted and resolvable: the test-notification route sends through the worker that owns the push transport.
+builder.Services.AddSingleton<UserNotificationWakeSignal>();
 builder.Services.AddSingleton<UserNotificationWorker>();
 builder.Services.AddHostedService(services => services.GetRequiredService<UserNotificationWorker>());
 builder.Services.AddSingleton<ExecJobWakeSignal>();
@@ -474,6 +476,7 @@ builder.Services.AddSingleton<McpPromptCatalog>();
 builder.Services.AddSingleton<McpResourceService>();
 builder.Services.AddSingleton<ICommandModule, McpCommands>();
 builder.Services.AddHostedService<UpstreamWorker>();
+builder.Services.AddHostedService<BackgroundWorkWatch>();
 
 var app = builder.Build();
 // Settings an earlier version kept per account become the instance's once, here, before anything reads them.
