@@ -339,6 +339,123 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, reply.Id));
             });
 
+        // A "yes" whose request cannot be known for certain approves nothing and goes on as an ordinary message.
+        [PostgreSqlFact]
+        public async Task ATypedYesThatCouldMeanSomethingElseIsNoAnswer() =>
+            await RunElicitationFixtureAsync("unclear", async (fixture, token) =>
+            {
+                var cs = fixture.ConnectionString;
+                async Task<(Guid Request, Task<McpElicitationResponse> Answered)> AskedAsync(string name)
+                {
+                    var answered = Ask(fixture, Form(name, """{"type":"object","properties":{"confirm":{"type":"boolean","title":"Proceed"}}}"""), token);
+                    return (await PendingAsync(fixture, name), answered);
+                }
+                async Task DeclineAsync(Guid request, Task<McpElicitationResponse> answered)
+                {
+                    Assert.False(answered.IsCompleted);
+                    await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, request, "decline", null, token);
+                    await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
+                }
+                async Task OrdinaryAsync(ChannelInboundReceipt said)
+                {
+                    Assert.StartsWith("received/waiting_for_", await Disposition(fixture, said.Id), StringComparison.Ordinal);
+                    await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id", said.Id, fixture.OwnerId);
+                }
+                Task SendingAsync(Guid request) => ExecuteAsync(cs, """
+                    WITH claimed AS (UPDATE channel_outbox SET status='sending', attempt_count=1, updated_at=clock_timestamp() WHERE source_elicitation_id=@id RETURNING id)
+                    INSERT INTO channel_delivery_attempts (id, outbox_id, attempt_number, outcome) SELECT gen_random_uuid(), id, 1, 'sending' FROM claimed
+                    """, request);
+                // Somebody else's message; who may not talk to the agent counts too, and never becomes work.
+                Task StrangerAsync(string id) => fixture.Inbox.ReceiveAsync(fixture.Account, Envelope(id, "stranger", "Shall we order lunch?"), token);
+                async Task UnclearAsync(string name, Func<Guid, Task> arrange, Func<ChannelInboundEnvelope, ChannelInboundEnvelope>? change = null)
+                {
+                    var (request, answered) = await AskedAsync(name);
+                    await arrange(request);
+                    var said = Envelope(name, "allowed", "yes");
+                    await OrdinaryAsync(await ReceiveAndProcessAsync(fixture, change?.Invoke(said) ?? said, token));
+                    await DeclineAsync(request, answered);
+                }
+
+                await UnclearAsync("reply to another message", request => SentAsync(fixture, request, "card-1"),
+                    said => said with { RepliedTo = new("lunch", "ann", DateTime.UtcNow, "Shall we order lunch?") });
+                var before = DateTime.UtcNow;
+                await UnclearAsync("written before the card, delivered after it", request => SentAsync(fixture, request, "card-2"),
+                    said => said with { OccurredAt = before });
+                foreach (var status in new[] { "indeterminate", "rejected" })
+                    await UnclearAsync("card " + status, request => ExecuteAsync(cs,
+                        $"UPDATE channel_outbox SET status='{status}', dispatched_at=clock_timestamp(), updated_at=clock_timestamp() WHERE source_elicitation_id=@id", request));
+                await UnclearAsync("a stranger wrote", async request =>
+                {
+                    await SentAsync(fixture, request, "card-3");
+                    await StrangerAsync("lunch-1");
+                });
+                await UnclearAsync("a stranger wrote while the card was being sent", async request =>
+                {
+                    await SendingAsync(request);
+                    await StrangerAsync("lunch-2");
+                    await SentAsync(fixture, request, "card-4");
+                });
+                await UnclearAsync("a command between", async request =>
+                {
+                    await SentAsync(fixture, request, "card-5");
+                    await fixture.Inbox.ReceiveAsync(fixture.Account, Envelope("status", "allowed", null) with { Kind = "command", CommandName = "status" }, token);
+                    await ExecuteAsync(cs, "UPDATE channel_inbound_events SET status='ignored' WHERE owner_user_id=@id AND kind='command'", fixture.OwnerId);
+                });
+                await UnclearAsync("the agent's next message is being sent", async request =>
+                {
+                    await SentAsync(fixture, request, "card-6");
+                    await PostToChannelAsync(cs, await ScalarAsync<Guid>(cs, "SELECT channel_origin_event_id FROM runs WHERE id=@id", fixture.RunId), new("Shall I tell the others?", null));
+                    await ExecuteAsync(cs, """
+                        WITH claimed AS (UPDATE channel_outbox SET status='sending', attempt_count=1, dispatched_at=NULL, external_message_id=NULL
+                            WHERE owner_user_id=@id AND content='Shall I tell the others?' RETURNING id)
+                        INSERT INTO channel_delivery_attempts (id, outbox_id, attempt_number, outcome) SELECT gen_random_uuid(), id, 1, 'sending' FROM claimed
+                        """, fixture.OwnerId);
+                });
+                await ExecuteAsync(cs, "DELETE FROM channel_outbox WHERE owner_user_id=@id AND status='sending'", fixture.OwnerId);
+                // Messages that were missed while the connection was down can still be on their way.
+                await UnclearAsync("a new connection", async request =>
+                {
+                    await SentAsync(fixture, request, "card-7");
+                    await ExecuteAsync(cs, "INSERT INTO channel_account_runtime (account_id, status, connected_at) VALUES (@id, 'ready', clock_timestamp())", fixture.Account.Id);
+                });
+
+                // Two requests: "yes" names neither, also after one of them ended.
+                var (first, firstAnswered) = await AskedAsync("first of two");
+                await SentAsync(fixture, first, "card-8");
+                var (second, secondAnswered) = await AskedAsync("second of two");
+                await SentAsync(fixture, second, "card-9");
+                async Task AgainAsync(ChannelInboundReceipt said)
+                {
+                    await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id", said.Id, fixture.OwnerId);
+                    var again = Require(await fixture.Inbox.ClaimAsync(token));
+                    Assert.Equal(said.Id, again.Id);
+                    await fixture.Worker.ProcessAsync(again, token);
+                    await OrdinaryAsync(again);
+                }
+                var both = await ReceiveAndProcessAsync(fixture, Envelope("both", "allowed", "yes"), token);
+                await OrdinaryAsync(both);
+                await DeclineAsync(first, firstAnswered);
+                await AgainAsync(both);
+                await DeclineAsync(second, secondAnswered);
+
+                // A message that was something else is not made an answer by an edit, which leaves no trace of when it was made.
+                var (edited, editedAnswered) = await AskedAsync("an edit");
+                await SentAsync(fixture, edited, "card-10");
+                var words = await ReceiveAndProcessAsync(fixture, Envelope("words", "allowed", "Hm, let me look"), token);
+                await OrdinaryAsync(words);
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET content='yes', turn_revision=turn_revision+1, disposition='message_edited' WHERE id=@id", words.Id, fixture.OwnerId);
+                await AgainAsync(words);
+                await DeclineAsync(edited, editedAnswered);
+
+                // The very next message of anybody who may talk to the agent answers, also when an attempt was recorded.
+                var (clear, clearAnswered) = await AskedAsync("clear");
+                await SendingAsync(clear);
+                await SentAsync(fixture, clear, "card-11");
+                var yes = await ReceiveAndProcessAsync(fixture, Envelope("clear", "allowed", "yes"), token);
+                Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, yes.Id));
+                Assert.Equal(JsonValueKind.True, (await clearAnswered.WaitAsync(TimeSpan.FromSeconds(10), token)).Content!["confirm"].ValueKind);
+            });
+
         // A per-account MCP server on a multi-user channel (docs/mcp.md#per-account-credentials): the conversation runs as
         // the account that owns the binding, whoever speaks. A speaker's message is a run of that owner, claimed as that
         // owner: the server's tools are in it exactly when the owner has entered its own credential (another account's
