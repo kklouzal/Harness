@@ -699,8 +699,10 @@ use their requested supported on/off mode; an unknown explicit control fails rat
 sending an unverified best-effort `enable_thinking` field.
 
 Discovery retains its four-second probe budget and at most 256 cached provider/model/config
-entries. Results with known controls are cached for ten minutes; unknown results, and a configured
-override the server gave no answer to, for one minute; an immutable provider snapshot pins its resolved profile for the operation. No
+entries. A run waits up to a minute instead when a provider that has not answered since Harness
+started takes longer: without the answer it would leave out [earlier reasoning](#reasoning-of-earlier-turns), and
+the server would read the conversation again, now and once more after the answer.
+Results with known controls are cached for ten minutes; unknown results, and a configured override the server gave no answer to, for one minute; an immutable provider snapshot pins its resolved profile for the operation. No
 model generation is used to discover capabilities. A metadata or template check establishes
 the request contract, not a guarantee that a generated response will follow a selected
 thinking level.
@@ -766,6 +768,15 @@ Where Harness changes nothing:
 Stable agent instructions and tool definitions are kept ahead of evolving history. Runtime status and skill information are projected through the appropriate supported carrier, not inserted into stored user text.
 
 llama.cpp receives its native prefix-reuse preference. Harness discovers `total_slots` from `/props`; with exactly two slots it pins main conversations to `id_slot: 0` and compaction, memory, skill-learning, and subagent generation to `id_slot: 1`, so background work leaves the conversation's cached prefix alone. With more, it names no slot: pinned to two, runs would leave the others idle, and llama.cpp itself picks a free slot by the longest shared prefix. `cache_prompt` controls reuse within the selected slot and never provides slot isolation. vLLM cache behavior is engine-owned; Harness does not invent llama.cpp fields for it. Codex owns Responses cache keys and native settings; the app-server protocol does not expose arbitrary cache TTL/breakpoint controls to Harness. Keep the actual provider’s cache settings and metrics consistent with its version. Instance-specific launch fixes are historical records, not universal client parameters.
+
+### What the server must keep
+
+Harness [keeps the start of each request the same](context.md#when-does-the-model-read-the-conversation-again); how long the provider keeps what it has read is its own setting.
+
+- **llama.cpp.** A slot holds one conversation. When another request takes the slot (another chat, a subagent, memory or skill work between two messages), a current server moves the conversation to its prompt store in memory and fetches it back later: `--cache-ram`, 8192 MiB by default. A long conversation can need several GiB, so give it more where you can. With `--cache-ram 0`, or a version without the store, that request costs the whole conversation at your next message: run two slots (`--parallel 2`), of which Harness keeps one for conversations.
+- **vLLM.** `--enable-prefix-caching` makes sure that it keeps anything. It then keeps what it has read until the memory is needed, and drops the longest unused first; `--kv-offloading-size` adds a buffer in main memory.
+- **DeepSeek.** The service keeps a request's text on disk and clears what is not used after hours to days.
+- **Codex and Claude Code.** The vendors keep a conversation for minutes to hours after its last request; their programs decide which. After a longer pause it is read again once.
 
 Cache-read/write and prompt/completion counts are recorded only where the provider reports them or the adapter has an exact documented translation. Cached tokens still occupy context. An absent metric is unknown, not zero. Prefix reuse is an optimization, not a correctness boundary or a reason to retain private/incorrect content indefinitely.
 
