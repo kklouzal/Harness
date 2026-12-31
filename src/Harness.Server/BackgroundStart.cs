@@ -22,7 +22,7 @@ internal readonly record struct BackgroundStart(bool Requested, bool Yields)
     {
         type = "boolean",
         @default = false,
-        description = "With background, when only this result is left to wait for: end your turn now; the result wakes you."
+        description = "Also end your turn now, when only this result is left to wait for; it wakes you."
     };
 
     /// <summary>What the model reads with the receipt of a call that ends its turn.</summary>

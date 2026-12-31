@@ -9,8 +9,8 @@ internal static class VideoGenerateTool
     internal const string Name = "video_generate";
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Make a short video with sound from a start picture, in its shape. For a video from words alone, make that picture with " +
-        "image_generate first. Takes one to ten minutes, so use background. MP4; auto-attaches. Inspect with media_view (its path: the result's workspace_path).",
+        "Make a short video with sound (MP4) from a start picture, in its shape; for one from words alone, make that picture with " +
+        "image_generate first. Takes minutes, so use background. Auto-attaches.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -34,7 +34,7 @@ internal static class VideoGenerateTool
                 end_image = new { type = "string", minLength = 1, maxLength = FileTools.MaxPathLength, description = "Picture it ends with." },
                 duration_seconds = new { type = "number", minimum = 1, maximum = ProviderVideoContract.MaxSeconds, description = "Usually 5 (default) to 15." },
                 size = new { type = "string", @enum = new[] { "small", "medium", "large" }, @default = "medium", description = "Larger takes much longer." },
-                quality = new { type = "string", @enum = new[] { "fast", "best" }, @default = "fast" },
+                quality = new { type = "string", @enum = new[] { "fast", "best" }, @default = "fast", description = "best keeps closer to picture and prompt; takes several times longer." },
                 model = new
                 {
                     type = "string",
