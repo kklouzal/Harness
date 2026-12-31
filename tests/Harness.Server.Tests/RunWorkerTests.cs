@@ -1738,6 +1738,54 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task TheEnvironmentStartsAheadAfterATurnThatUsedItAndAsACallThatNeedsItBegins()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var claim = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
+                Assert.False(await RunWorker.LastTurnUsedRuntimeAsync(fixture.ConnectionString, claim, CancellationToken.None));
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync();
+                    foreach (var (tool, age) in new[] { (ExecTool.Name, 2), ("file_read", 1) })
+                    {
+                        await using var earlier = new NpgsqlCommand("""
+                            WITH r AS (INSERT INTO runs (id, owner_user_id, conversation_id, status, created_at, completed_at)
+                                VALUES (gen_random_uuid(), @owner, @conversation, 'succeeded', clock_timestamp() - make_interval(hours => @age), clock_timestamp()) RETURNING id)
+                            INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id, provider_turn_id, provider_tool_name, provider_arguments_json, command, status, exit_code, requested_at, started_at, completed_at)
+                            SELECT gen_random_uuid(), @owner, @agent, @conversation, r.id, 1, 1, 'call', gen_random_uuid(), @tool, '{}', 'x', 'succeeded', 0, now(), now(), now() FROM r;
+                            """, connection);
+                        earlier.Parameters.AddWithValue("owner", fixture.UserId);
+                        earlier.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                        earlier.Parameters.AddWithValue("agent", claim.AgentId);
+                        earlier.Parameters.AddWithValue("age", age);
+                        earlier.Parameters.AddWithValue("tool", tool);
+                        await earlier.ExecuteNonQueryAsync();
+                        // Only the last turn counts: the file read a turn later needs no environment.
+                        Assert.Equal(tool == ExecTool.Name, await RunWorker.LastTurnUsedRuntimeAsync(fixture.ConnectionString, claim, CancellationToken.None));
+                    }
+                }
+
+                var owners = new TestOwnerRuntimes();
+                var executor = new DelegateTurnExecutor(async (_, request, _) =>
+                {
+                    await request.ToolCallStartedCallback!(new("read", "file_read"));
+                    Assert.Equal(0, owners.StartsAhead);
+                    await request.ToolCallStartedCallback!(new("command", ExecTool.Name));
+                    Assert.Equal(1, owners.StartsAhead);
+                    return new HarnessTurnResult(null, null, "done", null, [], new HarnessTurnUsage(100, 3, null), HarnessFinishReason.Completed);
+                });
+                await RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString, Workspace(fixture), claim, executor,
+                    new RuntimeStatusPromptMetrics(), ProviderCapabilities.Chat | ProviderCapabilities.DeferredToolExecution,
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(10), ownerRuntimes: owners);
+                Assert.Equal(1, owners.StartsAhead);
+                Assert.Equal(0, owners.AcquireAttempts);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
         public async Task RolledBackTerminalCommitDoesNotWakeVoice()
         {
             var fixture = await CreateFixture();

@@ -37,6 +37,11 @@ internal interface IOwnerRuntimes
     /// </summary>
     Task<OwnerRuntimeLease> AcquireIfRunningAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
         TryRunning(owner) is null ? throw OwnerRuntimeUnavailableException.NotRunning() : AcquireAsync(owner, purpose, cancellationToken);
+    /// <summary>
+    /// Starts the Pod for work that will most likely need it, so that the work finds it ready. Holds nothing and reports nothing: the work
+    /// acquires it as always, joins this start if it still runs, and gets any failure itself. Never takes the last free slot.
+    /// </summary>
+    Task StartAheadAsync(Guid owner) => Task.CompletedTask;
     IExecRuntime? TryRunning(Guid owner);
     INativeWorkerClient? TryRunningNative(Guid owner);
     /// <summary>
@@ -298,12 +303,24 @@ internal sealed class OwnerRuntimeCoordinator(
     }
 
     public Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
-        AcquireAsync(owner, start: true, cancellationToken);
+        AcquireAsync(owner, settings.MaximumActivePods, cancellationToken);
 
     public Task<OwnerRuntimeLease> AcquireIfRunningAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
-        AcquireAsync(owner, start: false, cancellationToken);
+        AcquireAsync(owner, startWithin: null, cancellationToken);
 
-    private async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, bool start, CancellationToken cancellationToken)
+    // On the server's lifetime: other work may have joined this start, so a run that is stopped must not cancel it.
+    public async Task StartAheadAsync(Guid owner)
+    {
+        if (TryRunning(owner) is not null) return;
+        try { await using var lease = await AcquireAsync(owner, settings.MaximumActivePods - 1, _closing.Token); }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            if (logger.IsEnabled(LogLevel.Debug)) logger.LogDebug(exception, "An execution environment was not started ahead of its work");
+        }
+    }
+
+    // `startWithin`: starts a stopped Pod while fewer than that many of other owners are live. Null never starts one.
+    private async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, int? startWithin, CancellationToken cancellationToken)
     {
         await WaitForReconciliationAsync(cancellationToken);
         var entry = EntryFor(owner);
@@ -328,7 +345,7 @@ internal sealed class OwnerRuntimeCoordinator(
                 await RequireNoUnclaimedPodsAsync(entry, deadline.Token);
                 // Under the gate the idle drain also takes, so a lease taken here holds a Pod the drain has not begun to stop.
                 var connection = entry.Connection
-                    ?? (start ? await StartAsync(entry, deadline.Token) : throw OwnerRuntimeUnavailableException.NotRunning());
+                    ?? (startWithin is { } maximum ? await StartAsync(entry, maximum, deadline.Token) : throw OwnerRuntimeUnavailableException.NotRunning());
                 Interlocked.Increment(ref entry.Leases);
                 Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
                 return new OwnerRuntimeLease(owner, entry.Generation, connection.Execution, connection.Native, () =>
@@ -665,7 +682,7 @@ internal sealed class OwnerRuntimeCoordinator(
         }
     }
 
-    private async Task<OwnerRuntimeConnection> StartAsync(Entry entry, CancellationToken cancellationToken)
+    private async Task<OwnerRuntimeConnection> StartAsync(Entry entry, int maximumActivePods, CancellationToken cancellationToken)
     {
         var owner = entry.Owner;
         await SettlePreviousGenerationAsync(entry, cancellationToken);
@@ -674,7 +691,7 @@ internal sealed class OwnerRuntimeCoordinator(
         var generation = Guid.NewGuid();
         var podName = OwnerRuntimeSettings.PodName(owner, generation);
         var deadline = timeProvider.GetUtcNow() + settings.StartupDeadline;
-        if (await store.ElectStartAsync(owner, generation, podName, settings.MaximumActivePods, deadline, cancellationToken) is null)
+        if (await store.ElectStartAsync(owner, generation, podName, maximumActivePods, deadline, cancellationToken) is null)
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity,
                 "Every execution slot is in use. Try again when another environment has stopped.");
         OwnerRuntimeConnection? connection = null;

@@ -146,7 +146,7 @@ internal sealed class RunWorker(
             using var place = claimedPlace;
             var claim = execution.Claim;
             pauses?.Claimed(claim.Id);
-            // Lazy: acquired by the run's first tool that needs the runtime, kept until its resources close.
+            // Lazy: acquired by the run's first tool that needs the runtime, kept until its resources close. The Pod itself may start ahead of it.
             var runtime = new RetainedExecRuntime(ownerRuntimes, claim.OwnerUserId, OwnerRuntimePurpose.Run, execution.Identity.ForegroundScopeId);
             var paused = false;
 
@@ -182,6 +182,7 @@ internal sealed class RunWorker(
                     ? steeringCoordinator.Register(claim.Id)
                     : null;
                 conversationWakeSignal.Signal();
+                _ = StartRuntimeAheadAsync(claim, providerDescriptor.Supports(ProviderCapabilities.NativeContinuation));
                 if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
                     throw new InvalidOperationException(
                         "Assistant delta stream could not start for the active run.");
@@ -315,6 +316,49 @@ internal sealed class RunWorker(
 
     // paused: the run waits for its provider. Its interactive sessions close and its owner-Pod lease is released (a pause
     // can last hours, and neither survives a restart), but it has not ended: no turn commit and no subagent settlement.
+    // The tools whose work runs in the owner's execution environment.
+    private static readonly string[] RuntimeTools =
+    [
+        ExecTool.Name, ExecInteractiveTool.Name, PlaywrightPageTool.Name, PlaywrightPageTool.ActName, PlaywrightPageTool.InspectName,
+        GitTools.InspectName, GitTools.CheckpointName, GitTools.SyncName
+    ];
+
+    // A stopped environment takes seconds to start. A turn that will most likely need it has it started beside its own preparation:
+    // one whose provider runs there, or whose conversation used it in its last turn. Nothing waits for this.
+    private async Task StartRuntimeAheadAsync(RunClaim claim, bool providerRunsThere)
+    {
+        if (ownerRuntimes.TryRunning(claim.OwnerUserId) is not null) return;
+        try
+        {
+            if (providerRunsThere || await LastTurnUsedRuntimeAsync(_connectionString, claim, CancellationToken.None))
+                await ownerRuntimes.StartAheadAsync(claim.OwnerUserId);
+        }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            if (logger.IsEnabled(LogLevel.Debug)) logger.LogDebug(exception, "Run {RunId}: its last turn's tools could not be read", claim.Id);
+        }
+    }
+
+    internal static async Task<bool> LastTurnUsedRuntimeAsync(string connectionString, RunClaim claim, CancellationToken cancellationToken)
+    {
+        // Its commands go to a device unless a call says otherwise.
+        if (claim.CommandNodeId is not null) return false;
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1 FROM tool_executions
+                WHERE provider_tool_name = ANY(@tools) AND run_id = (
+                    SELECT id FROM runs
+                    WHERE owner_user_id = @owner AND conversation_id = @conversation AND id <> @run
+                    ORDER BY created_at DESC, id DESC LIMIT 1));
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("tools", RuntimeTools);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("run", claim.Id);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
     // Server shutdown (stoppingToken cancelled) closes the run's scope too, within ShutdownScopeCloseBudget, and leaves the
     // rest to the next start: the turn commit and a subagent's settlement would only fail on the cancelled token (the resumed
     // turn commits the worktree, and startup recovery settles subagents), and a failure here would record a cleanup failure.
@@ -1658,6 +1702,9 @@ internal sealed class RunWorker(
                         {
                             ProviderResultContract.ValidateToolCallStart(call);
                             toolCallStarted = true;
+                            // The call's arguments are still being written, which leaves time to start the environment it needs.
+                            if (claim.CommandNodeId is null && RuntimeTools.Contains(call.Name))
+                                _ = ownerRuntimes?.StartAheadAsync(claim.OwnerUserId);
                             deltaBroadcaster?.PublishToolCallStarted(
                                 claim.OwnerUserId, claim.ConversationId, claim.Id, call);
                             activityTracker?.ProviderProgress(claim.Id);

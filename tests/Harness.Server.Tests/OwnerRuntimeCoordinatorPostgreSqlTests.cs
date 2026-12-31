@@ -1043,6 +1043,44 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
     }
 
     [PostgreSqlFact]
+    public async Task AStartAheadIsTheOneItsWorkJoinsAndHoldsNothing()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        fixture.Pods.CreateGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ahead = fixture.Coordinator.StartAheadAsync(owner);
+        var work = fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        fixture.Pods.CreateGate.TrySetResult();
+        await ahead;
+        await (await work).DisposeAsync();
+        await fixture.Coordinator.StartAheadAsync(owner);
+        Assert.Equal(1, fixture.Pods.Creates);
+
+        // It pins nothing, so the idle stop still comes.
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Null(fixture.Coordinator.TryRunning(owner));
+    }
+
+    [PostgreSqlFact]
+    public async Task AStartAheadLeavesTheLastSlotToWorkThatWaitsAndItsFailureToTheWork()
+    {
+        await using var fixture = await StartAsync(maximumActivePods: 2);
+        var first = await fixture.OwnerAsync();
+        var second = await fixture.OwnerAsync();
+        await fixture.Coordinator.StartAheadAsync(first);
+        Assert.NotNull(fixture.Coordinator.TryRunning(first));
+        await fixture.Coordinator.StartAheadAsync(second);
+        Assert.Null(fixture.Coordinator.TryRunning(second));
+        Assert.Equal(1, fixture.Pods.Creates);
+
+        fixture.Pods.FailPolicy = true;
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(second, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.NotEqual(OwnerRuntimeUnavailableException.Capacity, refused.Code);
+    }
+
+    [PostgreSqlFact]
     public async Task ThePodComesUpForItsOwnerWithTheirAllowlist()
     {
         await using var fixture = await StartAsync();
