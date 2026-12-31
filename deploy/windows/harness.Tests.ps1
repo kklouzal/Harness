@@ -310,7 +310,7 @@ Describe 'the commands' {
         }
         It 'asks before it updates WSL, and leaves a newer one alone' {
             $Pc.Wsl = '2.5.9.0'; $script:Unattended = $false; $Pc.Typed = 'no'
-            $script:Setting = [pscustomobject]@{ Name = 'harness.local'; Admin = 'admin'; MemoryGB = 8; Folder = $Linux; Key = ''; Trust = $false; Certificate = ''; Done = $false }; Save-Setting
+            $script:Setting = [pscustomobject]@{ Name = 'harness.local'; Admin = 'admin'; MemoryGB = 8; Folder = $Linux; Key = ''; Trust = $false; Forwarded = ''; Certificate = ''; Done = $false }; Save-Setting
             Invoke-Test 'install' | Should -Be 1; $Pc.Calls | Should -Not -Contain 'install WSL'
             $Pc.Wsl = '3.1.0.0'
             Invoke-Test 'install' | Should -Be 0; $Pc.Calls | Should -Not -Contain 'install WSL'
@@ -475,6 +475,12 @@ Describe 'the commands' {
             $Pc.Typed = 'delete'; $Pc.Forward['80'] = '10.0.0.9/80'; $Pc.Trusted += $Second.Thumbprint
             Invoke-Test 'uninstall' | Should -Be 0
             $Pc.Forward.Keys | Should -Be '80'; $Pc.Trusted | Should -Be $Second.Thumbprint
+        }
+        It 'takes the forwarding back when Linux does not start any more' {
+            Mock Get-Date { $script:Clock = $Clock.AddMinutes(5); $Clock }; $script:Clock = [datetime]'2026-01-01'
+            $Pc.Tasks[$LinuxTask] = 'Ready'; Remove-Item (Join-Path $Linux 'address'); $Pc.Refuse = 'linux'; $Pc.Typed = 'delete'
+            Invoke-Test 'uninstall' | Should -Be 0
+            $Said | Should -Match 'No backup was saved'; $Pc.Forward.Count | Should -Be 0; $Pc.Account | Should -BeNullOrEmpty
         }
         It 'cleans up an install that got no further than the restart' {
             Reset-Computer; $Pc.Typed = 'delete'; $Pc.Certificate = $First; $Pc.Feature = 'Disabled'

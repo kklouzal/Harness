@@ -9,7 +9,7 @@ Install-Harness.bat starts it with a double click. docs/install-windows.md is th
 
 What it keeps on this computer, in C:\Program Files\Harness:
   bin\harness.cmd, harness.ps1   the command itself
-  settings.json                  the choices made at install, and the certificate to take back at uninstall
+  settings.json                  the choices made at install, and what to take back at uninstall
   private\                       Administrators only: the SSH key to Harness's Linux
   linux\                         Administrators and Harness's account only: Linux's disk, and what its last start said
   backups\                       Administrators only: backups copied out of Linux; they hold keys
@@ -703,6 +703,7 @@ function Get-Forward([int]$Port) {
 
 # This computer passes what arrives on Harness's ports on to Linux, on home and work networks, and answers for Harness's name.
 function Sync-Network {
+    if ($script:Setting.Forwarded -ne $script:Address) { $script:Setting.Forwarded = $script:Address; Save-Setting } # for the uninstall
     foreach ($port in $Ports) {
         if ((Get-Forward $port) -eq "$script:Address/$port") { continue }
         $added = Invoke-Program $Netsh @('interface', 'portproxy', 'add', 'v4tov4', 'listenaddress=0.0.0.0', "listenport=$port", "connectaddress=$script:Address", "connectport=$port")
@@ -883,7 +884,7 @@ function Initialize-Setting($Option) {
     # Closed to others now, and still empty then: what lies in it later is used without another look.
     Protect-Folder $folder
     if ($Option.DiskFolder) { [void](Get-LinuxFolder $folder) }
-    $script:Setting = [pscustomobject]@{ Name = $name; Admin = $admin; MemoryGB = $memory; Folder = $folder; Key = ''; Trust = $trust; Certificate = ''; Done = $false }
+    $script:Setting = [pscustomobject]@{ Name = $name; Admin = $admin; MemoryGB = $memory; Folder = $folder; Key = ''; Trust = $trust; Forwarded = ''; Certificate = ''; Done = $false }
     Save-Setting
 }
 
@@ -1158,7 +1159,7 @@ function Invoke-Uninstall {
     finally { if ($script:ServerStopped -and -not $confirmed) { Resume-Server } } # also after Ctrl+C
     Show-Step 'Removing Harness'
     foreach ($port in $Ports) {
-        if ($script:Address -and (Get-Forward $port) -eq "$script:Address/$port") { [void](Invoke-Program $Netsh @('interface', 'portproxy', 'delete', 'v4tov4', 'listenaddress=0.0.0.0', "listenport=$port")) }
+        if ((Get-Forward $port) -eq "$($script:Setting.Forwarded)/$port") { [void](Invoke-Program $Netsh @('interface', 'portproxy', 'delete', 'v4tov4', 'listenaddress=0.0.0.0', "listenport=$port")) }
     }
     Get-NetFirewallRule -Group $RuleGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     foreach ($task in $NameTask, $SetupTask) { if (Get-TaskState $task) { Stop-ScheduledTask -TaskName $task; Unregister-ScheduledTask -TaskName $task -Confirm:$false } }
