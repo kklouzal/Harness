@@ -558,10 +558,14 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 var requests = new List<JsonElement>();
                 var cuts = 1;
+                using var textWake = new ChannelTransportWakeSignal();
+                using var voiceWake = new ChannelVoiceOutboxWakeSignal(textWake);
                 using var client = new HttpClient(new StubHandler(async request =>
                 {
                     using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
                     requests.Add(body.RootElement.Clone());
+                    // The kept part is a message of its own in a channel, sent while the rest is written.
+                    if (requests.Count == 2) Assert.True(await textWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
                     return Sse(HttpStatusCode.OK, requests.Count <= cuts
                         ? LengthStream($"Part {requests.Count}.")
                         : TextStream("and the end."));
@@ -570,7 +574,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var workspace = Workspace(fixture);
                 await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
                     await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp), providerTurnExecutor: executor,
-                    providerPromptMetrics: metrics, providerDisplayName: label);
+                    providerPromptMetrics: metrics, providerDisplayName: label, voiceOutboxWakeSignal: voiceWake);
 
                 Assert.Equal(2, requests.Count);
                 var second = RequestMessages(requests[1]);

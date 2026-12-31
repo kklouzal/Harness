@@ -37,6 +37,11 @@ internal interface IOwnerRuntimes
     /// </summary>
     Task<OwnerRuntimeLease> AcquireIfRunningAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
         TryRunning(owner) is null ? throw OwnerRuntimeUnavailableException.NotRunning() : AcquireAsync(owner, purpose, cancellationToken);
+    /// <summary>
+    /// Starts the Pod for work that will most likely need it, so that the work finds it ready. Holds nothing and reports nothing: the work
+    /// acquires it as always, joins this start if it still runs, and gets any failure itself. Never takes the last free slot.
+    /// </summary>
+    Task StartAheadAsync(Guid owner) => Task.CompletedTask;
     IExecRuntime? TryRunning(Guid owner);
     INativeWorkerClient? TryRunningNative(Guid owner);
     /// <summary>
@@ -158,6 +163,9 @@ internal sealed class OwnerRuntimeCoordinator(
         internal string? AppliedAllowlist;
         // In memory by design: a restarted server deletes every sign-in Pod, since no row claims one. Set under Gate, cleared once its end is proved.
         internal volatile SignInPod? SignIn;
+        internal int StartingAhead;
+        // Why the last start ahead failed, until work is told or its remains are gone. Under Gate.
+        internal OwnerRuntimeUnavailableException? AheadFailure;
     }
 
     // One owner's Claude sign-in Pod. Not a generation: it has no row, holds no slot of MaximumActivePods, and recovery never sees it.
@@ -298,12 +306,26 @@ internal sealed class OwnerRuntimeCoordinator(
     }
 
     public Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
-        AcquireAsync(owner, start: true, cancellationToken);
+        AcquireAsync(owner, start: true, ahead: false, cancellationToken);
 
     public Task<OwnerRuntimeLease> AcquireIfRunningAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
-        AcquireAsync(owner, start: false, cancellationToken);
+        AcquireAsync(owner, start: false, ahead: false, cancellationToken);
 
-    private async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, bool start, CancellationToken cancellationToken)
+    // On the server's lifetime: other work may have joined this start, so a run that is stopped must not cancel it.
+    public async Task StartAheadAsync(Guid owner)
+    {
+        var entry = EntryFor(owner);
+        // One at a time: each call a model writes asks for it, and every request more would take a place of the work that waits.
+        if (entry.Connection is not null || Interlocked.Exchange(ref entry.StartingAhead, 1) != 0) return;
+        try { await using var lease = await AcquireAsync(owner, start: true, ahead: true, _closing.Token); }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            if (logger.IsEnabled(LogLevel.Debug)) logger.LogDebug(exception, "An execution environment was not started ahead of its work");
+        }
+        finally { Volatile.Write(ref entry.StartingAhead, 0); }
+    }
+
+    private async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, bool start, bool ahead, CancellationToken cancellationToken)
     {
         await WaitForReconciliationAsync(cancellationToken);
         var entry = EntryFor(owner);
@@ -328,7 +350,7 @@ internal sealed class OwnerRuntimeCoordinator(
                 await RequireNoUnclaimedPodsAsync(entry, deadline.Token);
                 // Under the gate the idle drain also takes, so a lease taken here holds a Pod the drain has not begun to stop.
                 var connection = entry.Connection
-                    ?? (start ? await StartAsync(entry, deadline.Token) : throw OwnerRuntimeUnavailableException.NotRunning());
+                    ?? (start ? await StartAsync(entry, ahead, deadline.Token) : throw OwnerRuntimeUnavailableException.NotRunning());
                 Interlocked.Increment(ref entry.Leases);
                 Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
                 return new OwnerRuntimeLease(owner, entry.Generation, connection.Execution, connection.Native, () =>
@@ -665,16 +687,24 @@ internal sealed class OwnerRuntimeCoordinator(
         }
     }
 
-    private async Task<OwnerRuntimeConnection> StartAsync(Entry entry, CancellationToken cancellationToken)
+    private async Task<OwnerRuntimeConnection> StartAsync(Entry entry, bool ahead, CancellationToken cancellationToken)
     {
         var owner = entry.Owner;
-        await SettlePreviousGenerationAsync(entry, cancellationToken);
+        try { await SettlePreviousGenerationAsync(entry, cancellationToken); }
+        catch (OwnerRuntimeUnavailableException) when (!ahead && entry.AheadFailure is not null)
+        {
+            // What blocks is a start ahead that failed. Its work is told why and that another try can help, as if the start had been its own.
+            var untold = entry.AheadFailure;
+            entry.AheadFailure = null;
+            throw untold;
+        }
+        entry.AheadFailure = null;
         files.PrepareOwner(owner);
         var allowlist = await AccountDirectory.NetworkAllowlistAsync(ConnectionString, owner, cancellationToken);
         var generation = Guid.NewGuid();
         var podName = OwnerRuntimeSettings.PodName(owner, generation);
         var deadline = timeProvider.GetUtcNow() + settings.StartupDeadline;
-        if (await store.ElectStartAsync(owner, generation, podName, settings.MaximumActivePods, deadline, cancellationToken) is null)
+        if (await store.ElectStartAsync(owner, generation, podName, settings.MaximumActivePods - (ahead ? 1 : 0), deadline, cancellationToken) is null)
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity,
                 "Every execution slot is in use. Try again when another environment has stopped.");
         OwnerRuntimeConnection? connection = null;
@@ -703,11 +733,13 @@ internal sealed class OwnerRuntimeCoordinator(
             var cancelled = exception is OperationCanceledException && cancellationToken.IsCancellationRequested;
             await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null,
                 cancelled ? "start_cancelled" : "start_failed", null, CancellationToken.None);
+            var failure = cancelled ? NotInTime() : exception as OwnerRuntimeUnavailableException ?? new OwnerRuntimeUnavailableException(
+                OwnerRuntimeUnavailableException.StartFailed, "The execution environment did not start.");
+            if (ahead) entry.AheadFailure = failure;
             if (cancelled) throw;
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(exception, "Owner runtime start failed for generation {Generation}", generation);
-            throw exception as OwnerRuntimeUnavailableException ?? new OwnerRuntimeUnavailableException(
-                OwnerRuntimeUnavailableException.StartFailed, "The execution environment did not start.");
+            throw failure;
         }
     }
 

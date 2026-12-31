@@ -1,6 +1,6 @@
 /// <summary>
 /// A run's hold on its owner's execution environment (spec 13.3). Nothing happens until the run first needs
-/// the runtime, so a run with no shell, PTY or browser work starts no Pod. From then on the lease is kept
+/// the runtime, so a run with no shell, PTY or browser work holds no Pod. From then on the lease is kept
 /// across the gaps between tool calls, so its browser and PTY state outlive them, and is released once the
 /// run's resources are closed. Waiting for a cold start spends none of a tool's own timeout: each timeout
 /// starts when the call reaches the runtime.

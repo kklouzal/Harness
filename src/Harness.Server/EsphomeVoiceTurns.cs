@@ -159,14 +159,27 @@ internal sealed class EsphomeVoiceTurns(
         return await command.ExecuteScalarAsync(token) is true;
     }
 
-    private async Task<string?> WaitForReplyAsync(EsphomeVoiceRegistration device, Guid run, CancellationToken token)
+    internal TimeSpan ReplyPoll { get; init; } = TimeSpan.FromMilliseconds(500);
+
+    // The run's end is announced to the conversation's subscribers after its commit; the poll covers what is not.
+    internal async Task<string?> WaitForReplyAsync(EsphomeVoiceRegistration device, Guid run, CancellationToken token)
     {
+        using var changes = deltas.Subscribe(device.OwnerUserId, device.ConversationId);
         while (true)
         {
+            // Taken before the read: a change committed after it ends the wait below.
+            changes?.DurableStateChanges.TryRead(out _);
             var result = await ReadRunAsync(device.OwnerUserId, run, token);
             if (result.Status == "succeeded") return result.Text;
             if (result.Status is not ("queued" or "running")) return null;
-            await Task.Delay(TimeSpan.FromMilliseconds(500), token);
+            using var poll = CancellationTokenSource.CreateLinkedTokenSource(token);
+            poll.CancelAfter(ReplyPoll);
+            try
+            {
+                if (changes is null || !await changes.DurableStateChanges.WaitToReadAsync(poll.Token))
+                    await Task.Delay(Timeout.Infinite, poll.Token);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
         }
     }
 

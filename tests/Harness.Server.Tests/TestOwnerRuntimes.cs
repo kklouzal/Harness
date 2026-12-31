@@ -42,6 +42,14 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
         }));
     }
 
+    internal int StartsAhead => Volatile.Read(ref _startsAhead);
+    private int _startsAhead;
+    public Task StartAheadAsync(Guid owner)
+    {
+        Interlocked.Increment(ref _startsAhead);
+        return Task.CompletedTask;
+    }
+
     /// <summary>The environment stopped: nothing is running, and an acquisition would have to start it.</summary>
     internal bool Stopped { get; set; }
     public IExecRuntime? TryRunning(Guid owner) => Stopped ? null : runtime;

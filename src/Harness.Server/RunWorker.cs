@@ -146,7 +146,7 @@ internal sealed class RunWorker(
             using var place = claimedPlace;
             var claim = execution.Claim;
             pauses?.Claimed(claim.Id);
-            // Lazy: acquired by the run's first tool that needs the runtime, kept until its resources close.
+            // Lazy: acquired by the run's first tool that needs the runtime, kept until its resources close. The Pod itself may start ahead of it.
             var runtime = new RetainedExecRuntime(ownerRuntimes, claim.OwnerUserId, OwnerRuntimePurpose.Run, execution.Identity.ForegroundScopeId);
             var paused = false;
 
@@ -182,6 +182,7 @@ internal sealed class RunWorker(
                     ? steeringCoordinator.Register(claim.Id)
                     : null;
                 conversationWakeSignal.Signal();
+                _ = StartRuntimeAheadAsync(claim, providerDescriptor.Supports(ProviderCapabilities.NativeContinuation));
                 if (!deltaBroadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id))
                     throw new InvalidOperationException(
                         "Assistant delta stream could not start for the active run.");
@@ -313,6 +314,49 @@ internal sealed class RunWorker(
         finally { _search.Release(); }
     }
 
+    // The tools whose work runs in the owner's execution environment, or for ssh goes out from it.
+    private static readonly string[] RuntimeTools =
+    [
+        ExecTool.Name, ExecInteractiveTool.Name, PlaywrightPageTool.Name, PlaywrightPageTool.ActName, PlaywrightPageTool.InspectName,
+        GitTools.InspectName, GitTools.CheckpointName, GitTools.SyncName, SshTool.Name, LanguageTools.DiagnosticsName, LanguageTools.NavigateName
+    ];
+
+    // A stopped environment takes seconds to start. A turn that will most likely need it has it started beside its own preparation:
+    // one whose provider runs there, or whose conversation used it in its last turn. Nothing waits for this.
+    private async Task StartRuntimeAheadAsync(RunClaim claim, bool providerRunsThere)
+    {
+        if (ownerRuntimes.TryRunning(claim.OwnerUserId) is not null) return;
+        try
+        {
+            if (providerRunsThere || await LastTurnUsedRuntimeAsync(_connectionString, claim, CancellationToken.None))
+                await ownerRuntimes.StartAheadAsync(claim.OwnerUserId);
+        }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            if (logger.IsEnabled(LogLevel.Debug)) logger.LogDebug(exception, "Run {RunId}: its last turn's tools could not be read", claim.Id);
+        }
+    }
+
+    internal static async Task<bool> LastTurnUsedRuntimeAsync(string connectionString, RunClaim claim, CancellationToken cancellationToken)
+    {
+        // Its commands go to a device unless a call says otherwise.
+        if (claim.CommandNodeId is not null) return false;
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1 FROM tool_executions
+                WHERE provider_tool_name = ANY(@tools) AND run_id = (
+                    SELECT id FROM runs
+                    WHERE owner_user_id = @owner AND conversation_id = @conversation AND id <> @run
+                    ORDER BY created_at DESC, id DESC LIMIT 1));
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("tools", RuntimeTools);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("run", claim.Id);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
     // paused: the run waits for its provider. Its interactive sessions close and its owner-Pod lease is released (a pause
     // can last hours, and neither survives a restart), but it has not ended: no turn commit and no subagent settlement.
     // Server shutdown (stoppingToken cancelled) closes the run's scope too, within ShutdownScopeCloseBudget, and leaves the
@@ -403,7 +447,7 @@ internal sealed class RunWorker(
         wakeSignal.Signal();
         cronJobWakeSignal.Signal();
         conversationWakeSignal.Signal();
-        voiceWakeSignal.Signal();
+        voiceWakeSignal.RunCommitted();
         if (logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Run {RunId} ended while paused for provider {ProviderId}; its end was settled", run.Id, run.ProviderId);
     }
@@ -649,7 +693,7 @@ internal sealed class RunWorker(
         }
         await transaction.CommitAsync(cancellationToken);
         // Failure, tool outcomes, continuation invalidation and recovery wake commit together.
-        voiceOutboxWakeSignal?.Signal();
+        voiceOutboxWakeSignal?.RunCommitted();
         foreach (var conversationId in changed)
             deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
     }
@@ -1658,6 +1702,9 @@ internal sealed class RunWorker(
                         {
                             ProviderResultContract.ValidateToolCallStart(call);
                             toolCallStarted = true;
+                            // The call's arguments are still being written, which leaves time to start the environment it needs.
+                            if (claim.CommandNodeId is null && RuntimeTools.Contains(call.Name))
+                                _ = ownerRuntimes?.StartAheadAsync(claim.OwnerUserId);
                             deltaBroadcaster?.PublishToolCallStarted(
                                 claim.OwnerUserId, claim.ConversationId, claim.Id, call);
                             activityTracker?.ProviderProgress(claim.Id);
@@ -1979,6 +2026,7 @@ internal sealed class RunWorker(
                     deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id,
                         kept: nonterminalNotice == OutputLimitContinuation.Notice);
                     deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                    voiceOutboxWakeSignal?.RunCommitted();
                     messages.Add(HarnessMessage.Assistant(turn.AssistantContent, reasoningContent:
                         replayPolicy == ProviderReasoningReplayPolicy.Unknown
                             || string.IsNullOrWhiteSpace(turn.ReasoningContent) ? null : turn.ReasoningContent)
@@ -2053,6 +2101,8 @@ internal sealed class RunWorker(
                 claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
+            // Its text is a message of its own in a text channel, sent while the tools run.
+            if (assistantSequence is not null) voiceOutboxWakeSignal?.RunCommitted();
             // The final step's calls are durable failed receipts; nothing runs.
             if (final is not null)
                 throw await FinalReplyFailureAsync(connectionString, claim, final, final.ToolCallsFailure(
@@ -2621,6 +2671,7 @@ internal sealed class RunWorker(
                         if (assistant is not null) completedAssistantContent = assistant.Content;
                         deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
                         deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                        if (assistant is not null) voiceOutboxWakeSignal?.RunCommitted();
                         return true;
                     }
                     finally { callbackGate.Release(); }
@@ -2702,6 +2753,7 @@ internal sealed class RunWorker(
                         claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
+                    if (precedingOutput.Any(item => !item.Reasoning)) voiceOutboxWakeSignal?.RunCommitted();
 
                     if (parsedCall.ArgumentError is not null)
                     {
@@ -5516,7 +5568,7 @@ internal sealed class RunWorker(
         }
         if (finalReply) await ConversationGoals.FinishTurnAsync(connection, transaction, claim, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        voiceOutboxWakeSignal?.Signal();
+        voiceOutboxWakeSignal?.RunCommitted();
     }
 
     // A completed provider call supplies a cumulative boundary; intermediate inline
@@ -6115,7 +6167,7 @@ internal sealed class RunWorker(
         await transaction.CommitAsync(cancellationToken);
         // The invalidation is deliberately after CommitAsync: an SSE reload must never
         // observe an event before the terminal state represented by that event is visible.
-        voiceOutboxWakeSignal?.Signal();
+        voiceOutboxWakeSignal?.RunCommitted();
         if (conversationId is Guid conversation)
             deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversation);
     }
@@ -7252,7 +7304,7 @@ internal sealed class RunWorker(
         if (finalReply) await ConversationGoals.FinishTurnAsync(connection, transaction, claim, cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);
-        voiceOutboxWakeSignal?.Signal();
+        voiceOutboxWakeSignal?.RunCommitted();
     }
 
     private static async Task AttachPendingAssistantFilesAsync(
@@ -7562,7 +7614,7 @@ internal sealed class RunWorker(
     }
 
     // Runs a wave with at most `limit` calls at once; a call with an argument error runs nothing (null result).
-    // Web Search (one network lane) and web_fetch (WebFetchService.MaximumConcurrent) queue their calls inside
+    // Web Search (as many as the provider takes at once) and web_fetch (WebFetchService.MaximumConcurrent) queue their calls inside
     // each call's own deadline, and memory_search embeds its query within a 2 s budget. Run serially, no call of
     // this run queued behind its siblings there, so siblings beyond those lanes wait here instead, before their
     // deadline starts. Calls are admitted in call order: a running call waits only on earlier calls (its lane, or
@@ -7572,7 +7624,7 @@ internal sealed class RunWorker(
         int limit, CancellationToken cancellationToken)
     {
         using var slots = new SemaphoreSlim(limit, limit);
-        using var searchLane = new SemaphoreSlim(1, 1);
+        var searches = new List<Task>();
         using var memoryLane = new SemaphoreSlim(1, 1);
         using var fetchLanes = new SemaphoreSlim(WebFetchService.MaximumConcurrent, WebFetchService.MaximumConcurrent);
         var order = new InstructionDeliveryOrder(wave.Where(call => call.ArgumentError is null
@@ -7584,7 +7636,10 @@ internal sealed class RunWorker(
         {
             var call = wave[index];
             if (call.ArgumentError is not null) continue;
-            var lane = call.WebSearch is not null ? searchLane : call.WebFetch is not null ? fetchLanes : call.Search is not null ? memoryLane : null;
+            // Not a lane of fixed width: the first answer tells how many searches the provider takes at once.
+            while (call.WebSearch is not null && searches.Count >= (context.WebSearch?.ConcurrentRequests ?? 1))
+                searches.Remove(await Task.WhenAny(searches));
+            var lane = call.WebFetch is not null ? fetchLanes : call.Search is not null ? memoryLane : null;
             // Not cancellable: a cancelled run's running calls end promptly and free what is awaited here.
             if (lane is not null) await lane.WaitAsync(CancellationToken.None);
             await slots.WaitAsync(CancellationToken.None);
@@ -7596,6 +7651,7 @@ internal sealed class RunWorker(
             }
             var slot = index;
             running.Add(RunAsync(call, lane, slot));
+            if (call.WebSearch is not null) searches.Add(running[^1]);
         }
         await Task.WhenAll(running);
         cancellationToken.ThrowIfCancellationRequested();
