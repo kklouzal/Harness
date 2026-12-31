@@ -10,15 +10,13 @@ internal static class DatabaseConnections
     // rows, so compiling one costs more than running it, and an index read costs about what a sequential one does.
     internal const string SessionOptions = "-c jit=off -c random_page_cost=1.1";
 
-    // A returned connection is not reset: every owner, lock and setting the server uses ends with its transaction
-    // (OwnerTransaction), and the one connection that listens is not pooled (CommittedNoticeListener). The reset cost seven
-    // statements for each use of a connection and threw away the plans that triggers and policies had cached.
-    // A statement a connection runs again is prepared there, so the often repeated ones are planned once.
+    // A statement a connection runs again is prepared there, so the often repeated ones are planned once. Npgsql's reset of a
+    // returned connection keeps them. It stays on: it costs about 0.04 ms a use, and it is what keeps a setting, lock or
+    // subscription that code forgets to end from reaching the next account.
     // The pool stays below the 97 connections PostgreSQL gives a plain login by default, with room for those outside it: a
     // request at the limit then waits for one that is returned, where the server would refuse it.
     private static readonly (string Key, string Value)[] Defaults =
-        [("No Reset On Close", "true"), ("Max Auto Prepare", "128"), ("Auto Prepare Min Usages", "3"),
-         ("Maximum Pool Size", "90")];
+        [("Max Auto Prepare", "128"), ("Auto Prepare Min Usages", "3"), ("Maximum Pool Size", "90")];
 
     private sealed record Resolved(string Configured, string? Role, string Value);
     // The server has one connection string: the last answer is the answer.

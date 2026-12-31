@@ -1,11 +1,10 @@
-using System.Text.RegularExpressions;
 using Npgsql;
 using Xunit;
 
 namespace Harness.Server.Tests;
 
-/// <summary>What every connection of the server gets, and the rule that lets it skip the reset (DatabaseConnections).</summary>
-public sealed partial class DatabaseConnectionsTests
+/// <summary>What every connection of the server gets (DatabaseConnections).</summary>
+public sealed class DatabaseConnectionsTests
 {
     private const string Plain = "Host=db.invalid;Database=harness;Username=harness";
 
@@ -13,7 +12,7 @@ public sealed partial class DatabaseConnectionsTests
     public void AnOrdinaryConnectionStringGetsTheDefaults()
     {
         var resolved = new NpgsqlConnectionStringBuilder(DatabaseConnections.Resolve(Plain, null));
-        Assert.True(resolved.NoResetOnClose);
+        Assert.False(resolved.NoResetOnClose);
         Assert.Equal(128, resolved.MaxAutoPrepare);
         Assert.Equal(3, resolved.AutoPrepareMinUsages);
         Assert.Equal(90, resolved.MaxPoolSize);
@@ -27,8 +26,7 @@ public sealed partial class DatabaseConnectionsTests
     public void WhatTheOperatorWroteWins()
     {
         var resolved = new NpgsqlConnectionStringBuilder(DatabaseConnections.Resolve(
-            Plain + ";No Reset On Close=false;Max Auto Prepare=0;Maximum Pool Size=20;Options=-c jit=on -c statement_timeout=9s", "tests"));
-        Assert.False(resolved.NoResetOnClose);
+            Plain + ";Max Auto Prepare=0;Maximum Pool Size=20;Options=-c jit=on -c statement_timeout=9s", "tests"));
         Assert.Equal(0, resolved.MaxAutoPrepare);
         Assert.Equal(20, resolved.MaxPoolSize);
         // PostgreSQL takes the last value of a setting that is given twice.
@@ -51,22 +49,4 @@ public sealed partial class DatabaseConnectionsTests
             return (string)(await command.ExecuteScalarAsync(token))!;
         }
     }
-
-    // A pooled connection is handed on as it was returned, so nothing may outlive the transaction that set it: no owner, role,
-    // setting, session lock or subscription. The migration runs in a process of its own and drops its tables at its commit.
-    [Fact]
-    public void NoServerCodeLeavesSessionStateOnAPooledConnection()
-    {
-        var root = Path.Combine(DeploymentConfigurationTests.RepositoryRoot, "src/Harness.Server");
-        var found = Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
-            .Where(path => !path.Contains("/obj/", StringComparison.Ordinal) && !path.Contains("/bin/", StringComparison.Ordinal))
-            .Where(path => SessionState().IsMatch(File.ReadAllText(path)))
-            .Select(path => Path.GetFileName(path)).ToArray();
-        // Its connection is not pooled.
-        Assert.Equal(["CommittedNoticeListener.cs"], found);
-        Assert.Contains("Pooling=false", File.ReadAllText(Path.Combine(root, "CommittedNoticeListener.cs")), StringComparison.Ordinal);
-    }
-
-    [GeneratedRegex(@"set_config\([^)]*,\s*(false|FALSE)\s*\)|\bSET\s+(SESSION|ROLE)\b|""SET\s+(?!LOCAL|TRANSACTION)|\bpg_(try_)?advisory_lock|\bLISTEN\s|\bCREATE\s+TEMP(ORARY)?\s+TABLE\b(?![^;]*ON COMMIT DROP)|\bWITH HOLD\b")]
-    private static partial Regex SessionState();
 }

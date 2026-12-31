@@ -177,7 +177,6 @@ Harness adds these settings to `ConnectionStrings:Postgres` ([`DatabaseConnectio
 | Setting | Why |
 | --- | --- |
 | `Options=-c jit=off -c random_page_cost=1.1` | PostgreSQL's defaults suit long reports on rotating disks. Harness's statements are short: compiling one took 18 ms where running it took 1.5. Options of your own are added after these, so `-c jit=on` turns it back on |
-| `No Reset On Close=true` | a returned connection keeps its plans and is ready for the next request; the reset ran seven statements for each use. It is safe because every owner, lock and setting ends with its transaction; code that sets something for a whole session breaks this rule and `DatabaseConnectionsTests` |
 | `Max Auto Prepare=128`, `Auto Prepare Min Usages=3` | a statement a connection runs for the third time is prepared and planned once. Costs a few megabytes of database memory for each connection. With a pooler in transaction mode in between (PgBouncer before 1.21), set `Max Auto Prepare=0` |
 | `Maximum Pool Size=90` | stays below PostgreSQL's default of 100 connections, three of them reserved: a request at the limit waits for a free one instead of failing |
 
