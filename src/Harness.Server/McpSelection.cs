@@ -171,6 +171,7 @@ internal sealed class McpSelectionStore(McpStore store)
         return (long)(await command.ExecuteScalarAsync(token))!;
     }
 
+    /// <param name="Tools">Null when the change names no tools: a server switched on then brings its tools (docs/mcp.md#selection).</param>
     internal sealed record ServerChange(Guid ServerId, bool? Enabled, IReadOnlyList<ToolChange>? Tools);
 
     /// <returns>The view, or null when the conversation is not the owner's.</returns>
@@ -341,6 +342,26 @@ internal sealed class McpSelectionStore(McpStore store)
                 upsert.Parameters.AddWithValue("server", change.ServerId);
                 upsert.Parameters.Add("enabled", NpgsqlDbType.Boolean).Value = (object?)change.Enabled ?? DBNull.Value;
                 await upsert.ExecuteNonQueryAsync(token);
+            }
+            if (change is { Enabled: true, Tools: null })
+            {
+                // The switch alone must give the agent something: a conversation older than the server, or a server that is off by
+                // default, has none of its tools on. Those on by default come on with it, or all where none is.
+                await using var usual = new NpgsqlCommand("""
+                    WITH offered AS (
+                        SELECT tool_name, default_enabled FROM mcp_server_tools
+                        WHERE server_id=@server AND approved_at IS NOT NULL AND removed_at IS NULL AND schema_error IS NULL)
+                    INSERT INTO mcp_conversation_tools(conversation_id, owner_user_id, server_id, tool_name, enabled)
+                    SELECT @conversation, @owner, @server, tool_name, true FROM offered
+                    WHERE (default_enabled OR NOT EXISTS(SELECT 1 FROM offered WHERE default_enabled))
+                      AND NOT EXISTS(SELECT 1 FROM mcp_conversation_tools chosen
+                          WHERE chosen.conversation_id=@conversation AND chosen.server_id=@server AND chosen.enabled)
+                    ON CONFLICT (conversation_id, server_id, tool_name) DO UPDATE SET enabled=true
+                    """, connection, transaction);
+                usual.Parameters.AddWithValue("conversation", conversationId);
+                usual.Parameters.AddWithValue("owner", owner);
+                usual.Parameters.AddWithValue("server", change.ServerId);
+                await usual.ExecuteNonQueryAsync(token);
             }
             if (change.Tools is not { Count: > 0 } tools) continue;
             await using var toolUpsert = new NpgsqlCommand("""

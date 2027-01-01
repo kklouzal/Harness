@@ -1687,7 +1687,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
    opening it again loses nothing. */
 .workspace-header[data-collapsed] { min-height: 0; padding-block: var(--space-1); }
 .workspace-header[data-collapsed] :is(.workspace-toolbar, .conversation-mcp-button) { flex: none; }
-.workspace-header[data-collapsed] :is(.conversation-settings-toggle, .conversation-settings, .conversation-mcp-button:not([data-attention], :focus, :has(+ .mcp-dialog))) { display: none; }
+.workspace-header[data-collapsed] :is(.conversation-settings-toggle, .conversation-settings, .conversation-mcp-button:not([data-attention], :focus, :has(+ :is(.mcp-dialog, .mcp-switches)))) { display: none; }
 /* The disabled controls show that the selection is locked and say why in their tooltips and at the top of the opened settings; this sentence is for screen readers. */
 .conversation-settings > .provider-switch-note.selection-locked { display: none; }
 .workspace-header[data-collapsed] ~ .provider-switch-note.selection-locked { display: none; }
@@ -2726,6 +2726,25 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .app-dialog-body { min-height: 0; padding: var(--space-4) var(--space-5); overflow-y: auto; flex: 1 1 auto; overscroll-behavior: contain; font-size: var(--text-sm); line-height: 1.55; }
 .app-dialog-body > p { margin: 0 0 var(--space-3); color: var(--color-text-soft); }
 .app-dialog-footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3) var(--space-5); flex: none; border-top: 1px solid var(--color-divider); background: var(--color-surface); }
+/* The popup of the header's MCP button (McpSwitches.tsx), under the header; on a phone a sheet along the bottom. */
+.mcp-switches { position: absolute; top: calc(100% + var(--space-1)); right: var(--space-4); z-index: var(--z-popover); display: grid; gap: var(--space-2); width: min(24rem, calc(100% - 2 * var(--space-4))); max-height: min(30rem, 70dvh); padding: var(--space-3); overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); animation: popover-in 160ms var(--ease); transform-origin: top right; }
+.mcp-switches:focus { outline: none; }
+.mcp-switches > :is(p, ul) { margin: 0; padding: 0; line-height: 1.45; }
+.mcp-switches > ul { display: grid; list-style: none; }
+.mcp-switches li { display: flex; align-items: center; gap: var(--space-2); border-radius: var(--radius-control); }
+.mcp-switches li:hover { background: var(--color-surface-raised); }
+.mcp-switches li > .mcp-server-switch { display: flex; flex: 1 1 0; gap: var(--space-3); min-width: 0; min-height: 2.75rem; margin: 0; padding: var(--space-1) var(--space-2); cursor: pointer; }
+.mcp-switches li > .mcp-server-switch:has(:disabled) { cursor: default; }
+.mcp-switches li > .mcp-server-switch > input { flex: none; }
+.mcp-switches li > .mcp-server-switch > span { display: grid; min-width: 0; }
+.mcp-switches li strong { color: var(--color-text); font-size: var(--text-sm); font-weight: 550; overflow-wrap: anywhere; }
+.mcp-switches li small { color: var(--color-muted-strong); font-size: var(--text-2xs); font-weight: 400; }
+.mcp-switches li small[data-attention] { color: var(--color-attention); }
+.mcp-switches li > .link-button { flex: none; margin-right: var(--space-2); }
+.mcp-switches > .secondary-button { justify-self: start; }
+@media (max-width: 720px) {
+  .mcp-switches { position: fixed; top: auto; right: 0; bottom: 0; left: 0; z-index: 41; width: auto; max-height: 70dvh; padding: var(--space-3) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom)); border-radius: var(--radius-surface) var(--radius-surface) 0 0; }
+}
 .mcp-dialog-note { margin: 0 0 var(--space-3); border: 1px solid var(--color-warning-border); border-radius: var(--radius-control); }
 .mcp-dialog-total { min-width: 0; margin: 0 auto 0 0; color: var(--color-muted-strong); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .mcp-dialog-total strong { color: var(--color-text); }
