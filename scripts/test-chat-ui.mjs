@@ -318,13 +318,13 @@ try {
     await close()
   })
 
-  await check('thinking fades in too; text that was there, a long piece, and reduced motion do not', async () => {
+  await check('thinking fades in too; text that was there, a long piece, reduced motion and forced colours do not', async () => {
     const id = chatId(5)
     fixture.start(id, 'Think'); const run = fixture.conversation(id).runs.at(-1)
     const think = (sequence, text, reset = false) => fixture.emit(id, 'assistant-delta', { conversationId: id, runId: run.id, sequence, text, reset, complete: false, reasoning: true })
     const thinking = '.partial-reasoning .plain-message-body'
     for (const [name, options, first, fades] of [['thinking', {}, 'Let me see', true], ['there before', {}, 'Known since before this page was opened, so it stands there at once.', false],
-      ['reduced motion', { reducedMotion: 'reduce' }, 'Let me see', false]]) {
+      ['reduced motion', { reducedMotion: 'reduce' }, 'Let me see', false], ['forced colours', { forcedColors: 'active' }, 'Let me see', false]]) {
       const { page, close } = await openChat(5, options)
       if (await page.locator('.messages [data-expand-reasoning]').count() === 0) {
         await page.getByRole('button', { name: 'Conversation display options' }).click()

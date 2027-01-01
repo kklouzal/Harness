@@ -11,7 +11,7 @@ const FADE_MS = 100
 const LETTER_MS = 12
 const SPREAD_MS = 120
 /** The steps from invisible (0) to solid, one highlight each (styles.css has as many rules). */
-export const ARRIVING_STEPS = 8
+const ARRIVING_STEPS = 8
 /** Longer than a stream's first piece, or than what comes between two frames: text that was there before (an opened chat, a
  * connection or a tab that came back) or a whole reply at once. It is shown as it is. */
 const FIRST_LETTERS = 64
@@ -129,7 +129,7 @@ class ArrivingText {
       }
     }
     const count = this.text.length - known
-    if (count > (known === 0 ? FIRST_LETTERS : LETTERS_AT_ONCE) || this.unseen || reducedMotion?.matches) this.arrivals = []
+    if (count > (known === 0 ? FIRST_LETTERS : LETTERS_AT_ONCE) || this.unseen || noFade?.matches) this.arrivals = []
     else if (count > 0) this.arrivals = withArrival(unsettled(this.arrivals, now), known, this.text.length, now)
     this.moveAnchor()
   }
@@ -180,7 +180,8 @@ class ArrivingText {
   }
 }
 
-const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')
+/** Where letters come solid. With forced colours a highlight is painted like a selection, whatever its rule says. */
+const noFade = globalThis.matchMedia?.('(prefers-reduced-motion: reduce), (forced-colors: active)')
 const supported = typeof Highlight === 'function' && typeof StaticRange === 'function' && globalThis.CSS?.highlights !== undefined
 // The page's highlights belong to all texts together: one per step, filled anew in each frame while a letter fades.
 const steps: Highlight[] = []
