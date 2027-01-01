@@ -17,8 +17,11 @@ namespace Harness.Server.Tests;
 /// what the person says step by step, the files and pages the agent can read, and what must come of it. Only what driving
 /// the chat needs is read here; the rest is for scripts/judge-task-ledger-bench.py, which judges the record.
 /// </summary>
+/// <param name="Memory">false: the agent has no memory tools, as in a channel where they are switched off.</param>
+/// <param name="Project">The files of a project: the chat is then a coding conversation of it, and files are written to its worktree.</param>
 internal sealed record BenchChat(string Id, string Experiment, bool HeldOut, string? Persona, int? Window, int? ProtectedSuffix,
-    Dictionary<string, JsonElement>? Files, Dictionary<string, string>? Pages, IReadOnlyList<BenchStep> Steps)
+    Dictionary<string, JsonElement>? Files, Dictionary<string, string>? Pages, IReadOnlyList<BenchStep> Steps, bool? Memory = null,
+    Dictionary<string, string>? Project = null)
 {
     internal static string Fixtures => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../tests/fixtures/task-ledger-bench"));
 
@@ -35,8 +38,13 @@ internal sealed record BenchChat(string Id, string Experiment, bool HeldOut, str
 /// <param name="Ledger">"on" or "off": the setting, from the next turn on.</param>
 /// <param name="Files">Files that arrive just before the step.</param>
 /// <param name="During">What happens while the agent works on the step.</param>
+/// <param name="Paste">A document that the person puts into the message, where Say has {paste}.</param>
 internal sealed record BenchStep(string? Say, string? Goal, bool Compact, string? Ledger, Dictionary<string, JsonElement>? Files,
-    IReadOnlyList<BenchInterruption>? During);
+    IReadOnlyList<BenchInterruption>? During, JsonElement? Paste = null)
+{
+    /// <summary>The message as it is sent.</summary>
+    internal string? Message => Paste is { } paste ? Say!.Replace("{paste}", BenchDocuments.Write(paste, 1).TrimEnd(), StringComparison.Ordinal) : Say;
+}
 
 /// <param name="After">Once the agent started this many tool calls in the step.</param>
 /// <param name="Stop">The person presses Stop instead of writing.</param>
@@ -49,9 +57,11 @@ internal sealed record BenchInterruption(int After, string? Say, string? Goal, b
 /// model was given, and the numbers of its requests in traffic/. It reads the ledger from its table as JSON, so the same
 /// bench runs on a server whose ledger has other fields, or none in ordinary chats.
 /// </summary>
-internal sealed class TaskLedgerBench(LiveProvider live, string directory, int fillScale, bool longContext)
+/// <param name="scripted">Answers in place of the model (<see cref="BenchAgent"/>).</param>
+internal sealed class TaskLedgerBench(LiveProvider live, string directory, int fillScale, bool longContext, BenchAgent? scripted = null)
 {
-    private static readonly TimeSpan StepTime = TimeSpan.FromMinutes(20);
+    // A lead's step can hold the work of several subagents.
+    private static readonly TimeSpan StepTime = TimeSpan.FromMinutes(40);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerOptions.Web)
     { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -63,20 +73,25 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
         await schema.InitializeAsync();
         var cs = schema.ConnectionString;
         var owner = await TestDatabase.InitializeAsync(live.Configuration(cs, $"ledger-bench-{Guid.NewGuid():N}"), token);
-        var managed = Directory.CreateTempSubdirectory("harness-ledger-bench-").FullName;
+        // A project's commands run confined, which a directory under /tmp does not allow.
+        var managed = Path.Combine((chat.Project is null ? null : ProjectLayoutFixture.ConfinementParent()) ?? Path.GetTempPath(), $"harness-ledger-bench-{Guid.NewGuid():N}");
         using var pages = new BenchPages(chat.Pages ?? []);
         var traffic = new LiveTraffic(new Uri(live.BaseUrl), Path.Combine(directory, "traffic"), chat.Window);
         try
         {
             await ExecuteAsync(cs, live.PrepareDatabaseAsync, token);
+            if (chat.Memory == false) await ExecuteAsync(cs, WithoutMemoryAsync, token);
             var workspaces = TestWorkspaces.Create(managed);
             await using var factory = new DatabaseApplicationFactory(cs, owner, managed, services =>
             {
                 services.RemoveAll<IOwnerRuntimes>();
-                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new ScenarioRuntime(workspaces)));
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(chat.Project is null
+                    ? new ScenarioRuntime(workspaces) : new SubagentWorktreeLiveScenarioTests.SandboxedRuntime(workspaces)));
                 services.RemoveAll<WebFetchService>();
                 services.AddSingleton(pages.Fetch());
                 live.ConfigureServices(services, traffic);
+                // Behind the traffic and before the network.
+                if (scripted is not null) services.ConfigureHttpClientDefaults(http => http.AddHttpMessageHandler(() => new BenchAgent.Handler(scripted)));
                 // A summary on demand has little to summarize in a short chat, so less of its end is kept.
                 if (chat.ProtectedSuffix is { } suffix)
                 {
@@ -95,9 +110,25 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
             await live.RegisterAsync(client, token);
             await live.SummarizeAsync(cs, token);
             var agent = await PostAsync<AgentResponse>(client, "/api/agents", new { name = "Assistant", systemPrompt = chat.Persona ?? "You are a helpful assistant." }, token);
-            var conversation = (await PostAsync<ConversationResponse>(client, $"/api/agents/{agent.Id}/conversations", new { title = "Chat" }, token)).Id;
+            var root = workspaces.EnsureAgentWorkspace(owner.Id, agent.Id);
+            Guid conversation;
+            if (chat.Project is { } files)
+            {
+                foreach (var (path, content) in files)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, "seed", path))!);
+                    await File.WriteAllTextAsync(Path.Combine(root, "seed", path), content, token);
+                }
+                var coding = factory.Services.GetRequiredService<CodingService>();
+                var project = (await coding.CreateProjectAsync(owner.Id, "Project", "main", agent.Id, null, null, agent.Id, "seed", token)).Project;
+                conversation = (await coding.CreateConversationAsync(owner.Id, project, agent.Id, "Chat", null, token)).Branch.ConversationId;
+                root = coding.Worktree((await coding.Store.GetBranchAsync(owner.Id, conversation, token))!).ServerPath;
+            }
+            else conversation = (await PostAsync<ConversationResponse>(client, $"/api/agents/{agent.Id}/conversations", new { title = "Chat" }, token)).Id;
             await live.UseAsync(cs, conversation, token);
-            var workspace = new BenchWorkspace(workspaces.EnsureAgentWorkspace(owner.Id, agent.Id), fillScale);
+            var workspace = new BenchWorkspace(root, fillScale);
+            // What a project starts with is no change of the agent's.
+            workspace.Changes();
             workspace.Write(chat.Files);
             var steps = chat.Steps.ToList();
             if (longContext)
@@ -118,8 +149,23 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
         finally
         {
             await PostgresTestSupport.DeleteUsers(cs, owner.Id);
-            Directory.Delete(managed, recursive: true);
+            if (Directory.Exists(managed))
+            {
+                // git's objects are read-only.
+                foreach (var file in chat.Project is null ? [] : Directory.EnumerateFiles(managed, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
+                Directory.Delete(managed, recursive: true);
+            }
         }
+    }
+
+    // What a claim takes from a channel's switches, for every conversation of this schema.
+    private static async Task WithoutMemoryAsync(NpgsqlConnection connection, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand($"""
+            CREATE OR REPLACE FUNCTION harness_run_disabled_tools(p_owner uuid, p_conversation uuid) RETURNS text[] LANGUAGE sql STABLE AS
+            $body$ SELECT ARRAY['{MemoryTools.SearchName}','{MemoryTools.GetName}','{MemoryTools.ListName}','{MemoryTools.EditName}'] $body$
+            """, connection);
+        await command.ExecuteNonQueryAsync(token);
     }
 
     private static async Task<JsonObject> StepAsync(HttpClient client, string cs, Guid conversation, BenchStep step, BenchWorkspace workspace,
@@ -157,7 +203,7 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
         else
         {
             kind = step.Goal is null ? "say" : "goal";
-            await SendAsync(client, conversation, step.Say is { } say ? pages.Address(say) : null, step.Goal, token);
+            await SendAsync(client, conversation, step.Message is { } say ? pages.Address(say) : null, step.Goal, token);
             foreach (var interruption in step.During ?? [])
                 during.Add(await InterruptAsync(client, cs, conversation, since, interruption, token));
             await QuietAsync(cs, conversation, token);
@@ -311,8 +357,8 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
 }
 
 /// <summary>
-/// The agent's files. A file of a chat is its text, or {"fill": kind, "seed", "kb", "facts"}: an invented document of that size
-/// with the facts spread over it (<see cref="BenchDocuments"/>).
+/// The agent's files. A file of a chat is its text, or {"fill": kind, "seed", "kb", "facts", "last"}: an invented document of that
+/// size with the facts spread over it and the last line given (<see cref="BenchDocuments"/>).
 /// </summary>
 internal sealed class BenchWorkspace(string root, int fillScale)
 {
@@ -334,7 +380,7 @@ internal sealed class BenchWorkspace(string root, int fillScale)
     {
         var changes = new JsonObject();
         var present = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Select(path => Path.GetRelativePath(root, path)).Where(path => !path.Split('/')[0].StartsWith('.')).Order(StringComparer.Ordinal).ToArray();
+            .Select(path => Path.GetRelativePath(root, path)).Where(path => !path.Split('/')[0].StartsWith('.') && !path.Contains("__pycache__", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray();
         foreach (var path in present)
         {
             var target = Path.Combine(root, path);
@@ -439,6 +485,7 @@ internal static class BenchDocuments
             // Spread from about a tenth to nine tenths of the document.
             if (placed < facts.Length && text.Length >= size * (0.1 + 0.8 * (placed + 0.5) / facts.Length)) text.Append(facts[placed++]).Append("\n\n");
         }
+        if (asked.TryGetProperty("last", out var last)) text.Append(last.GetString()).Append('\n');
         return text.ToString();
     }
 
@@ -456,6 +503,8 @@ internal static class BenchDocuments
                 $"{Pick(Names)} sends regards, and so does {Pick(Names)}, who walked here from {Pick(Places)} in {random.Next(20, 190)} minutes. {Pick(Asides)} Yours, {Pick(Names).Split(' ')[0]}.",
             "journal" => $"{random.Next(1, 29)} {Pick(Months)}, {random.Next(6, 21):00}:{random.Next(0, 60):00}. Went to {Pick(Places)} with {Pick(Names)}. The {Pick(Things)} there: the lot {Pick(Happenings)}. " +
                 $"{random.Next(2, 24)} degrees, wind from the {new[] { "north", "south", "east", "west" }[random.Next(4)]}. {Pick(Asides)} Back after {random.Next(1, 9)} hours, {random.Next(2, 31)} km on foot.",
+            "log" => $"2026-{random.Next(10, 13)}-{random.Next(1, 29):00}T{random.Next(0, 24):00}:{random.Next(0, 60):00}:{random.Next(0, 60):00} request={number} attempt={random.Next(1, 3)} " +
+                $"answer after {random.Next(40, 900)} ms, {random.Next(18, 60)} bytes, signal {random.Next(41, 99)} %, line {Pick(["steady", "noisy", "steady", "slow to open", "steady"])}",
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "No such document.")
         };
     }

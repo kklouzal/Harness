@@ -7,7 +7,8 @@ namespace Harness.Server.Tests;
 /// Opt-in by HARNESS_TEST_LEDGER_BENCH, the directory of the records; the provider is chosen like that of the other live
 /// scenarios (<see cref="LiveProvider"/>). HARNESS_TEST_LEDGER_BENCH_CHATS names experiments or chats, separated by commas;
 /// _ARM the name this server goes by in the records; _SET tuning (default), held-out or all; _REPEAT how often;
-/// _CONTEXT long puts a long document before every chat; _FILL makes the long documents that many times longer.
+/// _CONTEXT long puts a long document before every chat; _FILL makes the long documents that many times longer; _MEMORY off takes the
+/// memory tools from every chat; _AGENT everything, nothing, notes or careless has a <see cref="BenchAgent"/> answer and asks no model.
 /// A chat whose record is finished is not driven again, so a run that was cut short goes on where it stopped.
 /// </summary>
 public sealed class TaskLedgerBenchLiveTests(ITestOutputHelper output)
@@ -20,7 +21,10 @@ public sealed class TaskLedgerBenchLiveTests(ITestOutputHelper output)
             Assert.Skip("Set HARNESS_TEST_LEDGER_BENCH to a directory for the records to drive the task ledger's bench.");
             return;
         }
-        var live = LiveProvider.Require();
+        var scripted = Setting("_AGENT") is { } name ? Enum.Parse<BenchBehaviour>(name, ignoreCase: true) : (BenchBehaviour?)null;
+        // It keeps the id that its chat's own database gave the provider, so chats beside each other do not share one.
+        LiveProvider Provider() => scripted is null ? LiveProvider.Require() : LiveProvider.InProcess(BenchAgent.Address, BenchAgent.Model);
+        Provider();
         var token = TestContext.Current.CancellationToken;
         var chosen = (Setting("_CHATS") ?? throw new InvalidOperationException("HARNESS_TEST_LEDGER_BENCH_CHATS names no chats.")).Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var set = Setting("_SET") ?? "tuning";
@@ -41,8 +45,10 @@ public sealed class TaskLedgerBenchLiveTests(ITestOutputHelper output)
         {
             if (LiveTraffic.Stopped) return;
             if (Directory.Exists(chat.Directory)) Directory.Delete(chat.Directory, recursive: true);
-            var bench = new TaskLedgerBench(live, chat.Directory, int.Parse(Setting("_FILL") ?? "1"), longContext);
-            try { await bench.RunAsync(chat.Chat, chat.Source, stop); }
+            var driven = Setting("_MEMORY") == "off" ? chat.Chat with { Memory = false } : chat.Chat;
+            var bench = new TaskLedgerBench(Provider(), chat.Directory, int.Parse(Setting("_FILL") ?? "1"), longContext,
+                scripted is { } behaviour ? new BenchAgent(driven, chat.Source, behaviour) : null);
+            try { await bench.RunAsync(driven, chat.Source, stop); }
             catch (Exception failure) when (!stop.IsCancellationRequested)
             {
                 Directory.CreateDirectory(chat.Directory);
