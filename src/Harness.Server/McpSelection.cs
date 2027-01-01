@@ -346,7 +346,8 @@ internal sealed class McpSelectionStore(McpStore store)
             if (change is { Enabled: true, Tools: null })
             {
                 // The switch alone must give the agent something: a conversation older than the server, or a server that is off by
-                // default, has none of its tools on. Those on by default come on with it, or all where none is.
+                // default, has none of its tools on, and the server may no longer offer those that are. Those on by default come
+                // on with it, or all where none is.
                 await using var usual = new NpgsqlCommand("""
                     WITH offered AS (
                         SELECT tool_name, default_enabled FROM mcp_server_tools
@@ -354,7 +355,7 @@ internal sealed class McpSelectionStore(McpStore store)
                     INSERT INTO mcp_conversation_tools(conversation_id, owner_user_id, server_id, tool_name, enabled)
                     SELECT @conversation, @owner, @server, tool_name, true FROM offered
                     WHERE (default_enabled OR NOT EXISTS(SELECT 1 FROM offered WHERE default_enabled))
-                      AND NOT EXISTS(SELECT 1 FROM mcp_conversation_tools chosen
+                      AND NOT EXISTS(SELECT 1 FROM mcp_conversation_tools chosen JOIN offered USING (tool_name)
                           WHERE chosen.conversation_id=@conversation AND chosen.server_id=@server AND chosen.enabled)
                     ON CONFLICT (conversation_id, server_id, tool_name) DO UPDATE SET enabled=true
                     """, connection, transaction);

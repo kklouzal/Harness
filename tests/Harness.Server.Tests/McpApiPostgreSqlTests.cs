@@ -444,6 +444,12 @@ public sealed class McpApiPostgreSqlTests
             await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/commands",
                 new { name = "mcp", arguments = "on ref", requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK);
             Assert.Equal("echo", await OfferedAsync());
+            // A tool that the server took away is nobody's choice any more: the switch brings what there is.
+            reference.Tools = [McpReferenceServer.Tool("other")];
+            await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/refresh", new { expectedRevision = 1 }), HttpStatusCode.OK);
+            Assert.Null(await OfferedAsync());
+            await SwitchAsync(true);
+            Assert.Equal("other", await OfferedAsync());
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
