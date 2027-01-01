@@ -74,6 +74,6 @@ export function mcpSwitchNote(server: McpConversationServer, on: boolean): { tex
 
 /** When a switch counts and what it costs. `contextTokens`: the conversation's prompt, when known. */
 export function mcpSwitchEffect(selection: McpConversationSelection, contextTokens: number | null): string {
-  return `Off counts at once, on from ${selection.newToolsAt === 'next_turn' ? 'the next message' : 'the agent’s next step'}. After a change the model reads the conversation again once${
+  return `Switching off takes effect at once, switching on with ${selection.newToolsAt === 'next_turn' ? 'the next message' : 'the agent’s next step'}. After a change the model reads the conversation again once${
     contextTokens === null ? '' : ` (${approximateTokens(contextTokens)})`}.`
 }

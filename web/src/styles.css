@@ -1320,7 +1320,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .provider-use-for > legend { padding: 0; color: var(--color-label); font-size: var(--text-sm); font-weight: 550; }
 .provider-use-for > div { display: flex; flex-wrap: wrap; gap: 0 var(--space-4); }
 .provider-use-for .provider-checkbox { min-height: 2.25rem; margin: 0; }
-.provider-use-for small { color: var(--color-muted); font-size: var(--text-xs); line-height: 1.45; }
+.provider-use-for small:not(.field-error) { color: var(--color-muted); font-size: var(--text-xs); line-height: 1.45; }
 .provider-credential { display: grid; min-width: 0; margin-bottom: var(--space-3); padding: var(--space-3); border-color: var(--color-divider); border-radius: var(--radius-control); }
 .provider-credential > legend { color: var(--color-label); font-size: var(--text-sm); font-weight: 550; }
 .provider-credential .mcp-credential-actions { margin: 0 0 var(--space-3); }
@@ -2783,8 +2783,8 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 /* The popup of the header's MCP button (McpSwitches.tsx), under the header; on a phone a sheet along the bottom. */
 .mcp-switches { position: absolute; top: calc(100% + var(--space-1)); right: var(--space-4); z-index: var(--z-popover); display: grid; gap: var(--space-2); width: min(24rem, calc(100% - 2 * var(--space-4))); max-height: min(30rem, 70dvh); padding: var(--space-3); overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); animation: popover-in 160ms var(--ease); transform-origin: top right; }
 .mcp-switches:focus { outline: none; }
-.mcp-switches > :is(p, ul) { margin: 0; padding: 0; line-height: 1.45; }
-.mcp-switches > ul { display: grid; list-style: none; }
+.mcp-switches > :is(p, ul) { margin: 0; line-height: 1.45; }
+.mcp-switches > ul { display: grid; padding: 0; list-style: none; }
 .mcp-switches li { display: flex; align-items: center; gap: var(--space-2); border-radius: var(--radius-control); }
 .mcp-switches li:hover { background: var(--color-surface-raised); }
 .mcp-switches li > .mcp-server-switch { display: flex; flex: 1 1 0; gap: var(--space-3); min-width: 0; min-height: 2.75rem; margin: 0; padding: var(--space-1) var(--space-2); cursor: pointer; }

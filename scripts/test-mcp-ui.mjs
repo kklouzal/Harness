@@ -1241,7 +1241,7 @@ try {
       const rows = popup.getByRole('listitem')
       assert.deepEqual(await rows.allInnerTexts(), ['github\n2 tools · ~3.1k tokens', 'docs\nNot reachable · 1 tool'])
       assert.deepEqual([await popup.getByRole('switch', { name: 'github' }).isChecked(), await popup.getByRole('switch', { name: 'docs' }).isChecked()], [true, false])
-      assert.match(await popup.innerText(), /Off counts at once, on from the next message\. After a change the model reads the conversation again once/)
+      assert.match(await popup.innerText(), /Switching off takes effect at once, switching on with the next message\. After a change the model reads the conversation again once/)
       await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'switch')
       await shot('desktop-chat-switches')
     })
@@ -1322,7 +1322,7 @@ try {
       assert.equal(await control.textContent(), 'MCP 1 of 2 on', 'its answer is not taken for the conversation shown now')
       await emitState(busy, { running: true })
       await openSwitches(page)
-      await popup.getByText('Off counts at once, on from the agent’s next step.').waitFor()
+      await popup.getByText('Switching off takes effect at once, switching on with the agent’s next step.').waitFor()
       // A server that never had a tool chosen here comes on with its tools.
       await popup.getByRole('switch', { name: 'docs' }).click()
       await popup.getByText('Not reachable · 1 tool · ~640 tokens').waitFor()
