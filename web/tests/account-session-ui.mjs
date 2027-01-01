@@ -229,7 +229,7 @@ async function handle(server, route, labels) {
     const administrator = server.account.role === 'Administrator'
     return reply({ minimumAgeDays: 120, eligibleBefore: stamp, messageCount: 12, messageBytes: 2048, attachedFileCount: 3, attachedFileBytes: 4096,
       stagedFileCount: 2, stagedFileBytes: 1024, eligibleStagedFileCount: 1, eligibleStagedFileBytes: 512, semanticIndexCount: 0, semanticIndexBytes: 0,
-      eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0, wikiPageCount: 5, wikiBytes: 8192, dreamBacklog: 0, channelPayloadCount: 0,
+      wikiPageCount: 5, wikiBytes: 8192, dreamBacklog: 0, channelPayloadCount: 0,
       channelPayloadBytes: 0, eligibleChannelPayloadCount: 0, canonicalHistoryAutomaticDeletion: false,
       databaseBytes: administrator ? 1048576 : null,
       housekeeping: administrator ? { intervalHours: 6, lastCompletedAt: stamp, lastRemoved: 0, lastFailedSteps: [], nextRunAt: stamp } : null })

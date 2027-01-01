@@ -4,7 +4,7 @@ import type { StorageGovernanceStatus, StorageHousekeeping } from './appTypes.ts
 const counters = [
   'messageCount', 'messageBytes', 'attachedFileCount', 'attachedFileBytes',
   'stagedFileCount', 'stagedFileBytes', 'eligibleStagedFileCount', 'eligibleStagedFileBytes',
-  'semanticIndexCount', 'semanticIndexBytes', 'eligibleSemanticIndexCount', 'retiredSemanticIndexCount',
+  'semanticIndexCount', 'semanticIndexBytes',
   'wikiPageCount', 'wikiBytes', 'dreamBacklog', 'channelPayloadCount', 'channelPayloadBytes', 'eligibleChannelPayloadCount',
 ] as const satisfies ReadonlyArray<keyof StorageGovernanceStatus>
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -22,7 +22,7 @@ export function readStorageGovernanceStatus(value: unknown): StorageGovernanceSt
       || counters.some(key => !Object.hasOwn(value, key) || !count(value[key])))
     throw new Error('Storage status returned invalid or unsupported retention metadata.')
   const pairs = [['eligibleStagedFileCount', 'stagedFileCount'], ['eligibleStagedFileBytes', 'stagedFileBytes'],
-    ['eligibleSemanticIndexCount', 'semanticIndexCount'], ['eligibleChannelPayloadCount', 'channelPayloadCount']] as const
+    ['eligibleChannelPayloadCount', 'channelPayloadCount']] as const
   if (pairs.some(([eligible, total]) => (value[eligible] as number) > (value[total] as number)))
     throw new Error('Storage status returned inconsistent eligibility counts.')
   const pending = Object.hasOwn(value, 'pendingManagedCopyRetirements')
@@ -52,7 +52,6 @@ function validHousekeeping(value: unknown): boolean {
 // The cleanup steps the server names when one fails.
 const housekeepingSteps: Record<string, string> = {
   skills: 'unused skills',
-  'semantic-index': 'the memory search index',
   'staged-file': 'unsent files',
   'channel-payload': 'channel message copies',
   'channel-topology': 'channel change records',
