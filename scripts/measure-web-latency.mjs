@@ -147,6 +147,24 @@ const scenarios = {
       await page.waitForFunction((end) => document.querySelector('.partial-assistant')?.textContent.includes(end), text.slice(-12).split('\n').at(-1).replace(/[|`*]/g, '').trim().slice(-6))
     })
   },
+  async 'a file of 200,000 characters, its end written at 200 tokens a second for 10 s, phone cpu'(browser, fixture, say) {
+    await busy(browser, fixture, say, async (page) => {
+      const id = chatId(0), runId = fixture.conversation(id).runs.at(-1).id
+      let offset = 0
+      const write = (text) => { fixture.emit(id, 'tool-call-delta', { conversationId: id, runId, call: 1, providerCallId: 'long', name: 'file_create', offset, text, ended: null }); offset += text.length }
+      const lines = (from, count) => Array.from({ length: count }, (_, at) => `  const value${from + at} = await read(input.items[${from + at}], { signal })\\n`).join('')
+      write('{"path":"src/long.ts","content":"')
+      await page.locator('.tool-group-composing summary').first().click()
+      write(lines(1_000, 3_100)); await page.waitForTimeout(500)
+      const end = lines(4_100, 134), start = performance.now()
+      for (let at = 0, sent = 0; at < end.length; at += 4) {
+        write(end.slice(at, at + 4))
+        const wait = start + ++sent * 5 - performance.now()
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+      }
+      await page.waitForFunction(() => document.querySelector('.written-arguments')?.textContent.includes('value4233 ='))
+    })
+  },
   async 'team of 32 subagents at work for 10 s, phone cpu'(browser, fixture, say) {
     await busy(browser, fixture, say, async (page) => {
       const team = fixture.team(chatId(0), 32)

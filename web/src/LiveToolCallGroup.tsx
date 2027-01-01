@@ -61,7 +61,7 @@ function LiveToolCallBubble({ toolCall }: { toolCall: LiveToolCallStart }) {
     <article className="tool-bubble tool-call-started" aria-label={`${toolCall.name} call being written`}>
       <details open>
         <summary>{toolCall.name} · {toolCall.recorded ? 'written' : 'being written'}</summary>
-        <p className="tool-phase-note">{toolCall.recorded ? 'Handed to Harness.' : 'The model is writing this call…'}</p>
+        <p className="tool-phase-note">{toolCall.recorded ? 'Handed to Harness.' : 'It runs once it is complete.'}</p>
         <WrittenArguments written={written} />
         <p className="written-count">{(written?.characters ?? 0).toLocaleString()} characters</p>
       </details>
@@ -71,16 +71,15 @@ function LiveToolCallBubble({ toolCall }: { toolCall: LiveToolCallStart }) {
 
 /** What the model wrote of a recorded call that has not finished: shown at once, without a read. */
 export function RecordedCallText({ runId, providerCallId, running }: { runId: string; providerCallId: string; running: boolean }) {
-  return <WrittenArguments written={useRecordedCallText(runId, providerCallId, running)} />
+  return <WrittenArguments standing written={useRecordedCallText(runId, providerCallId, running)} />
 }
 
-/** Grows at its end and stays there, unless the person scrolled up in it. Closed lines are blocks of their own, so more text lays out only the last one. */
-function WrittenArguments({ written }: { written: WrittenText | null }) {
+/** Grows at its end and stays there, unless the person scrolled up in it. Closed lines are blocks of their own, so more text lays out only the last one.
+ * `standing`: the live row showed this text already. */
+function WrittenArguments({ standing = false, written }: { standing?: boolean; written: WrittenText | null }) {
   const end = useRef<HTMLSpanElement>(null)
   const atEnd = useRef(true)
   const shown = written !== null && (written.open !== '' || written.chunks.length > 0)
-  // A recorded row that takes the place of a live one, or a group that is opened, begins with text that was there before.
-  const [stood] = useState(shown)
   useLayoutEffect(() => {
     const box = end.current?.parentElement
     if (box && atEnd.current) box.scrollTop = box.scrollHeight
@@ -93,7 +92,7 @@ function WrittenArguments({ written }: { written: WrittenText | null }) {
     }}>
     {written.chunks.map((chunk, index) => <WrittenChunk key={chunk.id} omitted={index === 0 ? written.omitted : 0} text={chunk.text} />)}
     {/* Anew for each closed chunk, as what stays open then was there before. */}
-    <span ref={end}><ArrivingPlainText as="span" key={written.chunks.at(-1)?.id ?? -1} standing={stood || written.chunks.length > 0} text={written.open} /></span>
+    <span ref={end}><ArrivingPlainText as="span" key={written.chunks.at(-1)?.id ?? -1} standing={standing || written.chunks.length > 0} text={written.open} /></span>
   </KeyboardScrollable>
 }
 

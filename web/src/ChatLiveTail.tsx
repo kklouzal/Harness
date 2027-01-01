@@ -61,7 +61,7 @@ export const ChatLiveTail = memo(function ChatLiveTail({
 }: ChatLiveTailProps) {
   return <>
     {sending && <Sending turn={sending} />}
-    {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
+    {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} over={partialAssistant !== null || toolCallStarts.length > 0} />}
     {partialAssistant !== null && <PartialAssistant assistantName={assistantName} content={partialAssistant} />}
     {toolCallStarts.length > 0 && (
       <LiveToolCallGroup expandTools={expandTools} toolCalls={toolCallStarts} />
@@ -138,11 +138,12 @@ const WaitingSteering = memo(function WaitingSteering({ message, paused, stepwis
   )
 })
 
-const PartialReasoning = memo(function PartialReasoning({ content, expand }: { content: string; expand: boolean }) {
+/** `over`: the model writes its answer or a call by now. */
+const PartialReasoning = memo(function PartialReasoning({ content, expand, over }: { content: string; expand: boolean; over: boolean }) {
   return (
-    <article className="reasoning-bubble partial-reasoning" aria-label="Reasoning in progress">
+    <article className="reasoning-bubble partial-reasoning" aria-label={over ? 'Reasoning' : 'Reasoning in progress'}>
       <details open={expand ? true : undefined}>
-        <summary>Reasoning <span>thinking…</span></summary>
+        <summary>Reasoning {!over && <span>thinking…</span>}</summary>
         <ArrivingPlainText as="p" className="plain-message-body" text={content} />
       </details>
     </article>

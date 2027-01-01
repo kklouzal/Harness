@@ -18,7 +18,7 @@ export type WrittenText = {
   readonly open: string
 }
 
-export const CHUNK_CHARACTERS = 2_048
+const CHUNK_CHARACTERS = 2_048
 /** Kept beside the first chunk and the open text. */
 export const KEPT_CHARACTERS = 32_768
 const HEADLINE_CHARACTERS = 200
