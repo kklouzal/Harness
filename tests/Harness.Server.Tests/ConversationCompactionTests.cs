@@ -34,8 +34,8 @@ public sealed class CompactionSettingsTests
     [InlineData("Compaction:BaseUrl", "not-a-url", "absolute HTTP or HTTPS")]
     [InlineData("Compaction:BaseUrl", "ftp://compactor/", "absolute HTTP or HTTPS")]
     [InlineData("Compaction:BaseUrl", "http://compactor/?key=secret", "query or fragment")]
-    [InlineData("Compaction:RequestTimeoutSeconds", "0", "1 to 900")]
-    [InlineData("Compaction:RequestTimeoutSeconds", "901", "1 to 900")]
+    [InlineData("Compaction:RequestTimeoutSeconds", "0", "1 to 86400")]
+    [InlineData("Compaction:RequestTimeoutSeconds", "86401", "1 to 86400")]
     public void FromConfiguration_StrictlyValidatesValues(string key, string value, string expected)
     {
         var values = Values("http://compactor/", "summary-model", "120");

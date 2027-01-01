@@ -23,10 +23,10 @@ public sealed class LlamaCppSettingsTests
 
         var invalidTimeout = Assert.Throws<InvalidOperationException>(() =>
             LlamaCppSettings.FromConfiguration(Configuration("http://localhost:8081", "model", "0")));
-        Assert.Contains("1 to 900", invalidTimeout.Message, StringComparison.Ordinal);
+        Assert.Contains("1 to 86400", invalidTimeout.Message, StringComparison.Ordinal);
         var longTimeout = Assert.Throws<InvalidOperationException>(() =>
-            LlamaCppSettings.FromConfiguration(Configuration("http://localhost:8081", "model", "901")));
-        Assert.Contains("1 to 900", longTimeout.Message, StringComparison.Ordinal);
+            LlamaCppSettings.FromConfiguration(Configuration("http://localhost:8081", "model", "86401")));
+        Assert.Contains("1 to 86400", longTimeout.Message, StringComparison.Ordinal);
 
         var query = Assert.Throws<InvalidOperationException>(() =>
             LlamaCppSettings.FromConfiguration(Configuration("http://localhost:8081/?key=value", "model", "30")));

@@ -298,7 +298,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         var call = input.CallTimeoutSeconds ?? current?.CallTimeoutSeconds ?? 120;
         var result = input.ResultModelBytes ?? current?.ResultModelBytes ?? 32_768;
         if (connect is < 1 or > 300) throw Invalid("connectTimeoutSeconds", "connectTimeoutSeconds must be 1-300.");
-        if (call is < 1 or > 900) throw Invalid("callTimeoutSeconds", "callTimeoutSeconds must be 1-900.");
+        if (call is < 1 or > McpConnectionManager.MaxCallTimeoutSeconds)
+            throw Invalid("callTimeoutSeconds", $"callTimeoutSeconds must be 1-{McpConnectionManager.MaxCallTimeoutSeconds}.");
         if (result is < 1024 or > 262_144) throw Invalid("resultModelBytes", "resultModelBytes must be 1024-262144.");
         var mode = input.CredentialMode ?? (current?.PerAccount == true ? McpCredentialModes.PerAccount : McpCredentialModes.Shared);
         if (!McpCredentialModes.All.Contains(mode)) throw Invalid("credentialMode", "credentialMode must be shared or per_account.");

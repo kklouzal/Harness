@@ -1,6 +1,6 @@
 namespace Harness.Server.Tests;
 
-// Restores the schema-65 catalog from schema 72: what came after the search by words (70 to 72), and that search (69); one unanswered question per conversation, whose newest stays, and the promotion
+// Restores the schema-65 catalog from schema 74: what came after the search by words (70 to 74), and that search (69); one unanswered question per conversation, whose newest stays, and the promotion
 // function and trigger with which an open question held the queued messages (66); jobs do not know that a turn waits for them,
 // and a member waits only for a running one (68). What branches added goes last (67).
 public static class SchemaSixtyFiveRestore

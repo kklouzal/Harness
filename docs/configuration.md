@@ -32,11 +32,11 @@
 | `ExecJobs:MaxOutstandingPerOwner` | direct backend key only | queued plus unconfirmed dispatched leases per owner, integer 1–4096, default 16; cannot exceed queue plus combined slots |
 | `LlamaCpp:BaseUrl` | `HARNESS_LLAMACPP_BASE_URL` | one-time default-chat registry import: absolute HTTP(S) base URL; a trailing slash is normalized; no query/fragment/user info |
 | `LlamaCpp:Model` | `HARNESS_LLAMACPP_MODEL` | one-time default-chat registry import model |
-| `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | one-time default-chat registry import inactivity timeout, integer 1–900 |
+| `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | one-time default-chat registry import inactivity timeout, integer 1–86400 |
 | `LlamaCpp:ReservedCompletionTokens` | `HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS` | initial durable reserved context headroom, integer 1–131072 (default 4096); later Settings saves persist in PostgreSQL |
 | `Compaction:BaseUrl` | `HARNESS_COMPACTION_BASE_URL` | optional one-time compaction-default import; absent/equivalent settings reuse chat, while a distinct endpoint/model/timeout creates a second record; a row whose [Use for](providers.md#use-for) excludes conversations (Embeddings, Reranking) is never reused |
 | `Compaction:Model` | `HARNESS_COMPACTION_MODEL` | optional one-time compaction-default import model |
-| `Compaction:RequestTimeoutSeconds` | `HARNESS_COMPACTION_TIMEOUT_SECONDS` | optional one-time compaction-default import timeout, integer 1–900 |
+| `Compaction:RequestTimeoutSeconds` | `HARNESS_COMPACTION_TIMEOUT_SECONDS` | optional one-time compaction-default import timeout, integer 1–86400 |
 | `Compaction:TriggerPercentage` | `HARNESS_COMPACTION_TRIGGER_PERCENTAGE` | tool-pair and whole-conversation maintenance trigger, integer 1–100 (default 70); applied to measured tokens of the provider window, and to the separate UTF-8 transport safety net of the 8 MiB conversation text limit |
 | `Compaction:ProtectedSuffixTokens` | `HARNESS_COMPACTION_PROTECTED_SUFFIX_TOKENS` | recent transcript suffix protected from tool-pair and whole-conversation summarization, capped at 25% of live measured capacity (less for a whole-conversation summary [on a small window](context.md#automatic-maintenance)), integer 1–1048576 (default 32768) |
 | `Compaction:ReservedCompletionTokens` | `HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS` | short tool-pair summary output bound, integer 1–131072 (default 1024); capped at 4096 for upgrade compatibility. Conversation summaries have [their own output allowance](context.md) |
@@ -45,7 +45,7 @@
 | `Embeddings:BaseUrl` | `HARNESS_EMBEDDINGS_BASE_URL` | OpenAI-compatible embeddings endpoint base URL |
 | `Embeddings:Model` | `HARNESS_EMBEDDINGS_MODEL` | embedding model identifier stored with each vector |
 | `Embeddings:Dimensions` | `HARNESS_EMBEDDINGS_DIMENSIONS` | exact model output dimensions, integer 1–4096 |
-| `Embeddings:RequestTimeoutSeconds` | `HARNESS_EMBEDDINGS_TIMEOUT_SECONDS` | embedding request timeout, integer 1–900 |
+| `Embeddings:RequestTimeoutSeconds` | `HARNESS_EMBEDDINGS_TIMEOUT_SECONDS` | embedding request timeout, integer 1–86400 |
 | `Workspaces:RootPath` | fixed to `/var/lib/harness/workspaces` in Compose | required absolute, non-filesystem-root directory; an operator-configured root symlink is accepted, but UUID-derived agent directories may not be symlinks |
 | `Tools:RootPath` | `/var/lib/harness/tools` (Compose and Kubernetes set it explicitly) | absolute; the server-writable language-pack tools volume, mounted read-only into each owner Pod's execution container at `/opt/harness-tools`. Missing or unwritable, installs are refused and the rest of Harness runs. See [Language packs](language-packs.md). |
 | `WebPush:PublicKey` | `HARNESS_WEB_PUSH_PUBLIC_KEY` | optional URL-safe base64 VAPID P-256 public key; configure all three Web Push values together |

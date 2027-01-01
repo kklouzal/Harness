@@ -122,11 +122,11 @@ internal static class HarnessProviderLimits
     internal const int MaxMediaRequestBytes = MaxConversationRequestBytes + MaxMediaInputBytes;
     internal const int MaxProviderStreamBytes = 67_108_864;
     // Upper bound for every configurable provider request timeout and for the
-    // provider snapshots retained with runs and compactions.
-    // The operator-requested 900 s exceeds the earlier ten minutes because a cold
-    // prefill can stream nothing for that long. It is not a prefill guarantee: a
-    // 774,970-token prompt stayed silent for about 925 s on the GB10 TensorFold service.
-    internal const int MaxRequestTimeoutSeconds = 900;
+    // provider snapshots retained with runs and compactions. For a streamed reply it is
+    // how long a provider may be silent: a cold prefill of a very long prompt, or a tool
+    // call a server only sends whole, can be silent for more than the 900 s a new chat
+    // provider starts with. A server that is gone is noticed sooner (ProviderHttp).
+    internal const int MaxRequestTimeoutSeconds = 86_400;
 
     internal static int ConversationContextContentBytes(bool nativeContinuation) => nativeContinuation
         ? MaxNativeContextContentBytes

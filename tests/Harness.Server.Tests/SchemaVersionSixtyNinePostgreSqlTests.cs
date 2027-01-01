@@ -3,7 +3,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-68 catalog from schema 72: what came after (70 to 72), and schema 69, which only added the two functions of the search by words.
+// Restores the schema-68 catalog from schema 74: what came after (70 to 74), and schema 69, which only added the two functions of the search by words.
 public static class MessageWordSearchSchemaRollback
 {
     internal const string Sql = BackgroundWorkSchemaRollback.Sql + """

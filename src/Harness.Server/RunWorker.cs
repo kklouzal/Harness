@@ -4174,7 +4174,7 @@ internal sealed class RunWorker(
             {
                 var broadcaster = context.DeltaBroadcaster;
                 var (called, movedReceipt) = await HoldAsync(context, call, $"MCP call {binding.ServerName}/{binding.ToolName}",
-                    TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds), null, null, streams: false, (held, token) =>
+                    TimeSpan.FromSeconds(McpConnectionManager.MaxCallTimeoutSeconds), null, null, streams: false, (held, token) =>
                     context.Mcp!.ExecuteAsync(new(context.Claim.OwnerUserId, context.Claim.ConversationId,
                     context.Claim.Id, call.ExecutionId, context.Workspace, binding, call.Call.ArgumentsJson,
                     context.SupportsImageToolResults, context.SupportsAudioToolResults,
