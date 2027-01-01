@@ -149,8 +149,8 @@ try {
   assert.equal(await page.getByRole('alert').count(), 0)
   failStatus = false
   checks.push('Successful persistence followed by status failure remains saved with accurate refresh notice')
-  const ledger = page.getByRole('group', { name: 'Task ledger' }), keeps = ledger.getByRole('checkbox', { name: 'Task ledger', exact: true })
-  const times = ledger.getByLabel('Send the lead on, times in a row', { exact: true })
+  const ledger = page.getByRole('group', { name: 'Task Ledger' }), keeps = ledger.getByRole('checkbox', { name: 'Task Ledger', exact: true })
+  const times = ledger.getByLabel('Let the agent go on by itself, times in a row', { exact: true })
   assert.deepEqual([await keeps.isChecked(), await times.inputValue()], [true, '3'])
   const described = await times.getAttribute('aria-describedby').then(id => page.locator(`#${id}`).textContent())
   assert.match(described, /uses tokens without a new message from you\. 0 never does it/)

@@ -851,8 +851,8 @@ internal static class ConversationEvents
         var subagents = parts.Subagents
             ? await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken) : null;
         var subagentNumber = await SubagentNumber.ReadOwnAsync(connection, transaction, conversationId, cancellationToken);
-        var taskLedger = coding is null ? null
-            : await TaskLedgerStore.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var ledger = parts.Ledger
+            ? await TaskLedgerStore.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken) : null;
         var goal = parts.Goal
             ? await ConversationGoals.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken) : null;
         var elicitations = await McpElicitationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
@@ -892,7 +892,7 @@ internal static class ConversationEvents
             Coding: coding,
             Subagents: subagents,
             SubagentNumber: subagentNumber,
-            TaskLedger: taskLedger,
+            Ledger: ledger,
             Goal: goal,
             McpElicitations: elicitations.Count == 0 ? null : elicitations,
             DeviceConfirmations: deviceConfirmations.Count == 0 ? null : deviceConfirmations,
@@ -905,29 +905,30 @@ internal static class ConversationEvents
     }
 
     /// <summary>
-    /// The skills on the window's user messages, and whether the conversation has listed subagents and a goal. Most conversations
-    /// have none of the three, and planning the statements that read them cost more than all the rest of a snapshot: one cheap
+    /// The skills on the window's user messages, and whether the conversation has listed subagents, a goal and a task ledger. Most
+    /// conversations have none of these, and planning the statements that read them cost more than all the rest of a snapshot: one cheap
     /// statement asks first, and each is read only where there is something to read.
     /// </summary>
-    private static async Task<(Dictionary<Guid, List<MessageSkillChip>>? Skills, bool Subagents, bool Goal)> ReadOptionalPartsAsync(
+    private static async Task<(Dictionary<Guid, List<MessageSkillChip>>? Skills, bool Subagents, bool Goal, bool Ledger)> ReadOptionalPartsAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid conversationId, Guid[] userMessages,
         CancellationToken cancellationToken)
     {
-        bool skills, subagents, goal;
+        bool skills, subagents, goal, ledger;
         await using (var probe = new NpgsqlCommand($"""
             SELECT {MessageSkillChips.AnySql},
                 EXISTS (SELECT 1 FROM team_members WHERE team_conversation_id=@conversation_id AND retired_at IS NULL)
                     OR EXISTS (SELECT 1 FROM team_members WHERE parent_conversation_id=@conversation_id AND retired_at IS NULL),
-                EXISTS (SELECT 1 FROM conversation_goals WHERE conversation_id=@conversation_id AND status<>'stopped');
+                EXISTS (SELECT 1 FROM conversation_goals WHERE conversation_id=@conversation_id AND status<>'stopped'),
+                EXISTS (SELECT 1 FROM task_ledger_revisions WHERE conversation_id=@conversation_id);
             """, connection, transaction))
         {
             probe.Parameters.AddWithValue("conversation_id", conversationId);
             probe.Parameters.AddWithValue("messages", userMessages);
             await using var reader = await probe.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
-            (skills, subagents, goal) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2));
+            (skills, subagents, goal, ledger) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetBoolean(3));
         }
-        return (skills ? await MessageSkillChips.ReadPresentAsync(connection, ownerUserId, userMessages, cancellationToken) : null, subagents, goal);
+        return (skills ? await MessageSkillChips.ReadPresentAsync(connection, ownerUserId, userMessages, cancellationToken) : null, subagents, goal, ledger);
     }
 
     private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(
@@ -990,8 +991,8 @@ internal static class ConversationEvents
         // The conversation's own number of subagents (SubagentNumber); omitted while its agent's applies.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         int? SubagentNumber,
-        // The lead's task ledger (TaskLedgerStore.ReadViewAsync); null without one.
-        TaskLedgerStore.View? TaskLedger,
+        // The conversation's task ledger (TaskLedgerStore.ReadViewAsync); null without one.
+        TaskLedgerStore.View? Ledger,
         // The conversation's goal (ConversationGoals.ReadViewAsync); omitted without one.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         ConversationGoals.View? Goal,
@@ -1019,7 +1020,9 @@ internal static class ConversationEvents
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         LiveCoverage? Coverage,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        bool? TargetedHistoryInvalidation = null);
+        bool? TargetedHistoryInvalidation = null,
+        // For a page from before `ledger`, which refuses a snapshot whose taskLedger has a state it does not know; it shows none until reloaded.
+        object? TaskLedger = null);
 
     private sealed record LiveCoverage(bool MessagesComplete, bool ReasoningComplete, bool RunsComplete, bool ToolsComplete, bool CompactionsComplete)
     {

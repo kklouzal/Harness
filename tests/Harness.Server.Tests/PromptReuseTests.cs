@@ -147,6 +147,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         /// <summary>The last request had this text: the case does what its name says.</summary>
         internal void LastRequestHas(string text) => Assert.Contains(text, lastPrompt, StringComparison.Ordinal);
 
+        internal string LastRequest => lastPrompt;
+
         /// <summary>Harness starts (again): everything it holds in memory is new.</summary>
         [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(factory), nameof(adapter), nameof(steering), nameof(admission), nameof(queue), nameof(status), nameof(bounds))]
         internal void StartHarness()
@@ -772,6 +774,18 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await chat.SayAsync("Go on.");
                 await chat.SayAsync("Thanks.");
             }),
+            ["the task ledger is changed in two turns"] = new(async chat =>
+            {
+                static Answer Ledger(string json) => new(null, (TaskLedgerTool.Name, json));
+                chat.Answers(Ledger("""{"parts":[{"id":"hotel","title":"Book the hotel in Porto"},{"id":"visa","title":"Ask for the visa"}]}"""), new("I do both later."));
+                await chat.RunAsync();
+                chat.LastRequestHas(TaskLedgerTexts.ChatPrompt);
+                chat.Answers(Ledger("""{"parts":[{"id":"hotel","state":"done"},{"id":"no-nuts","title":"No nuts in any recipe","state":"rule"}]}"""), new("The hotel is booked."));
+                await chat.SayAsync("Book it now.");
+                await chat.SayAsync("Thanks.");
+                chat.LastRequestHas("Task ledger: open: visa; rules: no-nuts. If the next message asks");
+                await chat.SayAsync("Bye.");
+            }),
             ["a question and its answer"] = new(async chat =>
             {
                 chat.Answers(Answer.Exec("one"), Answer.Call(AskUserTool.Name, new { prompt = "Which one?", choices = new[] { new { label = "The first" }, new { label = "The second" } } }));
@@ -983,7 +997,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 chat.SummaryCharacters = 6_000;
                 await chat.RunAsync();
-                chat.ReadsAgainAtMost(5, "the context was summarized");
+                // An agent that never notes anything gets the user's messages in up to three summaries.
+                chat.ReadsAgainAtMost(6, "the context was summarized");
                 for (var message = 0; message < 24; message++) await chat.SayAsync("Next: " + new string('n', 4_800));
             })
             { Context = 32_768 },

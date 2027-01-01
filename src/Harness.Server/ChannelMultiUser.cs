@@ -92,6 +92,10 @@ internal static partial class ChannelSenderLabel
     /// <summary>The model-facing prefix of a labelled message.</summary>
     internal static string Prefix(string label) => $"[user: {label}]: ";
 
+    /// <summary>How long the prefix is that a message starts with; 0 without one. A label has no brackets.</summary>
+    internal static int PrefixLength(string message) => message.StartsWith("[user: ", StringComparison.Ordinal)
+        && message.IndexOf(']') is > 0 and var end && message.AsSpan(end).StartsWith("]: ") ? end + 3 : 0;
+
     /// <summary>
     /// What someone said, as it may appear in a labelled message: every opening bracket of
     /// text shaped like a whole prefix (<c>[user: NAME]:</c> on one line, ignoring case, white
@@ -204,10 +208,15 @@ internal static class ChannelReplyLabel
     /// <summary>The bracketed header text; <paramref name="label"/> null is the pre-name form.</summary>
     internal static string Header(string? label, string replyMessageId, string? replyUserId) => label switch
     {
-        null => $"Native reply to message {replyMessageId} from user {replyUserId}",
-        Unknown => "Reply to a message from an unknown user",
-        _ => $"Reply to a message from {label}"
+        null => $"{Native}{replyMessageId} from user {replyUserId}",
+        Unknown => Named + "an unknown user",
+        _ => Named + label
     };
+
+    private const string Native = "Native reply to message ", Named = "Reply to a message from ";
+
+    /// <summary>Whether a text starts with the bracketed header.</summary>
+    internal static bool Starts(ReadOnlySpan<char> text) => text.StartsWith('[' + Named) || text.StartsWith('[' + Native);
 }
 
 /// <summary>

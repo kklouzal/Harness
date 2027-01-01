@@ -85,8 +85,8 @@
 | `memoryPromptCaching` | `true` | Reuse matching Memory Wiki curation and maintenance prefixes. |
 | `skillLearningPromptCaching` | `true` | Reuse matching skill-learning prompt prefixes. |
 | `deviceCaptureRetentionDays` | 7 | 1–365; how long device captures (`desktop_view`, `desktop_act`, `desktop_record` output) and their previews are kept ([media](media.md)). Settings → Runtime → Devices; a `PUT` that omits it keeps the stored value. |
-| `taskLedgerEnabled` | `true` | The [task ledger](coding.md#the-task-ledger) of coding conversations, from each conversation's next turn. Settings → Runtime → Task ledger; a `PUT` that omits it keeps the stored value. |
-| `taskLedgerMaximumContinuations` | 3 | 0–20; how many times in a row without progress a lead that stopped with parts left to go on with is sent on, which uses tokens without a message from the user. 0 never sends it on. Likewise optional in a `PUT`. |
+| `taskLedgerEnabled` | `true` | The [task ledger](coding.md#the-task-ledger) of chats and coding conversations, from each conversation's next turn. Settings → Runtime → Task Ledger; a `PUT` that omits it keeps the stored value. |
+| `taskLedgerMaximumContinuations` | 3 | 0–20; how many times in a row without progress a coding lead that stopped with parts left to go on with is sent on. Each time uses tokens without a message from the user. 0 never sends it on. Likewise optional in a `PUT`. |
 | `goalMaximumFollowUps` | 50 | 1–500; how many times the agent is sent on for one [goal](commands.md#goals), counted from when it was set or resumed, before the goal pauses. Each time uses tokens without a message from the user. Settings → Runtime → Goals; optional in a `PUT`. |
 | `revision` / request `expectedRevision` | Read current value | Optimistic concurrency; copy the current contract exactly rather than inventing an independent revision. |
 

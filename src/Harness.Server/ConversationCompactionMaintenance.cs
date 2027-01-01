@@ -434,6 +434,20 @@ internal sealed class ConversationCompactionMaintenance(
                 : await compactionService.SummarizePreparedConversationAsync(
                     compactionProvider, preparedArchive, cancellationToken, usageAttribution);
 
+            if (loaded.Ledger)
+            {
+                // A turn that is cut in two keeps its message, which the compaction that removes it lists.
+                var kept = groups.Skip(preparedPrefix.GroupCount).SelectMany(group => group.Messages).Select(message => message.Id).ToHashSet();
+                await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+                // A tenth of a small window, at about four characters a token. A summary that fills its column gives way to a short list.
+                const int column = ProviderCompactionService.MaxConversationSummaryCharacters - 2;
+                if (await TaskLedgerMessages.ListAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversationId, triggerRunId,
+                        [.. sourceMessages.Where(message => message.Role == "user" && !kept.Contains(message.Id)).Select(message => message.Id)],
+                        Math.Min(Math.Max(column - recentResult.Content.Length, TaskLedgerMessages.LeastListCharacters),
+                            hasExactMetrics ? (int)Math.Min(contextMaximum * 4L / 10, int.MaxValue) : contextMaximum / 10), cancellationToken) is { } list)
+                    recentResult = recentResult with { Content = $"{TextBounds.Truncate(recentResult.Content, column - list.Length)}\n\n{list}" };
+            }
+
             // A committed compaction retains lookup receipts, not procedural bodies,
             // including lookups in its protected suffix. Measure that actual projection.
             var retainedGroups = groups.Skip(preparedPrefix.GroupCount)
@@ -686,6 +700,7 @@ internal sealed class ConversationCompactionMaintenance(
             triggerRunId, cancellationToken);
         var voiceBinding = await VoiceChannel.LoadAsync(connection, snapshot, ownerUserId, conversationId, false, cancellationToken);
         var subagents = await SubagentNumber.LoadAsync(connection, snapshot, ownerUserId, conversationId, triggerRunId, cancellationToken);
+        var chatLedger = await TaskLedgerStore.InChatAsync(connection, snapshot, ownerUserId, conversationId, triggerRunId, codingOverlay, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, snapshot);
         command.Parameters.Add("run_id", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
@@ -701,7 +716,7 @@ internal sealed class ConversationCompactionMaintenance(
         var agentId = reader.GetGuid(15);
         var evidenceEpoch = reader.GetInt64(16);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic);
+            multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic, chatLedger);
         var active = ActiveConversationCompaction.Read(reader, 1);
 
         var messages = new List<HarnessDurableMessage>();
@@ -732,7 +747,7 @@ internal sealed class ConversationCompactionMaintenance(
         }
         if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, active, messages, tools, isSubagent, effort, skills, scopeId, evidenceEpoch, replayPolicy,
-            statusFrames, delegates);
+            statusFrames, delegates, Ledger: !isSubagent && (chatLedger || codingOverlay is { Ledger: true } && !multiUserChannel));
     }
 
     // Analysis only: validate each indivisible group with the normal builder,
@@ -1128,7 +1143,9 @@ internal sealed class ConversationCompactionMaintenance(
         IReadOnlyList<HarnessDurableToolExecution> Tools,
         bool IsSubagent, string? ReasoningEffort,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills, Guid ScopeId, long EvidenceEpoch,
-        ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames, bool Delegates = false);
+        ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames, bool Delegates = false,
+        // The conversation keeps a task ledger, so a summary ends with the user's own messages (TaskLedgerMessages.ListAsync).
+        bool Ledger = false);
 
     private sealed record PreparedPrefix(
         int GroupCount,

@@ -319,7 +319,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             async (fixture, server, run) =>
             {
                 var before = Chats(server);
-                Assert.DoesNotContain("oal", string.Concat(before), StringComparison.Ordinal);
+                Assert.DoesNotContain(ConversationGoals.NoticeHeader, string.Concat(before), StringComparison.Ordinal);
+                Assert.DoesNotContain("Main goal, set by", string.Concat(before), StringComparison.Ordinal);
                 await SetAsync(fixture, run, "All tests pass.");
                 await run.ExecuteAsync();
                 Assert.Equal(0, await GoOnAsync(fixture, run));

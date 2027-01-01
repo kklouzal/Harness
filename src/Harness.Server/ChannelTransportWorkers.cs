@@ -77,7 +77,21 @@ internal static class ChannelInboundContent
         var header = ChannelReplyLabel.Header(replyLabel, replyMessageId, replyUserId);
         return replyContent is { } repliedContent
             ? $"{prefix}[{header}]\n{repliedContent}\n\n{content}"
-            : $"{prefix}[{header}; quoted content unavailable]\n\n{content}";
+            : $"{prefix}[{header}{Unavailable}{content}";
+    }
+
+    private const string Unavailable = "; quoted content unavailable]\n\n";
+
+    /// <summary>The parts of a projected reply; null when the text is none. Without the quoted message as the channel sent it, nobody can
+    /// tell where it ends: then <c>Own</c>, the author's words with their prefix, is null.</summary>
+    internal static (string? Quoted, string? Own)? Reply(string text, string? replyContent)
+    {
+        var prefix = ChannelSenderLabel.PrefixLength(text);
+        if (!ChannelReplyLabel.Starts(text.AsSpan(prefix)) || text.IndexOf('\n') is not (> 0 and var line)) return null;
+        if (text.AsSpan(0, Math.Min(text.Length, line + 2)).EndsWith(Unavailable)) return (null, text[..prefix] + text[(line + 2)..]);
+        foreach (var quoted in replyContent is null ? [] : new[] { replyContent, ChannelSenderLabel.Neutralize(replyContent) })
+            if (text.AsSpan(line + 1).StartsWith(quoted + "\n\n")) return (quoted, text[..prefix] + text[(line + quoted.Length + 3)..]);
+        return (null, null);
     }
 }
 

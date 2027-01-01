@@ -107,7 +107,9 @@ public sealed partial class RunWorkerContextToolsTests
             Assert.Equal(2, turns);
             Assert.Equal(native, request.ContextCheckpointResume);
             Assert.Null(request.ContinuationId);
-            Assert.DoesNotContain(request.Messages, message => message.Content?.Contains("OLD_SOURCE_MARKER", StringComparison.Ordinal) == true);
+            // The summary ends with the user's messages from it; the message itself is gone.
+            Assert.DoesNotContain(request.Messages, message => message.Content?.Contains("OLD_SOURCE_MARKER", StringComparison.Ordinal) == true
+                && !message.Content.Contains(TaskLedgerTexts.SummaryHeader, StringComparison.Ordinal));
             Assert.Contains(request.Messages, message => message.Content?.Contains("ACTIVE_SOURCE_MARKER", StringComparison.Ordinal) == true);
             Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
             var result = Assert.Single(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult);

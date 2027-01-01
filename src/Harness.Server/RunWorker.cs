@@ -855,7 +855,7 @@ internal sealed class RunWorker(
                 -- Its channel tool switches (ChannelToolSwitches) and, in a multi-user conversation, the memory retrieval
                 -- tools (MultiUserMemoryLookups), kept the same way.
                 disabled_tools = COALESCE(r.disabled_tools,
-                    (SELECT voice.disabled_tools FROM esphome_voice_devices voice
+                    (SELECT voice.disabled_tools || 'ledger'::text FROM esphome_voice_devices voice
                      WHERE voice.owner_user_id=r.owner_user_id AND voice.conversation_id=r.conversation_id AND NOT voice.needs_private_conversation),
                     harness_run_tool_exclusions(r.owner_user_id, r.conversation_id))
             FROM candidate
@@ -2475,14 +2475,26 @@ internal sealed class RunWorker(
         var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
         using var mediaLeases = new MediaMemoryLeases();
         // Such an agent gets no runtime status, so what was switched among its MCP tools since its last turn, which of its questions
-        // are still open, and a branch's note go with its input. That input is new: this changes nothing that was sent.
+        // are still open, its task ledger and a branch's note go with its input. That input is new: this changes nothing that was sent.
+        string? ledgerBlock = null;
+        if (supportsNativeContinuation && context.LedgerStatus is { } ledgerStatus)
+        {
+            IReadOnlyList<SubagentStore.RosterMember> roster = [];
+            if (context.Ledger)
+                await using (var scope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
+                    roster = await SubagentStore.RosterAsync(scope.Connection, scope.Transaction, claim.ConversationId, cancellationToken);
+            var notice = ledgerStatus.Native(roster);
+            ledgerBlock = notice?.Lines;
+            if (notice?.Told is { } replaced) await ConversationGoals.RecordToldAsync(connectionString, claim, replaced, cancellationToken);
+        }
         List<HarnessMessage> WithTurnNotices(List<HarnessMessage> input)
         {
             var notices = string.Join("\n\n", new[]
             {
-                context.FirstOfBranch ? ConversationBranchNote.InputBlock : null,
+                context.FirstOfBranch ? ConversationBranchNote.InputBlock(context.BranchNote) : null,
                 context.McpChange is { } change ? McpToolNotice.InputBlock(change) : null,
-                context.OpenQuestions is { } open ? PendingUserQuestionStore.InputBlock(open) : null
+                context.OpenQuestions is { } open ? PendingUserQuestionStore.InputBlock(open) : null,
+                ledgerBlock
             }.OfType<string>());
             if (notices.Length > 0 && input.FindIndex(message => message.Kind == HarnessMessageKind.User
                     && message.SourceMessageId == context.StatusAnchor) is >= 0 and var at)
@@ -3289,7 +3301,7 @@ internal sealed class RunWorker(
                     ? new ParsedToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), null, null, null, null, null, null, Mcp: mcp)
                     : new ParsedToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), null, null, null, null, null, null,
                         ArgumentError: mcpError)
-                : ParseKnownToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), providerLabel)
+                : ParseKnownToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), providerLabel, tool)
             : null;
         var error = arguments.Error
             ?? (parsed!.ArgumentError is { } parserError
@@ -3333,21 +3345,23 @@ internal sealed class RunWorker(
     // tool's own strict parser sees exactly what it always did (companion specification 17.1).
     private static ParsedToolCall ParseKnownToolCall(
         ToolCall call,
-        string providerLabel)
+        string providerLabel,
+        HarnessToolDefinition tool)
     {
         if (NodeTools.DeviceOnly.Contains(call.Name))
             return new(call, null, null, null, null, null, null, Node: NodeArguments.None);
-        if (!NodeTools.NodeCapable.Contains(call.Name)) return ParseHarnessToolCall(call, providerLabel);
+        if (!NodeTools.NodeCapable.Contains(call.Name)) return ParseHarnessToolCall(call, providerLabel, tool);
         if (!NodeTools.TrySplit(call.ArgumentsJson, call.Name is ExecTool.Name or ExecInteractiveTool.Name,
                 out var remaining, out var node, out var nodeError))
             return new(call, null, null, null, null, null, null, ArgumentError: nodeError);
-        var parsed = ParseHarnessToolCall(call with { ArgumentsJson = remaining }, providerLabel);
+        var parsed = ParseHarnessToolCall(call with { ArgumentsJson = remaining }, providerLabel, tool);
         return parsed with { Call = call, Node = node };
     }
 
     private static ParsedToolCall ParseHarnessToolCall(
         ToolCall call,
-        string providerLabel)
+        string providerLabel,
+        HarnessToolDefinition tool)
     {
         if (call.Name == ExecTool.Name)
         {
@@ -3621,7 +3635,7 @@ internal sealed class RunWorker(
         }
         if (call.Name == TaskLedgerTool.Name)
         {
-            return TaskLedgerTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+            return TaskLedgerTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error, chat: tool == TaskLedgerTool.ChatToolDefinition)
                 ? new ParsedToolCall(call, null, null, null, null, null, null, Ledger: arguments)
                 : Malformed(error);
         }
@@ -5558,8 +5572,8 @@ internal sealed class RunWorker(
         {
             // NO KEY: this fences writers of these rows and their deletion, and has no quarrel with a foreign-key check.
             // FOR UPDATE here conflicted with the context injection capture still in flight for this run's last tool:
-            // its insert checks the conversation and then the run, while this locks the run and then the conversation,
-            // so the two deadlocked and the finished run failed with 40P01.
+            // its insert checks the conversation and then the run, while this locked the run and then the conversation,
+            // so the two deadlocked and the finished run failed with 40P01. The conversation first, as a command that stops a run.
             await using var command = new NpgsqlCommand("""
             SELECT CASE WHEN scope.provider_continuation_fork_turn_id IS NULL THEN scope.provider_continuation_id END, a.system_prompt
             FROM runs r
@@ -5570,7 +5584,7 @@ internal sealed class RunWorker(
             INNER JOIN execution_scopes scope ON scope.id=r.execution_scope_id
             WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
               AND r.conversation_id = @conversation_id AND r.status = 'running'
-            FOR NO KEY UPDATE OF r, c, a, scope;
+            FOR NO KEY UPDATE OF c, r, a, scope;
             """, connection, transaction);
             AddActiveRunParameters(command, claim);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -5924,27 +5938,20 @@ internal sealed class RunWorker(
             var useSystemRole = await runtimeContextStatusService!.IsSupportedAsync(
                 provider, providerRuntimeSystemMessage!, cancellationToken);
             if ((counted ?? bounds!.Estimate(messages)) is not { } promptTokens) return false;
-            var status = await runtimeContextStatusService.CreateAsync(
-                statusSink!.OwnerUserId, promptTokens, contextMaximum, cancellationToken,
+            var composed = await statusSink!.ComposeAsync(await runtimeContextStatusService.CreateAsync(
+                statusSink.OwnerUserId, promptTokens, contextMaximum, cancellationToken,
                 providerRuntimeSystemMessage!.RuntimeSystemMessageTools, statusSink.MultiUserChannel, estimated: counted is null,
-                promptDay: statusSink.DatesPrompt ? messages[0].ContextDay : null);
-            var team = await statusSink.ReadTeamAsync(cancellationToken);
-            if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
-            if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
-            if (statusSink.McpLine is { } mcpChange) status = RuntimeContextStatusService.WithTeam(status, mcpChange);
-            if (statusSink.QuestionLine is { } openQuestions) status = RuntimeContextStatusService.WithTeam(status, openQuestions);
-            if (statusSink.BranchLine is { } branched) status = RuntimeContextStatusService.WithTeam(status, branched);
+                promptDay: statusSink.DatesPrompt ? messages[0].ContextDay : null), messages, cancellationToken);
             if (!RuntimeStatusFrames.TryProject(
-                    messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
+                    messages, composed.Status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
             var projectedTokens = counted is null ? (int?)null : await CountPromptAsync(projected);
             if (projectedTokens is { } withStatus
                     ? (long)contextMaximum - withStatus - reservedHeadroom < 1
                     : !bounds!.HasRoom(projected, contextMaximum, reservedHeadroom)) return false;
             // Record before sending, so later rebuilds render exactly what was
             // admitted. Lost run authority sends no status; admission then rejects.
-            if (!await statusSink.TryRecordAsync(useSystemRole, status, cancellationToken)) return false;
-            // Its board digest is now part of the run's recorded input: those posts are read.
-            if (team is not null) await statusSink.RecordTeamAsync(team, cancellationToken);
+            if (!await statusSink.TryRecordAsync(useSystemRole, composed.Status, cancellationToken)) return false;
+            await statusSink.RecordToldAsync(composed, cancellationToken);
             messages = projected;
             if (projectedTokens is { } tokens) promptTokenCount = tokens;
             return true;
@@ -6428,6 +6435,7 @@ internal sealed class RunWorker(
             payloadOmit ? System.Data.IsolationLevel.RepeatableRead : System.Data.IsolationLevel.ReadCommitted);
         var connection = ownerDb.Connection;
         var codingOverlay = await CodingOverlay.LoadAsync(connection, ownerDb.Transaction, claim.ConversationId, claim.Id, cancellationToken);
+        var ledger = TaskLedgerStore.FormOf(claim.IsSubagent, codingOverlay, claim.DisabledTools);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
@@ -6456,7 +6464,8 @@ internal sealed class RunWorker(
         var agentId = reader.GetGuid(0);
         var agentSystemPrompt = reader.GetString(1);
         string SystemPrompt(string? instructions) => CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay,
-            instructions, multiUserChannel, claim.MemberDelegates, voiceChannel, subagents?.InPrompt ?? SubagentNumber.Automatic);
+            instructions, multiUserChannel, claim.MemberDelegates, voiceChannel, subagents?.InPrompt ?? SubagentNumber.Automatic,
+            ledger == TaskLedgerStore.Form.Chat);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);
@@ -6499,11 +6508,15 @@ internal sealed class RunWorker(
         // A frame whose turn the user took back (TranscriptVisibility) is not in the context, so what it said is said again.
         var shown = durableMessages.Select(message => message.Id).ToHashSet();
         statusFrames.RemoveAll(frame => frame.Kind != RuntimeFrameKind.ToolResultNote && !shown.Contains(frame.AnchorMessageId));
-        await ownerDb.CommitAsync(cancellationToken);
-
         var statusAnchor = durableMessages.SingleOrDefault(message =>
                 message.RunId == claim.Id && message.RunSequence == 0 && message.Role == "user")?.Id
             ?? throw new InvalidOperationException("Claimed run did not contain its durable user input.");
+        var statusRecorded = statusFrames.Any(frame => frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status);
+        // A channel for several people keeps its status as it was; only a project's lead has a ledger there.
+        var ledgerStatus = ledger == TaskLedgerStore.Form.None || multiUserChannel || statusRecorded ? null
+            : await TaskLedgerStatus.LoadAsync(connection, ownerDb.Transaction, claim, ledger == TaskLedgerStore.Form.Lead, compaction?.RecentContent, cancellationToken);
+        await ownerDb.CommitAsync(cancellationToken);
+
         // The run's own rows are always loaded whole (CurrentRunMessages below).
         if (durableMessages.Any(message => message.RunId == claim.Id && message.PayloadOmitted))
             throw new InvalidOperationException("The claimed run's own input was loaded without its payload.");
@@ -6526,10 +6539,9 @@ internal sealed class RunWorker(
             providerContinuationFingerprint,
             providerContinuationForkTurnId,
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
-            statusWindow, statusAnchor, statusFrames.Any(frame =>
-                frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
+            statusWindow, statusAnchor, statusRecorded, statusFrames,
             agentSystemPrompt, SystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true },
-            mcpChange, firstOfBranch, subagents, openQuestions, maintenanceFailed);
+            mcpChange, firstOfBranch, subagents, openQuestions, maintenanceFailed, ledgerStatus);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -8057,7 +8069,9 @@ internal sealed class RunWorker(
         // Which of its questions the user has not answered (PendingUserQuestionStore.NoticeAsync).
         string? OpenQuestions = null,
         // An earlier maintenance failure is still open (ConversationMaintenanceFailures): the next pass that succeeds resolves it.
-        bool MaintenanceFailed = false)
+        bool MaintenanceFailed = false,
+        // What the run's new status says of the task ledger and the user's goal; null without the ledger and once that status is recorded.
+        TaskLedgerStatus? LedgerStatus = null)
     {
         internal int SubagentLimit => Subagents?.Current ?? SubagentNumber.Automatic;
         internal bool Lead => MainAgent && SubagentLimit != 0;
@@ -8066,11 +8080,15 @@ internal sealed class RunWorker(
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim, bool datesPrompt = false) =>
             new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
                 connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token),
-                token => SubagentStore.TeamStatusAsync(connectionString, claim, MainAgent, Ledger, token, SubagentLimit),
+                (goals, room, token) => SubagentStore.TeamStatusAsync(connectionString, claim, MainAgent, Ledger, token, SubagentLimit, LedgerStatus?.Shown, goals, room),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
                     ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange, datesPrompt, OpenQuestions,
-                FirstOfBranch ? ConversationBranchNote.Text : null);
+                FirstOfBranch ? BranchNote : null, LedgerStatus,
+                (replaced, token) => ConversationGoals.RecordToldAsync(connectionString, claim, replaced, token));
+
+        /// <summary>What a branch's first turn is told. Both chats have the open items of the ledger now; a lead's parts are its own work.</summary>
+        internal string BranchNote => !Ledger && LedgerStatus?.HasOpen == true ? $"{ConversationBranchNote.Text} {TaskLedgerTexts.Branch}" : ConversationBranchNote.Text;
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,

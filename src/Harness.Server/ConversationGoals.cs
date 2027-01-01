@@ -42,6 +42,10 @@ internal static partial class ConversationGoals
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE
         );
+        -- Schema 78: the unfinished goal that the user's newer one replaced, and the run that told the agent, so that it can take over
+        -- to the task ledger what is still wanted (TaskLedgerStatus). Told again when that run did not succeed.
+        ALTER TABLE conversation_goals ADD COLUMN IF NOT EXISTS replaced_goal text;
+        ALTER TABLE conversation_goals ADD COLUMN IF NOT EXISTS replaced_told_run_id uuid;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_maximum_follow_ups integer NOT NULL DEFAULT 50
             CONSTRAINT runtime_settings_goal_follow_ups_check CHECK (goal_maximum_follow_ups BETWEEN 1 AND 500);
 
@@ -76,7 +80,7 @@ internal static partial class ConversationGoals
         """;
 
     // Rewinding past the turn that set the goal, or Clear context, ends it with the history it belongs to. Requires the alias goal.
-    private const string StandsSql = """
+    internal const string StandsSql = """
         NOT EXISTS (SELECT 1 FROM runs set_by WHERE set_by.id=goal.set_run_id AND set_by.transcript_hidden_by IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM execution_scopes cleared WHERE cleared.conversation_id=goal.conversation_id
             AND cleared.kind='ordinary' AND cleared.context_reset_at>=goal.set_at)
@@ -87,6 +91,43 @@ internal static partial class ConversationGoals
         EXISTS (SELECT 1 FROM conversation_goals goal WHERE goal.conversation_id=wake.conversation_id AND goal.owner_user_id=wake.owner_user_id
             AND goal.status='active' AND goal.set_at<=wake.created_at AND {StandsSql})
         """;
+
+    /// <summary>The agent has not been told of the goal that this one replaced. Requires the alias goal.</summary>
+    internal const string ReplacedUntoldSql = """
+        (goal.replaced_goal IS NOT NULL AND NOT EXISTS (SELECT 1 FROM runs told WHERE told.id=goal.replaced_told_run_id
+            AND told.status='succeeded' AND told.transcript_hidden_by IS NULL))
+        """;
+
+    /// <summary>The user's goal and the unfinished one before it, in their words, while it is or could be worked on; for the ledger tool.</summary>
+    internal static async Task<(string Goal, string Status, string? Reason, string? Replaced)?> ReadMainAsync(NpgsqlConnection connection,
+        NpgsqlTransaction? transaction, Guid owner, Guid conversation, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT goal.goal, goal.status, goal.reason, goal.replaced_goal FROM conversation_goals goal
+            WHERE goal.conversation_id=@conversation AND goal.owner_user_id=@owner AND goal.status IN ('active','paused','blocked') AND {StandsSql};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversation);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        return await reader.ReadAsync(token)
+            ? (reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3)) : null;
+    }
+
+    /// <summary>The run was told of the replaced goal.</summary>
+    internal static async Task RecordToldAsync(string connectionString, RunWorker.RunClaim claim, string replaced, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE conversation_goals SET replaced_told_run_id=@run
+            WHERE conversation_id=@conversation AND owner_user_id=@owner AND replaced_goal=@replaced;
+            """, ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.AddWithValue("run", claim.Id);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("replaced", replaced);
+        await command.ExecuteNonQueryAsync(token);
+        await ownerDb.CommitAsync(token);
+    }
 
     /// <summary>The goal as the snapshot (docs/api.md) and <c>/goal</c> show it.</summary>
     /// <param name="Waiting">Active, but background work, a subagent or a timer goes on with the conversation first.</param>
@@ -112,6 +153,8 @@ internal static partial class ConversationGoals
 
     /// <summary>Makes a goal the conversation's active one from this run on, with its follow-ups counted from here.</summary>
     /// <param name="told">Whether the run's own message gives it the goal; otherwise the event after that run does.</param>
+    /// <remarks>An unfinished goal it replaces is kept (replaced_goal) until the agent was told. Of several that it was not told of,
+    /// the first is kept: it is the one that was worked on.</remarks>
     internal static async Task StartAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation, Guid run,
         ConversationGoalStart goal, bool told, CancellationToken token)
     {
@@ -120,12 +163,14 @@ internal static partial class ConversationGoals
               UPDATE conversation_goals SET status='active', reason=NULL, follow_ups=0, idle_follow_ups=0, updated_at=clock_timestamp()
               WHERE conversation_id=@conversation AND owner_user_id=@owner AND goal=@goal;
               """
-            : """
-              INSERT INTO conversation_goals(conversation_id, owner_user_id, goal, status, set_run_id, set_at)
+            : $"""
+              INSERT INTO conversation_goals AS goal(conversation_id, owner_user_id, goal, status, set_run_id, set_at)
               SELECT run.conversation_id, run.owner_user_id, @goal, 'active', run.id, CASE WHEN @told THEN run.created_at ELSE clock_timestamp() END
               FROM runs run WHERE run.id=@run AND run.conversation_id=@conversation AND run.owner_user_id=@owner
               ON CONFLICT (conversation_id) DO UPDATE SET goal=EXCLUDED.goal, status='active', reason=NULL, set_run_id=EXCLUDED.set_run_id,
-                  set_at=EXCLUDED.set_at, follow_ups=0, idle_follow_ups=0, updated_at=clock_timestamp();
+                  set_at=EXCLUDED.set_at, follow_ups=0, idle_follow_ups=0, updated_at=clock_timestamp(), replaced_told_run_id=NULL,
+                  replaced_goal=NULLIF(CASE WHEN NOT ({StandsSql}) THEN NULL WHEN {ReplacedUntoldSql} THEN goal.replaced_goal
+                      WHEN goal.status IN ('active','paused','blocked') THEN goal.goal END, EXCLUDED.goal);
               """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversation);
         command.Parameters.AddWithValue("owner", owner);
@@ -255,8 +300,33 @@ internal static partial class ConversationGoals
         (goal.Resumes ? $"Go on with this goal:\n\n{goal.Text}" : goal.Text) +
         "\n\nWork on this goal until it is met. If a turn ends before that, Harness sends you on. When it is met and you have checked it, " + EndLines);
 
+    // What surrounds the goal in those messages, by which a copy of it is found in the context (TaskLedgerStatus).
+    private static readonly string[] TurnParts = TurnText(new("\0")).Split('\0');
+    private static readonly string[] ResumeParts = TurnText(new("\0", Resumes: true)).Split('\0');
+    private const string NoticeStart = NoticeHeader + "\nThis is the user's current goal:\n\n";
+
+    /// <summary>The goal as the user typed it, when the message is the one that <c>/goal</c> made; else the message itself.</summary>
+    internal static string Typed(string message)
+    {
+        if (message.StartsWith(ResumeParts[0], StringComparison.Ordinal)) return "/goal resume";
+        if (!message.StartsWith(TurnParts[0], StringComparison.Ordinal)) return message;
+        var end = message.LastIndexOf(TurnParts[1], StringComparison.Ordinal);
+        return "/goal " + message[TurnParts[0].Length..(end < 0 ? message.Length : end)];
+    }
+
+    /// <summary>Where a message of the context last tells the goal to work on: the text after that point; null when it does not.</summary>
+    internal static (int At, bool Whole)? Told(string message, string goal)
+    {
+        var (at, start) = (-1, "");
+        foreach (var opening in new[] { ResumeParts[0], TurnParts[0], NoticeStart })
+            if (message.LastIndexOf(opening, StringComparison.Ordinal) is var found && found > at) (at, start) = (found, opening);
+        if (at < 0) return null;
+        var rest = message.AsSpan(at + start.Length);
+        return (at, rest.StartsWith(goal, StringComparison.Ordinal) && rest[goal.Length..].StartsWith("\n\n", StringComparison.Ordinal));
+    }
+
     internal static string Notice(string goal, IReadOnlyList<string> openParts, int number, int maximum) =>
-        $"{NoticeHeader}\nThis is the user's current goal:\n\n{goal}\n\nIf your previous turn met it and you have checked it, {EndLines} " +
+        $"{NoticeStart}{goal}\n\nIf your previous turn met it and you have checked it, {EndLines} " +
         "Otherwise go on with it now." +
         (openParts.Count == 0 ? "" : $"\nThese parts of your task ledger can go on: {TaskLedgerStore.PartList(openParts)}. " +
             "Mark a part done when it is finished and checked, and blocked when it needs the user.") +

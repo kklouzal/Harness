@@ -67,7 +67,7 @@ public sealed class SchemaVersionTwelvePostgreSqlTests
         Assert.Contains("allow_memory_lookups", await ScalarAsync<string>(cs,
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'channel_bindings_active_memory_check' AND conrelid = 'channel_bindings'::regclass"),
             StringComparison.Ordinal);
-        Assert.Equal(MultiUserMemoryLookups.RetrievalTools, await ScalarAsync<string[]>(cs,
+        Assert.Equal(MultiUserMemoryLookups.RetrievalTools.Append(TaskLedgerTool.Name), await ScalarAsync<string[]>(cs,
             $"SELECT harness_run_tool_exclusions('{owner}', '{conversation}')"));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
     }

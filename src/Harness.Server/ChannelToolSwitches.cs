@@ -52,7 +52,7 @@ internal static class ChannelToolSwitches
                 (SELECT r.disabled_tools FROM runs r
                  WHERE r.owner_user_id=@owner AND r.conversation_id=@conversation AND r.disabled_tools IS NOT NULL
                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1),
-                (SELECT voice.disabled_tools FROM esphome_voice_devices voice
+                (SELECT voice.disabled_tools || 'ledger'::text FROM esphome_voice_devices voice
                  WHERE voice.owner_user_id=@owner AND voice.conversation_id=@conversation AND NOT voice.needs_private_conversation),
                 harness_run_tool_exclusions(@owner,@conversation))
             """, connection, transaction);
@@ -119,6 +119,7 @@ internal static class ChannelToolSwitches
             (ContextTools.StatusName, "Conversation", "Context status"),
             (ContextTools.CompactName, "Conversation", "Compact context"),
             (AskUserTool.Name, "Conversation", "Ask the user"),
+            (TaskLedgerTool.Name, "Conversation", "Task ledger"),
             (SshTool.Name, "Devices", "SSH hosts"),
         ];
         var all = entries.ToList();
@@ -126,7 +127,6 @@ internal static class ChannelToolSwitches
         all.Add((SubagentTools.SubagentName, "Subagents", Humanize(SubagentTools.SubagentName)));
         foreach (var tool in NodeTools.DeviceDefinitions) all.Add((tool.Name, "Devices", Humanize(tool.Name)));
         foreach (var tool in CloakTools.Definitions.Concat(CloakTools.VoiceDefinitions)) all.Add((tool.Name, "Cloak", Humanize(tool.Name)));
-        all.Add((TaskLedgerTool.Name, "Coding", "Task ledger"));
         foreach (var tool in GitTools.Definitions) all.Add((tool.Name, "Coding", Humanize(tool.Name)));
         foreach (var tool in LanguageTools.Definitions) all.Add((tool.Name, "Coding", Humanize(tool.Name)));
         return all.DistinctBy(entry => entry.Item1).ToArray();

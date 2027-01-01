@@ -89,7 +89,7 @@ public sealed class ToolPairAccountingTests
                 VALUES (@run, @owner, @conversation, 'succeeded', now() - interval '5 minutes',
                         now() - interval '5 minutes', now() - interval '4 minutes');
                 INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at)
-                VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', repeat('u', 2000), now() - interval '5 minutes'),
+                VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', repeat('u', @room), now() - interval '5 minutes'),
                        (@assistant, @owner, @conversation, @run, 1, 'assistant', 'a', now() - interval '4 minutes');
                 INSERT INTO tool_executions (
                     id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
@@ -104,7 +104,7 @@ public sealed class ToolPairAccountingTests
                 INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
                 VALUES (@active_run, @owner, @conversation, 'running', now());
                 INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-                VALUES (gen_random_uuid(), @owner, @conversation, @active_run, 0, 'user', repeat('v', 2000));
+                VALUES (gen_random_uuid(), @owner, @conversation, @active_run, 0, 'user', repeat('v', 1000));
                 """, connection))
             {
                 command.Parameters.AddWithValue("agent", Guid.NewGuid());
@@ -112,6 +112,8 @@ public sealed class ToolPairAccountingTests
                 command.Parameters.AddWithValue("conversation", conversation);
                 command.Parameters.AddWithValue("run", Guid.NewGuid());
                 command.Parameters.AddWithValue("active_run", activeRun);
+                // With the ledger's text in the system prompt the count stays where the two bounds below expect it.
+                command.Parameters.AddWithValue("room", 3_000 - TaskLedgerTexts.ChatPrompt.Length);
                 command.Parameters.AddWithValue("assistant", Guid.NewGuid());
                 command.Parameters.AddWithValue("turn", Guid.NewGuid());
                 await command.ExecuteNonQueryAsync();
@@ -131,7 +133,7 @@ public sealed class ToolPairAccountingTests
             var exact = Assert.Single(plugin.Counted);
             Assert.InRange(1 + HarnessTranscript.MeasureUtf8(exact), 12_000, 13_999);
 
-            // The current turn grows by 3,000 tokens: the exact count passes 14,000.
+            // The current turn grows by 4,000 tokens: the exact count passes 14,000.
             await using (var grow = new NpgsqlCommand(
                 "UPDATE messages SET content=repeat('v', 5000) WHERE run_id=@active_run", connection))
             {
@@ -206,7 +208,7 @@ public sealed class ToolPairAccountingTests
                 INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
                 VALUES (@active_run, @owner, @conversation, 'running', now());
                 INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-                VALUES (gen_random_uuid(), @owner, @conversation, @active_run, 0, 'user', repeat('latest request ', 100));
+                VALUES (gen_random_uuid(), @owner, @conversation, @active_run, 0, 'user', repeat('l', @room));
                 """, connection))
             {
                 command.Parameters.AddWithValue("agent", Guid.NewGuid());
@@ -216,6 +218,8 @@ public sealed class ToolPairAccountingTests
                 command.Parameters.AddWithValue("active_run", activeRun);
                 command.Parameters.AddWithValue("assistant", Guid.NewGuid());
                 command.Parameters.AddWithValue("turn", Guid.NewGuid());
+                // With the ledger's text in the system prompt the context stays at the size the cases are made for.
+                command.Parameters.AddWithValue("room", 3_000 - TaskLedgerTexts.ChatPrompt.Length);
                 command.Parameters.AddWithValue("assistant_bytes", assistantBytes);
                 command.Parameters.AddWithValue("result_bytes", resultBytes);
                 command.Parameters.AddWithValue("native", native);

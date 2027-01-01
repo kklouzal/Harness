@@ -50,6 +50,7 @@ public sealed class ToolAdvertisingTests
             ("yield_until", "future check", "{\"delay_seconds\":60,\"reason\":\"Check the requested remote result.\"}"),
             ("ask_user", "blocking choice", "{\"questions\":[{\"prompt\":\"Which deployment scope is authorized?\",\"choices\":[{\"label\":\"Test only\"},{\"label\":\"Do not deploy\"}]}]}"),
             ("subagent", "scoped work", "{\"action\":\"create\",\"title\":\"Review parser\",\"prompt\":\"Read the parser and its tests; report edge cases without editing files.\"}"),
+            ("ledger", "what the user asked for and has not got yet", "{\"parts\":[{\"id\":\"book-hotel\",\"title\":\"Book the hotel in Porto, two nights\"}]}"),
             ("team", "final call", "{\"action\":\"wait\",\"for\":\"all\"}")
         ];
         return examples.Select(row => new object[] { row.Name, row.Trigger, row.Json });
@@ -68,7 +69,7 @@ public sealed class ToolAdvertisingTests
     public void EveryCurrentForegroundToolHasExactlyOneSelectionExample()
     {
         Assert.Equal(Offered.Select(tool => tool.Name), Examples().Select(row => (string)row[0]));
-        Assert.Equal(35, HarnessToolCatalog.All.Count);
+        Assert.Equal(36, HarnessToolCatalog.All.Count);
     }
 
     [Fact]
@@ -76,7 +77,7 @@ public sealed class ToolAdvertisingTests
     {
         Assert.Equal(33, HarnessToolCatalog.ChildTools.Count);
         var expected = HarnessToolCatalog.All.Where(tool =>
-            tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name)).Append(SubagentTools.TeamDefinition);
+            tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name or TaskLedgerTool.Name)).Append(SubagentTools.TeamDefinition);
         Assert.Equal(expected.Select(tool => tool.Name), HarnessToolCatalog.ChildTools.Select(tool => tool.Name));
         foreach (var child in HarnessToolCatalog.ChildTools)
         {
@@ -340,6 +341,7 @@ public sealed class ToolAdvertisingTests
         "memory_edit" => MemoryTools.TryParseEditArguments(json, out _, out _),
         "cron_list" => CronTools.TryParseListArguments(json, out _, out _),
         "cron_edit" => CronTools.TryParseEditArguments(json, out _, out _),
+        TaskLedgerTool.Name => TaskLedgerTool.TryParseArguments(json, out _, out _),
         "yield_until" => YieldUntilTool.TryParseArguments(json, out _, out _),
         "ask_user" => AskUserTool.TryParseArguments(json, out _, out _),
         _ when SubagentTools.IsKnown(name) => SubagentTools.TryParseArguments(name, json, out _, out _),

@@ -46,7 +46,7 @@ export function escapeAction(press: EscapePress): EscapeAction {
 /** Dialogs, menus, panels and forms that wait for the person until Escape closes them. Parts that stay in the page while closed are hidden. */
 const panels = [
   'dialog[open]', '[role="dialog"]', '[role="menu"]', '[role="listbox"]', '.confirm-action[data-armed]', '.system-status[open]',
-  '.primary-navigation.open', '.pr-popover', '.device-confirmation-folders', '.goal-bar-form',
+  '.primary-navigation.open', '.pr-popover', '.device-confirmation-folders', '.ledger-goal-form',
 ].join(', ')
 
 const openAny = (selector: string) => document.fullscreenElement !== null

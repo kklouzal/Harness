@@ -847,6 +847,32 @@ try {
       assert.equal(await again.page.locator('.found-message-notice').count(), 0)
       assert.deepEqual(again.state.errors, [])
     })
+
+    // The Task Ledger names its messages by ID alone.
+    await check('an entry of the Task Ledger leads back to its message however old it is, and says so when it is gone', async () => {
+      const entry = (entryId, title, message) => ({ id: entryId, title, doneWhen: null, after: [], note: null, state: 'open', agents: [], messages: [message] })
+      await again.page.reload()
+      await shownAgain('Reply 120').waitFor()
+      await again.idle()
+      await again.emit('conversation-state', { ...liveWindow(found), ledger: { revision: 1, kind: 'chat', goal: null, updatedAt: at(120, 0), continuations: 0,
+        maximumContinuations: 3, earlier: 0, earlierDone: 0, parts: [entry('first', 'The first request', messageOf('Question 1').id),
+          entry('gone', 'A request whose message is gone', 'eeeeeee2-0000-4000-8000-999999999999')] } })
+      await again.page.locator('.task-ledger-toggle').click()
+      assert.equal(await shownAgain('Question 1').count(), 0)
+      await again.page.getByRole('button', { name: 'Show message: The first request', exact: true }).click()
+      const row = again.page.locator('[data-found]').filter({ has: again.page.getByText('Question 1', { exact: true }) })
+      await row.waitFor()
+      await again.idle()
+      assert.equal(await row.evaluate((element) => element === document.activeElement), true)
+      assert.equal(await again.page.locator('.found-message-notice').count(), 0)
+      await again.page.getByRole('button', { name: 'Jump to latest', exact: true }).click()
+      await again.page.getByRole('button', { name: 'Show message: A request whose message is gone', exact: true }).click()
+      const notice = again.page.locator('.found-message-notice', { hasText: 'The message found is no longer in this conversation.' })
+      await notice.waitFor()
+      assert.equal(await notice.evaluate((element) => { const own = element.getBoundingClientRect(), list = element.closest('.messages').getBoundingClientRect()
+        return own.top >= list.top - 1 && own.bottom <= list.bottom }), true, 'it is said where the reader is')
+      assert.deepEqual(again.state.errors, [])
+    })
     await again.page.close()
   }
   // Channel chatter (web/src/channelChatter.ts) in a multi-user conversation bound to a Cloak channel: the server's

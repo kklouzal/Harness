@@ -4,11 +4,11 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-76 catalog from schema 77, which only took away the table of messages whose vectors were deleted by age. The
+// Restores the schema-76 catalog: what came after 77, and schema 77, which only took away the table of messages whose vectors were deleted by age. The
 // triggers that used it keep their new text: an upgrade replaces them before it moves the rows.
 public static class KeptVectorsSchemaRollback
 {
-    internal const string Sql = """
+    internal const string Sql = TaskLedgerSchemaRollback.Sql + """
         DO $restore76$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 77 THEN RETURN; END IF;
             CREATE TABLE memory_index_retirements (

@@ -179,7 +179,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 // Receipt savings is the boundary in this branch, not summarizer
                 // admission. Leave room for the real prompt as its instructions evolve.
                 limitedContextMaximum: insufficientSavings ? 16_384 : 210 + DefaultSummaryReserveIncrease,
-                contextMaximum: 400);
+                contextMaximum: 400) { WithoutLedger = insufficientSavings };
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(30, 10, 16);
             var compactionService = new ProviderCompactionService(
@@ -233,9 +233,14 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 // full-prefix processing cannot amortize the receipt.
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync();
-                await using var remove = new NpgsqlCommand("DELETE FROM messages WHERE conversation_id=@id AND content LIKE '%two'", connection);
+                await using var remove = new NpgsqlCommand("""
+                    UPDATE messages SET content=replace(content,@evidence,'') WHERE conversation_id=@id;
+                    DELETE FROM messages WHERE conversation_id=@id AND content LIKE '%two';
+                    """, connection);
                 remove.Parameters.AddWithValue("id", conversationId);
+                remove.Parameters.AddWithValue("evidence", CheckedEvidence);
                 await remove.ExecuteNonQueryAsync();
+                await WithoutLedgerAsync(connectionString, conversationId);
             }
 
             await maintenance.TryMaintainConversationAsync(
@@ -475,11 +480,11 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
             VALUES
                 (gen_random_uuid(), @owner, @conversation, 'user', @old || 'one', clock_timestamp() - interval '6 seconds'),
-                (gen_random_uuid(), @owner, @conversation, 'assistant', @old || 'answer one', clock_timestamp() - interval '5 seconds'),
+                (gen_random_uuid(), @owner, @conversation, 'assistant', @old || 'answer one' || @evidence, clock_timestamp() - interval '5 seconds'),
                 (gen_random_uuid(), @owner, @conversation, 'user', @old || 'two', clock_timestamp() - interval '4 seconds'),
-                (gen_random_uuid(), @owner, @conversation, 'assistant', @old || 'answer two', clock_timestamp() - interval '3 seconds'),
+                (gen_random_uuid(), @owner, @conversation, 'assistant', @old || 'answer two' || @evidence, clock_timestamp() - interval '3 seconds'),
                 (gen_random_uuid(), @owner, @conversation, 'user', @old || 'three', clock_timestamp() - interval '2 seconds'),
-                (gen_random_uuid(), @owner, @conversation, 'assistant', @old || 'answer three', clock_timestamp() - interval '1 second');
+                (gen_random_uuid(), @owner, @conversation, 'assistant', @old || 'answer three' || @evidence, clock_timestamp() - interval '1 second');
             INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
             VALUES (@run, @owner, @conversation, 'running', clock_timestamp());
             INSERT INTO messages (
@@ -491,6 +496,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         command.Parameters.AddWithValue("owner", ownerId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("evidence", CheckedEvidence);
         command.Parameters.AddWithValue("old", string.Concat(Enumerable.Repeat(OlderRequirement, historyRepetitions)));
         command.Parameters.AddWithValue("system_prompt", systemPrompt);
         await command.ExecuteNonQueryAsync();
@@ -595,13 +601,26 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     private const string OlderRequirement =
         "Preserve this older requirement and its material implementation decision across compaction. ";
 
+    // Of the agent's alone: a summary repeats the user's messages (TaskLedgerMessages.ListAsync), and must still save something.
+    private static readonly string CheckedEvidence = string.Concat(Enumerable.Repeat(" The evidence for it was checked and kept.", 12));
+
+    /// <summary>A conversation as one without the task ledger has it: its prompt is short, and no summary repeats the user's messages.</summary>
+    private static async Task WithoutLedgerAsync(string connectionString, Guid conversationId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("UPDATE runs SET disabled_tools='{ledger}' WHERE conversation_id=@conversation;", connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static RecentConversationSummarySource FixtureSummarySource(int historyRepetitions)
     {
         var old = string.Concat(Enumerable.Repeat(OlderRequirement, historyRepetitions));
         return new([
-            HarnessMessage.User(old + "one"), HarnessMessage.Assistant(old + "answer one"),
-            HarnessMessage.User(old + "two"), HarnessMessage.Assistant(old + "answer two"),
-            HarnessMessage.User(old + "three"), HarnessMessage.Assistant(old + "answer three")]);
+            HarnessMessage.User(old + "one"), HarnessMessage.Assistant(old + "answer one" + CheckedEvidence),
+            HarnessMessage.User(old + "two"), HarnessMessage.Assistant(old + "answer two" + CheckedEvidence),
+            HarnessMessage.User(old + "three"), HarnessMessage.Assistant(old + "answer three" + CheckedEvidence)]);
     }
 
     // Preserve the original fixture input room when replacing its 16-token reserve.
@@ -648,6 +667,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         internal int? MeasurementLimit { get; set; } = measurementLimit;
         /// <summary>The MCP tools of the run's snapshot, which every count must have; null when it has none.</summary>
         internal string[]? McpTools { get; set; }
+        /// <summary>A count may be for a prompt without the task ledger, as a channel for several people has it.</summary>
+        internal bool WithoutLedger { get; set; }
 
         public ProviderPluginDescriptor Descriptor { get; } = new(
             providerType,
@@ -704,7 +725,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             HarnessPromptMeasurementOptions options,
             CancellationToken cancellationToken)
         {
-            if (McpTools is null) Assert.Same(HarnessToolCatalog.All, tools);
+            if (WithoutLedger && !ReferenceEquals(HarnessToolCatalog.All, tools))
+                Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name).Where(name => name != TaskLedgerTool.Name), tools.Select(tool => tool.Name));
+            else if (McpTools is null) Assert.Same(HarnessToolCatalog.All, tools);
             else Assert.Equal(McpTools, tools.Where(tool => tool.Mcp is not null).Select(tool => tool.Name));
             MeasurementOptions.Add((provider.Id, options));
             return CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
@@ -1275,7 +1298,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.True(await reader.ReadAsync());
                 Assert.Equal(legacyCompactionId, reader.GetGuid(0));
                 Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(1));
-                Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
+                // So small a context has room only for the line that names the user's messages.
+                Assert.Equal($"{ExactCompactionPlugin.Summary}\n\n{TaskLedgerTexts.SummaryOlder(2)}", reader.GetString(2));
             }
             finally
             {
@@ -1297,7 +1321,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 var registry = new ProviderRegistryStore(configuration);
                 var provider = Assert.IsType<ProviderConfig>(
                     await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 4_000, bytesPerToken: 1);
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 4_000, bytesPerToken: 1) { WithoutLedger = true };
                 var adapters = new ProviderAdapterCatalog([plugin]);
                 var policy = new CompactionPolicySettings(70, 10, 16);
                 var compactionService = new ProviderCompactionService(
@@ -1307,6 +1331,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     NullLogger<ToolPairCompactionMaintenance>.Instance);
                 var (conversationId, toolId) = await InsertCompactedToolHistoryAsync(
                     connectionString, owner.Id, resultWords: 230);
+                await WithoutLedgerAsync(connectionString, conversationId);
 
                 await maintenance.MaintainConversationAsync(
                     owner.Id, conversationId, provider, DateTime.UtcNow,

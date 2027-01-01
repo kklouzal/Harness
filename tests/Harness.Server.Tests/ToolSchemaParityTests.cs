@@ -149,6 +149,11 @@ public sealed class ToolSchemaParityTests
             """{"action":"send","handles":"children","message":"Stop.","wake":false}""",
             """{"action":"wait","for":"all","timeout":5}"""
         ],
+        ["ledger"] =
+        [
+            """{"parts":[{"id":"book-hotel","title":"Book the hotel in Porto","state":"blocked","message":"m31"}]}""",
+            """{"read":"book-hotel"}"""
+        ],
         ["team"] =
         [
             """{"action":"send","to":"children","message":"Stop.","wake":false}""",

@@ -446,11 +446,11 @@ public sealed class CronDeliveryPostgreSqlTests
             // And it runs under the binding's tool switches, following later changes; a job that does not deliver does not.
             await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET disabled_tools=ARRAY['exec','web_search'] WHERE id=@binding", ("binding", binding));
             Assert.Equal(["exec", "web_search"], await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_disabled_tools(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
-            Assert.Equal(["exec", "web_search"], await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
+            Assert.Equal(["exec", "web_search", "ledger"], await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
             var switched = await f.RunAsync(nested.Id, "succeeded", "NO_REPLY");
             await ExecuteAsync(f.Cs, "UPDATE runs SET status='queued', completed_at=NULL, started_at=NULL WHERE id=@run", ("run", switched));
             await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET disabled_tools=ARRAY['exec'] WHERE id=@binding", ("binding", binding));
-            Assert.Equal(["exec"], await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
+            Assert.Equal(["exec", "ledger"], await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
             await ExecuteAsync(f.Cs, "UPDATE runs SET status='succeeded', started_at=created_at, completed_at=clock_timestamp() WHERE id=@run", ("run", switched));
             Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
             var keepsToItself = (await f.Store.CreateAsync(f.Owner, f.Agent, f.Input("Quiet.", originRun: creating, deliver: false), DateTime.UtcNow, token)).Job!;
@@ -536,9 +536,9 @@ public sealed class CronDeliveryPostgreSqlTests
             await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET disabled_tools=ARRAY['exec'] WHERE id=@binding", ("binding", binding));
             var exclusions = await ScalarAsync<string[]>(f.Cs,
                 "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", job.ConversationId));
-            Assert.Equal(["exec", .. MultiUserMemoryLookups.RetrievalTools], exclusions);
+            Assert.Equal(["exec", .. MultiUserMemoryLookups.RetrievalTools, "ledger"], exclusions);
             var local = (await f.Store.CreateAsync(f.Owner, f.Agent, f.Input("Local."), DateTime.UtcNow, token)).Job!;
-            Assert.Empty(await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", local.ConversationId)));
+            Assert.Equal(["ledger"], await ScalarAsync<string[]>(f.Cs, "SELECT harness_run_tool_exclusions(@owner, @conversation)", ("owner", f.Owner), ("conversation", local.ConversationId)));
 
             // The run is told its reply goes to a channel, and the result is one message to the binding's route.
             var first = await f.RunAsync(job.Id, "succeeded", "Green.");

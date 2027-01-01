@@ -121,7 +121,7 @@ internal sealed class EsphomeVoiceTurns(
         update.Parameters.AddWithValue("memory", device.ActiveMemory);
         update.Parameters.Add("summarize", NpgsqlDbType.Text).Value =
             device.ActiveMemorySummarize is "on" or "off" ? device.ActiveMemorySummarize : DBNull.Value;
-        update.Parameters.AddWithValue("tools", device.DisabledTools.ToArray());
+        update.Parameters.AddWithValue("tools", device.DisabledTools.Append(TaskLedgerTool.Name).ToArray());
         update.Parameters.AddWithValue("run", run);
         update.Parameters.AddWithValue("owner", device.OwnerUserId);
         if (await update.ExecuteNonQueryAsync(token) != 1)

@@ -133,7 +133,7 @@ internal sealed class ChannelCommandService(CommandRegistry registry)
 
     private static ChannelCommandOutcome Denied() => new(false, "not_authorized", null);
 
-    // The exact binding route of the invoking native user (allowed, enabled, text mode).
+    // The exact binding route of the invoking native user (allowed, enabled, text mode). NO KEY as in WebRouteAuthority.
     private sealed class RouteAuthority(ChannelInboundReceipt receipt) : ICommandRouteAuthority
     {
         public CommandSurface Surface => CommandSurface.Channel;
@@ -153,7 +153,7 @@ internal sealed class ChannelCommandService(CommandRegistry registry)
                 await owner.ExecuteScalarAsync(cancellationToken);
             }
             await using var command = new NpgsqlCommand(
-                AuthorizedRouteSql + (lockRows ? " FOR UPDATE OF b, c, p" : string.Empty),
+                AuthorizedRouteSql + (lockRows ? " FOR NO KEY UPDATE OF b, c, p" : string.Empty),
                 connection, transaction);
             command.Parameters.AddWithValue("account_id", receipt.AccountId);
             command.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);

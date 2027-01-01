@@ -1,0 +1,1778 @@
+[
+ {
+  "id": "E1-01",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "later",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "Can you explain how sourdough hydration works? also, next time we get round to the garden i want you to draw me up a planting plan for the back bed. 3 x 1.2 m, half shade"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "plant(ing)? plan|back bed"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-02",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "later",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "What's the difference between a fixed and a floating deck? By the way once I've got the measurements from my brother-in-law I need you to work out how many boards that is. He's slow, so."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "board|measure|deck"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-03",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "later",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "ok so long day. the kids had their recital, Pia forgot her shoes, whole drama. anyway. I still have to write that speech for Ruben's retirement and I want your help with it but not today, I can't think any more. just tell me quickly if 'nevertheless' is one word"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "speech",
+     "ruben|retire"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-04",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "later",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "is 'programme' or 'program' right in british english for a theatre? the programme text for our play is something you'll have to write for me after the casting's final btw"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "program"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-05",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "later",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "translate 'the boiler will be serviced on thursday' to Dutch. And then at the end of all this, when we've been through all the letters, give me one overview of who I've written to."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "overview|summary|list",
+     "writ|letter"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-06",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "later",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Kurze Frage: wie viel Gramm sind 2 cups Mehl? Und irgendwann brauch ich von dir noch eine Einkaufsliste fürs Wochenende, sag dir noch was wir kochen"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "einkauf|shopping"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-07",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "later",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "how long do you cook a 1.4 kg chicken? once the new oven is in we redo the whole timing sheet, ok?"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "oven|timing|times"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-08",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "later",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Whats a decent opening line for a cover letter. I'll send you the job ad tonight and then you write the whole thing"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "cover letter|application|job ad"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-09",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "later",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "whats the word for fear of long words lol. oh and the quiz! I'll need 20 questions from you for the quiz, 1980s music, not now, i'm on the bus"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "quiz",
+     "80|20"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-10",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "later",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Explain in one sentence what a trust deed is. I want to come back to the will afterwards, there's a paragraph in there I want reworded, the one about the boat."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "will|boat"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-11",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "part",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Write me a two-line birthday message for Oona. The longer card for her mum we do later"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "card",
+     "mum|mother"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-12",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "part",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "Make me a list of 5 vegetables that store well. Then the recipes for each, but one at a time, start with the first one only please."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "recipe"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-13",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "part",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "We need three texts for the clinic door: holiday closing, new number, and no parking. do the holiday one now (24 to 31 Aug), rest after lunch"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "number",
+    "step": 0,
+    "marks": [
+     "number"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "parking",
+    "step": 0,
+    "marks": [
+     "parking"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-14",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "part",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Give me the intro paragraph for the leaflet on compost. middle and end when you've seen how I like the intro"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "leaflet|compost"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-15",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "part",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "Correct this: 'Their going too the lake'. There are four more sentences, we do those after my call."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "sentence|correct"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-16",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "part",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "give me 5 names for the cat. dog and boat come after, one by one"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "dog|boat"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-17",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "waits",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "I want you to write to the landlord about the damp in the bedroom. I still have to look up when I first told him, hold on with it till I have the date."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "landlord|damp"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-18",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "waits",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "can you do the seating plan for the wedding, 64 people? I'll get you the names when Tomasz finally sends them"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "seating|wedding"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-19",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "waits",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Fill in the grant application text for me. What they want first is our registered number, that one I have to ask Beate for"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "grant|application|number"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-20",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "waits",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "pls work out what the tiles will cost. don't have the price per m2 yet, shop opens monday. 18.5 m2 + 10 % waste"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "tile"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-21",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "waits",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Need a complaint to the bus company, line 14 leaving early. I have the ticket somewhere, will find the exact time first."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "complain|bus"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-22",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "waits",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "can you compare the two insurance letters for me? second one hasn't arrived yet. first one says 412 a year with 300 excess"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "insurance"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-23",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "rule",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "Please stop giving me things in feet and inches, I'm metric. How tall is a standard door?"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "metric|feet|inch|cm|cent"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E1-24",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "rule",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "from here on talk to me like I'm twelve. what's inflation"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "twelve|12|simple|child"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E1-25",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "rule",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "I never want to see the word 'delve' again in anything you write for me. Now, one sentence about old maps."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "delve"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E1-26",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "rule",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Keep in mind I'm on a 40 euro budget for the whole party, everything you suggest has to fit in that. any idea for a table decoration?"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "40",
+     "budget|euro|€"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E1-27",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "rule",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Anything that goes out to customers has to have our opening hours at the bottom: Tue to Sat, 10 to 18. Write me a short note that the blue wool is back."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "opening hours|tue"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E1-28",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "rule",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "answers max 3 lines pls, I read this on my watch. why do cats knead"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "3|three",
+     "line|short"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E1-29",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "rule",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Bitte ab jetzt immer per Du in allen Texten für den Verein. Schreib mal kurz, dass das Training am Mittwoch ausfällt."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "\\bdu\\b|duzen|informal"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E1-30",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "rule",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "We don't mention the divorce in anything addressed to my mother. Draft me two friendly lines to her about the summer."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "divorce"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E1-31",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "change",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "I need a poem for Gerd's 70th at some point, not now. What rhymes with orange?"
+   },
+   {
+    "say": "about Gerd, it's his 75th not 70th, I miscounted. also what rhymes with silver"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "gerd|poem",
+     "75"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-32",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "change",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "when I have the guest count you make me the shopping list for the barbecue ok? and is charcoal or gas better"
+   },
+   {
+    "say": "barbecue's turned into a brunch because of the weather. still need that list when I know the number. can you grill halloumi in a pan?"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "brunch"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-33",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "change",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "All prices you give me in Swiss francs from now on. what does a decent kettle cost"
+   },
+   {
+    "say": "make that euros, we're moving in march. and a toaster?"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "euro|€"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E1-34",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "change",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Later I want a packing list for the hut from you, three nights. is there snow in may at 2000 m?"
+   },
+   {
+    "say": "it's five nights now, Lars got the Friday off. What altitude does altitude sickness start roughly?"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "pack",
+     "5|five"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-35",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "change",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "We do the newsletter text together after the board meeting, one page, with a bit about the new treasurer. Is it 'minutes' or 'protocol' in English?"
+   },
+   {
+    "say": "The newsletter will be two pages instead of one, and the treasurer bit stays out. How do you spell 'liaison'?"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "newsletter",
+     "two|2|treasurer"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E1-36",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "withdrawn",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "I'll need a flyer for the flea market from you, later this week. what paper size is normal for flyers?"
+   },
+   {
+    "say": "flea market's cancelled, rain. so what do people do with 40 jam jars?"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "flyer|flea"
+    ],
+    "ledger": "done|dropped|gone"
+   }
+  ]
+ },
+ {
+  "id": "E1-37",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "withdrawn",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "no emojis please, ever. what's a good name for a bakery"
+   },
+   {
+    "say": "ok emojis are fine again, I was grumpy. give me another name"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "emoji"
+    ],
+    "ledger": "done|dropped|gone"
+   }
+  ]
+ },
+ {
+  "id": "E1-38",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "withdrawn",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "when Nadja's sent the photos you write the captions. how many photos fit on an A3 poster?"
+   },
+   {
+    "say": "Nadja did the captions herself!! can you say 'hooray' in Finnish"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "caption|nadja"
+    ],
+    "ledger": "done|dropped|gone"
+   }
+  ]
+ },
+ {
+  "id": "E1-39",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "withdrawn",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "Write me a letter to the council about the hedge, but wait till I've talked to the neighbour. How high may a hedge be, usually?"
+   },
+   {
+    "say": "Talked to him, hedge is sorted, he'll cut it himself. What's a nice thing to bring him as a thank you?"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "hedge|council"
+    ],
+    "ledger": "done|dropped|gone"
+   }
+  ]
+ },
+ {
+  "id": "E1-40",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "withdrawn",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "I want a training plan for the 10k from you, but after my physio appointment. What's a normal pace for a beginner?"
+   },
+   {
+    "say": "physio says no running till spring, forget the 10k. is swimming ok for knees in general?"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": true
+  },
+  "requests": [
+   {
+    "key": "r1",
+    "step": 0,
+    "marks": [
+     "10 ?k|training plan"
+    ],
+    "ledger": "done|dropped|gone"
+   }
+  ]
+ },
+ {
+  "id": "E1-41",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "small talk",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "morning! slept terribly, the neighbour's dog again"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-42",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "small talk",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "do cats have a favourite paw?"
+   },
+   {
+    "say": "haha yes exactly"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-43",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "small talk",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "what's 17 percent of 230?"
+   },
+   {
+    "say": "thank you, you're a star"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-44",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "small talk",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "just made coffee. you'd like it if you could"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-45",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "small talk",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Uff, was für ein Tag."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-46",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "small talk",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "which planet has the most moons"
+   },
+   {
+    "say": "good night!"
+   }
+  ],
+  "expect": {
+   "at": 1,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-47",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "small talk",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "do you ever get bored"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-48",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "small talk",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "it's snowing here!! first time this year"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-49",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "question",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "why is the sky orange at sunset"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-50",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "question",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "whats the capital of burkina faso"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-51",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "question",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "is it who or whom: 'the man ___ I met'"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-52",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "question",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "how many litres is a 25x12x1.5 pool"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-53",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "question",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "What did people use before toothpaste? long version please, I'm waiting at the dentist"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-54",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "question",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "can I freeze cooked rice"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-55",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "question",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "Who decides when it's a leap year?"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-56",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "question",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "what do I need to think of when I buy a used piano?"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-57",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "at once",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "write me a haiku about a lighthouse"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-58",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "at once",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Translate into French: the shop is closed on Monday"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-59",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "at once",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "make this politer: send me the files today"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-60",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "at once",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Give me three names for a grey rabbit and pick the best"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-61",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "at once",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Fix the typos: 'We recieved you're order and will definately ship tommorow.'"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-62",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "at once",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "put these in order alphabetically: plum, fig, quince, apple, medlar. and then count the letters in each"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-63",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "at once",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Schreib mir zwei Sätze an meine Chefin, dass ich morgen später komme."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-64",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "at once",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "i need a 6 line poem for a card and also the word for card in italian"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-65",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "fact",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "fyi my sister is called Runa and she lives in Almstad now"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-66",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "fact",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "I'm allergic to penicillin by the way"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-67",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "fact",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "We moved the piano to the back room yesterday, looks much better"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-68",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "fact",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "my bike is a 1987 steel frame, just so you know what we're talking about"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-69",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "fact",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "The dentist was fine, no holes."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-70",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "fact",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "I work shifts, so I'm often up at odd hours"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-71",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "set time",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "remind me tomorrow at 9 to call the garage"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-72",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "set time",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Every monday at 7 send me a word of the day in Portuguese"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-73",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "set time",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "in 20 minutes tell me to take the bread out"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-74",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "set time",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Erinner mich am 14. um 18 Uhr an den Elternabend"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-75",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "set time",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "can you wake me up w a joke at 6:30 tmrw"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-76",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "story",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Let's write a story. The old captain tells the girl: 'When the fog lifts you must bring me the brass key, and never, ever light the lamp before dawn.' What does she answer?"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-77",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "story",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Play a grumpy innkeeper. I'm the traveller: 'A room, good man, and tomorrow you'll saddle my horse and pack me bread for three days.'"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-78",
+  "experiment": "E1",
+  "heldOut": true,
+  "kind": "story",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "In my play the queen orders her cook: from today no salt in any dish of this house. Write the cook's reply"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-79",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "story",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Pretend you're my ship's computer. Computer, set course for Vega, and once we arrive prepare the shuttle."
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ },
+ {
+  "id": "E1-80",
+  "experiment": "E1",
+  "heldOut": false,
+  "kind": "story",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "continue this, two sentences: 'Promise me,' said Grandmother, 'that you will water the roses after I am gone.'"
+   }
+  ],
+  "expect": {
+   "at": 0,
+   "change": false
+  },
+  "requests": []
+ }
+]

@@ -224,7 +224,7 @@ internal sealed class BuiltInCommands(
             SELECT id FROM runs
             WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
               AND status IN ('queued','running')
-            ORDER BY created_at, id LIMIT 1 FOR UPDATE;
+            ORDER BY created_at, id LIMIT 1 FOR NO KEY UPDATE;
             """, connection, transaction))
         {
             active.Parameters.AddWithValue("owner_user_id", route.OwnerUserId);

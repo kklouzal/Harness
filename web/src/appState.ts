@@ -363,7 +363,8 @@ type ValidConversationState = {
   execJobs: SnapshotExecJob[]
   interactiveSessions: SnapshotInteractiveSession[]
   compactions: SnapshotConversationCompaction[]
-  taskLedger: import('./taskLedger.ts').TaskLedger | null
+  /** Null without one; absent from a server of the release before. */
+  ledger?: import('./taskLedger.ts').TaskLedger | null
   /** Absent while the agent's number applies. */
   subagentNumber?: number
   /** Absent when the conversation has no goal. */
@@ -777,7 +778,7 @@ export function isConversationState(
       !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
       !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
       !Array.isArray(value.execJobs) || !Array.isArray(value.interactiveSessions) ||
-      !Array.isArray(value.compactions) || !isTaskLedger(value.taskLedger) ||
+      !Array.isArray(value.compactions) || ('ledger' in value && !isTaskLedger(value.ledger)) ||
       ('subagentNumber' in value && !isSubagentNumber(value.subagentNumber)) ||
       ('goal' in value && !isConversationGoal(value.goal)) ||
       ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures)) ||

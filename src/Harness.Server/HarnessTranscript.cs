@@ -202,25 +202,31 @@ internal static class HarnessToolCatalog
         CronTools.EditToolDefinition,
         YieldUntilTool.ToolDefinition,
         AskUserTool.ToolDefinition,
-        SubagentTools.SubagentDefinition
+        SubagentTools.SubagentDefinition,
+        TaskLedgerTool.ChatToolDefinition
     });
 
     // A subagent member gains team (it messages its parent and siblings; a root sends with subagent) and loses yield_until
-    // (team wait is its timed wait) and ask_user (it asks its parent, who is the user's liaison). One below the nesting limit
+    // (team wait is its timed wait), ask_user (it asks its parent, who is the user's liaison) and the ledger of what the user
+    // asked for. One below the nesting limit
     // when it was created keeps subagent too (DelegatingChildTools); the class is fixed for the member's life, so its cached
     // prefix stays valid.
     internal static readonly IReadOnlyList<HarnessToolDefinition> ChildTools =
         Array.AsReadOnly(All
-            .Where(tool => tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name))
+            .Where(tool => tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name or TaskLedgerTool.Name))
             .Append(SubagentTools.TeamDefinition).ToArray());
     internal static readonly IReadOnlyList<HarnessToolDefinition> DelegatingChildTools =
-        Array.AsReadOnly(All.Where(tool => tool.Name is not (YieldUntilTool.Name or AskUserTool.Name)).Append(SubagentTools.TeamDefinition).ToArray());
+        Array.AsReadOnly(All.Where(tool => tool.Name is not (YieldUntilTool.Name or AskUserTool.Name or TaskLedgerTool.Name)).Append(SubagentTools.TeamDefinition).ToArray());
 
     // A coding conversation's root catalogue: subagent also takes isolation (create) and discard_unmerged (retire)
-    // (docs/design/subagents.md#isolated-worktree-members) and the ledger's part, and the ledger follows. The rest is All.
+    // (docs/design/subagents.md#isolated-worktree-members) and the ledger's part, and ledger has its lead's form. The rest is All.
     internal static readonly IReadOnlyList<HarnessToolDefinition> CodingRootTools =
-        Array.AsReadOnly(All.Select(tool => tool.Name == SubagentTools.SubagentName ? SubagentTools.LedgerSubagentDefinition : tool)
-            .Append(TaskLedgerTool.ToolDefinition).ToArray());
+        Array.AsReadOnly(All.Select(tool => tool.Name switch
+        {
+            SubagentTools.SubagentName => SubagentTools.LedgerSubagentDefinition,
+            TaskLedgerTool.Name => TaskLedgerTool.ToolDefinition,
+            _ => tool
+        }).ToArray());
     internal static readonly IReadOnlyList<HarnessToolDefinition> CodingDelegatingChildTools =
         Array.AsReadOnly(DelegatingChildTools.Select(tool => tool.Name == SubagentTools.SubagentName ? SubagentTools.CodingSubagentDefinition : tool)
             .ToArray());

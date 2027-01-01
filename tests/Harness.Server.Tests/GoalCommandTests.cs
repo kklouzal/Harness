@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -95,6 +96,32 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("The goal is ended.", await GoalAsync(client, conversation.Id, "stop"));
             Assert.Null(await SnapshotAsync(client, conversation.Id));
             Assert.StartsWith("No goal is set.", await GoalAsync(client, conversation.Id, null), StringComparison.Ordinal);
+        });
+
+        // What ends a tool call holds its run and then takes the conversation's key lock. A command that waits for the run must not be in its way:
+        // the two would deadlock, and the command or the turn would fail.
+        [PostgreSqlTheory]
+        [InlineData("goal", "Only the parser tests pass.")]
+        [InlineData("stop", null)]
+        public Task ACommandThatWaitsForTheTurnLetsItsToolCallEnd(string command, string? arguments) => WithAsync(async (_, client, owner, cs) =>
+        {
+            var token = TestContext.Current.CancellationToken;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = await TurnAsync(client, conversation.Id, "All tests pass.");
+            await using var tool = new NpgsqlConnection(cs);
+            await tool.OpenAsync(token);
+            await using var ending = await tool.BeginTransactionAsync(token);
+            Assert.Equal(run, await LockOrderAssertions.ScalarAsync(tool, $"SELECT id FROM runs WHERE id='{run}' FOR NO KEY UPDATE"));
+            var reply = HttpStatusCode.Unused;
+            var sent = await LockOrderAssertions.StartBlockedAsync(cs, tool.ProcessID, async () =>
+            {
+                using var response = await CommandAsync(client, conversation.Id, command, arguments);
+                reply = response.StatusCode;
+            });
+            Assert.Equal(conversation.Id, await LockOrderAssertions.ScalarAsync(tool, $"SELECT id FROM conversations WHERE id='{conversation.Id}' FOR KEY SHARE NOWAIT"));
+            await ending.CommitAsync(token);
+            await sent.WaitAsync(TimeSpan.FromSeconds(30), token);
+            Assert.Equal(HttpStatusCode.OK, reply);
         });
 
         [PostgreSqlFact]

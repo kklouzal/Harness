@@ -62,9 +62,9 @@ export type RuntimeSettings = {
   recentSummaryTargetCharacters: number
   /** Days device captures are kept; absent from a server that predates the setting. */
   deviceCaptureRetentionDays?: number
-  /** Whether a coding conversation's main agent keeps a task ledger (taskLedger.ts). */
+  /** Whether agents keep a Task Ledger (taskLedger.ts). */
   taskLedgerEnabled: boolean
-  /** How often in a row, without progress, Harness sends that agent back to work; 0 never does. */
+  /** How often in a row, without progress, Harness sends a coding lead back to work; 0: never. */
   taskLedgerMaximumContinuations: number
   /** Times the agent of a conversation with a goal is sent on until the goal pauses (goal.ts). */
   goalMaximumFollowUps: number
@@ -672,8 +672,8 @@ export type ConversationState = {
   queueHold?: import('./serverQueue.ts').QueueHold
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
-  /** The lead's list of the task's parts (taskLedger.ts); null without one. */
-  taskLedger: import('./taskLedger.ts').TaskLedger | null
+  /** What the agent keeps of the user's requests, or the parts of a lead's task (taskLedger.ts); null without one. */
+  ledger?: import('./taskLedger.ts').TaskLedger | null
   /** The conversation's own number of subagents (subagentNumber.ts); absent while its agent's applies. */
   subagentNumber?: number
   /** What the user set with /goal (goal.ts); absent without one. */

@@ -320,7 +320,7 @@ internal static class ConversationBranchNote
         + "this message belong to that chat: they cannot be read, messaged or stopped here, and nothing of them is waited for.";
 
     /// <summary>The note for a run without a status (a native agent), before its message.</summary>
-    internal const string InputBlock = $"[Harness]\n{Text}\n[/Harness]";
+    internal static string InputBlock(string text) => $"[Harness]\n{text}\n[/Harness]";
 
     /// <summary>What a lookup of an unknown command or subagent adds in a branch.</summary>
     internal const string Unknown = "This chat is a branch: what was started before the branch belongs to the original chat and cannot be reached here.";

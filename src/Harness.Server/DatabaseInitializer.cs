@@ -3424,7 +3424,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 77;
+    internal const int SchemaVersion = 78;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3833,7 +3833,7 @@ internal sealed class DatabaseInitializer(
         // Schema 58: a voice utterance's emphasis markup beside its plain transcript (docs/channels.md#voice-emphasis).
         await using (var contentMarkup = new NpgsqlCommand(SpeechEmphasisMarkup.SchemaSql, connection, transaction))
             await contentMarkup.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 59: the task ledger of a coding conversation (TaskLedgerStore.SchemaSql), after schema 58's step.
+        // Schema 59: the task ledger (TaskLedgerStore.SchemaSql), after schema 58's step; schema 78 changed who has it.
         await using (var taskLedger = new NpgsqlCommand(TaskLedgerStore.SchemaSql, connection, transaction))
             await taskLedger.ExecuteNonQueryAsync(cancellationToken);
         // Schema 61: a coding conversation that began as a chat (ProjectFromConversation.SchemaSql), after schema 60's step.
@@ -3904,6 +3904,10 @@ internal sealed class DatabaseInitializer(
         // Schema 77: message vectors are no longer deleted by age (KeptVectorsSchema.Sql), after the triggers above that no longer use the old table.
         await using (var keptVectors = new NpgsqlCommand(KeptVectorsSchema.Sql, connection, transaction))
             await keptVectors.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 78: the task ledger of every conversation (TaskLedgerStore.SchemaSql, ConversationGoals.SchemaSql).
+        if (installedVersion is > 0 and < 78)
+            await using (var withoutLedger = new NpgsqlCommand(TaskLedgerStore.WithoutLedgerSql, connection, transaction))
+                await withoutLedger.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

@@ -114,7 +114,8 @@ internal static class CodingLead
     /// "Team now: Working: a-1, b-2. Ended, not merged: c-3. Finished: d-4. Failed or cancelled: e-5." Null without live
     /// subagents. A waiting subagent is listed as working: a question to the lead has a line of its own (SubagentStore.WaitingLine).
     /// </summary>
-    internal static string? RosterLine(IReadOnlyList<SubagentStore.RosterMember> roster)
+    /// <param name="maximum">What the names may take; those without room are counted.</param>
+    internal static string? RosterLine(IReadOnlyList<SubagentStore.RosterMember> roster, int maximum = int.MaxValue)
     {
         roster = [.. roster.Where(member => !member.Retired)];
         if (roster.Count == 0) return null;
@@ -126,9 +127,13 @@ internal static class CodingLead
             _ => "Failed or cancelled"
         };
         string[] order = ["Working", "Ended, not merged", "Finished", "Failed or cancelled"];
-        var groups = roster.GroupBy(Group).ToDictionary(group => group.Key, group => string.Join(", ", group.Select(member => member.Handle)));
-        return "Team now: " + (groups.ContainsKey(order[0]) ? "" : "nobody is working. ")
-            + string.Join(" ", order.Where(groups.ContainsKey).Select(name => $"{name}: {groups[name]}."));
+        var groups = roster.ToLookup(Group, member => member.Handle);
+        return "Team now: " + (groups.Contains(order[0]) ? "" : "nobody is working. ") + string.Join(" ", order.Where(groups.Contains).Select(name =>
+        {
+            var names = TaskLedger.Names(groups[name], maximum);
+            maximum -= names.Length;
+            return $"{name}: {names}.";
+        }));
     }
 }
 

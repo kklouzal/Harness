@@ -42,7 +42,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     VALUES(@binding,@owner,@account,@agent,@conversation,'Multi-user room','group','server','room',TRUE,
                         ARRAY['exec','memory_get']);
                     """, ("account", Guid.NewGuid()), ("binding", bindingId));
-                Assert.Equal(["exec", MemoryTools.GetName, MemoryTools.SearchName, MemoryTools.ListName],
+                Assert.Equal(["exec", MemoryTools.GetName, MemoryTools.SearchName, MemoryTools.ListName, TaskLedgerTool.Name],
                     await ToolExclusionsAsync(fixture, fixture.ConversationId));
 
                 var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString, token))!;
@@ -82,7 +82,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
                 // Allowed for the binding: only its own switches remain, for the next claim.
                 await ExecuteMultiUserSqlAsync(fixture, "UPDATE channel_bindings SET allow_memory_lookups=TRUE WHERE id=@binding", ("binding", bindingId));
-                Assert.Equal(["exec", MemoryTools.GetName], await ToolExclusionsAsync(fixture, fixture.ConversationId));
+                Assert.Equal(["exec", MemoryTools.GetName, TaskLedgerTool.Name], await ToolExclusionsAsync(fixture, fixture.ConversationId));
                 // A single-user binding never adds them, and only a multi-user binding can allow lookups.
                 await ExecuteMultiUserSqlAsync(fixture, "UPDATE channel_bindings SET allow_memory_lookups=FALSE, multi_user=FALSE, disabled_tools='{}' WHERE id=@binding",
                     ("binding", bindingId));
@@ -154,9 +154,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                     INSERT INTO channel_binding_subconversations(id,owner_user_id,binding_id,agent_id,native_subconversation_id,conversation_id)
                     VALUES(gen_random_uuid(),@owner,@binding,@agent,'post-1',@sub);
                     """, ("account", Guid.NewGuid()), ("binding", bindingId), ("sub", sub));
-                Assert.Equal(Retrieval, await ToolExclusionsAsync(fixture, sub));
+                Assert.Equal(Retrieval.Append(TaskLedgerTool.Name), await ToolExclusionsAsync(fixture, sub));
                 await ExecuteMultiUserSqlAsync(fixture, "UPDATE channel_bindings SET allow_memory_lookups=TRUE WHERE id=@binding", ("binding", bindingId));
-                Assert.Empty(await ToolExclusionsAsync(fixture, sub));
+                Assert.Equal([TaskLedgerTool.Name], await ToolExclusionsAsync(fixture, sub));
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }

@@ -1396,7 +1396,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     }
                     Assert.Null(request.ContinuationId);
                     Assert.Contains(request.Messages, item => item.Content == "Saved answer.");
-                    Assert.Equal("Continue after failed tool correction.", request.Messages[^1].Content);
+                    Assert.Equal("Continue after failed tool correction.", Said(request.Messages[^1].Content));
                     return new HarnessTurnResult("new-thread", "second-turn", "Recovered answer.", null, [],
                         new(null, null, null), HarnessFinishReason.Completed);
                 });
@@ -1986,7 +1986,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     StringComparison.Ordinal);
                 Assert.Equal(HarnessMessageKind.User, requests[0].Messages[^1].Kind);
                 Assert.Single(requests[1].Messages);
-                Assert.Equal("Follow up", requests[1].Messages[^1].Content);
+                Assert.Equal("Follow up", Said(requests[1].Messages[^1].Content));
 
                 await using var verify = new NpgsqlConnection(fixture.ConnectionString);
                 await verify.OpenAsync();
@@ -2413,7 +2413,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                             "file_list", "file_search", "file_read", "file_edit", "file_create",
                             "attach_file", "tts", "image_generate", "image_edit", "image_upscale", "video_generate", "media_view", "skill_lookup", "skill_save",
                             "memory_search", "memory_get", "memory_list", "memory_edit",
-                            "cron_list", "cron_edit", "yield_until", "ask_user", "subagent"
+                            "cron_list", "cron_edit", "yield_until", "ask_user", "subagent", "ledger"
                         },
                         request.Tools!.Select(tool => tool.Name));
                     Assert.NotNull(request.OrderedToolCallback);
@@ -3458,7 +3458,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "file_list", "file_search", "file_read", "file_edit", "file_create",
                     "attach_file", "tts", "image_generate", "image_edit", "image_upscale", "video_generate", "media_view", "skill_lookup", "skill_save",
                     "memory_search", "memory_get", "memory_list", "memory_edit", "cron_list", "cron_edit",
-                    "yield_until", "ask_user", "subagent"
+                    "yield_until", "ask_user", "subagent", "ledger"
                 }, tools
                     .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                     .ToArray());
@@ -3484,7 +3484,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(
                     new[]
                     {
-                        ("system", HarnessTranscript.WithCompactionAwareness("Exact system prompt")),
+                        ("system", HarnessTranscript.WithCompactionAwareness("Exact system prompt\n\n" + TaskLedgerTexts.ChatPrompt)),
                         ("user", "First user"),
                         ("assistant", "Earlier assistant"),
                         ("user", "Second user")

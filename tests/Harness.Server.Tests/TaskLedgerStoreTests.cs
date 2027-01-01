@@ -62,6 +62,14 @@ public sealed partial class SubagentStoreTests
         Assert.Equal($"{CodingLead.TurnRule()} {CodingLead.StartLedgerRule}", await LeadStatus(f));
         Assert.Null(await LedgerView(f));
         Assert.StartsWith("No ledger yet", await Ledger(f, "{}"));
+        await using (var connection = await f.Open())
+        await using (var transaction = await connection.BeginTransactionAsync(f.Token))
+        {
+            // Without a goal the parts are noted all the same. Undone, for the case goes on from no ledger.
+            Assert.True(TaskLedgerTool.TryParseArguments("""{"parts":[{"id":"docs","title":"Docs"}]}""", out var beside, out _));
+            var noted = await TaskLedgerStore.ApplyAsync(connection, transaction, f.Parent, await f.Tool(f.Parent, TaskLedgerTool.Name), beside!, TaskLedgerStore.Form.Lead, f.Token);
+            Assert.Contains("Ready to start: docs." + TaskLedgerTexts.NoGoalYet, noted, StringComparison.Ordinal);
+        }
         Assert.Equal("Ledger: 0 of 2 parts done. Ready to start: parser. Waiting for others: report.", await Ledger(f, TwoParts));
         Assert.Equal($"{CodingLead.TurnRule()}\nTask ledger, 0 of 2 parts done. Goal: Fix the importer.\n- parser [ready] Parser fix\n- report [waits for parser] Report",
             await LeadStatus(f));
@@ -90,9 +98,9 @@ public sealed partial class SubagentStoreTests
             Assert.Equal("report", sent.RootElement.GetProperty("part").GetString());
         var view = (await LedgerView(f))!;
         Assert.Equal(("Fix the importer.", 0L, 3), (view.Goal, view.Continuations, view.MaximumContinuations));
-        Assert.Equal(["parser:done", "report:working"], view.Parts.Select(part => $"{part.Id}:{part.State}"));
-        Assert.Equal([parser.Handle!], view.Parts[1].Agents);
-        Assert.Equal(["parser"], view.Parts[1].After);
+        Assert.Equal(["report:working", "parser:done"], view.Parts.Select(part => $"{part.Id}:{part.State}"));
+        Assert.Equal([parser.Handle!], view.Parts[0].Agents);
+        Assert.Equal(["parser"], view.Parts[0].After);
     });
 
     [PostgreSqlFact]
@@ -326,19 +334,65 @@ public sealed partial class SubagentStoreTests
         var full = Enumerable.Range(0, TaskLedger.MaximumTextCharacters + 1).Select(characters => Largest(8, characters))
             .Last(ledger => ledger.Describe(roster, int.MaxValue).Length <= TaskLedger.MaximumDescribedCharacters);
         Assert.InRange(full.Describe(roster).Length, TaskLedger.MaximumDescribedCharacters - 16, TaskLedger.MaximumDescribedCharacters);
-        foreach (var (ledger, revision) in new[] { (full, 1), (Largest(TaskLedger.MaximumParts, TaskLedger.MaximumTextCharacters), 2) })
+        // Nothing that is open is ever refused, so there is no most: hundreds of parts and rules, also when all parts are done.
+        TaskLedger Endless(string state) => new(new string('g', TaskLedger.MaximumGoalCharacters), [.. Enumerable.Range(0, 400).Select(index =>
+                new TaskLedger.Part($"{index:D3}-" + new string('p', TaskLedger.MaximumIdCharacters - 4), new string('t', 300), null, [], state, null, [])),
+            .. Enumerable.Range(0, 100).Select(index => new TaskLedger.Part($"{index:D3}-" + new string('r', TaskLedger.MaximumIdCharacters - 4), new string('t', 300), null, [], TaskLedger.Rule, null, []))]);
+        foreach (var (ledger, revision) in new[] { (full, 1), (Largest(TaskLedger.MaximumParts, TaskLedger.MaximumTextCharacters), 2), (Endless(TaskLedger.Open), 3), (Endless(TaskLedger.Done), 4) })
         {
             await f.Execute("INSERT INTO task_ledger_revisions(tool_execution_id,owner_user_id,conversation_id,revision,closed_parts,ledger) VALUES(@tool,@owner,@conversation,@revision,0,@ledger::jsonb)",
                 ("tool", await f.Tool(f.Parent, TaskLedgerTool.Name)), ("revision", (long)revision), ("ledger", ledger.Serialize()));
-            var lines = (await LeadStatus(f))!;
+            var empty = new RuntimeContextStatusService().Create(1_000_000, 2_000_000,
+                new("128.25 vCPU", "1023.99 GiB", "4194304 pids", new(Guid.NewGuid(), DateTimeOffset.UtcNow)), HarnessToolCatalog.All);
+            var lines = (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, true, true, f.Token, room: RuntimeStatusFrames.MaximumContentLength - empty.Length - 1))!.Lines;
             Assert.Equal(SubagentStore.MaximumDigestPosts, lines.Split("\nBoard #").Length - 1);
             Assert.Contains("\nTask ledger", lines, StringComparison.Ordinal);
             Assert.Contains("\nBoard: 1 more new posts ", lines, StringComparison.Ordinal);
             Assert.Contains("\nTeam: waiting for your reply: ", lines, StringComparison.Ordinal);
-            var status = RuntimeContextStatusService.WithTeam(new RuntimeContextStatusService().Create(1_000_000, 2_000_000,
-                new("128.25 vCPU", "1023.99 GiB", "4194304 pids", new(Guid.NewGuid(), DateTimeOffset.UtcNow)), HarnessToolCatalog.All), lines);
+            var status = RuntimeContextStatusService.WithTeam(empty, lines);
             Assert.True(status.Length <= RuntimeStatusFrames.MaximumContentLength, $"The status has {status.Length} characters, {lines.Length} of them the team's.");
+
+            // With the longest main goal before it, a goal that it replaced, everything else a status can say, and the last lines.
+            HarnessMessage[] context = [HarnessMessage.User("Go on.")];
+            async Task<string> Compose(TaskLedgerStatus own, params string?[] others) => (await new RuntimeStatusSink(f.Parent.OwnerUserId, Guid.NewGuid(), false,
+                (_, _, _) => Task.FromResult(true), (goals, room, token) => SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, true, true, token, shown: own.Shown, goals: goals, room: room),
+                scheduleLine: others.ElementAtOrDefault(0), mcpLine: others.ElementAtOrDefault(1), questionLine: others.ElementAtOrDefault(2), branchLine: others.ElementAtOrDefault(3),
+                ledger: own).ComposeAsync(empty, context, f.Token)).Status;
+            var tools = new McpToolNotice();
+            string[] Tools(char first) => [.. Enumerable.Range(0, 30).Select(index => first + new string('t', McpToolNaming.MaxHarnessNameLength - 3) + index.ToString("D2"))];
+            tools.Switched(Tools('a'), Tools('b'));
+            tools.NoRoomFor(Tools('c'));
+            string[] others = [$"Time limit: {new string('l', 200)}", tools.StatusLine!, PendingUserQuestionStore.Notice([.. Enumerable.Repeat(new string('q', 400), 3)], 93)!, ConversationBranchNote.Text];
+            foreach (var status2 in new[] { "active", "paused", "blocked" })
+            {
+                status = await Compose(TaskLedgerStatus.Of(true, ledger, goal: (new string('m', ConversationGoals.MaximumCharacters), status2, new string('w', 1_000)),
+                    replaced: new string('r', ConversationGoals.MaximumCharacters), cutShort: true, unlinked: "m1 to m40"), others);
+                Assert.True(status.Length <= RuntimeStatusFrames.MaximumContentLength, $"The status with a main goal has {status.Length} characters.");
+                Assert.Contains("\nMain goal", status, StringComparison.Ordinal);
+                Assert.Contains("\nTask ledger", status, StringComparison.Ordinal);
+                Assert.Contains("\nTeam: waiting for your reply: ", status, StringComparison.Ordinal);
+                                Assert.EndsWith($"{TaskLedgerTexts.LeadNudge} {TaskLedgerTexts.CutShort}\n{TaskLedgerTexts.AfterSummary("m1 to m40")}\n[/Harness context status]", status);
+                Assert.All(others, line => Assert.Contains(line, status, StringComparison.Ordinal));
+            }
+
+            // The sentence that asks for what is new has its room beside the largest team.
+            Assert.EndsWith($"\n{TaskLedgerTexts.LeadNudge}\n[/Harness context status]", await Compose(TaskLedgerStatus.Of(true, ledger)));
         }
+    });
+
+    [PostgreSqlFact]
+    public Task ThePartsNoLongerListedAreCountedByWhatBecameOfThem() => WithWorktrees(async (f, rig) =>
+    {
+        static string Closed(char name, string state) => JsonSerializer.Serialize(new { parts = Enumerable.Range(0, 20).Select(index => new { id = $"{name}{index}", title = "A part", state }) });
+        await Ledger(f, TwoParts);
+        foreach (var call in new[] { Closed('a', "done"), Closed('b', "dropped"), Closed('c', "done"), Closed('d', "done") })
+        {
+            await f.NextParentRun();
+            await Ledger(f, call);
+        }
+        var view = (await LedgerView(f))!;
+        Assert.Equal((42, 40, 20), (view.Parts.Count, view.Earlier, view.EarlierDone));
+        Assert.Equal(40, view.Parts.Count(part => part.State == "done"));
     });
 
     // Every upgrade runs all schema steps again, over the events there are.
@@ -366,7 +420,7 @@ public sealed partial class SubagentStoreTests
         Assert.Equal((1L, 2), ((await LedgerView(f))!.Revision, (await LedgerView(f))!.Parts.Count));
         await f.NextParentRun();
         await Ledger(f, """{"parts":[{"id":"parser","state":"dropped"}]}""");
-        Assert.Equal((3L, "dropped", "ready"), ((await LedgerView(f))!.Revision, (await LedgerView(f))!.Parts[0].State, (await LedgerView(f))!.Parts[1].State));
+        Assert.Equal((3L, "ready", "dropped"), ((await LedgerView(f))!.Revision, (await LedgerView(f))!.Parts[0].State, (await LedgerView(f))!.Parts[1].State));
     });
 
     [PostgreSqlFact]
@@ -418,7 +472,7 @@ public sealed partial class SubagentStoreTests
         var tools = ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(false, false, coding: true), ChannelToolSwitches.Set([TaskLedgerTool.Name]));
         Assert.DoesNotContain(tools, tool => tool.Name == TaskLedgerTool.Name);
         Assert.Same(SubagentTools.CodingSubagentDefinition, tools.Single(tool => tool.Name == SubagentTools.SubagentName));
-        Assert.DoesNotContain(HarnessToolCatalog.ForConversation(false, false), tool => tool.Name == TaskLedgerTool.Name);
+        Assert.Same(TaskLedgerTool.ChatToolDefinition, HarnessToolCatalog.ForConversation(false, false).Single(tool => tool.Name == TaskLedgerTool.Name));
         Assert.DoesNotContain(HarnessToolCatalog.ForConversation(true, false, coding: true, delegates: true, ownWorktree: true), tool => tool.Name == TaskLedgerTool.Name);
     });
 }

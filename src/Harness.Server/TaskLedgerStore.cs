@@ -3,8 +3,8 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>
-/// Stores the <see cref="TaskLedger"/> of a coding conversation as whole revisions, each made by one tool call of its lead
-/// (the ledger tool, or a subagent call that names a part). A rewind hides a call and with it its revision, so the ledger
+/// Stores the <see cref="TaskLedger"/> of a conversation as whole revisions, each made by one tool call of its agent
+/// (the ledger tool, or a lead's subagent call that names a part). A rewind hides a call and with it its revision, so the ledger
 /// goes back with the conversation; a compaction changes nothing here, and Clear context ends the ledger with the history.
 /// </summary>
 internal static class TaskLedgerStore
@@ -34,15 +34,41 @@ internal static class TaskLedgerStore
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS task_ledger_maximum_continuations integer NOT NULL DEFAULT 3
             CONSTRAINT runtime_settings_task_ledger_continuations_check CHECK (task_ledger_maximum_continuations BETWEEN 0 AND 20);
 
-        -- A run's switched-off tools, taken at its claim, include the ledger while its setting is off and without the subagent
-        -- tool, whose lead keeps it. Wraps the function of MultiUserMemoryLookups under the name every claim calls.
+        -- A run's switched-off tools, taken at its claim, include the ledger while its setting is off, in a project without the
+        -- subagent tool, whose lead keeps it, and outside projects where nobody makes requests that last or several people do:
+        -- a scheduled job, a home voice device (whose runs take the device's own list; the claim adds the ledger there) and a
+        -- channel for several people. Wraps the function of MultiUserMemoryLookups under the name every claim calls.
         CREATE OR REPLACE FUNCTION harness_run_tool_exclusions(p_owner uuid, p_conversation uuid)
             RETURNS text[] LANGUAGE sql STABLE AS $body$
-            SELECT CASE WHEN NOT 'ledger' = ANY (excluded) AND ('subagent' = ANY (excluded)
-                    OR EXISTS (SELECT 1 FROM runtime_settings WHERE NOT task_ledger_enabled))
+            SELECT CASE WHEN NOT 'ledger' = ANY (excluded) AND (
+                    EXISTS (SELECT 1 FROM runtime_settings WHERE NOT task_ledger_enabled)
+                    OR CASE WHEN EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=p_conversation) THEN 'subagent' = ANY (excluded)
+                        ELSE EXISTS (SELECT 1 FROM cron_jobs WHERE conversation_id=p_conversation)
+                            OR EXISTS (SELECT 1 FROM esphome_voice_devices WHERE conversation_id=p_conversation)
+                            OR harness_multi_user_conversation(p_owner, p_conversation) END)
                 THEN excluded || 'ledger'::text ELSE excluded END
             FROM (SELECT harness_run_channel_exclusions(p_owner, p_conversation) AS excluded) current
         $body$;
+        """;
+
+    /// <summary>
+    /// Schema 78, once: the conversations outside projects that do not have the ledger know it from their latest claimed run
+    /// (and one that is to be resumed), so that what is estimated or compacted before their next run has the prompt they keep.
+    /// </summary>
+    internal const string WithoutLedgerSql = """
+        UPDATE runs SET disabled_tools=disabled_tools || 'ledger'::text
+        WHERE disabled_tools IS NOT NULL AND NOT 'ledger' = ANY (disabled_tools) AND id IN (
+            SELECT latest.id FROM (
+                SELECT conversation_id FROM cron_jobs
+                UNION SELECT conversation_id FROM esphome_voice_devices
+                UNION SELECT conversation_id FROM channel_bindings WHERE multi_user
+                UNION SELECT sub.conversation_id FROM channel_binding_subconversations sub JOIN channel_bindings binding ON binding.id=sub.binding_id
+                    WHERE binding.multi_user) without
+            CROSS JOIN LATERAL (
+                (SELECT run.id FROM runs run WHERE run.conversation_id=without.conversation_id AND run.disabled_tools IS NOT NULL
+                    ORDER BY run.created_at DESC, run.id DESC LIMIT 1)
+                UNION SELECT run.id FROM runs run WHERE run.conversation_id=without.conversation_id AND run.status IN ('queued','running')) latest
+            WHERE NOT EXISTS (SELECT 1 FROM coding_conversations coding WHERE coding.conversation_id=without.conversation_id));
         """;
 
     internal sealed record Stored(TaskLedger Ledger, long Revision, int ClosedParts, DateTime CreatedAt);
@@ -91,18 +117,99 @@ internal static class TaskLedgerStore
         await command.ExecuteNonQueryAsync(token);
     }
 
-    /// <summary>The ledger tool's result: the whole ledger when it reads, else a line on what is next. Under the team lock.</summary>
-    internal static async Task<string> ApplyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim,
-        Guid toolId, TaskLedgerTool.Arguments arguments, CancellationToken token)
+    /// <summary>Which form of the ledger a conversation has: none, that of an ordinary chat, or that of a coding lead.</summary>
+    internal enum Form { None, Chat, Lead }
+
+    /// <summary>
+    /// The one rule for the tool, the prompt's passage, the status and the follow-up: the run's switched-off tools
+    /// (harness_run_tool_exclusions), no subagent, and in a project its lead (<see cref="CodingLead.ReadAsync"/>).
+    /// </summary>
+    internal static Form FormOf(bool isSubagent, CodingOverlayContext? coding, IReadOnlySet<string> disabledTools) =>
+        isSubagent ? Form.None : coding is not null ? coding.Ledger ? Form.Lead : Form.None
+        : disabledTools.Contains(TaskLedgerTool.Name) ? Form.None : Form.Chat;
+
+    internal static async Task<Form> FormAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim, CancellationToken token)
     {
-        var stored = await ReadAsync(connection, transaction, claim.ConversationId, token);
-        var team = await SubagentStore.RosterAsync(connection, transaction, claim.ConversationId, token);
-        if (arguments.Reads)
-            return ModelInputJson.Serialize(new { ledger = stored?.Ledger.Describe(team, int.MaxValue) ?? "No ledger yet: give goal and parts to start one." });
-        var ledger = TaskLedger.Apply(stored?.Ledger, arguments.Goal, arguments.Parts, team);
-        await InsertAsync(connection, transaction, claim, toolId, await NextRevisionAsync(connection, transaction, claim.ConversationId, token),
-            ledger, token);
-        return ModelInputJson.Serialize(new { ledger = ledger.Summary(team) });
+        if (claim.IsSubagent) return Form.None;
+        if ((await CodingLead.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, token)).Ledger) return Form.Lead;
+        if (claim.DisabledTools.Contains(TaskLedgerTool.Name)) return Form.None;
+        await using var command = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation);", connection, transaction);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        return await command.ExecuteScalarAsync(token) is true ? Form.None : Form.Chat;
+    }
+
+    /// <summary>The same for a prompt that no run is at work on, as its latest claimed run has it (the run's own with one).</summary>
+    internal static async Task<bool> InChatAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation, Guid? run,
+        CodingOverlayContext? coding, CancellationToken token) =>
+        coding is null && !(await ChannelToolSwitches.ReadSnapshotAsync(connection, transaction, owner, conversation, run, token)).Contains(TaskLedgerTool.Name);
+
+    /// <summary>The ledger tool's result: the whole ledger or the user's exact words when it reads, else a line on what is next.
+    /// Under the team lock.</summary>
+    internal static async Task<string> ApplyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim,
+        Guid toolId, TaskLedgerTool.Arguments arguments, Form form, CancellationToken token)
+    {
+        var chat = form == Form.Chat;
+        var ledger = (await ReadAsync(connection, transaction, claim.ConversationId, token))?.Ledger;
+        var main = await ConversationGoals.ReadMainAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, token);
+        // A chat's agent cannot set a goal; that it tried takes nothing from what else it asked for.
+        var goal = chat ? null : arguments.Goal;
+        var note = arguments.Goal is null ? "" : chat ? " " + TaskLedgerTexts.OnlyTheUsersGoal : main is null ? "" : " " + TaskLedgerTexts.MainGoalStays;
+        var changes = goal is not null || arguments.Parts.Count > 0;
+        var before = ledger;
+        // A lead's own team; a chat's subagents have no parts.
+        var team = chat ? [] : await SubagentStore.RosterAsync(connection, transaction, claim.ConversationId, token);
+        if (changes)
+        {
+            var turns = await TaskLedgerMessages.FindAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
+                arguments.Parts.Select(part => part.Message).OfType<int>(), [], token);
+            // A message that the agent still has word for word needs no number: then the one it answers counts.
+            var named = new Dictionary<string, Guid?>(StringComparer.Ordinal);
+            foreach (var part in arguments.Parts.Where(part => part.Message is not null))
+                if (turns.FirstOrDefault(turn => turn.Number == part.Message) is not { } turn) named[part.Id] = null;
+                else if (turn.Summarized) named[part.Id] = turn.Root;
+            if (named.Where(part => part.Value is null).Select(part => part.Key).ToArray() is { Length: > 0 } wrong) note += TaskLedgerTexts.NoSuchMessage(wrong);
+            ledger = TaskLedger.Apply(ledger, goal, arguments.Parts, team,
+                new(chat, turns.FirstOrDefault(turn => turn.RunId == claim.Id)?.Root, named));
+            // The same short name for another request would take the first one's place unseen.
+            if (arguments.Parts.Where(part => part.Title is not null).Join(before?.Parts.Where(part => !part.Closed) ?? [], part => part.Id, part => part.Id,
+                    (now, was) => (was.Id, Was: was.Title, Now: now.Title!)).Where(line => !string.Equals(line.Was, line.Now, StringComparison.OrdinalIgnoreCase))
+                    .Select(line => (line.Id, line.Was)).ToArray() is { Length: > 0 } replaced)
+                note += TaskLedgerTexts.Replaced(replaced);
+            if (!chat && main is null && ledger.Goal.Length == 0 && ledger.Parts.Any(part => part.State == TaskLedger.Open)) note += TaskLedgerTexts.NoGoalYet;
+        }
+        var words = arguments.Read is { } read ? await WordsAsync(connection, transaction, claim, ledger, main, read, token) : null;
+        if (changes)
+        {
+            await InsertAsync(connection, transaction, claim, toolId, await NextRevisionAsync(connection, transaction, claim.ConversationId, token),
+                ledger!, token);
+            var summary = (chat ? ledger!.ChatSummary() : ledger!.Summary(team)) + (ledger.NotClosed >= TaskLedger.LongList ? TaskLedgerTexts.LongListNote : "");
+            return words is null ? ModelInputJson.Serialize(new { ledger = summary + note }) : ModelInputJson.Serialize(new { ledger = summary + note, words });
+        }
+        if (words is not null) return ModelInputJson.Serialize(new { words });
+        var numbers = ledger is null ? TaskLedgerStatus.NoNumbers
+            : await TaskLedgerMessages.NumbersAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, ledger, token);
+        var all = chat ? ledger is null || ledger.Parts.Count == 0 ? main is null ? TaskLedgerTexts.EmptyLedger : "No items." : ledger.DescribeChat(numbers)
+            : ledger?.Describe(team, int.MaxValue, new(numbers, main is not null)) ?? "No ledger yet: give goal and parts to start one.";
+        return ModelInputJson.Serialize(new
+        {
+            ledger = (main is { } standing ? TaskLedgerStatus.GoalBlock(standing.Goal, standing.Status, standing.Reason) + "\n" : "") + all + note
+        });
+    }
+
+    // The user's exact words for a part, for a message's number, or for the goal.
+    private static async Task<string> WordsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim, TaskLedger? ledger,
+        (string Goal, string Status, string? Reason, string? Replaced)? main, TaskLedgerTool.Reading read, CancellationToken token)
+    {
+        if (ledger?.Parts.FirstOrDefault(part => part.Id == read.Of) is { } part)
+            return part.Messages is { } messages && await TaskLedgerMessages.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId,
+                claim.Id, read, null, messages, token) is { } linked ? linked : TaskLedgerTexts.NoMessage;
+        if (read.Of == "goal" && main is { } goal)
+            return goal.Goal + (goal.Replaced is null ? "" : $"\n\nThe goal before this one:\n{goal.Replaced}");
+        if (TaskLedgerTool.MessageNumber(read.Of) is { } number)
+            return await TaskLedgerMessages.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, read, number, null, token)
+                ?? throw TaskLedger.Refused($"There is no message {read.Of} of the user here.");
+        throw TaskLedger.Refused($"There is no item \"{read.Of}\" to read." +
+            (ledger is not { Parts.Count: > 0 } ? " The ledger is empty." : $" The items are {TaskLedger.Names(ledger.Parts.Select(item => item.Id))}."));
     }
 
     /// <summary>
@@ -178,10 +285,10 @@ internal static class TaskLedgerStore
     /// Sends a lead on that ended its turn with parts it could go on with and nobody at work: records a follow-up in the
     /// transaction that completes the run, delivered like a subagent's report. Not in Plan mode; not when something else
     /// resumes the conversation (a waiting message of the user, an open question, a subagent that works or has yet to report, a
-    /// background job, a wait, an undelivered event); not when the lead did not touch the ledger since the user's last message, so a question
-    /// beside the task stays a question; and at most the setting's number of times in a row without progress. A Stop revokes
-    /// the follow-up and a later run replaces it
-    /// (<see cref="ConversationWakeStore.UnsuppressedWakeSql"/>).
+    /// background job, a wait, an undelivered event); not when the lead did not touch the ledger since the user's last message,
+    /// so a question beside the task stays a question; and at most the setting's number of times in a row without progress. An
+    /// ordinary chat is never sent on: measured, such a turn did nothing but tell the user what waits. A Stop revokes the
+    /// follow-up and a later run replaces it (<see cref="ConversationWakeStore.UnsuppressedWakeSql"/>).
     /// </summary>
     /// <returns>Whether a follow-up was recorded. The scheduler is signalled when any run ends.</returns>
     internal static async Task<bool> ContinueAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim,
@@ -202,8 +309,8 @@ internal static class TaskLedgerStore
             if (await command.ExecuteScalarAsync(token) is not int found) return false;
             maximum = found;
         }
-        if (await ReadAsync(connection, transaction, claim.ConversationId, token) is not { } stored
-            || !(await CodingLead.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, token)).Ledger) return false;
+        if (await ReadAsync(connection, transaction, claim.ConversationId, token) is not { } stored) return false;
+        if (!(await CodingLead.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, token)).Ledger) return false;
         var team = await SubagentStore.RosterAsync(connection, transaction, claim.ConversationId, token);
         if (team.Any(member => member.Working) || stored.Ledger.Actionable(team) is not { Count: > 0 } parts) return false;
         var (requestedAt, sinceRequest, sinceProgress) = await CountContinuationsAsync(connection, transaction, claim.OwnerUserId,
@@ -240,21 +347,25 @@ internal static class TaskLedgerStore
         return (bool)(await insert.ExecuteScalarAsync(token))!;
     }
 
-    /// <summary>The parts a coding lead can go on with, for a goal's follow-up; empty without a ledger in use.</summary>
+    /// <summary>The parts a coding lead, or the open items an ordinary chat, can go on with, for a goal's follow-up; empty without a
+    /// ledger in use.</summary>
     internal static async Task<IReadOnlyList<string>> OpenPartsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         RunWorker.RunClaim claim, CancellationToken token)
     {
         await using (var command = new NpgsqlCommand("""
-            SELECT task_ledger_enabled AND EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation)
-                AND EXISTS (SELECT 1 FROM task_ledger_revisions WHERE conversation_id=@conversation) FROM runtime_settings;
+            SELECT task_ledger_enabled AND EXISTS (SELECT 1 FROM task_ledger_revisions WHERE conversation_id=@conversation) FROM runtime_settings;
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", claim.ConversationId);
             if (await command.ExecuteScalarAsync(token) is not true) return [];
         }
-        return await ReadAsync(connection, transaction, claim.ConversationId, token) is { } stored
-            && (await CodingLead.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, token)).Ledger
-            ? stored.Ledger.Actionable(await SubagentStore.RosterAsync(connection, transaction, claim.ConversationId, token)) : [];
+        if (await ReadAsync(connection, transaction, claim.ConversationId, token) is not { } stored) return [];
+        return await FormAsync(connection, transaction, claim, token) switch
+        {
+            Form.Lead => stored.Ledger.Actionable(await SubagentStore.RosterAsync(connection, transaction, claim.ConversationId, token)),
+            Form.Chat => [.. stored.Ledger.Parts.Where(part => part.State == TaskLedger.Open).Select(part => part.Id)],
+            _ => []
+        };
     }
 
     internal static string PartList(IReadOnlyList<string> parts) =>
@@ -265,32 +376,49 @@ internal static class TaskLedgerStore
         "Go on with the task. If a part is finished and checked, mark it done in the ledger; if it needs the user (a decision, access, " +
         $"their go-ahead), mark it blocked and say what in its note; if it is not wanted any more, drop it.\nSent {number} of at most {maximum} times in a row without progress.";
 
-    /// <summary>The ledger in the conversation snapshot (docs/api.md): each part with its state now and its subagents' handles.</summary>
-    internal sealed record View(long Revision, string Goal, DateTime UpdatedAt, long Continuations, int MaximumContinuations,
-        IReadOnlyList<ViewPart> Parts);
+    /// <summary>
+    /// The ledger in the conversation snapshot (docs/api.md): each part with its state now, its subagents' handles and the ids of
+    /// the user's messages it comes from. What is not closed stands first, then what is closed, in the order it was closed.
+    /// </summary>
+    /// <param name="Kind"><c>chat</c> or <c>lead</c>.</param>
+    /// <param name="Goal">The lead's own goal, while the user's /goal does not take its place.</param>
+    /// <param name="Earlier">Closed parts that are no longer listed.</param>
+    /// <param name="EarlierDone">How many of those were done; the others were dropped, or rules that no longer hold.</param>
+    internal sealed record View(long Revision, string Kind, string? Goal, DateTime UpdatedAt, long Continuations, int MaximumContinuations, int Earlier,
+        int EarlierDone, IReadOnlyList<ViewPart> Parts);
 
     internal sealed record ViewPart(string Id, string Title, string? DoneWhen, IReadOnlyList<string> After, string? Note, string State,
-        IReadOnlyList<string> Agents);
+        IReadOnlyList<string> Agents, IReadOnlyList<Guid> Messages);
 
-    /// <summary>Null without a ledger, and while the setting is off.</summary>
+    /// <summary>Null without a ledger, while the setting is off, and where the conversation does not have it.</summary>
     internal static async Task<View?> ReadViewAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation,
         CancellationToken token)
     {
         int maximum;
-        await using (var command = new NpgsqlCommand("""
-            SELECT task_ledger_maximum_continuations FROM runtime_settings
+        bool coding, main;
+        await using (var command = new NpgsqlCommand($"""
+            SELECT task_ledger_maximum_continuations, EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation),
+                EXISTS (SELECT 1 FROM conversation_goals goal WHERE goal.conversation_id=@conversation AND goal.status IN ('active','paused','blocked')
+                    AND {ConversationGoals.StandsSql})
+            FROM runtime_settings
             WHERE task_ledger_enabled AND EXISTS (SELECT 1 FROM task_ledger_revisions WHERE conversation_id=@conversation);
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversation);
-            if (await command.ExecuteScalarAsync(token) is not int found) return null;
-            maximum = found;
+            await using var reader = await command.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return null;
+            (maximum, coding, main) = (reader.GetInt32(0), reader.GetBoolean(1), reader.GetBoolean(2));
         }
-        if (await ReadAsync(connection, transaction, conversation, token) is not { } stored) return null;
-        var team = await SubagentStore.RosterAsync(connection, transaction, conversation, token);
-        var (_, _, sinceProgress) = await CountContinuationsAsync(connection, transaction, owner, conversation, stored.ClosedParts, token);
-        return new(stored.Revision, stored.Ledger.Goal, stored.CreatedAt, sinceProgress, maximum,
-            [.. stored.Ledger.Parts.Select(part => new ViewPart(part.Id, part.Title, part.DoneWhen, part.After, part.Note,
-                stored.Ledger.StateOf(part, team), [.. part.Agents.Select(agent => agent.Handle)]))]);
+        if ((await ChannelToolSwitches.ReadSnapshotAsync(connection, transaction, owner, conversation, null, token)).Contains(TaskLedgerTool.Name)
+            || await ReadAsync(connection, transaction, conversation, token) is not { } stored) return null;
+        var ledger = stored.Ledger;
+        var team = coding ? await SubagentStore.RosterAsync(connection, transaction, conversation, token) : [];
+        var visible = await TaskLedgerMessages.VisibleAsync(connection, transaction, owner, conversation, ledger, token);
+        // Only a lead is sent on.
+        var sinceProgress = coding ? (await CountContinuationsAsync(connection, transaction, owner, conversation, stored.ClosedParts, token)).SinceProgress : 0;
+        return new(stored.Revision, coding ? "lead" : "chat", main || ledger.Goal.Length == 0 ? null : ledger.Goal, stored.CreatedAt, sinceProgress, maximum,
+            ledger.Earlier, ledger.EarlierDone, [.. ledger.Parts.Where(part => !part.Closed).Concat(ledger.ClosedList).Select(part => new ViewPart(part.Id, part.Title,
+                part.DoneWhen, part.After, part.Note, coding ? ledger.StateOf(part, team) : part.State, [.. part.Agents.Select(agent => agent.Handle)],
+                [.. (part.Messages ?? []).Where(visible.ContainsKey).Select(message => visible[message])]))]);
     }
 }
