@@ -216,7 +216,7 @@ public sealed class TensorFoldClientTimingTests
     {
         discovery ??= ThinkingTestConfiguration.UnavailableMetadata();
         return new(TensorFoldContextServiceTests.CreateService(factory, discovery), new(factory),
-            new(factory, discovery, timeProvider: clock));
+            new(factory, discovery, timeProvider: clock), new(factory), new(factory));
     }
 
     private static HttpResponseMessage Sse(Stream stream) => new(HttpStatusCode.OK)

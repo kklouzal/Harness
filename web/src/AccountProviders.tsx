@@ -7,14 +7,13 @@ import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { useSessionDraft } from './DiscardChangesDialog.tsx'
 import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength } from './providerAuth.ts'
-import { decodeProviderPlugins, MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { decodeProviderPlugins, DEFAULT_CHAT_TIMEOUT_SECONDS, MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { secondsInWords, timeoutReading } from './providerTimeout.ts'
 import { useProviderSignIn } from './useProviderSignIn.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
-
-const DEFAULT_NATIVE_TIMEOUT_SECONDS = 120
 
 /** An owner's edit of one native configuration; the type never changes. */
 type ConfigurationDraft = { id: string; name: string; model: string; timeout: string; enabled: boolean; displayOrder: number }
@@ -174,7 +173,7 @@ function NativeKindCard({ active, kind, plugin, reload }: {
     if (!chosen || unavailable || !name.trim()) return
     void act(async () => {
       await api<unknown>('/api/providers', jsonRequest({
-        name: name.trim(), type: kind.kind, model: chosen, requestTimeoutSeconds: DEFAULT_NATIVE_TIMEOUT_SECONDS,
+        name: name.trim(), type: kind.kind, model: chosen, requestTimeoutSeconds: DEFAULT_CHAT_TIMEOUT_SECONDS,
         enabled: true, displayOrder: kind.configurations.length, configuration: {},
       }))
       lastAddedModel.current = chosen
@@ -255,7 +254,7 @@ function NativeKindCard({ active, kind, plugin, reload }: {
                 {kind.models.map((option) => <option key={option.id} value={option.id}>{option.displayName ?? option.id}</option>)}
               </select></label>
               <label>Timeout (seconds)<input disabled={busy} aria-describedby={`${configuration.id}-timeout-help`} max={MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS} min={1} onChange={(event) => setEditing({ ...editing, timeout: event.target.value })} required type="number" value={editing.timeout} /></label>
-              <small id={`${configuration.id}-timeout-help`}>1–{MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS}. A turn fails after this long without any output from {kind.displayName}; time spent running tools does not count. Raise it for models that think for a long time.</small>
+              <small id={`${configuration.id}-timeout-help`}>{timeoutReading(editing.timeout)}How long {kind.displayName} may send nothing, not how long a turn may take: any sign of life starts the time again, and time spent running tools does not count. Raise it for models that think or write for a long time without a word. At most {MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS.toLocaleString()} (24 hours).</small>
               <label className="provider-checkbox"><input disabled={busy} checked={editing.enabled} onChange={(event) => setEditing({ ...editing, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
               <div className="form-actions">
                 <button disabled={busy || !editing.name.trim() || !validTimeout(editing.timeout)} type="submit">Save configuration</button>
@@ -263,7 +262,7 @@ function NativeKindCard({ active, kind, plugin, reload }: {
               </div>
             </form>
             : <>
-              <span><strong>{configuration.name}</strong><small> {kind.models.find((option) => option.id === configuration.model)?.displayName ?? configuration.model} · timeout {configuration.requestTimeoutSeconds} s{configuration.enabled ? '' : ' · disabled'}{configuration.isPersonalDefaultChat ? ' · your default' : ''}</small></span>
+              <span><strong>{configuration.name}</strong><small> {kind.models.find((option) => option.id === configuration.model)?.displayName ?? configuration.model} · timeout {secondsInWords(configuration.requestTimeoutSeconds) ?? `${configuration.requestTimeoutSeconds} s`}{configuration.enabled ? '' : ' · disabled'}{configuration.isPersonalDefaultChat ? ' · your default' : ''}</small></span>
               <span className="provider-list-actions">
                 <button aria-label={`Edit ${configuration.name}`} className="secondary-button" disabled={busy || Boolean(savedEdit)} onClick={() => setEditing({ id: configuration.id, name: configuration.name, model: configuration.model, timeout: String(configuration.requestTimeoutSeconds), enabled: configuration.enabled, displayOrder: configuration.displayOrder })} type="button">Edit</button>
                 <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${configuration.name}`} disabled={busy} label={`Remove ${configuration.name}`}

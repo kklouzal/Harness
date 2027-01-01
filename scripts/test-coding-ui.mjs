@@ -73,8 +73,8 @@ function fixture() {
     projects: [project(p1, 'Harness web', { revision: 3 }), project(p2, 'Scratch')],
     projectConversations: {
       [p1]: [branch(c1, p1, agentA, 'Add the coding UI', 'add-the-coding-ui-1000'),
-        branch(c2, p1, agentB, 'Explore the parser', 'explore-the-parser-1000', { mode: 'plan', modeRevision: 2 }),
-        branch(c3, p1, agentA, 'Old spike', 'old-spike-1000', { status: 'merged' })],
+        branch(c2, p1, agentB, 'Explore the parser', 'explore-the-parser-1000', { mode: 'plan', modeRevision: 2, lastActivityAt: stamp(4) }),
+        branch(c3, p1, agentA, 'Old spike', 'old-spike-1000', { status: 'merged', lastActivityAt: stamp(3) })],
       [p2]: [], [p3]: [],
     },
     upstreams: { [p1]: { configured: true, url: 'https://github.com/example/harness-web', repositoryOwner: 'example', repositoryName: 'harness-web',
@@ -676,6 +676,13 @@ async function route(state, request) {
       if (request.postDataJSON().name === 'think') return json({ command: 'think', outcome: 'reply', disposition: 'command_thinking_selected', tone: 'success',
         message: 'Thinking set to high.', turn: null,
         conversation: { ...Object.values(state.agentConversations).flat().find(item => item.id === id), reasoningEffort: 'high' } })
+      // /stop: a conversation's agent by itself; "all" also ends every subagent that works.
+      if (request.postDataJSON().name === 'stop') {
+        const live = item => ['running', 'waiting', 'queued'].includes(item.status), team = Object.values(state.subagents).flatMap(list => list.items)
+        for (const item of request.postDataJSON().arguments === 'all' ? state.subagents[id]?.items.filter(live) ?? [] : team.filter(item => item.conversationId === id && live(item)))
+          Object.assign(item, { status: 'cancelled', completedAt: stamp(58), retiresAt: stamp(118), error: 'Stopped by the user.', waitingFor: null })
+        return json({ command: 'stop', outcome: 'reply', disposition: 'command_stop', tone: 'success', message: 'Stopped.', turn: null, conversation: null })
+      }
       if (request.postDataJSON().name === 'goal') return json({ command: 'goal', outcome: 'reply', disposition: 'command_goal', tone: 'success',
         message: 'The goal changed.', turn: null, conversation: null })
       return json({ command: 'btw', outcome: 'reply', disposition: 'side_answer', tone: 'info', conversation: null, turn: null,
@@ -986,7 +993,7 @@ try {
     await check('one list has a Projects section and a Chats section, and opens on a chat', async () => {
       await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
       assert.deepEqual(await rail.locator('.rail-section h3').allTextContents(), ['Projects', 'Chats'])
-      assert.deepEqual(await rail.locator('.rail-new-conversation').allTextContents(), ['New conversation', 'New project'])
+      assert.deepEqual(await rail.locator('.rail-new').evaluateAll(buttons => buttons.map(button => button.ariaLabel)), ['New project', 'New conversation'])
       assert.equal(await rail.getByRole('combobox').count(), 0, 'no agent choice in the list')
       assert.equal(await page.locator('.coding-bar').count(), 0)
       await shot('desktop-conversation-list')
@@ -1063,7 +1070,7 @@ try {
     })
     await check('a coding conversation header carries the MCP control beside Provider, Model, Thinking and Subagents', async () => {
       const control = page.locator('.conversation-mcp-button')
-      await control.getByText('1 tool · ~900 tokens').waitFor()
+      await control.getByText('1 of 1 on').waitFor()
       // The control follows the selection controls (which share a wrapper), Subagents last among them.
       assert.equal(await control.evaluate(element => [...element.previousElementSibling.querySelectorAll('label')].at(-1)?.getAttribute('for')), 'conversation-subagents')
     })
@@ -1169,7 +1176,7 @@ try {
     })
     await check('New conversation asks for the agent, the one used last chosen, and works by keyboard alone', async () => {
       const from = state.bodies.length
-      const start = rail.getByRole('button', { name: 'New conversation', exact: true }).first()
+      const start = rail.getByRole('region', { name: 'Chats' }).getByRole('button', { name: 'New conversation', exact: true })
       const dialog = page.getByRole('dialog', { name: 'New conversation' })
       await start.focus()
       await page.keyboard.press('Enter')
@@ -1192,7 +1199,7 @@ try {
     })
     await check('a title typed in the dialog is not lost without a question, and names the conversation', async () => {
       const dialog = page.getByRole('dialog', { name: 'New conversation' })
-      await rail.getByRole('button', { name: 'New conversation', exact: true }).first().click()
+      await rail.getByRole('region', { name: 'Chats' }).getByRole('button', { name: 'New conversation', exact: true }).click()
       await dialog.getByLabel('Title').fill('Notes')
       await page.keyboard.press('Escape')
       await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing' }).click()
@@ -3111,8 +3118,7 @@ try {
       await showList()
       await rail.getByRole('button', { name: 'All projects (' + state.projects.length + ')' }).waitFor()
       assert.equal(await rail.locator('.project-toggle').count(), 5)
-      const [chat, create] = await rail.locator('.rail-new-conversation').evaluateAll(buttons => buttons.map(button => { const { left, right, top } = button.getBoundingClientRect(); return { left, right, top } }))
-      if (size !== 'tablet') assert.ok(chat.top === create.top && chat.right < create.left, 'both ways to start are side by side')
+      assert.equal(await rail.locator('.rail-new').count(), 2, 'a way to start in each section')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`list-${size}-${theme}`)
       await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
@@ -3134,7 +3140,7 @@ try {
       if (narrow) await shot(`list-coding-rail-${size}-${theme}`)
     })
     await check(`both dialogs ${size} ${theme}: fit and name what they create`, async () => {
-      await rail.locator('.rail-new-conversation').first().click()
+      await rail.getByRole('region', { name: 'Chats' }).locator('.rail-new').click()
       const chat = page.getByRole('dialog', { name: 'New conversation' })
       await chat.getByRole('radio', { checked: true }).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
@@ -3142,7 +3148,7 @@ try {
       await page.keyboard.press('Escape')
       await chat.waitFor({ state: 'detached' })
       await showList()
-      await rail.locator('.rail-new-conversation').nth(1).click()
+      await rail.getByRole('region', { name: 'Projects' }).locator('.rail-new').click()
       const create = page.getByRole('dialog', { name: 'New project' })
       await create.getByLabel('Name').waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
@@ -3319,7 +3325,7 @@ try {
       return uuid(n)
     }
     const opened = {
-      'the New conversation dialog': { open: () => rail.locator('.rail-new-conversation').first().click(),
+      'the New conversation dialog': { open: () => rail.getByRole('region', { name: 'Chats' }).locator('.rail-new').click(),
         shown: () => page.getByRole('dialog', { name: 'New conversation' }) },
       'the New project dialog': { open: () => rail.getByRole('button', { name: 'New project', exact: true }).click(),
         shown: () => page.getByRole('dialog', { name: 'New project' }) },
@@ -3623,7 +3629,7 @@ try {
     await check('subagents: Stop subagent cancels only the shown child’s run, reports a failure, and goes when the run ends', async () => {
       const banner = page.getByRole('region', { name: 'Subagent view' })
       const stop = banner.getByRole('button', { name: 'Stop subagent', exact: true })
-      assert.match(await stop.getAttribute('title'), /Stops only this subagent’s current run/)
+      assert.match(await stop.getAttribute('title'), /Stops only this subagent\./)
       state.cancelFailure = 'The run could not be cancelled right now.'
       await stop.click()
       await banner.getByRole('alert').filter({ hasText: 'The run could not be cancelled right now.' }).waitFor()
@@ -3704,6 +3710,9 @@ try {
     })
     await check('subagents: the shown child’s MCP panel is its parent’s selection, read-only', async () => {
       await page.locator('.conversation-mcp-button').click()
+      const popup = page.getByRole('dialog', { name: 'MCP servers in this conversation' })
+      assert.equal(await popup.getByRole('switch', { name: 'github' }).isDisabled(), true)
+      await popup.getByRole('button', { name: 'Show the tools' }).click()
       const dialog = page.getByRole('dialog', { name: 'MCP tools' })
       await dialog.getByText('Subagents inherit the parent conversation’s MCP selection; change it from the parent conversation.').waitFor()
       assert.ok(state.requests.some(item => item.path === `/api/conversations/${childConversations.running}/mcp`), 'the child conversation is read')
@@ -3762,6 +3771,66 @@ try {
       await shot('subagents-desktop-transcript-links')
     })
     await check('subagents: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  // A Stop reaches the agent on the screen: Main's leaves the subagents at work, which the page says, and Stop all ends them.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot, overflow } = await open({ navigation: chat, setup: s => { addSubagents(s, plain, agentA); s.cancelEnds = true } })
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    const list = page.locator('.subagent-list'), stopAll = list.getByRole('button', { name: 'Stop all', exact: true })
+    const commands = () => state.bodies.filter(item => item.path.endsWith('/commands')).map(item => [item.path.split('/')[3], item.body.name, item.body.arguments])
+    await check('stop: Stop main names what it stops, cancels only that run, and the page says who still works', async () => {
+      const stop = page.locator('.run-button')
+      assert.equal(await stop.textContent(), 'Stop mainEsc')
+      assert.match(await stop.getAttribute('title'), /only the main agent.*Its subagents go on working/)
+      await shot('stop-main-offered')
+      await stop.click()
+      await page.waitForFunction(() => !document.querySelector('.run-button'))
+      assert.deepEqual(state.cancelledRuns, [uuid(631)])
+      state.subagents[plain].mainStopped = true
+      await emitState(plain, agentA)
+      await page.getByText('Stopped. 2 subagents are still working; Stop all, below, stops them too.').waitFor()
+      assert.equal(await entry(page, 'Main').locator('.subagent-status').textContent(), 'Cancelled')
+      assert.equal(await entry(page, 'Parser audit').locator('.subagent-status').textContent(), 'Running')
+      assert.deepEqual(commands(), [])
+      await shot('stop-main-stopped')
+    })
+    await check('stop: a subagent that has no place yet is stopped as well, by itself', async () => {
+      await entry(page, 'Docs sweep').click()
+      const banner = page.getByRole('region', { name: 'Subagent view' })
+      await subagentEvents(page, childConversations.queued)
+      await emitState(childConversations.queued, agentA)
+      await banner.getByRole('button', { name: 'Stop subagent', exact: true }).click()
+      for (const until = Date.now() + 10_000; commands().length < 1 && Date.now() < until;) await page.waitForTimeout(50)
+      assert.deepEqual(commands(), [[childConversations.queued, 'stop', null]])
+      await emitState(plain, agentA)
+      await banner.getByRole('button', { name: 'Stop subagent', exact: true }).waitFor({ state: 'detached' })
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await page.getByText('Stopped. 1 subagent is still working; Stop all, below, stops it too.').waitFor()
+    })
+    await check('stop: Stop all stays in the closed list, on a phone too, and stops everybody who works', async () => {
+      await list.getByRole('button', { name: /^Subagents/ }).click()
+      await stopAll.waitFor()
+      await shot('stop-all-closed-list')
+      await page.setViewportSize({ width: 390, height: 844 })
+      await stopAll.waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot('stop-all-phone-closed')
+      await list.getByRole('button', { name: /^Subagents/ }).click()
+      await stopAll.waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot('stop-all-phone')
+      await stopAll.click()
+      for (const until = Date.now() + 10_000; commands().length < 2 && Date.now() < until;) await page.waitForTimeout(50)
+      assert.deepEqual(commands().at(-1), [plain, 'stop', 'all'])
+      await emitState(plain, agentA)
+      await stopAll.waitFor({ state: 'detached' })
+      assert.equal(await page.getByText(/still working; Stop all/).count(), 0)
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await shot('stop-all-done')
+    })
+    await check('stop: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
   // Closed, the subagent list is one line that still says how the team stands; the choice is kept in this browser.
@@ -4469,7 +4538,8 @@ try {
       await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
       await page.getByRole('button', { name: 'Conversations', exact: true }).click()
       await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
-      assert.deepEqual(await rail.locator('.rail-section h3').allTextContents(), ['Chats'], 'no Projects section without a project')
+      assert.deepEqual(await rail.locator('.rail-section h3').allTextContents(), ['Projects', 'Chats'])
+      await rail.getByText('No projects yet.').waitFor()
       assert.equal(state.requests.filter(r => r.path === '/api/account/execution').length, 0, 'a chat does no extra work')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await rail.getByRole('button', { name: 'New project', exact: true }).click()

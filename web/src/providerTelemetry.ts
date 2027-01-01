@@ -165,17 +165,31 @@ export function providerMetricsLabel(metrics: ProviderMetrics): string {
   return [...counts, ...timings, ...rates].join(' · ')
 }
 
+/** What the working agent is doing, as far as the page knows it: the figure's scenes (workingFigure.ts). */
+export type WorkingScene = 'waiting' | 'reading' | 'thinking' | 'writing' | 'tool' | 'team'
+
 /**
- * The live tail's "Assistant working" text while a run is active and nothing more specific is shown (no streamed
- * text, started tool call, executing tool or pending compaction). Null hides it.
+ * What the live tail's box beside "Assistant working…" says and which scene its figure plays. Null hides the box: nothing is at
+ * work, or something in the transcript says it with motion of its own (the answer being written, a compaction, the provider's wait).
  */
-export function providerActivityText(activity: {
+export function workingActivity(activity: {
   activeRun: { id: string; status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' } | null
-  otherActivityVisible: boolean
+  shownElsewhere: boolean
+  thinking: boolean
+  /** Tool calls the provider is still writing, and those at work. */
+  callsWritten: number
+  toolsRunning: number
+  /** Nothing runs here, but subagents do, and their reports will resume it. */
+  waitsForSubagents: boolean
   providerProgress: ProviderProgress | null
-}): string | null {
-  const { activeRun, otherActivityVisible, providerProgress } = activity
-  if (!activeRun || otherActivityVisible) return null
-  if (activeRun.status === 'queued') return 'Waiting to start…'
-  return providerProgress?.runId === activeRun.id ? providerProgressLabel(providerProgress) : 'Waiting for provider output…'
+}): { scene: WorkingScene; text: string } | null {
+  const { activeRun, shownElsewhere, thinking, callsWritten, toolsRunning, waitsForSubagents, providerProgress } = activity
+  if (shownElsewhere) return null
+  if (!activeRun) return waitsForSubagents ? { scene: 'team', text: 'Goes on when they report' } : null
+  if (activeRun.status === 'queued') return { scene: 'waiting', text: 'Waiting to start…' }
+  if (callsWritten > 0) return { scene: 'writing', text: callsWritten === 1 ? 'Writing a tool call…' : `Writing ${callsWritten} tool calls…` }
+  if (toolsRunning > 0) return { scene: 'tool', text: toolsRunning === 1 ? 'Running a tool…' : `Running ${toolsRunning} tools…` }
+  if (thinking) return { scene: 'thinking', text: 'Thinking…' }
+  return providerProgress?.runId === activeRun.id ? { scene: 'reading', text: providerProgressLabel(providerProgress) }
+    : { scene: 'waiting', text: 'Waiting for provider output…' }
 }

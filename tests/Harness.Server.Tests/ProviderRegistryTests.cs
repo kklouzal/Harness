@@ -112,14 +112,8 @@ public sealed class ProviderRegistryTests
     }
 
     [Fact]
-    public void TensorFoldConfigurationRejectsUnsupportedEmbeddingAndUnknownFields()
+    public void TensorFoldConfigurationRejectsUnknownFields()
     {
-        Assert.False(ProviderConfig.TryNormalize(
-            "TensorFold", ProviderTypes.TensorFold, "http://192.168.1.50:8888/v1",
-            "served-model", 120, true, 0, 768, TensorFoldProviderAdapter.PluginDescriptor,
-            out _, out var dimensionsError));
-        Assert.Contains("not supported", dimensionsError, StringComparison.Ordinal);
-
         using var document = JsonDocument.Parse("""
             {"baseUrl":"http://192.168.1.50:8888/v1","unsupportedSecret":"value"}
             """);
@@ -258,7 +252,7 @@ public sealed class ProviderRegistryTests
             ("LlamaCpp:BaseUrl", "https://provider-timeout-migration.invalid/root"),
             ("LlamaCpp:Model", "provider-timeout-migration-model"),
             ("LlamaCpp:RequestTimeoutSeconds", "30"));
-        const string currentBound = "timeout_seconds <= 900";
+        const string currentBound = "timeout_seconds <= 86400";
         const string legacyBound = "timeout_seconds <= 600";
 
         await using var administrativeConnection = await OpenAsync(administrativeConnectionString);
@@ -955,7 +949,7 @@ public sealed class ProviderRegistryTests
             Assert.Equal("Secondary", created.Name);
             Assert.Equal("https://example.invalid/api/", created.BaseUrl);
             Assert.Equal("model-b", created.Model);
-            Assert.Equal(900, created.RequestTimeoutSeconds);
+            Assert.Equal(86_400, created.RequestTimeoutSeconds);
             Assert.False(created.Enabled);
             Assert.Equal(0, created.DisplayOrder);
 
@@ -1228,7 +1222,7 @@ public sealed class ProviderRegistryTests
     }
 
     [Fact]
-    public void UseFor_IsNormalizedOnlyWhereTheTypeServesConversationsAndEmbeddings()
+    public void UseFor_IsAnyCombinationOfTheThreePurposes_AndReadsWhatOlderClientsSend()
     {
         static ProviderConfigInput? Normalize(ProviderPluginDescriptor descriptor, string configuration, out string? error)
         {
@@ -1241,29 +1235,40 @@ public sealed class ProviderRegistryTests
         // Not chosen: dimensions decide, and the choice is stored so it never depends on later references.
         var embeddings = Normalize(llama, """{"baseUrl":"https://e.invalid","embeddingDimensions":768}""", out var error);
         Assert.Equal(ProviderUseFor.Embeddings, embeddings!.UseFor);
-        Assert.Equal("embeddings", JsonDocument.Parse(embeddings.ConfigurationJson).RootElement.GetProperty("useFor").GetString());
+        Assert.Equal("""{"baseUrl":"https://e.invalid/","useFor":["embeddings"]}""", embeddings.ConfigurationJson);
+        // An API client may still send the dimensions; they go to the column, not into the configuration.
+        Assert.Equal(768, embeddings.EmbeddingDimensions);
         Assert.Equal(ProviderUseFor.Conversations, Normalize(llama, """{"baseUrl":"https://c.invalid"}""", out error)!.UseFor);
         // Legacy projections (no configuration object) get the same rule.
         Assert.True(ProviderConfig.TryNormalize("Legacy", "llama.cpp", "https://l.invalid", "model", 30, true, 0, 8, llama, out var legacy, out error), error);
         Assert.Equal(ProviderUseFor.Embeddings, legacy!.UseFor);
-        foreach (var (value, expected) in new[] { ("conversations", ProviderUseFor.Conversations), ("embeddings", ProviderUseFor.Embeddings), ("both", ProviderUseFor.Both) })
-        {
-            var chosen = Normalize(VllmProviderAdapter.PluginDescriptor, $$"""{"baseUrl":"https://v.invalid","embeddingDimensions":8,"useFor":"{{value}}"}""", out error);
-            Assert.Equal(expected, chosen!.UseFor);
-            Assert.Equal(expected, ProviderUsage.Read(chosen.ConfigurationJson));
-        }
-        // Reranking is offered where the type reranks (llama.cpp), and nowhere else.
-        Assert.Equal(ProviderUseFor.Reranking, Normalize(llama, """{"baseUrl":"https://r.invalid","useFor":"reranking"}""", out error)!.UseFor);
-        Assert.Null(Normalize(VllmProviderAdapter.PluginDescriptor, """{"baseUrl":"https://r.invalid","useFor":"reranking"}""", out error));
-        Assert.Equal("Provider configuration field 'Use for' is invalid: choose one of conversations, embeddings, both.", error);
-        foreach (var invalid in new[] { "\"chat\"", "\"Both\"", "true", "1" })
+        // Stored as an array in one order; the single word an older client sends is read as what it meant.
+        foreach (var descriptor in new[] { llama, VllmProviderAdapter.PluginDescriptor, TensorFoldProviderAdapter.PluginDescriptor })
+            foreach (var (sent, expected, stored) in new[]
+            {
+                ("\"conversations\"", ProviderUseFor.Conversations, """["conversations"]"""),
+                ("\"embeddings\"", ProviderUseFor.Embeddings, """["embeddings"]"""),
+                ("\"both\"", ProviderUseFor.Conversations | ProviderUseFor.Embeddings, """["conversations","embeddings"]"""),
+                ("\"reranking\"", ProviderUseFor.Reranking, """["reranking"]"""),
+                ("""["reranking","embeddings"]""", ProviderUseFor.Embeddings | ProviderUseFor.Reranking, """["embeddings","reranking"]"""),
+                ("""["reranking","conversations"]""", ProviderUseFor.Conversations | ProviderUseFor.Reranking, """["conversations","reranking"]"""),
+                ("""["embeddings","conversations","reranking"]""", ProviderUseFor.Conversations | ProviderUseFor.Embeddings | ProviderUseFor.Reranking,
+                    """["conversations","embeddings","reranking"]""")
+            })
+            {
+                var chosen = Normalize(descriptor, $$"""{"baseUrl":"https://v.invalid","useFor":{{sent}}}""", out error);
+                Assert.Equal(expected, chosen!.UseFor);
+                Assert.Equal(expected, ProviderUsage.Read(chosen.ConfigurationJson));
+                Assert.Equal(stored, JsonDocument.Parse(chosen.ConfigurationJson).RootElement.GetProperty("useFor").GetRawText());
+            }
+        foreach (var invalid in new[] { "\"chat\"", "\"Both\"", "true", "1", "[]", """["both"]""", """["chat"]""", """["embeddings","embeddings"]""", "[1]" })
         {
             Assert.Null(Normalize(llama, $$"""{"baseUrl":"https://i.invalid","useFor":{{invalid}}}""", out error));
-            Assert.Equal("Provider configuration field 'Use for' is invalid: choose one of conversations, embeddings, both, reranking.", error);
+            Assert.Equal("Provider configuration field 'Use for' is invalid: choose one or more of conversations, embeddings, reranking.", error);
         }
         // Every refused value says what its field accepts.
         Assert.Null(Normalize(llama, """{"baseUrl":"https://d.invalid","embeddingDimensions":0}""", out error));
-        Assert.Equal("Provider configuration field 'Embedding dimensions' is invalid: enter a whole number from 1 to 4096.", error);
+        Assert.Equal("Provider configuration field 'embeddingDimensions' is invalid: leave it out, or enter a whole number from 1 to 4096.", error);
         Assert.Null(Normalize(llama, """{"baseUrl":"ftp://d.invalid"}""", out error));
         Assert.Equal("Provider configuration field 'Base URL' is invalid: enter an absolute http or https URL of at most 2000 characters without credentials, query or fragment.", error);
         Assert.Null(Normalize(llama, """{"baseUrl":"https://d.invalid","thinkingKeyword":" padded"}""", out error));
@@ -1275,22 +1280,42 @@ public sealed class ProviderRegistryTests
         static string Help(ProviderPluginDescriptor descriptor, string key) =>
             descriptor.ConfigurationFields.Single(field => field.Key == key).HelpText!;
         foreach (var descriptor in new[] { llama, VllmProviderAdapter.PluginDescriptor })
-        {
             Assert.Contains("without /v1, for example http://", Help(descriptor, "baseUrl"), StringComparison.Ordinal);
-            foreach (var choice in new[] { "Conversations: ", "Embeddings: ", "Both: " })
-                Assert.Contains(choice, Help(descriptor, "useFor"), StringComparison.Ordinal);
-        }
         Assert.Contains("with or without /v1", Help(TensorFoldProviderAdapter.PluginDescriptor, "baseUrl"), StringComparison.Ordinal);
-        Assert.Contains("Reranking: ", Help(llama, "useFor"), StringComparison.Ordinal);
-        Assert.DoesNotContain("Reranking", Help(VllmProviderAdapter.PluginDescriptor, "useFor"), StringComparison.Ordinal);
         foreach (var descriptor in new[] { llama, VllmProviderAdapter.PluginDescriptor, TensorFoldProviderAdapter.PluginDescriptor })
+        {
+            foreach (var choice in new[] { "Conversations: ", "Embeddings: ", "Reranking: " })
+                Assert.Contains(choice, Help(descriptor, "useFor"), StringComparison.Ordinal);
             ProviderConfiguration.ValidateDescriptor(descriptor);
-        // A type that serves only one family has no setting, so the field is unknown there.
-        Assert.Null(Normalize(TensorFoldProviderAdapter.PluginDescriptor, """{"baseUrl":"https://t.invalid","useFor":"both"}""", out error));
+        }
+        // A type without the setting does not know the field.
+        Assert.Null(Normalize(Automatic1111ProviderAdapter.PluginDescriptor, """{"baseUrl":"https://t.invalid","useFor":["conversations"]}""", out error));
         Assert.Equal("Provider configuration field 'useFor' is not supported by this plugin.", error);
-        var tensorFold = Normalize(TensorFoldProviderAdapter.PluginDescriptor, """{"baseUrl":"https://t.invalid"}""", out error);
-        Assert.DoesNotContain("useFor", tensorFold!.ConfigurationJson, StringComparison.Ordinal);
-        Assert.Equal(ProviderUseFor.Both, tensorFold.UseFor);
+    }
+
+    // One server can serve several models under one address: a purpose may name its own, and everything that sends its
+    // requests sees that one through ProviderConfig.For.
+    [Fact]
+    public void APurposeUsesItsOwnModelAndOtherwiseTheMainOne()
+    {
+        var provider = new ProviderConfig(Guid.NewGuid(), null, "Everything", ProviderTypes.TensorFold, new Uri("https://e.invalid/"), "chat-model",
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: """{"useFor": ["conversations", "embeddings", "reranking"], "embeddingModel": "embed-model"}""");
+        var embedding = provider.For(ProviderPurpose.Embedding);
+        Assert.Equal("embed-model", embedding.Model);
+        Assert.Equal(embedding, embedding.For(ProviderPurpose.Embedding));
+        Assert.Equal("chat-model", provider.For(ProviderPurpose.Reranking).Model);
+        Assert.Equal("chat-model", provider.For(ProviderPurpose.Chat).Model);
+
+        // The vectors' identity follows the embedding model, wherever it is named, and nothing of the reranking one.
+        var alone = provider with { Model = "embed-model", ConfigurationJson = """{"useFor": ["embeddings"]}""" };
+        Assert.Equal(EmbeddingIndexProfile.Fingerprint(alone), EmbeddingIndexProfile.Fingerprint(provider));
+        Assert.Equal(EmbeddingIndexProfile.Fingerprint(alone), EmbeddingIndexProfile.Fingerprint(embedding));
+        Assert.Equal(EmbeddingIndexProfile.Fingerprint(alone), EmbeddingIndexProfile.Fingerprint(alone with
+            { ConfigurationJson = """{"useFor": ["embeddings", "reranking"], "rerankingModel": "score-model"}""" }));
+        Assert.NotEqual(EmbeddingIndexProfile.Fingerprint(alone), EmbeddingIndexProfile.Fingerprint(alone with { Model = "chat-model" }));
+        // What a conversation gets does not depend on either.
+        Assert.Equal(HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "system"),
+            HarnessToolCatalog.ContinuationFingerprint(provider with { ConfigurationJson = """{"useFor": ["conversations"]}""" }, "scope", "system"));
     }
 
     [Fact]
@@ -1307,15 +1332,17 @@ public sealed class ProviderRegistryTests
         Assert.Equal("""{"baseUrl": "https://e.invalid/"}""",
             ProviderUsage.WithoutRouting("""{"useFor": "both", "baseUrl": "https://e.invalid/", "requestsAtOnce": 12}"""));
         Assert.Equal("{}", ProviderUsage.WithoutRouting("""{"requestsAtOnce": 12}"""));
+        Assert.Equal("""{"baseUrl": "https://e.invalid/"}""", ProviderUsage.WithoutRouting(
+            """{"useFor": ["conversations", "embeddings"], "baseUrl": "https://e.invalid/", "embeddingModel": "e", "rerankingModel": "r"}"""));
         Assert.Equal("""{"useFor":"x"}""".Replace("useFor", "useFor2"), ProviderUsage.WithoutRouting("""{"useFor2":"x"}"""));
         foreach (var unchanged in new[] { "{}", """{"baseUrl": "https://e.invalid/"}""", """{"thinkingOnValue": "\"useFor\": \"both\""}""" })
             Assert.Same(unchanged, ProviderUsage.WithoutRouting(unchanged));
 
         var provider = new ProviderConfig(Guid.NewGuid(), null, "Embeddings", "llama.cpp", new Uri("https://e.invalid/"), "embed",
             TimeSpan.FromSeconds(30), true, 0, 8, """{"baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""");
-        foreach (var useFor in new[] { "conversations", "embeddings", "both" })
+        foreach (var useFor in new[] { "\"both\"", """["conversations"]""", """["embeddings"]""", """["conversations", "embeddings", "reranking"]""" })
         {
-            var chosen = provider with { ConfigurationJson = $$"""{"useFor": "{{useFor}}", "baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""" };
+            var chosen = provider with { ConfigurationJson = $$"""{"useFor": {{useFor}}, "baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""" };
             Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), EmbeddingIndexProfile.Fingerprint(chosen));
             Assert.Equal(EmbeddingIndexProfile.AttemptFingerprint(provider), EmbeddingIndexProfile.AttemptFingerprint(chosen));
             Assert.Equal(HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "system"),
@@ -1344,8 +1371,8 @@ public sealed class ProviderRegistryTests
 
             // The imported chat provider was settled by the migration: nothing gives it dimensions.
             var chat = Assert.Single(await ListSharedAsync(client));
-            Assert.Equal("conversations", chat.UseFor);
-            Assert.Equal("conversations", chat.Configuration.GetProperty("useFor").GetString());
+            Assert.Equal(["conversations"], chat.UseFor!);
+            Assert.Equal("""["conversations"]""", chat.Configuration.GetProperty("useFor").GetRawText());
 
             async Task<ProviderResponse> CreateAsync(string name, object configuration)
             {
@@ -1354,18 +1381,16 @@ public sealed class ProviderRegistryTests
                 return (await response.Content.ReadFromJsonAsync<ProviderResponse>())!;
             }
             var embeddings = await CreateAsync("Embeddings", new { baseUrl = "https://embed.invalid", embeddingDimensions = 8 });
-            Assert.Equal("embeddings", embeddings.UseFor);
+            Assert.Equal(["embeddings"], embeddings.UseFor!);
             var conversational = await CreateAsync("Conversational", new { baseUrl = "https://chat.invalid", embeddingDimensions = 8, useFor = "conversations" });
-            Assert.Equal("conversations", conversational.UseFor);
+            Assert.Equal(["conversations"], conversational.UseFor!);
             await AssertStatusAsync(HttpStatusCode.BadRequest, client.PostAsJsonAsync("/api/providers",
                 Configured("Invalid", "llama.cpp", new { baseUrl = "https://invalid.invalid", useFor = "chat" })));
-            await AssertStatusAsync(HttpStatusCode.BadRequest, client.PostAsJsonAsync("/api/providers",
-                Configured("TensorFold", "tensorfold", new { baseUrl = "https://tf.invalid", useFor = "both" })));
 
             // Every view reports it, the consumer's for shared rows whose configuration it hides; Chat options omit Embeddings.
-            Assert.Equal("embeddings", (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id).UseFor);
+            Assert.Equal(["embeddings"], (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id).UseFor!);
             var visible = (await ListVisibleAsync(client)).Single(p => p.Id == embeddings.Id);
-            Assert.Equal("embeddings", visible.UseFor);
+            Assert.Equal(["embeddings"], visible.UseFor!);
             Assert.Equal(JsonValueKind.Null, visible.Configuration.ValueKind);
             using (var account = JsonDocument.Parse(await client.GetStringAsync("/api/account/providers")))
             {
@@ -1412,9 +1437,9 @@ public sealed class ProviderRegistryTests
                     role == "chat" ? $"/api/admin/providers/default-chat/{embeddings.Id}" : $"/api/providers/default-{role}/{embeddings.Id}", null));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-embedding/{conversational.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-embedding/{embeddings.Id}", null));
-            // A Reranking provider serves nothing but reranking; no other setting reranks.
+            // A provider for reranking alone serves nothing else, and one without it does not rerank.
             var reranking = await CreateAsync("Reranking", new { baseUrl = "https://rerank.invalid", useFor = "reranking" });
-            Assert.Equal("reranking", reranking.UseFor);
+            Assert.Equal(["reranking"], reranking.UseFor!);
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{reranking.Id}", null));
             foreach (var role in new[] { "chat", "compaction", "memory-curator", "skill-learning", "embedding" })
                 await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync(
@@ -1435,7 +1460,16 @@ public sealed class ProviderRegistryTests
                 Configured(chat, new { baseUrl = chat.BaseUrl, useFor = "embeddings" })));
             Assert.Equal(before, await client.GetStringAsync("/api/admin/providers"));
 
-            // Both keeps the embedding default and makes it selectable for conversations.
+            // The refusal names the role that still needs it.
+            using (var refused = await client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
+                Configured(embeddings, new { baseUrl = "https://embed.invalid", useFor = new[] { "conversations", "reranking" } })))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+                Assert.Contains("embedding", await refused.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+            }
+
+            // An added purpose keeps the embedding default and makes it selectable for conversations. The single word is what
+            // an API client from before several purposes sends.
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
                 Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8, useFor = "both" })));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{embeddings.Id}", null));
@@ -1443,7 +1477,7 @@ public sealed class ProviderRegistryTests
             // An update that does not choose keeps the setting: a client unaware of it cannot reroute the conversation.
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
                 Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8 })));
-            Assert.Equal("both", (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id).UseFor);
+            Assert.Equal(["conversations", "embeddings"], (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id).UseFor!);
 
             // Back to Embeddings while a conversation selects it: allowed, as disabling is, and its next turn is refused.
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
@@ -1454,7 +1488,7 @@ public sealed class ProviderRegistryTests
                 + "or ask an Administrator to change its Use for in Settings → Providers.",
                 (await turn.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
             var stored = (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id);
-            Assert.Equal("embeddings", stored.UseFor);
+            Assert.Equal(["embeddings"], stored.UseFor!);
             Assert.True(stored.IsDefaultEmbedding);
         }
         finally
@@ -1565,7 +1599,7 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
-    public async Task UseForBackfill_StartsExistingRowsFromTheirSelections_WithoutChangingEmbeddingFingerprints()
+    public async Task UseForMigration_ReadsEveryOldValue_StartsRowsWithoutOne_AndChangesNoEmbeddingFingerprint()
     {
         // A schema of its own: the shared ones migrate once, and this reruns the migration job.
         await using var schema = new PrivatePostgresSchema();
@@ -1574,7 +1608,7 @@ public sealed class ProviderRegistryTests
         var configuration = Configuration(connectionString, $"use-for-backfill-{Guid.NewGuid():N}", "use-for-backfill");
         var owner = await TestDatabase.InitializeAsync(configuration);
         {
-            // Rows as an older image left them: no useFor key.
+            // Rows as older images left them: no useFor key, or one word.
             var rows = new Dictionary<string, (string Type, int? Dimensions, string Configuration)>
             {
                 ["unused-embeddings"] = ("llama.cpp", 8, """{"baseUrl": "https://a.invalid/", "embeddingDimensions": 8}"""),
@@ -1584,6 +1618,9 @@ public sealed class ProviderRegistryTests
                 ["embedding-default"] = ("llama.cpp", null, """{"baseUrl": "https://g.invalid/"}"""),
                 ["tensorfold"] = ("tensorfold", null, """{"baseUrl": "https://e.invalid/"}"""),
                 ["chosen"] = ("llama.cpp", 8, """{"useFor": "conversations", "baseUrl": "https://f.invalid/", "embeddingDimensions": 8}"""),
+                ["both"] = ("vllm", 8, """{"useFor": "both", "baseUrl": "https://h.invalid/", "embeddingDimensions": 8}"""),
+                ["embeddings"] = ("llama.cpp", 8, """{"useFor": "embeddings", "baseUrl": "https://i.invalid/", "embeddingDimensions": 8}"""),
+                ["reranking"] = ("llama.cpp", null, """{"useFor": "reranking", "baseUrl": "https://j.invalid/"}"""),
             };
             var ids = rows.Keys.ToDictionary(name => name, _ => Guid.NewGuid());
             await using (var connection = await OpenAsync(connectionString))
@@ -1623,25 +1660,26 @@ public sealed class ProviderRegistryTests
 
             await using (var connection = await OpenAsync(connectionString))
             {
-                await using var read = new NpgsqlCommand("SELECT id, configuration->>'useFor' FROM providers WHERE id = ANY(@ids)", connection);
+                await using var read = new NpgsqlCommand("SELECT id, (configuration->'useFor')::text FROM providers WHERE id = ANY(@ids)", connection);
                 read.Parameters.AddWithValue("ids", ids.Values.ToArray());
                 var useFor = new Dictionary<Guid, string?>();
                 await using (var reader = await read.ExecuteReaderAsync())
                     while (await reader.ReadAsync()) useFor[reader.GetGuid(0)] = reader.IsDBNull(1) ? null : reader.GetString(1);
-                Assert.Equal("embeddings", useFor[ids["unused-embeddings"]]);
-                Assert.Equal("both", useFor[ids["chatting-embeddings"]]);
-                Assert.Equal("conversations", useFor[ids["unused-chat"]]);
-                Assert.Equal("conversations", useFor[ids["compaction-chat"]]);
-                Assert.Equal("embeddings", useFor[ids["embedding-default"]]);
-                Assert.Null(useFor[ids["tensorfold"]]);
-                Assert.Equal("conversations", useFor[ids["chosen"]]);
+                foreach (var (name, expected) in new[]
+                {
+                    ("unused-embeddings", """["embeddings"]"""), ("chatting-embeddings", """["conversations", "embeddings"]"""),
+                    ("unused-chat", """["conversations"]"""), ("compaction-chat", """["conversations"]"""),
+                    ("embedding-default", """["embeddings"]"""), ("tensorfold", """["conversations"]"""), ("chosen", """["conversations"]"""),
+                    ("both", """["conversations", "embeddings"]"""), ("embeddings", """["embeddings"]"""), ("reranking", """["reranking"]""")
+                })
+                    Assert.Equal((name, expected), (name, useFor[ids[name]]));
             }
             // The setting changes no vector's identity, in SQL or in C#.
             var fingerprintsAfter = await EmbeddingFingerprintsAsync(connectionString, ids.Values);
             Assert.Equal(fingerprintsBefore, fingerprintsAfter);
             var store = new ProviderRegistryStore(new ConfigurationBuilder().AddInMemoryCollection(
                 new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build());
-            foreach (var name in new[] { "unused-embeddings", "chatting-embeddings", "chosen" })
+            foreach (var name in new[] { "unused-embeddings", "chatting-embeddings", "chosen", "both", "embeddings" })
             {
                 var provider = (await store.GetAsync(owner.Id, ids[name], CancellationToken.None))!;
                 Assert.Contains("useFor", provider.ConfigurationJson, StringComparison.Ordinal);
@@ -2037,7 +2075,7 @@ public sealed class ProviderRegistryTests
                 reranker = (await created.Content.ReadFromJsonAsync<ProviderResponse>())!;
             }
             Assert.Equal(ProviderTypes.LlamaCpp, reranker.Type);
-            Assert.Equal("reranking", reranker.UseFor);
+            Assert.Equal(["reranking"], reranker.UseFor!);
             Assert.Null(reranker.OwnerUserId);
             // A personal provider is not a shared service: not found by the route, refused by the schema.
             var native = await CreateProviderAsync(otherClient, "Native", null, "native", true, 0, type: "codex");
@@ -2091,7 +2129,7 @@ public sealed class ProviderRegistryTests
             // Use for keeps it.
             await AssertStatusAsync(HttpStatusCode.Conflict,
                 client.PutAsJsonAsync($"/api/providers/{reranker.Id}", Mutation(reranker, enabled: false)));
-            foreach (var useFor in new[] { "conversations", "embeddings", "both" })
+            foreach (var useFor in new object[] { "embeddings", new[] { "conversations", "embeddings" } })
                 await AssertStatusAsync(HttpStatusCode.Conflict,
                     client.PutAsJsonAsync($"/api/providers/{reranker.Id}", new
                     {
@@ -2773,7 +2811,7 @@ public sealed class ProviderRegistryTests
         bool IsDefaultSkillLearning,
         string? Scope = null,
         bool IsPersonalDefaultChat = false,
-        string? UseFor = null,
+        string[]? UseFor = null,
         bool IsDefaultReranking = false,
         bool LeavesNetwork = false,
         bool IsDefaultFeedbackCuration = false);

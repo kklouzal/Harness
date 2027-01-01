@@ -94,7 +94,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         var view = await UpdateAsync(route, [new(server.ServerId, enabled, null)], token);
         return CommandResult.Completed("mcp_server_switched",
             $"MCP server '{server.Name}' is {Effect(enabled, view)}"
-            + (enabled && !server.Tools.Any(tool => tool.Enabled) ? $"; no tools are on yet (/mcp tools {server.Name})." : "."),
+            + (enabled && !Find(view, serverName).Tools.Any(tool => tool.Enabled) ? $"; it has no tools yet (/mcp tools {server.Name})." : "."),
             conversationChanged: true);
     }
 

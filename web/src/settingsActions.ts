@@ -7,10 +7,13 @@ import { decodeProviderDeletionPreview, providerDeletionBlocker, providerDeletio
 import { captureProviderDiscoverySource, providerDiscoveryRequestIsCurrent, providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
 import {
   decodeProviderStatus,
+  decodeRegistryProviderStatus,
   defaultProviderPath,
   providerDraft,
   providerDraftServesChat,
+  providerDraftUseFor,
   providerModelValue,
+  providerPurposeProblem,
   providerSupportsPurpose,
   providerRequest,
   reorderedProviderIds,
@@ -335,6 +338,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
             : firstChatProvider && createdId ? 'Provider added. Choose it for new conversations with Set chat default below.'
               : 'Provider added.')
       await loadProviders()
+      if (editing) void reportRefusedPurposes(editing.id, providerForm)
       if (madeChatDefault) {
         try {
           setProviderStatus(decodeProviderStatus(await api<unknown>('/api/provider/status')))
@@ -357,6 +361,24 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     } finally {
       providerMutationPendingRef.current = false
       setProviderMutation(null)
+    }
+  }
+
+  // A provider just added stays open with its live status; a saved edit closes its form, so a server that answers that it
+  // makes no embeddings or does not rerank is reported here, after the save and without holding it up.
+  async function reportRefusedPurposes(providerId: string, saved: ProviderDraft) {
+    const plugin = providerPlugins.find((item) => item.type === saved.type)
+    const useFor = providerDraftUseFor(plugin, saved.configuration)
+    if (!saved.enabled || !useFor?.some((use) => use !== 'conversations')) return
+    const editor = providerEditorGenerationRef.current
+    try {
+      const status = decodeRegistryProviderStatus(await api<unknown>(`/api/providers/${encodeURIComponent(providerId)}/status`), providerId)
+      const refused = status.purposes.filter((check) => check.status === 'refused')
+      // Another form opened meanwhile has a status of its own.
+      if (refused.length > 0 && providerEditorGenerationRef.current === editor)
+        setProviderError(`“${saved.name.trim()}” is saved. ${refused.map((check) => `${providerPurposeProblem(check)}. ${check.detail ?? ''}`.trim()).join(' ')}`)
+    } catch {
+      // The save is done; the provider's page shows its status.
     }
   }
 

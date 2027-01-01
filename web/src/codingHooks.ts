@@ -9,6 +9,7 @@ import {
 } from './codingApi.ts'
 import { confirmsModeChange, decodeExecutionEnvironment, effectiveMode, executionUnsupported, quarantineNotice, modeSwitchReducer, observeStorage, type MilestoneAction, type ProjectStorageView, type StorageObservation,
   type SyncOutcome } from './codingModel.ts'
+import { hasOwnOrder, PROJECTS_LIST } from './listOrder.ts'
 import { isStorageOffline } from './remoteStorage.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { retryWhileSettling } from './settlingRetry.ts'
@@ -93,6 +94,8 @@ export function useCodingProjects(enabled: boolean) {
   const [storage, setStorage] = useState<Record<string, ProjectStorageView>>({})
   const projectRead = useRef<AbortController | null>(null)
   const conversationReads = useRef(new Map<string, AbortController>())
+  /** By list, the places given while its read is out, whose answer may be older. */
+  const placedMeanwhile = useRef(new Map<string, Map<string, number>>())
   const upstreamReads = useRef(new Map<string, AbortController>())
   const storageReads = useRef(new Map<string, { controller: AbortController; refresh: boolean; done: Promise<void> }>())
   const storagePolls = useRef(new Map<string, AbortController>())
@@ -101,9 +104,11 @@ export function useCodingProjects(enabled: boolean) {
     projectRead.current?.abort()
     const controller = new AbortController()
     projectRead.current = controller
+    placedMeanwhile.current.delete(PROJECTS_LIST)
     setProjects(current => current?.status === 'loaded' ? current : { status: 'loading' })
     api<unknown>(codingPaths.projects, { signal: controller.signal })
-      .then(value => { if (!controller.signal.aborted) setProjects({ status: 'loaded', value: decodeProjects(value) }) })
+      .then(value => { if (!controller.signal.aborted) setProjects({ status: 'loaded',
+        value: withPlaces(decodeProjects(value), project => project.id, placedMeanwhile.current.get(PROJECTS_LIST)) }) })
       .catch(failure => {
         // A list already shown stays: a failed background reread changes nothing, and the next change reads again.
         if (!controller.signal.aborted) setProjects(current => current?.status === 'loaded' ? current
@@ -115,11 +120,13 @@ export function useCodingProjects(enabled: boolean) {
     conversationReads.current.get(projectId)?.abort()
     const controller = new AbortController()
     conversationReads.current.set(projectId, controller)
+    placedMeanwhile.current.delete(projectId)
     setConversations(current => current[projectId]?.status === 'loaded' ? current : { ...current, [projectId]: { status: 'loading' } })
     api<unknown>(codingPaths.conversations(projectId), { signal: controller.signal })
       .then(value => {
         if (controller.signal.aborted) return
-        setConversations(current => ({ ...current, [projectId]: { status: 'loaded', value: decodeCodingConversations(value, projectId) } }))
+        const rows = withPlaces(decodeCodingConversations(value, projectId), row => row.conversationId, placedMeanwhile.current.get(projectId))
+        setConversations(current => ({ ...current, [projectId]: { status: 'loaded', value: rows } }))
       })
       .catch(failure => {
         if (controller.signal.aborted) return
@@ -243,13 +250,29 @@ export function useCodingProjects(enabled: boolean) {
     return { status: 'loaded', value: current.value.map(item => item === project ? { ...item, lastActivityAt: at } : item) }
   }), [])
 
-  /** A turn of the listed conversation started just now: its row says Working, without a read. */
-  const markWorking = useCallback((projectId: string, conversationId: string) => setConversations(current => {
+  /** A turn of the listed conversation started at `at`: its row says Working and moves up, without a read. */
+  const markWorking = useCallback((projectId: string, conversationId: string, at: string) => setConversations(current => {
     const list = current[projectId]
     const row = list?.status === 'loaded' ? list.value.find(item => item.conversationId === conversationId) : undefined
-    if (list?.status !== 'loaded' || !row || row.running) return current
-    return { ...current, [projectId]: { status: 'loaded', value: list.value.map(item => item === row ? { ...item, running: true } : item) } }
+    const later = row !== undefined && Date.parse(at) > Date.parse(row.lastActivityAt)
+    if (list?.status !== 'loaded' || !row || row.running && !later) return current
+    return { ...current, [projectId]: { status: 'loaded', value: list.value.map(item => item === row
+      ? { ...item, running: true, lastActivityAt: later ? at : item.lastActivityAt } : item) } }
   }), [])
+
+  /** The places of rows in the person's own order (listOrder.ts): of the projects, or of the conversations of the project
+   * `list`. One place for a list without such an order changes nothing: another device ordered it just now, and the list is
+   * read again. */
+  const placeRows = useCallback((list: string, positions: ReadonlyMap<string, number>) => {
+    placedMeanwhile.current.set(list, new Map([...placedMeanwhile.current.get(list) ?? [], ...positions]))
+    const placed = <T extends { position: number | null }>(rows: T[], id: (row: T) => string) =>
+      !hasOwnOrder(rows) && positions.size < 2 ? rows : withPlaces(rows, id, positions)
+    if (list === PROJECTS_LIST) setProjects(current => current?.status === 'loaded' ? { status: 'loaded', value: placed(current.value, project => project.id) } : current)
+    else setConversations(current => {
+      const rows = current[list]
+      return rows?.status === 'loaded' ? { ...current, [list]: { status: 'loaded', value: placed(rows.value, row => row.conversationId) } } : current
+    })
+  }, [])
 
   const removeProject = useCallback((projectId: string) => {
     setProjects(current => current?.status === 'loaded'
@@ -271,19 +294,22 @@ export function useCodingProjects(enabled: boolean) {
   const setUpstream = useCallback((projectId: string, view: UpstreamView) =>
     setUpstreams(current => ({ ...current, [projectId]: { status: 'loaded', value: view } })), [])
 
-  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, readUpstream, upsertProject, stampProject, markWorking,
-    removeProject, removeConversations, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, markWorking, projects,
+  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, readUpstream, upsertProject, stampProject, markWorking, placeRows,
+    removeProject, removeConversations, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, markWorking, placeRows, projects,
     readUpstream, reloadConversations, reloadProjects, reloadUpstream, removeConversations, removeProject, reportStorageFailure, setUpstream, stampProject, storage,
     storageObserved, upsertProject, upstreams])
 }
 
 export type CodingProjects = ReturnType<typeof useCodingProjects>
 
-/** A single-project answer names neither the conversation count nor the last activity: the listed ones stay. */
+const withPlaces = <T extends { position: number | null }>(rows: T[], id: (row: T) => string, places: ReadonlyMap<string, number> | undefined): T[] =>
+  places ? rows.map(row => places.has(id(row)) ? { ...row, position: places.get(id(row))! } : row) : rows
+
+/** A single-project answer names neither the conversation count, the last activity nor the place: the listed ones stay. */
 const withListFields = (project: CodingProject, listed: readonly CodingProject[]): CodingProject => {
   const known = listed.find(item => item.id === project.id)
   return known && project.conversationCount === null
-    ? { ...project, conversationCount: known.conversationCount, lastActivityAt: known.lastActivityAt } : project
+    ? { ...project, conversationCount: known.conversationCount, lastActivityAt: known.lastActivityAt, position: known.position } : project
 }
 
 /** How the selected conversation's reads and actions report its project's storage (useCodingProjects). */

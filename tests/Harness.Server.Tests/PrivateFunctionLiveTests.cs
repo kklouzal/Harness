@@ -197,7 +197,7 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
             ProviderTypes.Vllm, new Uri(endpoint!), model!, TimeSpan.FromSeconds(600), true, 0,
             ConfigurationJson: configuration!);
         var factory = new Factory();
-        var adapter = new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory));
+        var adapter = new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory), new LlamaCppRerankTransport(factory));
         return (provider, adapter);
     }
 

@@ -82,19 +82,30 @@ Liveness identifies the responding runtime. Readiness checks database availabili
 
 ## Start and find conversations in Chat
 
-**Chat** lists the conversations of all your agents on the left. **New
-conversation** asks which agent to chat with; the one you used last is already
+**Chat** lists the conversations of all your agents on the left. **New** beside
+**Chats** asks which agent to chat with; the one you used last is already
 chosen, so Enter is enough. With one agent the conversation starts at once.
-**New project** starts work on code ([Coding](coding.md)). Projects are listed
-above the chats, each with its coding conversations. The conversation you
-choose decides whether the page shows the coding tools.
+**New** beside **Projects** starts work on code ([Coding](coding.md)). Projects
+are listed above the chats, each with its coding conversations. The conversation
+you choose decides whether the page shows the coding tools.
 
 Chats are ordered by their latest activity, each with its agent's name; **Show
-older** loads more. The search box finds a conversation by its title, its agent
+older** loads more. To give chats, projects or a project's conversations an
+order of your own, drag a row (on a touchscreen, hold it first), or focus it and
+press **Alt+↑** or **Alt+↓**. The order is the same on all your devices, new
+conversations come in at the top, and **Sort by latest activity** beside the
+heading goes back. Drag the line beside the list to make it wider or narrower;
+far to the left it shuts, and the handle that stays opens it again. The search box finds a conversation by its title, its agent
 or the words of a message. Press **Esc** to stop the response you see, as
-**Stop** does. With the keyboard in no field, start typing or paste: the text
+**Stop** does. Subagents go on; **Stop all** in their list stops them too. With the keyboard in no field, start typing or paste: the text
 goes into the message box. Chat keeps the open conversation across view changes and
 same-tab reloads.
+
+Files go into the message box by **Attach files**, by pasting or by dropping them, also
+pictures and files that the chat itself shows ([attach a file again](media.md#attach-a-file-again)).
+The **MCP** button above the chat switches tool servers on and off for this conversation
+([MCP](mcp.md#selection)). While the agent works, a small cat shows what it is doing, and
+new text fades in letter by letter. Both hold still when the device asks for reduced motion.
 
 The **Agents** page manages agent creation, editing and deletion. Choosing an
 agent there does not change Chat or discard its draft, and **New chat** in the

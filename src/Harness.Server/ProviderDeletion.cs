@@ -269,7 +269,7 @@ internal static class ProviderDeletion
                 (SELECT count(*) FROM conversations c WHERE c.owner_user_id=@owner AND c.provider_id=p.id),
                 CASE WHEN d.default_chat_provider_id=p.id THEN ARRAY['Chat'] ELSE ARRAY[]::text[] END,
                 replacement.id, replacement.name, replacement.model, replacement.enabled, replacement.type,
-                {ActiveWorkSql}, replacement.configuration->>'useFor'
+                {ActiveWorkSql}, (replacement.configuration->'useFor')::text
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id=p.owner_user_id
             LEFT JOIN providers replacement ON replacement.id=harness_effective_chat_provider(@owner)
@@ -330,7 +330,7 @@ internal static class ProviderDeletion
                         CASE WHEN d.default_reranking_provider_id=p.id THEN 'Reranking' END,
                         CASE WHEN d.default_feedback_curation_provider_id=p.id THEN 'Feedback curation' END], NULL),
                     replacement.id, replacement.name, replacement.model, replacement.enabled, replacement.type, replacement.retiring_at IS NULL,
-                    p.retiring_at IS NOT NULL, COALESCE(retirement.owners_pending, 0), replacement.configuration->>'useFor'
+                    p.retiring_at IS NOT NULL, COALESCE(retirement.owners_pending, 0), (replacement.configuration->'useFor')::text
                 FROM providers p
                 LEFT JOIN provider_defaults d ON d.owner_user_id IS NULL
                 LEFT JOIN provider_retirements retirement ON retirement.provider_id=p.id

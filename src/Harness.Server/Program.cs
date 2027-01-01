@@ -113,6 +113,9 @@ builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<MemoryStore>();
 builder.Services.AddSingleton<ActiveMemoryService>();
 builder.Services.AddSingleton<EmbeddingSpaceGuard>();
+builder.Services.AddSingleton(sp => new ProviderPurposeCheck(ConfigurationValue.Required(
+        sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres"), "ConnectionStrings:Postgres"),
+    sp.GetRequiredService<ProviderAdapterCatalog>(), sp.GetRequiredService<MemoryIndexWakeSignal>(), sp.GetRequiredService<ILogger<ProviderPurposeCheck>>()));
 builder.Services.AddSingleton(sp => new StorageGovernanceStore(
     sp.GetRequiredService<IConfiguration>(),
     sp.GetRequiredService<ExecutionRootResolver>(),

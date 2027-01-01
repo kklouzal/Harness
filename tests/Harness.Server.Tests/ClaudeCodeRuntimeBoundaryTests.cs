@@ -85,6 +85,22 @@ public sealed class ClaudeCodeRuntimeBoundaryTests
         Assert.Equal(0, calls);
     }
 
+    // Offered tools only, in the order written; a call the response broke off, and one nothing came of, is dropped.
+    [Fact]
+    public async Task ACallIsReportedAsTheModelWritesIt()
+    {
+        await using var fixture = new Fixture("written_calls");
+        var pieces = new List<HarnessToolCallDelta>();
+        await fixture.ExecuteAsync((_, _) => Task.FromResult(new HarnessToolResult("Not called.", true)),
+            written: piece => { pieces.Add(piece); return ValueTask.CompletedTask; });
+        Assert.Equal(
+        [
+            new(0, "toolu_a", "exec", ""), new(0, null, null, "{\"command\":"), new(0, null, null, "\"ls\"}"),
+            new(0, null, null, "", Dropped: true),
+            new(1, "toolu_b", "exec", ""), new(1, null, null, "{\"comm"), new(1, null, null, "", Dropped: true)
+        ], pieces);
+    }
+
     [Fact]
     public async Task PingIsAcknowledgedWhileMainToolCallbackIsSuspended()
     {
@@ -392,10 +408,10 @@ public sealed class ClaudeCodeRuntimeBoundaryTests
         }
 
         internal Task<HarnessTurnResult> ExecuteAsync(Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? callback = null,
-            CancellationToken cancellationToken = default, Action<HarnessTurnUsage>? usage = null) =>
+            CancellationToken cancellationToken = default, Action<HarnessTurnUsage>? usage = null, Func<HarnessToolCallDelta, ValueTask>? written = null) =>
             Runtime.ExecuteAsync(Provider, new([HarnessMessage.User("Synthetic protocol boundary.")], Provider.Model,
                 Tools: callback is null ? null : [HarnessToolCatalog.All[0]], OrderedToolCallback: callback,
-                UsageUpdatedCallback: usage), cancellationToken);
+                UsageUpdatedCallback: usage, ToolCallDeltaCallback: written), cancellationToken);
 
         internal async Task WaitForParentExitAsync()
         {
@@ -502,6 +518,21 @@ for line in sys.stdin:
     else:out({'type':'stream_event','event':{'type':'content_block_delta','index':index,'delta':{'type':'signature_delta','signature':'synthetic'}}})
     out({'type':'stream_event','event':{'type':'content_block_stop','index':index}})
     out({'type':'assistant','uuid':str(uuid.uuid4()),'parent_tool_use_id':None,'message':{'model':'probe-model','content':[{'type':kind,kind:text}]}})
+   result()
+  elif mode=='written_calls':
+   def event(kind,**fields):out({'type':'stream_event','event':{'type':kind,**fields}})
+   def call(index,cid,name,pieces):
+    event('content_block_start',index=index,content_block={'type':'tool_use','id':cid,'name':name,'input':{}})
+    for piece in pieces:event('content_block_delta',index=index,delta={'type':'input_json_delta','partial_json':piece})
+   event('message_start',message={'id':'msg_1'})
+   call(0,'toolu_a','mcp__harness__exec',['','{"command":','"ls"}'])
+   event('content_block_stop',index=0)
+   call(1,'toolu_other','Bash',['{}'])
+   event('content_block_stop',index=1)
+   event('message_stop')
+   event('message_start',message={'id':'msg_2'})
+   call(0,'toolu_b','mcp__harness__exec',['{"comm'])
+   event('message_stop')
    result()
   elif mode=='false_success':result(True)
   elif mode=='usage_limit':

@@ -25,7 +25,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
         int? thinkingTokenBudget = null,
         string thinkingTokenBudgetFieldName = "thinking_token_budget",
         string? reasoningEffort = null,
-        bool continueFinalMessage = false)
+        bool continueFinalMessage = false,
+        Func<HarnessToolCallDelta, ValueTask>? onToolCallDelta = null)
     {
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
         var control = reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort);
@@ -100,7 +101,10 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             telemetryDialect,
             onFirstOutput: observeFirstOutput
                 ? () => clock.GetElapsedTime(requestStarted).TotalMilliseconds
-                : null);
+                : null,
+            onToolCallDelta: onToolCallDelta is null
+                ? null
+                : (piece, _) => onToolCallDelta(piece));
         var usage = turn.Usage is null
             ? new HarnessTurnUsage(null, null, null)
             : new HarnessTurnUsage(

@@ -200,8 +200,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await connection.OpenAsync(TestContext.Current.CancellationToken);
             await using var transaction = await connection.BeginTransactionAsync(TestContext.Current.CancellationToken);
-            Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, fixture.UserId, runId,
-                TestContext.Current.CancellationToken, suppressAutonomousWakes: true));
+            Assert.NotNull(await ConversationStop.StopRunAsync(connection, transaction, fixture.UserId, runId, TestContext.Current.CancellationToken));
             await transaction.CommitAsync(TestContext.Current.CancellationToken);
         }
         await stop.CancelAsync();
@@ -220,9 +219,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         return providerType switch
         {
             ProviderTypes.Vllm => new VllmProviderAdapter(context, new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory)),
+                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory)),
             ProviderTypes.TensorFold => new TensorFoldProviderAdapter(new TensorFoldContextService(context, discovery),
-                new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, discovery)),
+                new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory)),
             _ => new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory),
                 new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
         };

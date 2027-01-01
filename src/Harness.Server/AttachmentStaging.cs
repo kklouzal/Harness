@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using Npgsql;
+using NpgsqlTypes;
 
 /// <summary>
 /// The web staging seam (docs/media.md): a file staged in a conversation's composer for its next turn.
@@ -24,11 +25,12 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
     /// Stages one file. <paramref name="fileName"/> must already be a valid attachment file name
     /// (<see cref="AttachmentEndpoints.TryFileName"/>) and <paramref name="bytes"/> at most
     /// <see cref="AttachmentLimits.FitsFileLimit"/>; the per-turn count and size limits apply to
-    /// everything staged in the conversation. A publication whose outcome cannot be confirmed throws
+    /// everything staged in the conversation. With <paramref name="copyOf"/>, a file of the owner that has these bytes, the
+    /// database keeps them once for both. A publication whose outcome cannot be confirmed throws
     /// <see cref="AttachmentPublicationUnconfirmedException"/> with the retained copy's identity.
     /// </summary>
     internal async Task<StageResult> StageAsync(Guid owner, Guid conversationId, string fileName, string? declaredMediaType,
-        byte[] bytes, CancellationToken cancellationToken)
+        byte[] bytes, CancellationToken cancellationToken, Guid? copyOf = null)
     {
         if (!AttachmentLimits.FitsFileLimit(bytes))
             throw new ArgumentOutOfRangeException(nameof(bytes), "A staged attachment exceeds the per-file limit.");
@@ -124,12 +126,28 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
             }
             if (!await WithinTurnLimitAsync(connection, transaction)) return new(StageStatus.TurnLimit);
 
+            Guid? holder = null;
+            if (copyOf is { } source)
+            {
+                // The row with the bytes stays until this commits. One that is just being deleted is not found: then this file
+                // keeps its own.
+                await using var command = new NpgsqlCommand("""
+                    SELECT holder.id FROM message_attachments file
+                    JOIN message_attachments holder ON holder.id=COALESCE(file.content_of, file.id)
+                    WHERE file.id=@source AND file.owner_user_id=@owner AND holder.sha256=@sha256 FOR KEY SHARE OF holder;
+                    """, connection, transaction);
+                command.Parameters.AddWithValue("source", source);
+                command.Parameters.AddWithValue("owner", owner);
+                command.Parameters.AddWithValue("sha256", hash);
+                holder = await command.ExecuteScalarAsync(cancellationToken) as Guid?;
+            }
+
             const string insertSql = """
                 INSERT INTO message_attachments
                     (id, owner_user_id, agent_id, conversation_id, original_file_name,
-                     kind, media_type, byte_length, sha256, content, workspace_relative_path)
+                     kind, media_type, byte_length, sha256, content, content_of, workspace_relative_path)
                 VALUES (@id, @owner, @agent, @conversation, @name, @kind, @media,
-                        @length, @sha256, @content, @path)
+                        @length, @sha256, @content, @holder, @path)
                 RETURNING id, original_file_name, kind, media_type, byte_length,
                           encode(sha256, 'hex'), workspace_relative_path, created_at, source_tool_execution_id;
                 """;
@@ -143,7 +161,8 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
             insert.Parameters.AddWithValue("media", (object?)mediaType ?? DBNull.Value);
             insert.Parameters.AddWithValue("length", bytes.LongLength);
             insert.Parameters.AddWithValue("sha256", hash);
-            insert.Parameters.AddWithValue("content", bytes);
+            insert.Parameters.Add("content", NpgsqlDbType.Bytea).Value = holder is null ? bytes : DBNull.Value;
+            insert.Parameters.Add("holder", NpgsqlDbType.Uuid).Value = (object?)holder ?? DBNull.Value;
             insert.Parameters.AddWithValue("path", relative);
             AttachmentMetadata metadata;
             await using (var insertedReader = await insert.ExecuteReaderAsync(cancellationToken))

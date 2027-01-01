@@ -1,15 +1,23 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 internal sealed record NormalizedProviderConfiguration(
     string Json,
     Uri? BaseUrl,
     int? EmbeddingDimensions,
-    ProviderUseFor UseFor = ProviderUseFor.Both);
+    ProviderUseFor UseFor = ProviderUsage.Unset);
 
 internal static partial class ProviderConfiguration
 {
     internal const int MaxSerializedBytes = 65_536;
+
+    /// <summary>
+    /// The number of a vector's dimensions, which Harness finds out itself (<see cref="ProviderPurposeCheck"/>) and keeps
+    /// in providers.embedding_dimensions. An API client may still send it here for a type that embeds; it goes to that
+    /// column and no configuration gains it. One stored before keeps it (<see cref="WithStoredDimensions"/>).
+    /// </summary>
+    internal const string EmbeddingDimensionsKey = "embeddingDimensions";
 
     /// <param name="currentUseFor">An update's stored Use for, kept when the configuration does not choose one.</param>
     internal static bool TryNormalize(
@@ -36,6 +44,17 @@ internal static partial class ProviderConfiguration
             }
         }
 
+        int? embeddingDimensions = null;
+        if (descriptor.TypeSupports(ProviderPurpose.Embedding) && supplied.Remove(EmbeddingDimensionsKey, out var dimensions)
+            && dimensions.ValueKind != JsonValueKind.Null)
+        {
+            if (dimensions.ValueKind != JsonValueKind.Number || !dimensions.TryGetInt32(out var number)
+                || number is < 1 or > HarnessProviderLimits.MaxEmbeddingDimensions)
+                return Fail($"Provider configuration field '{EmbeddingDimensionsKey}' is invalid: leave it out, or enter a whole number from 1 to {HarnessProviderLimits.MaxEmbeddingDimensions}.",
+                    out normalized, out error);
+            embeddingDimensions = number;
+        }
+
         var known = fields.Select(field => field.Key).ToHashSet(StringComparer.Ordinal);
         var unknown = supplied.Keys.FirstOrDefault(key => !known.Contains(key));
         if (unknown is not null)
@@ -43,7 +62,6 @@ internal static partial class ProviderConfiguration
 
         var canonical = new Dictionary<string, object?>(StringComparer.Ordinal);
         Uri? baseUrl = null;
-        int? embeddingDimensions = null;
         ProviderUseFor? useFor = null;
         foreach (var field in fields)
         {
@@ -92,8 +110,6 @@ internal static partial class ProviderConfiguration
                             || integer > (field.Maximum ?? int.MaxValue))
                             return InvalidField(field, out normalized, out error);
                         value = integer;
-                        if (field.Projection == ProviderConfigurationProjection.EmbeddingDimensions)
-                            embeddingDimensions = integer;
                         break;
                     }
                 case ProviderConfigurationFieldType.Boolean:
@@ -101,17 +117,13 @@ internal static partial class ProviderConfiguration
                         return InvalidField(field, out normalized, out error);
                     value = raw.GetBoolean();
                     break;
-                case ProviderConfigurationFieldType.Choice:
-                    {
-                        if (!ConfigurationJson.TryReadString(raw, out var text)
-                            || !field.Options!.Any(option => option.Value == text))
-                            return InvalidField(field, out normalized, out error);
-                        value = text;
-                        if (field.Projection == ProviderConfigurationProjection.UseFor)
-                            useFor = ProviderUsage.TryParse(text, out var parsed) ? parsed
-                                : throw new InvalidOperationException("Use for options are out of step with ProviderUsage.");
-                        break;
-                    }
+                case ProviderConfigurationFieldType.Choices:
+                    // Use for is the one such field (ValidateDescriptor).
+                    if (!ProviderUsage.TryRead(raw, out var chosen))
+                        return InvalidField(field, out normalized, out error);
+                    useFor = chosen;
+                    value = ProviderUsage.ToValues(chosen);
+                    break;
                 default:
                     throw new InvalidOperationException("Unknown provider configuration field type.");
             }
@@ -124,7 +136,7 @@ internal static partial class ProviderConfiguration
         if (useFor is null && fields.FirstOrDefault(field => field.Projection == ProviderConfigurationProjection.UseFor) is { } useForField)
         {
             useFor = currentUseFor ?? ProviderUsage.DefaultFor(embeddingDimensions);
-            canonical.Add(useForField.Key, ProviderUsage.Value(useFor.Value));
+            canonical.Add(useForField.Key, ProviderUsage.ToValues(useFor.Value));
         }
 
         if (descriptor.Type is ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold
@@ -134,9 +146,10 @@ internal static partial class ProviderConfiguration
             && !EmbeddingTaskFormats.Validate(JsonSerializer.SerializeToElement(canonical), out var formatError))
             return Fail(formatError!, out normalized, out error);
         var json = JsonSerializer.Serialize(canonical);
-        if (!ConfigurationJson.FitsFlatJsonb(json, canonical.Count, MaxSerializedBytes))
+        // PostgreSQL's text spaces out an array's values as it does properties.
+        if (!ConfigurationJson.FitsFlatJsonb(json, canonical.Values.Sum(value => value is string[] values ? values.Length : 1), MaxSerializedBytes))
             return Fail("Provider configuration exceeded its size limit.", out normalized, out error);
-        normalized = new(json, baseUrl, embeddingDimensions, useFor ?? ProviderUseFor.Both);
+        normalized = new(json, baseUrl, embeddingDimensions, useFor ?? ProviderUsage.Unset);
         error = null;
         return true;
     }
@@ -153,10 +166,22 @@ internal static partial class ProviderConfiguration
         {
             if (field.Projection == ProviderConfigurationProjection.BaseUrl
                 && !string.IsNullOrWhiteSpace(baseUrl)) values[field.Key] = baseUrl;
-            if (field.Projection == ProviderConfigurationProjection.EmbeddingDimensions
-                && embeddingDimensions is not null) values[field.Key] = embeddingDimensions;
         }
+        if (embeddingDimensions is not null) values[EmbeddingDimensionsKey] = embeddingDimensions;
         return JsonSerializer.SerializeToElement(values);
+    }
+
+    /// <summary>
+    /// A configuration to store in place of <paramref name="stored"/>, with the dimensions the stored one holds beside the
+    /// column. They are part of the fingerprint of every vector made with it (<see cref="EmbeddingIndexProfile"/>), so a
+    /// save that changes nothing about the embeddings must not drop them.
+    /// </summary>
+    internal static string WithStoredDimensions(string json, string stored, int? dimensions)
+    {
+        if (dimensions is null || !Parse(stored).TryGetProperty(EmbeddingDimensionsKey, out _)) return json;
+        var configuration = JsonNode.Parse(json)!.AsObject();
+        configuration[EmbeddingDimensionsKey] = dimensions;
+        return configuration.ToJsonString();
     }
 
     internal static JsonElement Parse(string json) =>
@@ -211,9 +236,9 @@ internal static partial class ProviderConfiguration
             else if (field.Minimum is not null || field.Maximum is not null || field.MaximumLength is not null)
             {
                 throw new InvalidOperationException(
-                    $"Provider plugin '{descriptor.Type}' has invalid {(field.Type == ProviderConfigurationFieldType.Choice ? "choice" : "boolean")} configuration bounds.");
+                    $"Provider plugin '{descriptor.Type}' has invalid {(field.Type == ProviderConfigurationFieldType.Choices ? "choice" : "boolean")} configuration bounds.");
             }
-            if ((field.Type == ProviderConfigurationFieldType.Choice) != (field.Options is not null)
+            if ((field.Type == ProviderConfigurationFieldType.Choices) != (field.Options is not null)
                 || field.Options is { } options
                     && (options.Count is 0 or > 20
                         || options.Any(option => option is null || !ConfigurationKey().IsMatch(option.Value)
@@ -228,24 +253,22 @@ internal static partial class ProviderConfiguration
                     $"Provider plugin '{descriptor.Type}' repeated a configuration projection.");
             if (field.Projection == ProviderConfigurationProjection.BaseUrl
                 && field.Type != ProviderConfigurationFieldType.HttpUrl
-                || field.Projection == ProviderConfigurationProjection.EmbeddingDimensions
-                && field.Type != ProviderConfigurationFieldType.Integer
+                || field.Projection is ProviderConfigurationProjection.EmbeddingModel or ProviderConfigurationProjection.RerankingModel
+                && (field.Type != ProviderConfigurationFieldType.String || field.Required || field.Key != ProviderUsage.ModelKey(
+                    field.Projection == ProviderConfigurationProjection.EmbeddingModel ? ProviderPurpose.Embedding : ProviderPurpose.Reranking))
+                // A field of several choices is Use for, with exactly its choices.
+                || (field.Projection == ProviderConfigurationProjection.UseFor) != (field.Type == ProviderConfigurationFieldType.Choices)
                 || field.Projection == ProviderConfigurationProjection.UseFor
-                && (field.Type != ProviderConfigurationFieldType.Choice || field.Key != ProviderUsage.ConfigurationKey || field.Required
-                    || !field.Options!.Select(option => option.Value).Order(StringComparer.Ordinal)
-                        .SequenceEqual(ProviderUsage.FieldFor(descriptor).Options!.Select(option => option.Value).Order(StringComparer.Ordinal))))
+                && (field.Key != ProviderUsage.ConfigurationKey || field.Required || !field.Options!.SequenceEqual(ProviderUsage.Field.Options!)))
                 throw new InvalidOperationException(
                     $"Provider plugin '{descriptor.Type}' has an incompatible configuration projection.");
         }
 
-        if (projections.Contains(ProviderConfigurationProjection.EmbeddingDimensions)
-            && !descriptor.Supports(ProviderCapabilities.Embeddings))
-            throw new InvalidOperationException(
-                $"Provider plugin '{descriptor.Type}' cannot configure embedding dimensions without Embeddings.");
-        // The owner's rule: exactly the types serving both families let a provider choose between them.
-        if (projections.Contains(ProviderConfigurationProjection.UseFor) != descriptor.OffersUseFor)
-            throw new InvalidOperationException(
-                $"Provider plugin '{descriptor.Type}' must offer Use for exactly when it serves conversations and embeddings.");
+        // Exactly the types serving all three let a provider choose among them, and name a model for the last two.
+        foreach (var projection in new[] { ProviderConfigurationProjection.UseFor, ProviderConfigurationProjection.EmbeddingModel, ProviderConfigurationProjection.RerankingModel })
+            if (projections.Contains(projection) != descriptor.OffersUseFor)
+                throw new InvalidOperationException(
+                    $"Provider plugin '{descriptor.Type}' must offer Use for and the models of its purposes exactly when it serves conversations, embeddings and reranking.");
     }
 
     private static bool InvalidField(
@@ -269,8 +292,8 @@ internal static partial class ProviderConfiguration
             _ => "enter a whole number"
         },
         ProviderConfigurationFieldType.Boolean => "send true or false",
-        ProviderConfigurationFieldType.Choice =>
-            $"choose one of {string.Join(", ", field.Options!.Select(option => option.Value))}",
+        ProviderConfigurationFieldType.Choices =>
+            $"choose one or more of {string.Join(", ", field.Options!.Select(option => option.Value))}",
         _ => throw new InvalidOperationException("Unknown provider configuration field type.")
     };
 

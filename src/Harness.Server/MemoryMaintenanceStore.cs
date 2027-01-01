@@ -280,7 +280,7 @@ internal sealed partial class MemoryMaintenanceStore
                       OR indexed.embedding IS NULL
                       OR indexed.embedding_revision <> page.revision
                       OR indexed.embedding_provider <> embedding_provider.id::text
-                      OR indexed.embedding_model <> embedding_provider.model
+                      OR indexed.embedding_model <> {ProviderUsage.ModelSql("embedding_provider", ProviderPurpose.Embedding)}
                       OR indexed.embedding_dimensions <> embedding_provider.embedding_dimensions
                       OR indexed.embedding_provider_fingerprint IS DISTINCT FROM harness_embedding_profile_fingerprint(embedding_provider.*))
               ))

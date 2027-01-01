@@ -16,10 +16,13 @@ internal static class NativeBridgeLimits
     internal const string StepsHeader = "X-Harness-Native-Steps";
     // On a turn: the server reads HarnessPartialTurn.Kept in a failure and HarnessToolCall.Refusal in a call. A server without it refuses such a frame.
     internal const string KeptHeader = "X-Harness-Native-Kept";
+    // On a turn: the server reads tool-argument frames. A server without it refuses a frame type it does not know.
+    internal const string ArgumentsHeader = "X-Harness-Native-Arguments";
     internal const int MaxEnvelopeHeaderBytes = 4 * 1024;
     // Terminal frames carry both output bounds twice (aggregate and ordered), JSON-escaped.
     internal const int MaxFrameBytes = HarnessProviderLimits.MaxConversationRequestBytes;
-    // Everything but a tool frame's call, which the tool limits bound and which is held until the server replies. Heartbeats carry nothing.
+    // Everything but a tool frame's call, which the tool limits bound and which is held until the server replies, and the pieces of
+    // a call that is still being written, which are only shown (LiveToolCalls keeps a bounded part). Heartbeats carry nothing.
     internal const long MaxStreamBytes = HarnessProviderLimits.MaxProviderStreamBytes;
     internal const int MaxTurnRequestBytes = HarnessProviderLimits.MaxMediaRequestBytes;
     internal const int MaxReplyBytes = HarnessProviderLimits.MaxMediaRequestBytes;
@@ -203,6 +206,8 @@ internal static class NativeFrameTypes
     internal const string Content = "content";
     internal const string Reasoning = "reasoning";
     internal const string ToolStarted = "tool-started";
+    // Target is the call's index in the turn, Call its ID and name in the first piece, Text what follows of its arguments, Flag that it broke off.
+    internal const string ToolArguments = "tool-arguments";
     internal const string Subagent = "subagent";
     internal const string Usage = "usage";
     internal const string Output = "output";

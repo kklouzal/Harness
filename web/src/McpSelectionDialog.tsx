@@ -174,7 +174,11 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
     <div className="mcp-panel-server-heading">
       <label className="checkbox-label mcp-server-switch">
         <input aria-describedby={`${id}-summary`} checked={enabled && !off} disabled={locked || (fenced && !enabled && !server.enabled)} role="switch" type="checkbox"
-          onChange={event => onChange(withMcpServerEnabled(draft, server, event.target.checked))} />
+          onChange={event => {
+            onChange(withMcpServerEnabled(draft, server, event.target.checked))
+            // On with no tool checked offers nothing: the tools to choose from open.
+            if (event.target.checked && totals.checkedTools === 0 && !expanded) onToggle()
+          }} />
         <span><strong id={`${id}-name`}>{server.name}</strong></span>
       </label>
       <span className={`status-chip ${needsOwn && server.status === 'sign_in_required' ? 'checking' : mcpStatusTone(server.status)}`}>{needsOwn && server.status === 'sign_in_required'

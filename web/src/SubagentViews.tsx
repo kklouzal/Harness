@@ -11,8 +11,8 @@ import { waitingMessages } from './pendingSteering.ts'
 import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds, type QuestionTool } from './askUser.ts'
 import { ApiError, api, createRequestId, failureText, jsonRequest, mergeOrdered } from './appApi.ts'
 import {
-  applyToolCallStart, decodePendingQuestionReceipts, isConversationState, isToolCallStart, reconcileReadMembership,
-  reconcileToolCallStarts, reconcileToolExecutions, snapshotNeedsHistoryReconciliation, type LiveToolCallStart,
+  applyToolCallPiece, applyToolCallStart, decodePendingQuestionReceipts, isConversationState, isToolCallStart, reconcileReadMembership,
+  reconcileToolCallStarts, reconcileToolExecutions, settleToolCallStarts, snapshotNeedsHistoryReconciliation, type LiveToolCallStart,
 } from './appState.ts'
 import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, PendingSteering, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
@@ -24,15 +24,16 @@ import {
   historyFloorAfterRead, historyFloorOfSnapshot, historyRelease, readHistory, releasedHistoryFloor, withinHistoryWindow,
   type HistoryFloor,
 } from './historyWindow.ts'
-import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
+import { isProviderProgress, tokensPerSecondLabel, workingActivity, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
-  childRunStatus, isLiveSubagent, subagentBranchLabel, subagentCounts, subagentEndReason, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
+  childRunStatus, isLiveSubagent, isWorkingSubagent, subagentBranchLabel, subagentCounts, subagentEndReason, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
   teamBudgetLabel, waitingForLabel, type MainStatus, type Subagent, type SubagentStatus, type TeamTokenUse,
 } from './subagents.ts'
+import { stopConversation } from './conversationStop.ts'
 import { TeamMessages } from './TeamMessages.tsx'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
 import { hasRunDiagnostic } from './transcript.ts'
@@ -45,6 +46,7 @@ import { Icon } from './icons.tsx'
 import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
+import { LiveToolCallContext, createLiveToolCallStore, isToolCallPiece } from './liveToolCalls.ts'
 import { AnswerClock } from './answerDeadline.ts'
 import { BackgroundCommandContext, useTranscriptBackgroundCommands, withMovedCommandJobs } from './backgroundCommand.ts'
 import { useStableCallback } from './workspaceControls.ts'
@@ -68,7 +70,10 @@ const TEAM_TABS = [{ value: 'members', label: 'Members' }, { value: 'messages', 
  * it shows the team's board and messages instead (TeamMessages.tsx). Its heading closes the list: one line is left, which
  * says how many work, wait and are done, and keeps a button for what failed.
  */
-export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select, teamConversationId, teamOpen, teamRefreshKey, setTeamOpen, teamTokens = null, open, setOpen }: {
+export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select, teamConversationId, teamOpen, teamRefreshKey, setTeamOpen, teamTokens = null, open, setOpen, stopAll, stoppingAll }: {
+  /** Stops Main and every subagent at work; offered while one is. */
+  stopAll: () => void
+  stoppingAll: boolean
   open: boolean
   setOpen: (open: boolean) => void
   /** The team's token use against its budget this turn, when a budget is set. */
@@ -141,6 +146,8 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
         {!open && failed.length > 0 && <button className="subagent-failed" onClick={() => failed.length === 1 ? select(failed[0]!) : setOpen(true)}
           title={failed.map(item => `${item.handle}: ${item.error ?? item.title}`).join('\n')} type="button">
           {failed.length} failed<span>: {failed.map(item => item.handle).join(', ')}</span></button>}
+        {subagents.some(isWorkingSubagent) && <button className="danger-button subagent-stop-all" disabled={stoppingAll} onClick={stopAll}
+          title="Stops the main agent and all subagents that are still working (/stop all)" type="button">{stoppingAll ? 'Stopping…' : 'Stop all'}</button>}
         {open && <div aria-label="Team views" className="subagent-list-tabs" onKeyDown={moveTab} role="tablist">
           {TEAM_TABS.map(item => <button aria-controls={`${tabsId}-panel`} aria-selected={tab === item.value} id={`${tabsId}-${item.value}`}
             key={item.value} onClick={() => setTeamOpen(item.value === 'messages')} role="tab" tabIndex={tab === item.value ? 0 : -1}
@@ -202,7 +209,7 @@ export type TranscriptSubject = {
   viewing: string; bannerLabel: string; backLabel: string
   /** The transcript region's name. */
   transcriptLabel: string
-  /** The banner's button that cancels the shown conversation's active run, and what it does; absent when the view offers none. */
+  /** The banner's button that stops the shown conversation's agent, and what it does; absent when the view offers none. */
   stop?: { label: string; title: string; failure: string }
   /** Whether the conversation's pending question (ask_user) is answered and dismissed here: a scheduled job's, which no
    * other view shows. A subagent has no ask_user. */
@@ -210,12 +217,12 @@ export type TranscriptSubject = {
 }
 const SUBAGENT_SUBJECT: TranscriptSubject = { noun: 'subagent', viewing: 'Viewing subagent:', bannerLabel: 'Subagent view', backLabel: 'Back to Main',
   transcriptLabel: 'Subagent transcript',
-  stop: { label: 'Stop subagent', title: 'Stops only this subagent’s current run. The main agent is told you stopped it and can continue it later.',
+  stop: { label: 'Stop subagent', title: 'Stops only this subagent. Subagents it started go on. The agent that gave it the work is told and can continue it later.',
     failure: 'The subagent could not be stopped.' } }
 
 /** The banner above a shown child's transcript. */
 function SubagentBanner({ subject, title, status, waiting, pausedFor, error, coding, branch, back, stop }: {
-  /** Cancels the shown conversation's active run, also with Escape where the view offers that; null when it has none or the view offers no stop. */
+  /** Stops the shown conversation's agent, also with Escape where the view offers that; null when it does not work or the view offers no stop. */
   stop: { run: () => void; busy: boolean; error: string | null; onEscape: boolean } | null
   subject: TranscriptSubject; title: string; status: SubagentStatus | null
   /** What it waits for, from the list or a lookup; unknown when neither supplied it. */
@@ -326,6 +333,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const [attempt, setAttempt] = useState(0)
   // The child's own MCP activity: its tool calls' progress and the requests for input they make (answered here).
   const [mcpLive] = useState(createMcpLiveStore)
+  const [liveToolCalls] = useState(() => createLiveToolCallStore())
   const [mcpElicitations, setMcpElicitations] = useState<McpElicitation[]>(NO_ELICITATIONS)
   // A subagent's commands move to the background as the main agent's do; a Cron job's do not.
   const commands = useTranscriptBackgroundCommands(conversationId)
@@ -337,7 +345,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     floorRef.current = undefined
     setHasOlderHistory(false)
     setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null)
-    mcpLive.clearProgress(); setMcpElicitations(NO_ELICITATIONS)
+    mcpLive.clearProgress(); liveToolCalls.clear(); setMcpElicitations(NO_ELICITATIONS)
     setView({ loading: true, problem: null })
     const controller = new AbortController()
     const reasoning = createContentLoader({
@@ -479,7 +487,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
             pendingSteering: snapshot.pendingSteering ?? null,
             maintenanceFailures: snapshot.maintenanceFailures ?? [],
           }))
-          setToolCallStarts(current => reconcileToolCallStarts(current, snapshot.toolExecutions, snapshot.runs))
+          setToolCallStarts(current => settleToolCallStarts(current, snapshot.toolExecutions, snapshot.runs))
           setProviderProgress(current => current && snapshot.runs.some(run => run.id === current.runId
             && (run.status === 'queued' || run.status === 'running')) ? current : null)
           setMcpElicitations(snapshot.mcpElicitations ?? NO_ELICITATIONS)
@@ -510,6 +518,12 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           setProviderProgress(current => current?.runId === parsed.runId ? null : current)
           setToolCallStarts(current => applyToolCallStart(current, parsed))
         })
+        events.addEventListener('tool-call-delta', (event) => {
+          const parsed = parse(event)
+          if (stopped || !isToolCallPiece(parsed, conversationId) || !liveToolCalls.apply(parsed)) return
+          setProviderProgress(current => current?.runId === parsed.runId ? null : current)
+          setToolCallStarts(current => applyToolCallPiece(current, parsed))
+        })
         events.addEventListener('provider-progress', (event) => {
           const parsed = parse(event)
           if (stopped || !isProviderProgress(parsed, conversationId)) return
@@ -523,7 +537,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         })
       },
       () => {
-        setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null); mcpLive.clearProgress()
+        setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null); mcpLive.clearProgress(); liveToolCalls.clear()
         setView(current => current.problem?.startsWith('Live updates disconnected') ? { ...current, problem: null } : current)
         // A reconnect may have missed any number of changes.
         if (receivedSnapshot) void reconcileHistory()
@@ -549,7 +563,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       compaction.dispose()
       if (olderHistoryRef.current === loadOlderHistory) olderHistoryRef.current = null
     }
-  }, [conversationId, attempt, mcpLive, noun, HISTORY_PROBLEM])
+  }, [conversationId, attempt, liveToolCalls, mcpLive, noun, HISTORY_PROBLEM])
 
   const { messages, reasoningMessages, runs, toolExecutions, compactions, olderCompactions, maintenanceFailures } = child
   const successfulCompactions = useMemo(() => mergeHistoricalCompactions(compactions, olderCompactions, compactions)
@@ -601,17 +615,20 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const latestRun = runs.at(-1) ?? null
   const latestFailedCompaction = findLatestFailedCompaction(compactions, activeRun?.id ?? null, latestRun?.id ?? null)
   const status = details.status ?? childRunStatus(latestRun)
-  // Stop: cancels this conversation's active run (POST /api/runs/{id}/cancel). The run's end arrives with the next snapshot.
-  const [stopRequest, setStopRequest] = useState<{ runId: string; error: string | null } | null>(null)
+  // Stop: cancels this conversation's active run (POST /api/runs/{id}/cancel), whose end arrives with the next snapshot. A
+  // subagent that waits, or has no place to start yet, has no run (null): it is stopped as a conversation.
+  const [stopRequest, setStopRequest] = useState<{ runId: string | null; error: string | null } | null>(null)
   const stopFailure = subject.stop?.failure ?? null
-  const stopRun = () => {
-    if (!activeRun) return
-    const runId = activeRun.id
-    setStopRequest({ runId, error: null })
-    api<unknown>(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }).catch((reason: unknown) => {
+  const stopTarget = activeRun ? activeRun.id : details.status !== null && isWorkingSubagent({ status: details.status, error: details.error }) ? null : undefined
+  const requestStop = () => {
+    if (stopTarget === undefined) return
+    setStopRequest({ runId: stopTarget, error: null })
+    const settle = (error: string | null) => setStopRequest(current => current?.runId === stopTarget ? error === null ? null : { runId: stopTarget, error } : current)
+    ;(stopTarget === null ? stopConversation(conversationId, null).then(() => settle(null))
+      : api<unknown>(`/api/runs/${encodeURIComponent(stopTarget)}/cancel`, { method: 'POST' })).catch((reason: unknown) => {
       // Already ended: nothing left to stop, and the snapshot shows its outcome.
-      if (reason instanceof ApiError && reason.status === 409) return
-      setStopRequest(current => current?.runId === runId ? { runId, error: failureText(reason, stopFailure ?? 'The run could not be stopped.') } : current)
+      if (stopTarget !== null && reason instanceof ApiError && reason.status === 409) return
+      settle(failureText(reason, stopFailure ?? 'The run could not be stopped.'))
     })
   }
   // The conversation's open questions, answered or dismissed here when the subject allows it. They are read again
@@ -661,8 +678,9 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         if (reason instanceof ApiError && reason.status === 404) questionSettled(executionId)
         else setQuestions(current => ({ ...current, problem: failureText(reason, 'The question could not be dismissed.') }))
       }))
-  const stop = subject.stop && activeRun ? { run: stopRun, busy: stopRequest?.runId === activeRun.id && stopRequest.error === null,
-    error: stopRequest?.runId === activeRun.id ? stopRequest.error : null, onEscape: stopRef !== undefined } : null
+  const stopOutcome = stopRequest !== null && stopRequest.runId === stopTarget ? stopRequest : null
+  const stop = subject.stop && stopTarget !== undefined ? { run: requestStop, busy: stopOutcome !== null && stopOutcome.error === null,
+    error: stopOutcome?.error ?? null, onEscape: stopRef !== undefined } : null
   const escapeStop = useStableCallback(() => { if (stop && !stop.busy) stop.run() })
   const stoppable = stop !== null
   useLayoutEffect(() => {
@@ -670,10 +688,10 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     stopRef.current = escapeStop
     return () => { stopRef.current = null }
   }, [escapeStop, stopRef, stoppable])
-  const providerActivity = providerActivityText({ activeRun, providerProgress,
-    otherActivityVisible: reasoningText !== null || assistantText !== null || visibleToolCallStarts.length > 0 || Boolean(pendingCompaction)
-      || pausedRun !== null
-      || Boolean(activeRun && toolExecutions.some(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))) })
+  const toolsRunning = !activeRun ? 0 : toolExecutions.filter(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running')).length
+  const working = workingActivity({ activeRun, providerProgress, thinking: reasoningText !== null, callsWritten: visibleToolCallStarts.length, toolsRunning,
+    waitsForSubagents: details.status === 'waiting' && details.waiting !== 'unknown' && details.waiting.waitingFor === 'children',
+    shownElsewhere: Boolean(pendingCompaction) || pausedRun !== null || (assistantText !== null && visibleToolCallStarts.length === 0 && toolsRunning === 0) })
 
   return <>
     <SubagentBanner stop={stop} subject={subject} back={back} branch={details.branch ?? null} coding={coding} error={details.error} waiting={details.waiting} pausedFor={pausedRun?.providerWait
@@ -685,7 +703,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
     </div>}
-    <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider
+    <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><LiveToolCallContext.Provider value={liveToolCalls}><BackgroundCommandContext.Provider
       value={subject === SUBAGENT_SUBJECT ? commands : null}><div
       aria-label={subject.transcriptLabel}
       className="messages subagent-messages"
@@ -732,7 +750,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           partialReasoning={reasoningText}
           pausedRun={pausedRun}
           pendingCompaction={pendingCompaction}
-          providerActivity={providerActivity}
+          providerActivity={working?.text ?? null}
+          workingScene={working?.scene ?? null}
           sending={null}
           serverClockOffset={serverClockOffset}
           takeBackSteering={null}
@@ -742,7 +761,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       </div>
     </div>
     <JumpToLatest following={history.following} jump={history.jumpToLatest} />
-    </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock>
+    </BackgroundCommandContext.Provider></LiveToolCallContext.Provider></McpLiveContext.Provider></AnswerClock>
     {answers && <OpenQuestions action={null} agentName={assistantName} directId={!activeRun && questions.open.length === 1 && questions.open[0]!.runId === latestRun?.id ? questions.open[0]!.id : null}
       locked={null} note={activeRun ? `This ${noun} is working. An answer it cannot take now is refused and stays here, so you can send it when the run ends.` : null} onAnswer={answerQuestion} onDismiss={dismissQuestion}
       sentIds={questions.sent} tools={questions.open} />}

@@ -110,10 +110,10 @@ public sealed partial class SubagentStoreTests
         Assert.Contains($"2 are at work: {alpha.Handle}, {leaf.Handle}.", await RefusedCreate(f, alphaClaim), StringComparison.Ordinal);
     });
 
-    // After a Stop nothing wakes a subagent that waited for a reply or was about to get a message: it takes no place until it is
+    // Once the work above it was revoked nothing wakes a subagent that waited for a reply or was about to get a message: it takes no place until it is
     // given work again.
     [PostgreSqlFact]
-    public Task SubagentsThatAStopLeftWaitingTakeNoPlace() => WithStore(async f =>
+    public Task SubagentsThatARevocationLeftWaitingTakeNoPlace() => WithStore(async f =>
     {
         var asking = await f.Create("Asking part");
         var member = await f.Running(asking);

@@ -1,11 +1,13 @@
-import type { ProviderRuntime, ProviderStatus, RegistryProviderStatus } from './appTypes.ts'
+import type { ProviderPurposeCheck, ProviderRuntime, ProviderStatus, RegistryProviderStatus } from './appTypes.ts'
 import {
   credentialHeaderMap, credentialHeadersError, emptyCredentialHeaders, MAX_CREDENTIAL_TOKEN, TRANSPORT_HEADERS, VISIBLE_ASCII,
   type CredentialAction, type CredentialHeaderDraft,
 } from './httpCredential.ts'
 import { hasServerText, isOneOf, isRecord, isServerTrimmed } from './jsonValues.ts'
 // Mirrors the server's HarnessProviderLimits.MaxRequestTimeoutSeconds.
-export const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS = 900
+export const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS = 86_400
+/** What a new provider for conversations starts with: a slow local model can be silent for minutes while it reads a long prompt. */
+export const DEFAULT_CHAT_TIMEOUT_SECONDS = 900
 export type ProviderRecord = {
   id: string
   name: string
@@ -19,8 +21,11 @@ export type ProviderRecord = {
   displayOrder: number
   embeddingDimensions: number | null
   configuration: Record<string, ProviderConfigurationValue>
-  /** What this provider may be used for, on types that serve both conversations and embeddings; null for any other type. */
-  useFor: ProviderUseFor | null
+  /** When Harness noticed that another model answers embeddings under unchanged settings, and the dimensions before; null otherwise. */
+  embeddingSpaceChangedAt: string | null
+  embeddingPreviousDimensions: number | null
+  /** What this provider may be used for, on types that offer the choice; null for any other type. */
+  useFor: readonly ProviderUse[] | null
   isDefaultChat: boolean
   isDefaultCompaction: boolean
   isDefaultMemoryCurator: boolean
@@ -58,12 +63,14 @@ export type ProviderCredentialDraft = {
   headers: CredentialHeaderDraft[]
 }
 
+export type ProviderDraftConfiguration = Record<string, string | boolean | readonly string[]>
+
 export type ProviderDraft = {
   name: string
   type: string
   model: string
   requestTimeoutSeconds: string
-  configuration: Record<string, string | boolean>
+  configuration: ProviderDraftConfiguration
   enabled: boolean
   credential: ProviderCredentialDraft
 }
@@ -81,31 +88,34 @@ const validUsername = (value: string) => value.length >= 1 && value.length <= MA
   && !CONTROL_CHARACTER.test(value) && !value.includes(':') && value === value.trim()
 const transportHeaders = new Set(TRANSPORT_HEADERS)
 
-type ProviderConfigurationValue = string | number | boolean
+type ProviderConfigurationValue = string | number | boolean | readonly string[]
 
 type ProviderConfigurationOption = { value: string; label: string }
 
 export type ProviderConfigurationFieldDescriptor = {
   key: string
   label: string
-  kind: 'string' | 'httpUrl' | 'integer' | 'boolean' | 'choice'
+  kind: 'string' | 'httpUrl' | 'integer' | 'boolean' | 'choices'
   required: boolean
   helpText: string | null
   minimum: number | null
   maximum: number | null
   maximumLength: number | null
-  projectionName: 'baseUrl' | 'embeddingDimensions' | 'useFor' | null
-  /** The allowed values of a `choice` field, in display order; null for every other kind. */
+  projectionName: typeof providerProjections[number] | null
+  /** The allowed values of a `choices` field (one or more of them), in display order; null for every other kind. */
   options: ProviderConfigurationOption[] | null
 }
 
-const providerUseForValues = ['conversations', 'embeddings', 'both', 'reranking'] as const
-/** The choices every type with the setting offers; a type that reranks (llama.cpp) adds the exclusive 'reranking'. */
-const baseUseForValues = ['conversations', 'embeddings', 'both'] as const
-/** A provider's Use for setting (the server's ProviderUsage). */
-export type ProviderUseFor = typeof providerUseForValues[number]
-/** The conversation family: chat and the background work that runs on a chat model. */
-const conversationPurposes: readonly ProviderPurpose[] = ['chat', 'compaction', 'memoryCurator', 'skillLearning', 'feedbackCuration']
+const providerProjections = ['baseUrl', 'useFor', 'embeddingModel', 'rerankingModel'] as const
+const providerUses = ['conversations', 'embeddings', 'reranking'] as const
+/** One value of a provider's Use for setting (the server's ProviderUsage). */
+export type ProviderUse = typeof providerUses[number]
+/** What Use for value covers a purpose; a purpose without one (speech, pictures, sound) is no choice of the setting. */
+const purposeUse: Partial<Record<ProviderPurpose, ProviderUse>> = {
+  // Chat and the background work that runs on a chat model.
+  chat: 'conversations', compaction: 'conversations', memoryCurator: 'conversations', skillLearning: 'conversations', feedbackCuration: 'conversations',
+  embedding: 'embeddings', reranking: 'reranking',
+}
 
 export type ProviderPluginDescriptor = {
   type: string
@@ -132,7 +142,7 @@ function nullableInteger(value: unknown, field: string): number | null {
 }
 
 function decodeConfigurationOptions(value: unknown, kind: unknown): ProviderConfigurationOption[] | null {
-  if (kind !== 'choice') {
+  if (kind !== 'choices') {
     if (value !== null && value !== undefined) throw new Error('Provider plugin configuration field is invalid.')
     return null
   }
@@ -163,13 +173,13 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
     const key = requireBoundedString(field.key, 'configuration key', 100)
     const label = requireBoundedString(field.label, 'configuration label', 100)
     if (!/^[a-z][A-Za-z0-9]*$/.test(key) || keys.has(key)
-        || !['string', 'httpUrl', 'integer', 'boolean', 'choice'].includes(String(field.kind))
+        || !['string', 'httpUrl', 'integer', 'boolean', 'choices'].includes(String(field.kind))
         || typeof field.required !== 'boolean'
         || (field.helpText !== null && typeof field.helpText !== 'string')
         || (typeof field.helpText === 'string'
           && (!hasServerText(field.helpText) || !isServerTrimmed(field.helpText)
             || field.helpText.length > 500))
-        || !['baseUrl', 'embeddingDimensions', 'useFor', null].includes(field.projectionName as never)) {
+        || field.projectionName !== null && !isOneOf(providerProjections, field.projectionName)) {
       throw new Error('Provider plugin configuration field is invalid.')
     }
     const minimum = nullableInteger(field.minimum, 'configuration minimum')
@@ -183,12 +193,11 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
         || kind === 'httpUrl' && maximumLength !== null && maximumLength > 2000
         || (kind === 'string' || kind === 'httpUrl') && (minimum !== null || maximum !== null)
         || kind === 'integer' && maximumLength !== null
-        || (kind === 'boolean' || kind === 'choice') && (minimum !== null || maximum !== null || maximumLength !== null)
+        || (kind === 'boolean' || kind === 'choices') && (minimum !== null || maximum !== null || maximumLength !== null)
         || projectionName === 'baseUrl' && kind !== 'httpUrl'
-        || projectionName === 'embeddingDimensions' && kind !== 'integer'
-        || projectionName === 'useFor' && (kind !== 'choice' || options === null
-          || !baseUseForValues.every((value) => options.some((option) => option.value === value))
-          || !options.every((option) => isOneOf(providerUseForValues, option.value)))) {
+        || (projectionName === 'embeddingModel' || projectionName === 'rerankingModel') && (kind !== 'string' || field.required)
+        || (projectionName === 'useFor') !== (kind === 'choices')
+        || projectionName === 'useFor' && options?.map((option) => option.value).join() !== providerUses.join()) {
       throw new Error('Provider plugin configuration bounds are invalid.')
     }
     if (projectionName !== null && projections.has(projectionName)) {
@@ -230,9 +239,8 @@ export function decodeProviderPlugins(value: unknown): ProviderPluginDescriptor[
       supportedPurposes: decodePurposes(record.supportedPurposes),
       configurationFields: decodeConfigurationFields(record.configurationFields),
     }
-    // Use for offers Reranking exactly where the type reranks, as the server's descriptor validation requires.
-    const options = useForField(plugin)?.options
-    if (options && options.some((option) => option.value === 'reranking') !== plugin.supportedPurposes.includes('reranking')) {
+    // A type offers Use for exactly when it serves all three, as the server's descriptor validation requires.
+    if (useForField(plugin) && !(['chat', 'embedding', 'reranking'] as const).every((purpose) => plugin.supportedPurposes.includes(purpose))) {
       throw new Error('Provider plugin configuration bounds are invalid.')
     }
     return plugin
@@ -252,21 +260,42 @@ export function providerSupports(
 
 /**
  * Whether a provider serves a purpose, as the server's ProviderPluginDescriptor.Supports(purpose, useFor) decides: its
- * type must support the purpose and its Use for setting must include the purpose's family. Reranking is exclusive: it
- * serves reranking alone, and no other setting includes it. Pass the provider's `useFor`; null (a type without the
- * setting, or no provider yet) imposes nothing.
+ * type must support the purpose and its Use for setting must include it. Pass the provider's `useFor`; null (a type
+ * without the setting, or no provider yet) imposes nothing.
  */
 export function providerSupportsPurpose(
   plugin: ProviderPluginDescriptor | undefined,
   purpose: ProviderPurpose,
-  useFor: ProviderUseFor | null,
+  useFor: readonly ProviderUse[] | null,
 ): boolean {
   if (!(plugin?.supportedPurposes.includes(purpose) ?? false)) return false
-  if (useFor === 'reranking') return purpose === 'reranking'
-  if (useFor !== null && purpose === 'reranking') return false
-  if (useFor === 'conversations') return purpose !== 'embedding'
-  if (useFor === 'embeddings') return !conversationPurposes.includes(purpose)
-  return true
+  const use = purposeUse[purpose]
+  return useFor === null || use === undefined || useFor.includes(use)
+}
+
+const purposeModelField = (plugin: ProviderPluginDescriptor | undefined, purpose: ProviderPurpose) => {
+  const projection = purpose === 'embedding' ? 'embeddingModel' : purpose === 'reranking' ? 'rerankingModel' : null
+  return projection === null ? undefined : plugin?.configurationFields.find((field) => field.projectionName === projection)
+}
+
+/** The model a provider uses for a purpose: Embeddings and Reranking may name their own, and otherwise use the main one. */
+export function providerModelFor(provider: ProviderRecord, plugin: ProviderPluginDescriptor | undefined, purpose: ProviderPurpose): string {
+  const field = purposeModelField(plugin, purpose)
+  const own = field ? provider.configuration[field.key] : undefined
+  return typeof own === 'string' ? own : provider.model
+}
+
+/**
+ * The model fields a form shows below the main one. With a single purpose the main model says it all, unless the draft
+ * names another one (also while it is being emptied); with several, Embeddings and Reranking each get a field.
+ */
+export function providerPurposeModelFields(plugin: ProviderPluginDescriptor | undefined, configuration: ProviderDraftConfiguration): ProviderConfigurationFieldDescriptor[] {
+  const useFor = providerDraftUseFor(plugin, configuration)
+  return (['embedding', 'reranking'] as const).flatMap((purpose) => {
+    const field = purposeModelField(plugin, purpose)
+    const own = field ? configuration[field.key] : undefined
+    return field && useFor?.includes(purposeUse[purpose]!) && (useFor.length > 1 || typeof own === 'string') ? [field] : []
+  })
 }
 
 /** A visible provider can be offered to Chat, scheduled jobs and channel bindings on the same terms. */
@@ -279,30 +308,38 @@ export function isEnabledChatProvider(provider: ProviderRecord, plugins: readonl
  * only runs no chat template, so its prompt-template compatibility and prompt metrics mean nothing and are not probed.
  * Null (a type without the setting) imposes nothing.
  */
-export const providerServesConversations = (useFor: ProviderUseFor | null): boolean =>
-  useFor === null || useFor === 'conversations' || useFor === 'both'
+export const providerServesConversations = (useFor: readonly ProviderUse[] | null): boolean =>
+  useFor === null || useFor.includes('conversations')
 
 const useForField = (plugin: ProviderPluginDescriptor | undefined) =>
   plugin?.configurationFields.find((field) => field.projectionName === 'useFor')
 
-/** A record's `useFor`: one of its type's Use for choices where the type offers the setting, null otherwise. */
-function decodeUseFor(value: unknown, plugin: ProviderPluginDescriptor): ProviderUseFor | null {
+/** What a draft is used for; null for a type without the setting. */
+export const providerDraftUseFor = (plugin: ProviderPluginDescriptor | undefined, configuration: ProviderDraftConfiguration): readonly ProviderUse[] | null => {
   const field = useForField(plugin)
-  if (!field) {
+  const chosen = field ? configuration[field.key] : null
+  return Array.isArray(chosen) ? chosen as readonly ProviderUse[] : null
+}
+
+/** Whether a value is one or more different values of a Use for field. */
+const isUseFor = (value: unknown): value is readonly ProviderUse[] =>
+  Array.isArray(value) && value.length > 0 && value.every((item) => isOneOf(providerUses, item)) && new Set(value).size === value.length
+
+/** A record's `useFor`: some of the setting's values where its type offers the setting, null otherwise. */
+function decodeUseFor(value: unknown, plugin: ProviderPluginDescriptor): readonly ProviderUse[] | null {
+  if (!useForField(plugin)) {
     if (value !== null && value !== undefined) throw new Error('Provider Use for setting is invalid.')
     return null
   }
-  if (!isOneOf(providerUseForValues, value) || !field.options?.some((option) => option.value === value)) {
-    throw new Error('Provider Use for setting is invalid.')
-  }
+  if (!isUseFor(value)) throw new Error('Provider Use for setting is invalid.')
   return value
 }
 
-/** A new draft's configuration for a plugin: switches off, and each choice on its first option. */
-export function initialProviderConfiguration(plugin: ProviderPluginDescriptor | undefined): Record<string, string | boolean> {
-  return Object.fromEntries((plugin?.configurationFields ?? []).flatMap((field): [string, string | boolean][] => {
-    const first = field.kind === 'choice' ? field.options?.[0] : undefined
-    return field.kind === 'boolean' ? [[field.key, false]] : first ? [[field.key, first.value]] : []
+/** A new draft's configuration for a plugin: switches off, and choices on their first option. */
+export function initialProviderConfiguration(plugin: ProviderPluginDescriptor | undefined): ProviderDraftConfiguration {
+  return Object.fromEntries((plugin?.configurationFields ?? []).flatMap((field): [string, boolean | string[]][] => {
+    const first = field.kind === 'choices' ? field.options?.[0] : undefined
+    return field.kind === 'boolean' ? [[field.key, false]] : first ? [[field.key, [first.value]]] : []
   }))
 }
 
@@ -406,28 +443,27 @@ export const providerDefaultRoleBadges = (provider: ProviderRecord): string[] =>
 export const providerDefaultRoleServerName = (role: DefaultProviderRole): string => role.replaceAll('-', '_')
 
 /**
- * Whether a provider can be chosen for a role, as the Set buttons decide: enabled, serving the role's purpose under its
- * Use for setting, and with its dimensions declared before it becomes the embedding default.
+ * Whether a provider can be chosen for a role, as the Set buttons decide: enabled, and serving the role's purpose under
+ * its Use for setting.
  */
 export function providerEligibleForRole(
   provider: ProviderRecord,
   plugin: ProviderPluginDescriptor | undefined,
   definition: ProviderDefaultRoleDefinition,
 ): boolean {
-  if (!provider.enabled || !providerSupportsPurpose(plugin, definition.purpose, provider.useFor)) return false
-  return definition.role !== 'embedding' || provider.embeddingDimensions !== null
-    || !plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions')
+  return provider.enabled && providerSupportsPurpose(plugin, definition.purpose, provider.useFor)
 }
 
 /**
- * The form's configuration fields in two groups: what every provider of the type needs (required fields and the ones
- * Harness projects: base URL, Use for, embedding dimensions) and the optional rest, shown under Advanced settings.
+ * The form's configuration fields in two groups: what every provider of the type needs (required fields, the base URL and
+ * Use for) and the optional rest, shown under Advanced settings. The models of single purposes follow the main model
+ * instead (providerPurposeModelFields).
  */
 export function providerFormFieldGroups(plugin: ProviderPluginDescriptor | undefined): {
   primary: ProviderConfigurationFieldDescriptor[]
   advanced: ProviderConfigurationFieldDescriptor[]
 } {
-  const fields = plugin?.configurationFields ?? []
+  const fields = (plugin?.configurationFields ?? []).filter((field) => field.projectionName !== 'embeddingModel' && field.projectionName !== 'rerankingModel')
   const primary = fields.filter((field) => field.required || field.projectionName !== null)
   return { primary, advanced: fields.filter((field) => !primary.includes(field)) }
 }
@@ -477,10 +513,8 @@ function decodeProviderConfiguration(
     else if (field.kind === 'string') {
       const text = requireBoundedString(raw, field.label, field.maximumLength ?? 4096)
       result[field.key] = text
-    } else if (field.kind === 'choice') {
-      if (typeof raw !== 'string' || !field.options?.some((option) => option.value === raw)) {
-        throw new Error(`Provider configuration ${field.label} is invalid.`)
-      }
+    } else if (field.kind === 'choices') {
+      if (!isUseFor(raw)) throw new Error(`Provider configuration ${field.label} is invalid.`)
       result[field.key] = raw
     } else if (field.kind === 'integer') {
       if (!Number.isSafeInteger(raw)
@@ -547,6 +581,8 @@ export function decodeVisibleProviders(value: unknown, plugins: ProviderPluginDe
       enabled: record.enabled as boolean,
       displayOrder: record.displayOrder as number,
       embeddingDimensions: (record.embeddingDimensions ?? null) as number | null,
+      embeddingSpaceChangedAt: null,
+      embeddingPreviousDimensions: null,
       configuration: record.scope === 'personal' && record.configuration ? decodeProviderConfiguration(record.configuration, plugin) : {},
       useFor: decodeUseFor(record.useFor, plugin),
       isDefaultChat: record.isDefaultChat as boolean,
@@ -604,6 +640,8 @@ export function decodeProviders(
       throw new Error('Provider order is invalid.')
     }
     const embeddingDimensions = record.embeddingDimensions ?? null
+    const embeddingPreviousDimensions = record.embeddingPreviousDimensions ?? null
+    const embeddingSpaceChangedAt = record.embeddingSpaceChangedAt ?? null
     const configuration = decodeProviderConfiguration(record.configuration, plugin)
     const isDefaultMemoryCurator = record.isDefaultMemoryCurator
     const isDefaultEmbedding = record.isDefaultEmbedding ?? false
@@ -616,25 +654,20 @@ export function decodeProviders(
     const isDefaultFeedbackCuration = record.isDefaultFeedbackCuration ?? false
     const leavesNetwork = record.leavesNetwork ?? false
     const isDefaultSkillLearning = record.isDefaultSkillLearning ?? false
-    if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
-        || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
+    if (![embeddingDimensions, embeddingPreviousDimensions].every((value) => value === null || Number.isInteger(value)
+        && (value as number) >= 1 && (value as number) <= 4096)) {
       throw new Error('Provider embedding dimensions are invalid.')
     }
+    if (embeddingSpaceChangedAt !== null && (typeof embeddingSpaceChangedAt !== 'string' || Number.isNaN(Date.parse(embeddingSpaceChangedAt)))) {
+      throw new Error('Provider state is invalid.')
+    }
     const urlField = baseUrlField(plugin)
-    const dimensionsField = plugin.configurationFields.find(
-      (field) => field.projectionName === 'embeddingDimensions',
-    )
     const configuredBaseUrl = urlField ? configuration[urlField.key] ?? null : null
-    const configuredDimensions = dimensionsField ? configuration[dimensionsField.key] ?? null : null
     if ((configuredBaseUrl ?? null) !== (record.baseUrl ?? null)) {
       throw new Error('Provider base URL is invalid.')
     }
     const useFor = decodeUseFor(record.useFor, plugin)
-    const configuredUseFor = useForField(plugin) ? configuration[useForField(plugin)!.key] ?? null : null
-    if (configuredUseFor !== useFor) throw new Error('Provider Use for setting is invalid.')
-    if ((configuredDimensions ?? null) !== embeddingDimensions) {
-      throw new Error('Provider embedding dimensions are invalid.')
-    }
+    if (String(providerDraftUseFor(plugin, configuration as ProviderDraftConfiguration)) !== String(useFor)) throw new Error('Provider Use for setting is invalid.')
     if (typeof record.enabled !== 'boolean' || typeof record.isDefaultChat !== 'boolean'
         || typeof record.isDefaultCompaction !== 'boolean' || typeof isDefaultMemoryCurator !== 'boolean'
         || typeof isDefaultEmbedding !== 'boolean'
@@ -660,6 +693,8 @@ export function decodeProviders(
       enabled: record.enabled,
       displayOrder: displayOrder as number,
       embeddingDimensions: embeddingDimensions as number | null,
+      embeddingSpaceChangedAt,
+      embeddingPreviousDimensions: embeddingPreviousDimensions as number | null,
       configuration,
       useFor,
       isDefaultChat: record.isDefaultChat,
@@ -694,7 +729,7 @@ const emptyProviderCredentialDraft = (): ProviderCredentialDraft => ({
  * Every other type (speech, images, audio) keeps two minutes.
  */
 export const defaultProviderTimeoutSeconds = (plugin: ProviderPluginDescriptor | undefined): string =>
-  plugin?.supportedPurposes.includes('chat') ? String(MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) : '120'
+  plugin?.supportedPurposes.includes('chat') ? String(DEFAULT_CHAT_TIMEOUT_SECONDS) : '120'
 
 export function providerDraft(
   provider: ProviderRecord | undefined,
@@ -707,7 +742,7 @@ export function providerDraft(
     model: providerModelValue(provider.type, provider.model),
     requestTimeoutSeconds: String(provider.requestTimeoutSeconds),
     configuration: Object.fromEntries(Object.entries(provider.configuration)
-      .map(([key, value]) => [key, typeof value === 'boolean' ? value : String(value)])),
+      .map(([key, value]) => [key, typeof value === 'number' ? String(value) : value])),
     enabled: provider.enabled,
     // The basic username is shown (it is returned so the Administrator recognises it); a replacement starts from it.
     credential: stored ? { ...emptyProviderCredentialDraft(), kind: stored.kind, action: 'keep', username: stored.username ?? '' }
@@ -734,9 +769,7 @@ function newProviderDraft(plugins: ProviderPluginDescriptor[]): ProviderDraft {
 /** Whether the provider a draft describes would take chat prompts (providerSupportsPurpose, with the draft's Use for). */
 export function providerDraftServesChat(draft: ProviderDraft, plugins: ProviderPluginDescriptor[]): boolean {
   const plugin = plugins.find((item) => item.type === draft.type)
-  const field = useForField(plugin)
-  const chosen = field ? draft.configuration[field.key] : null
-  return providerSupportsPurpose(plugin, 'chat', typeof chosen === 'string' && chosen !== '' ? chosen as ProviderUseFor : null)
+  return providerSupportsPurpose(plugin, 'chat', providerDraftUseFor(plugin, draft.configuration))
 }
 
 /** The draft without any typed secret (the username is not one); unchanged when nothing was typed. */
@@ -814,6 +847,13 @@ export function providerModelValue(type: string, model: string): string {
   return fixedProviderModels[type]?.model ?? model.trim()
 }
 
+/** The fields a draft's configuration sends: a model of a purpose only while the form shows it, so none is kept unseen. */
+const sentConfigurationFields = (plugin: ProviderPluginDescriptor | undefined, configuration: ProviderDraftConfiguration) => {
+  const models = providerPurposeModelFields(plugin, configuration)
+  return (plugin?.configurationFields ?? []).filter((field) =>
+    field.projectionName !== 'embeddingModel' && field.projectionName !== 'rerankingModel' || models.includes(field))
+}
+
 /** `saved` is the provider being edited (undefined while adding one). */
 export function validateProviderDraft(
   draft: ProviderDraft,
@@ -830,12 +870,16 @@ export function validateProviderDraft(
   else if (model.length > 500) errors.model = 'Enter at most 500 characters.'
   const timeout = Number(draft.requestTimeoutSeconds)
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) {
-    errors.requestTimeoutSeconds = `Enter a whole number from 1 to ${MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS}.`
+    errors.requestTimeoutSeconds = `Enter a whole number from 1 to ${MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS.toLocaleString()}.`
   }
   if (plugin) {
     const configurationErrors: Record<string, string> = {}
-    for (const field of plugin.configurationFields) {
+    for (const field of sentConfigurationFields(plugin, draft.configuration)) {
       const value = draft.configuration[field.key]
+      if (field.kind === 'choices') {
+        if (!isUseFor(value)) configurationErrors[field.key] = 'Choose at least one.'
+        continue
+      }
       if (field.kind === 'boolean') {
         if (value === undefined && field.required) {
           configurationErrors[field.key] = `${field.label} is required.`
@@ -856,8 +900,6 @@ export function validateProviderDraft(
             || field.maximum !== null && number > field.maximum) {
           configurationErrors[field.key] = `Enter a whole number${field.minimum === null ? '' : ` of at least ${field.minimum}`}${field.maximum === null ? '' : ` and at most ${field.maximum}`}.`
         }
-      } else if (field.kind === 'choice') {
-        if (!field.options?.some((option) => option.value === text)) configurationErrors[field.key] = 'Choose one of the listed options.'
       } else if (field.kind === 'httpUrl') {
         try {
           if (text.length > 2000) throw new Error()
@@ -917,10 +959,10 @@ export function providerRequest(
     displayOrder,
   }
   const configuration: Record<string, ProviderConfigurationValue> = {}
-  for (const field of plugin?.configurationFields ?? []) {
+  for (const field of sentConfigurationFields(plugin, draft.configuration)) {
     const value = draft.configuration[field.key]
-    if (field.kind === 'boolean') {
-      if (typeof value === 'boolean') configuration[field.key] = value
+    if (typeof value === 'boolean' || Array.isArray(value)) {
+      configuration[field.key] = value
       continue
     }
     const text = typeof value === 'string' ? value.trim() : ''
@@ -995,6 +1037,66 @@ export function registryProviderStatusText(
     }
   }
   return { summary: parts.join(' · '), detail }
+}
+
+export type ProviderPurposeNote = { purpose: ProviderPurposeCheck['purpose']; text: string; detail: string | null; problem: boolean }
+
+const purposeWords = { embedding: { name: 'Embeddings', fails: 'do not work' }, reranking: { name: 'Reranking', fails: 'does not work' } } as const
+
+/** What is wrong with a purpose, from the server's check of it; null when it works. */
+export function providerPurposeProblem(check: ProviderPurposeCheck): string | null {
+  const { name, fails } = purposeWords[check.purpose]
+  return check.status === 'ready' ? null : `${name} ${check.status === 'refused' ? fails : 'could not be checked'}`
+}
+
+/**
+ * What Settings says about each purpose besides conversations: whether the server really does it (once checked) and the
+ * dimensions Harness found out, which it keeps while the server cannot be asked.
+ */
+export function providerPurposeNotes(provider: ProviderRecord, status: RegistryProviderStatus | null): ProviderPurposeNote[] {
+  return (['embedding', 'reranking'] as const).flatMap((purpose): ProviderPurposeNote[] => {
+    if (!provider.useFor?.includes(purposeUse[purpose]!)) return []
+    const check = status?.purposes.find((item) => item.purpose === purpose)
+    const problem = check ? providerPurposeProblem(check) : null
+    if (check && problem) return [{ purpose, text: problem, detail: check.detail, problem: true }]
+    const { name } = purposeWords[purpose]
+    if (purpose === 'reranking') return check ? [{ purpose, text: `${name}: works`, detail: null, problem: false }] : []
+    const dimensions = check?.dimensions ?? provider.embeddingDimensions
+    return [{ purpose, detail: null, problem: false, text: dimensions === null
+      ? `${name}: the number of dimensions is not known yet. Harness finds it when the server answers.`
+      : `${name}: ${dimensions.toLocaleString('en-US')} dimensions, found automatically` }]
+  })
+}
+
+/**
+ * What a form says before it is saved when the draft gives memory search other vectors: another embedding model, which is
+ * also what another main model is while Embedding model is empty, or another address. Null when they stay.
+ */
+export function providerEmbeddingRebuild(draft: ProviderDraft, saved: ProviderRecord | undefined, plugin: ProviderPluginDescriptor | undefined): string | null {
+  if (!saved?.isDefaultEmbedding || !providerSupportsPurpose(plugin, 'embedding', providerDraftUseFor(plugin, draft.configuration))) return null
+  const text = (key: string | undefined) => {
+    const value = key === undefined ? undefined : draft.configuration[key]
+    return typeof value === 'string' ? value.trim() : ''
+  }
+  const own = providerPurposeModelFields(plugin, draft.configuration).find((field) => field.projectionName === 'embeddingModel')
+  const before = providerModelFor(saved, plugin, 'embedding')
+  const model = text(own?.key) || providerModelValue(draft.type, draft.model)
+  let address = null
+  try { address = new URL(text(baseUrlField(plugin)?.key)).href } catch { /* The field says what is wrong with it. */ }
+  if (!model || !address || model === before && address === saved.baseUrl) return null
+  const rebuild = 'Memory search uses the embeddings of this provider. Once you save, Harness makes all its vectors again'
+  return model === before ? `${rebuild}, from the new address.`
+    : `${rebuild} with “${model}”. To keep the present ones, set ${own?.label ?? 'Model'} to “${before}”.`
+}
+
+/** What happened when another model began to answer embeddings under unchanged settings (the server noted when). */
+export function providerEmbeddingChange(provider: ProviderRecord): string | null {
+  const { embeddingSpaceChangedAt: at, embeddingPreviousDimensions: before, embeddingDimensions: now } = provider
+  if (at === null) return null
+  const width = before !== null && now !== null && before !== now
+    ? ` (${before.toLocaleString('en-US')} dimensions before, ${now.toLocaleString('en-US')} now)` : ''
+  return `Another embedding model answers under the same settings${width}.${provider.isDefaultEmbedding
+    ? ' Vectors of two models cannot be compared, so Harness makes the ones for memory search again.' : ''}`
 }
 
 // A native provider's status read is passive: what the last check learned, never a live probe.
@@ -1081,7 +1183,8 @@ export function decodeRegistryProviderStatus(value: unknown, providerId: string)
   const reason = value.detail ?? null
   if (reason !== null && (typeof reason !== 'string' || reason.length === 0 || reason.length > 500 || /[\r\n]/.test(reason)))
     throw new Error('Provider status returned an invalid response.')
-  if (metadata === null) return { providerId, status: value.status as RegistryProviderStatus['status'], detail: reason, metadata: null }
+  const purposes = decodePurposeChecks(value.purposes)
+  if (metadata === null) return { providerId, status: value.status as RegistryProviderStatus['status'], detail: reason, metadata: null, purposes }
   const capability = isRecord(metadata) ? metadata.capability : null
   const compatibility = isRecord(metadata) ? metadata.compatibility : null
   if (!isRecord(capability) || !contextStatuses.has(capability.status as string)
@@ -1096,5 +1199,19 @@ export function decodeRegistryProviderStatus(value: unknown, providerId: string)
       capability: { status: capability.status as string, contextMaximum: capability.contextMaximum },
       compatibility: { status: compatibility.status as string, detail: compatibility.detail },
     },
+    purposes,
   }
+}
+
+/** The checks of the purposes besides conversations; a native answer has none. */
+function decodePurposeChecks(value: unknown): ProviderPurposeCheck[] {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) throw new Error('Provider status returned an invalid response.')
+  return value.map((item): ProviderPurposeCheck => {
+    if (!isRecord(item) || !isOneOf(['embedding', 'reranking'] as const, item.purpose) || typeof item.model !== 'string'
+        || !isOneOf(['ready', 'refused', 'unavailable'] as const, item.status)
+        || !(item.detail === null || typeof item.detail === 'string') || !(item.dimensions === null || positiveInteger(item.dimensions)))
+      throw new Error('Provider status returned an invalid response.')
+    return { purpose: item.purpose, model: item.model, status: item.status, detail: item.detail, dimensions: item.dimensions }
+  })
 }

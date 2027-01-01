@@ -277,6 +277,10 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
         private bool _terminalSuccess;
         private int _contentDeltaBytes;
         private int _reasoningDeltaBytes;
+        // The calls the model has written pieces of, how many of them before the current response, and the one still open.
+        private int _writtenCalls;
+        private int _earlierCalls;
+        private int? _openCall;
         private int _contentBytes;
         private int _reasoningBytes;
         private readonly StringBuilder _deltaBlock = new();
@@ -501,7 +505,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             {
                 await _stopInterrupt;
                 // What still arrives is in the session, so it belongs to the partial reply; it is not streamed any more.
-                _request = request with { ContentDeltaCallback = null, ReasoningDeltaCallback = null, ToolCallStartedCallback = null, OutputCompletedCallback = null };
+                _request = request with { ContentDeltaCallback = null, ReasoningDeltaCallback = null, ToolCallStartedCallback = null, ToolCallDeltaCallback = null, OutputCompletedCallback = null };
                 while (true)
                 {
                     var frame = await NextAsync(grace.Token);
@@ -648,6 +652,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             {
                 var stream = frame.GetProperty("event");
                 var eventKind = ClaudeCodeProtocol.String(stream, "type", 100);
+                if (request.ToolCallDeltaCallback is { } written) await WrittenCallAsync(stream, eventKind, written);
                 if (eventKind == "content_block_start"
                     && stream.TryGetProperty("content_block", out var start))
                 {
@@ -680,6 +685,42 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             else if (type == "result") throw new ProviderUnavailableException("Claude native startup did not complete.");
             // Unknown informational event kinds are intentionally ignored, as the
             // pinned SDK requires. Unknown control requests never execute anything.
+        }
+
+        // The pieces of a call as the model writes them, for display. The call itself comes with the assistant frame, so a piece
+        // that is not as expected is left out and ends nothing.
+        private async ValueTask WrittenCallAsync(JsonElement stream, string kind, Func<HarnessToolCallDelta, ValueTask> written)
+        {
+            if (kind == "message_start")
+            {
+                // Every call of the response before this one was answered by now, or was given up with it.
+                for (; _earlierCalls < _writtenCalls; _earlierCalls++) await written(new(_earlierCalls, null, null, "", Dropped: true));
+                _openCall = null;
+            }
+            else if (kind == "content_block_start")
+            {
+                if (stream.TryGetProperty("content_block", out var block) && block.TryGetProperty("type", out var type) && type.ValueEquals("tool_use")
+                    && block.TryGetProperty("id", out var idValue) && ConfigurationJson.TryReadString(idValue, out var id)
+                    && ProviderResultContract.ValidText(id, HarnessProviderLimits.MaxToolCallIdLength)
+                    && block.TryGetProperty("name", out var name) && ToolName(name) is var offered && _tools.Any(tool => tool.Name == offered))
+                {
+                    _openCall = _writtenCalls++;
+                    await written(new(_openCall.Value, id, offered, ""));
+                }
+            }
+            else if (kind == "content_block_delta")
+            {
+                if (_openCall is { } open && stream.TryGetProperty("delta", out var delta) && delta.TryGetProperty("partial_json", out var json)
+                    && ConfigurationJson.TryReadString(json, out var text) && text.Length != 0)
+                    await written(new(open, null, null, text));
+            }
+            else if (kind == "content_block_stop") _openCall = null;
+            else if (kind == "message_stop" && _openCall is { } broken)
+            {
+                // The response ended inside the call.
+                _openCall = null;
+                await written(new(broken, null, null, "", Dropped: true));
+            }
         }
 
         // The failure of a turn that an API error ended, in Claude Code's own words; null for any other failure.

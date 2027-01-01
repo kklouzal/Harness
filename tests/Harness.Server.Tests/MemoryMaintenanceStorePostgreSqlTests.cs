@@ -42,10 +42,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         var adapters = new ProviderAdapterCatalog([
             new VllmProviderAdapter(
                 context, new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory)),
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory)),
             new TensorFoldProviderAdapter(
                 new TensorFoldContextService(context, ThinkingTestConfiguration.UnavailableMetadata()), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()))
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
         ]);
         return new MemoryMaintenanceCoordinator(
             new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared),
@@ -2568,12 +2568,19 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await using (var connection = new NpgsqlConnection(connectionString))
                 {
                     await connection.OpenAsync();
+                    // Written with the provider's own embedding model, which is not its conversation model.
                     await using var seed = new NpgsqlCommand("""
+                        UPDATE providers provider
+                        SET configuration=provider.configuration || '{"embeddingModel":"own-vectors"}'
+                        FROM provider_defaults defaults
+                        WHERE provider.id=defaults.default_embedding_provider_id
+                          AND defaults.owner_user_id IS NULL;
                         UPDATE memory_consolidation_page_state state
                         SET embedding='[1,0,0]'::public.vector,
                             embedding_provider=provider.id::text,
-                            embedding_model=provider.model,
+                            embedding_model='own-vectors',
                             embedding_dimensions=provider.embedding_dimensions,
+                            embedding_provider_fingerprint=harness_embedding_profile_fingerprint(provider.*),
                             embedding_revision=@revision,
                             last_reviewed_revision=@revision,
                             last_reviewed_at=clock_timestamp()
@@ -2582,6 +2589,20 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                           ON provider.id=defaults.default_embedding_provider_id
                         WHERE state.page_id=@page_id
                           AND defaults.owner_user_id IS NULL;
+                        """, connection);
+                    seed.Parameters.AddWithValue("page_id", page.Id);
+                    seed.Parameters.AddWithValue("revision", page.Revision);
+                    Assert.Equal(2, await seed.ExecuteNonQueryAsync());
+                }
+                Assert.True(await store.CompleteAsync(run));
+                // That index is current: nothing is made again.
+                await store.EnsureDueRunsAsync();
+                Assert.Null(await store.ClaimAsync());
+
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var change = new NpgsqlCommand("""
                         UPDATE providers provider
                         SET embedding_dimensions=4,
                             configuration=provider.configuration || jsonb_build_object('embeddingDimensions', 4)
@@ -2589,11 +2610,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                         WHERE provider.id=defaults.default_embedding_provider_id
                           AND defaults.owner_user_id IS NULL;
                         """, connection);
-                    seed.Parameters.AddWithValue("page_id", page.Id);
-                    seed.Parameters.AddWithValue("revision", page.Revision);
-                    Assert.Equal(2, await seed.ExecuteNonQueryAsync());
+                    Assert.Equal(1, await change.ExecuteNonQueryAsync());
                 }
-                Assert.True(await store.CompleteAsync(run));
 
                 // The preceding completed window is fresh, so this can only be
                 // scheduled by the changed embedding profile rather than the daily cadence.

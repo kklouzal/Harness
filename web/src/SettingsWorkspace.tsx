@@ -433,7 +433,12 @@ function useSettingsController({
           selectedSettingsProviderIdRef.current,
         )) return
         // Rejects a response for another provider as well as a malformed one.
-        setRegistryProviderStatus(decodeRegistryProviderStatus(value, request.providerId))
+        const status = decodeRegistryProviderStatus(value, request.providerId)
+        setRegistryProviderStatus(status)
+        // The check stored other embedding dimensions than the list shows: read the list again, which also says what changed.
+        const listed = providers.find((provider) => provider.id === request.providerId)
+        const found = status.purposes.find((check) => check.purpose === 'embedding')?.dimensions ?? null
+        if (listed && found !== null && found !== listed.embeddingDimensions) void loadProviders()
         // A provider listed as down that answers now: the server probes its outage at once, so read the list again shortly.
         if (Array.isArray(providerOutages) && providerOutages.some((outage) => outage.providerId === request.providerId)) {
           // One pending re-read at a time, dropped when Settings goes away.

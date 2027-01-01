@@ -4,7 +4,6 @@ import {
   isTerminalToolStatus,
   toolBubblePresentation,
   toolGroupPresentation,
-  type LiveToolCallStart,
 } from './appState.ts'
 import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import type { QuestionTool } from './askUser.ts'
@@ -31,6 +30,7 @@ import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
 import { isSubagentTool } from './subagents.ts'
 import { mcpProgressText, type McpToolProgress } from './mcp.ts'
 import { useMcpToolProgress } from './mcpLiveActivity.ts'
+import { RecordedCallText, useToolGroupDisclosure } from './LiveToolCallGroup.tsx'
 import { McpToolElicitations } from './McpElicitations.tsx'
 import { DeviceToolConfirmations } from './DeviceConfirmations.tsx'
 import { formatDateTime } from './dateTime.ts'
@@ -329,11 +329,13 @@ function workspaceClassName(base: string, className?: string): string {
 }
 
 export function WorkspaceRail({
+  id,
   labelledBy,
   label,
   className,
   children,
 }: {
+  id?: string
   labelledBy?: string
   label?: string
   className?: string
@@ -347,6 +349,7 @@ export function WorkspaceRail({
         `${workspaceClasses.pane} ${workspaceClasses.rail}`,
         className,
       )}
+      id={id}
     >
       {children}
     </aside>
@@ -799,6 +802,7 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
       <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
+        {groupOpen && open && <RecordedCallText providerCallId={tool.providerCallId} runId={tool.runId} running={!isTerminalToolStatus(tool.status)} />}
         {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} receipt={output?.stdout} />}
         {diff && <FileDiffView diff={diff} />}
         {summary && <div className="tool-result-summary">
@@ -865,7 +869,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
     tool.questions !== undefined)
   const regularTools = tools.filter((tool) => !presentedQuestionIds.has(tool.id))
   const presentation = toolGroupPresentation(regularTools)
-  const [open, setOpen] = useToolGroupDisclosure(expandTools)
+  const [open, setOpen] = useToolGroupDisclosure(expandTools, regularTools)
 
   return (
     <Fragment>
@@ -912,35 +916,6 @@ const subagentLinkLabel = ({ providerToolName: name, stdout }: ToolExecution) =>
       : name === 'subagent' || name === 'subagent_create' ? 'Open subagent'
         : name === 'subagent_cancel' ? 'Open cancelled subagent' : 'Open checked subagents'
 
-function useToolGroupDisclosure(expandTools: boolean) {
-  const [open, setOpen] = useState(expandTools)
-  useEffect(() => setOpen(expandTools), [expandTools])
-  return [open, setOpen] as const
-}
-
-export function ToolCallStartedGroupBubble({ toolCalls, expandTools }: { toolCalls: LiveToolCallStart[]; expandTools: boolean }) {
-  const [open, setOpen] = useToolGroupDisclosure(expandTools)
-  const requests = `${toolCalls.length} tool request${toolCalls.length === 1 ? '' : 's'}`
-  return (
-    <article className="tool-group tool-group-composing" aria-label={`Provider composing ${requests}`}>
-      <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
-        <summary>Provider composing {requests}…</summary>
-        <div className="tool-group-children">
-          {toolCalls.map((toolCall) => (
-            <article
-              className="tool-bubble tool-call-started"
-              aria-label={`${toolCall.name} tool request being composed by provider`}
-              key={`${toolCall.runId}:${toolCall.providerCallId}`}
-            >
-              <p><code>{toolCall.name}</code> · composing…</p>
-            </article>
-          ))}
-        </div>
-      </details>
-    </article>
-  )
-}
-
 export function AttachmentInlineMedia({ attachment }: { attachment: Attachment }) {
   const [failed, setFailed] = useState(false)
   if (!attachment.previewable || failed) return null
@@ -948,7 +923,7 @@ export function AttachmentInlineMedia({ attachment }: { attachment: Attachment }
   if (attachment.kind === 'image' || attachment.kind === 'video') {
     // The preview holds the file itself. Its /content route answers only once the file was sent.
     return <MediaThumbnail onError={() => setFailed(true)}
-      media={{ kind: attachment.kind, name: attachment.fileName, fileName: attachment.fileName, source, download: source }} />
+      media={{ kind: attachment.kind, name: attachment.fileName, fileName: attachment.fileName, source, download: source, file: { attachmentId: attachment.id } }} />
   }
   if (attachment.kind === 'audio') {
     return <audio

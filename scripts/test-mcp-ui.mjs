@@ -503,12 +503,15 @@ async function route(state, request) {
       const selected = state.selections[id] ??= {}
       // Nothing of a server an Administrator switched off or removed can be switched on; switching off always works.
       if (request.servers.some(change => state.servers.find(item => item.id === change.serverId)?.status === 'disabled'
-        && (change.enabled === true || change.tools.some(tool => tool.enabled))))
+        && (change.enabled === true || change.tools?.some(tool => tool.enabled))))
         return json({ error: 'An Administrator switched this MCP server off or removed it, so nothing of it can be switched on here.', code: 'server_disabled' }, 409)
       for (const change of request.servers) {
         const row = selected[change.serverId] ??= { enabled: false, tools: {} }
         if (typeof change.enabled === 'boolean') row.enabled = change.enabled
-        for (const tool of change.tools) row.tools[tool.name] = tool.enabled
+        for (const tool of change.tools ?? []) row.tools[tool.name] = tool.enabled
+        // As the server does: a switch alone brings the tools when none is chosen here.
+        if (change.enabled && !change.tools && !Object.values(row.tools).includes(true))
+          for (const tool of state.tools[change.serverId] ?? []) row.tools[tool.name] = true
       }
       return json(selectionView(state, id))
     }
@@ -585,6 +588,19 @@ async function route(state, request) {
 }
 
 /** A code-split dialog (the MCP panel, the resource picker) shows a loading frame until its module arrives. */
+/** The popup of the header's MCP button, and the dialog for single tools behind it. */
+async function openSwitches(page) {
+  await page.locator('.conversation-mcp-button').click()
+  const popup = page.getByRole('dialog', { name: 'MCP servers in this conversation' })
+  await popup.waitFor()
+  return popup
+}
+async function openTools(page) {
+  const popup = await openSwitches(page)
+  await popup.getByRole('button', { name: /^(Choose single tools|Show the tools)$/ }).click()
+  await popup.waitFor({ state: 'detached' })
+}
+
 async function loaded(dialog) {
   await dialog.waitFor()
   await dialog.getByText(/^Loading MCP (tools|resources)…$/).waitFor({ state: 'detached' })
@@ -1056,19 +1072,19 @@ try {
     await emitState(chat)
     const control = page.locator('.conversation-mcp-button')
     await check('the header shows the conversation’s MCP summary beside Provider, Model, Thinking and Subagents', async () => {
-      await control.getByText('2 tools · ~3.1k tokens').waitFor()
+      await control.getByText('1 of 2 on').waitFor()
       // The selection controls sit in a wrapper (a sheet where the header has no room for all, transparent to the layout else).
       const order = await page.locator('[data-view="chat"] .workspace-content > .workspace-header .workspace-toolbar :is(.conversation-selection-field, .conversation-mcp-button)')
         .evaluateAll(items => items.map(item => item.querySelector('span')?.textContent ?? item.textContent))
       assert.deepEqual(order, ['Provider', 'Model', 'Thinking', 'Subagents', 'MCP'])
-      assert.equal(await control.textContent(), 'MCP 2 tools · ~3.1k tokens')
+      assert.equal(await control.textContent(), 'MCP 1 of 2 on')
       assert.equal(await control.getAttribute('aria-haspopup'), 'dialog')
       await shot('desktop-chat-header')
     })
     const dialog = page.getByRole('dialog', { name: 'MCP tools' })
     await check('the panel lists every server with status, per-server totals and a running total', async () => {
       const reads = state.requests.filter(item => item.path === `/api/conversations/${chat}/mcp`).length
-      await control.click()
+      await openTools(page)
       await loaded(dialog)
       assert.ok(state.requests.filter(item => item.path === `/api/conversations/${chat}/mcp`).length > reads, 'opening re-reads the selection')
       const servers = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li')
@@ -1136,7 +1152,7 @@ try {
       assert.deepEqual(put.map(item => item.body), [{ servers: [
         { serverId: github, tools: [{ name: 'create_issue', enabled: false }, { name: 'run_script', enabled: true }] },
         { serverId: docs, enabled: true, tools: [] }] }])
-      await control.getByText('2 tools · ~1.9k tokens').waitFor()
+      await control.getByText('2 of 2 on').waitFor()
       assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('conversation-mcp-button')), true, 'focus returns to the control')
       // An enabled failing server is flagged on the control.
       assert.equal(await control.getAttribute('data-attention'), 'true')
@@ -1144,6 +1160,7 @@ try {
     await check('keyboard: the control opens with Enter, the switch toggles with Space and Escape closes without saving', async () => {
       await control.focus()
       await page.keyboard.press('Enter')
+      await page.getByRole('button', { name: 'Choose single tools' }).press('Enter')
       await loaded(dialog)
       const docsSwitch = dialog.getByRole('switch', { name: 'docs' })
       await docsSwitch.focus()
@@ -1157,7 +1174,7 @@ try {
     })
     await check('a save that failed keeps the choices and says why', async () => {
       state.refuseSelection = true
-      await control.click()
+      await openTools(page)
       await loaded(dialog)
       await dialog.getByRole('switch', { name: 'docs' }).uncheck()
       await dialog.getByRole('button', { name: 'Save' }).click()
@@ -1183,7 +1200,7 @@ try {
       const notice = page.locator('.slash-command-notice.success')
       await notice.getByText(/docs is now on in this conversation\./).waitFor()
       assert.match(await notice.locator('.slash-command-notice-text').textContent(), /github · connected · 2 of 3 tools on\ndocs · failed/, 'line breaks are kept')
-      await page.waitForFunction(() => document.querySelector('.conversation-mcp-button')?.textContent?.includes('~1.9k'))
+      await page.waitForFunction(() => document.querySelector('.conversation-mcp-button')?.textContent?.includes('2 of 2 on'))
       assert.ok(state.requests.filter(item => item.method === 'GET' && item.path === `/api/conversations/${chat}/mcp`).length > reads, 'the reply refreshes the selection')
       await shot('desktop-chat-mcp-command')
     })
@@ -1193,8 +1210,8 @@ try {
       await emitState(busy, { running: true })
       await page.locator('.provider-switch-note', { hasText: 'The provider, model and thinking level are locked while work is queued or running.' }).first().waitFor()
       assert.equal(await page.locator('#conversation-model').isDisabled(), true)
-      await control.getByText('1 tool · ~1.3k tokens').waitFor()
-      await control.click()
+      await control.getByText('1 of 2 on').waitFor()
+      await openTools(page)
       await dialog.waitFor()
       await dialog.getByText('Switched-off tools stop at once. New tools reach the running agent at its next step; its prompt is then read again once (~100 tokens).').waitFor()
       await shot('desktop-chat-panel-running')
@@ -1206,6 +1223,136 @@ try {
       await control.getByText('Off').waitFor()
     })
     await check('chat: no credential in any response, no unexpected requests or page errors', () => { secretFree(state); assert.deepEqual(state.errors, []) })
+    await context.close()
+  })
+
+  // 2a. The popup of the header's MCP button: a switch per server that acts at once.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: chatNavigation })
+    await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
+    await emitState(chat)
+    const control = page.locator('.conversation-mcp-button'), popup = page.getByRole('dialog', { name: 'MCP servers in this conversation' })
+    const puts = (id = chat) => state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/conversations/${id}/mcp`).map(item => item.body)
+    const focused = (locator) => locator.evaluate(element => element === document.activeElement)
+    await check('popup: a line per server says whether it is on, its state, its tools and their size, and what a change costs', async () => {
+      await control.click()
+      await popup.waitFor()
+      assert.equal(await control.getAttribute('aria-expanded'), 'true')
+      const rows = popup.getByRole('listitem')
+      assert.deepEqual(await rows.allInnerTexts(), ['github\n2 tools · ~3.1k tokens', 'docs\nNot reachable · 1 tool'])
+      assert.deepEqual([await popup.getByRole('switch', { name: 'github' }).isChecked(), await popup.getByRole('switch', { name: 'docs' }).isChecked()], [true, false])
+      assert.match(await popup.innerText(), /Switching off takes effect at once, switching on with the next message\. After a change the model reads the conversation again once/)
+      await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'switch')
+      await shot('desktop-chat-switches')
+    })
+    await check('popup: switches act at once and those flicked after each other are one request; one flicked back is none', async () => {
+      // The words and the space around them belong to the switch.
+      await popup.getByText('Not reachable').click()
+      await popup.getByRole('switch', { name: 'github' }).press('Space')
+      assert.equal(await popup.isVisible(), true)
+      assert.equal(await control.textContent(), 'MCP 1 of 2 on')
+      await popup.getByRole('switch', { name: 'github' }).press('Space')
+      assert.equal(await control.textContent(), 'MCP 2 of 2 on')
+      await popup.getByRole('switch', { name: 'github' }).press('Space')
+      assert.deepEqual(puts(), [], 'nothing is sent while the person is switching')
+      await page.waitForFunction(() => !document.querySelector('.conversation-mcp-button')?.textContent?.includes('Loading'))
+      await page.waitForTimeout(1_200)
+      assert.deepEqual(puts(), [{ servers: [{ serverId: docs, enabled: true }, { serverId: github, enabled: false }] }])
+      assert.deepEqual([await popup.getByRole('switch', { name: 'github' }).isChecked(), await popup.getByRole('switch', { name: 'docs' }).isChecked()], [false, true])
+      assert.equal(await popup.getByRole('listitem').nth(0).innerText(), 'github\n2 tools')
+      assert.equal(await control.textContent(), 'MCP 1 of 2 on, an enabled server needs attention')
+      await popup.getByRole('switch', { name: 'docs' }).click()
+      await popup.getByRole('switch', { name: 'docs' }).click()
+      await page.waitForTimeout(1_200)
+      assert.equal(puts().length, 1)
+    })
+    await check('popup: Escape, Done, a press outside and the focus leaving close it, and what was switched last is saved at once', async () => {
+      await popup.getByRole('switch', { name: 'github' }).focus()
+      await page.keyboard.press('Space')
+      await page.keyboard.press('Escape')
+      await popup.waitFor({ state: 'detached' })
+      assert.equal(await focused(control), true)
+      await page.waitForFunction(() => document.querySelector('.conversation-mcp-button')?.textContent?.includes('2 of 2 on'))
+      assert.deepEqual(puts().at(-1), { servers: [{ serverId: github, enabled: true }] })
+      await openSwitches(page)
+      await popup.getByRole('button', { name: 'Done' }).click()
+      await popup.waitFor({ state: 'detached' })
+      assert.equal(await focused(control), true)
+      await openSwitches(page)
+      await popup.getByText('MCP servers in this conversation').click()
+      await popup.getByText('After a change').click()
+      assert.equal(await popup.isVisible(), true, 'a press on its text or its edge leaves it open')
+      await page.locator('#messages-title').click()
+      await popup.waitFor({ state: 'detached' })
+      await openSwitches(page)
+      await control.click()
+      await popup.waitFor({ state: 'detached' })
+      await openSwitches(page)
+      await popup.getByRole('button', { name: 'Choose single tools' }).focus()
+      await page.keyboard.press('Tab')
+      await popup.waitFor({ state: 'detached' })
+      assert.equal(await focused(control), false, 'the focus goes on to what follows')
+    })
+    await check('popup: a change that failed goes back and says why; after closing, the button names it', async () => {
+      state.refuseSelection = true
+      await openSwitches(page)
+      await popup.getByRole('switch', { name: 'github' }).click()
+      await popup.getByRole('alert').getByText('The database is not available.').waitFor()
+      assert.equal(await popup.getByRole('switch', { name: 'github' }).isChecked(), true)
+      await popup.getByRole('switch', { name: 'github' }).click()
+      await page.keyboard.press('Escape')
+      await control.getByText('Not saved').waitFor()
+      assert.equal(await control.getAttribute('title'), 'The database is not available.')
+      state.refuseSelection = false
+      await openSwitches(page)
+      await popup.getByRole('alert').getByText('The database is not available.').waitFor()
+      await page.keyboard.press('Escape')
+      await control.getByText('2 of 2 on').waitFor()
+    })
+    await check('popup: a switch thrown just before another conversation is opened is saved for the one it was thrown in', async () => {
+      const count = puts().length
+      await openSwitches(page)
+      await popup.getByRole('switch', { name: 'github' }).click()
+      await page.locator('[data-view="chat"] .workspace-rail').getByRole('button', { name: /Busy conversation/ }).click()
+      await page.locator('#messages-title', { hasText: 'Busy conversation' }).waitFor()
+      await popup.waitFor({ state: 'detached' })
+      await control.getByText('1 of 2 on').waitFor()
+      await page.waitForTimeout(300)
+      assert.deepEqual([puts().length - count, puts().at(-1), puts(busy)], [1, { servers: [{ serverId: github, enabled: false }] }, []])
+      assert.equal(await control.textContent(), 'MCP 1 of 2 on', 'its answer is not taken for the conversation shown now')
+      await emitState(busy, { running: true })
+      await openSwitches(page)
+      await popup.getByText('Switching off takes effect at once, switching on with the agent’s next step.').waitFor()
+      // A server that never had a tool chosen here comes on with its tools.
+      await popup.getByRole('switch', { name: 'docs' }).click()
+      await popup.getByText('Not reachable · 1 tool · ~640 tokens').waitFor()
+      await page.keyboard.press('Escape')
+    })
+    await check('popup: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  sections.add(async () => {
+    const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width: 390, height: 844 }, navigation: chatNavigation, role: 'User', setup: fixture => {
+      withPerAccountServers(fixture)
+      Object.assign(fixture.servers.find(item => item.name === 'github'), { status: 'disabled', lastError: 'An Administrator switched MCP server \'github\' off for every account.' })
+    } })
+    await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
+    await emitState(chat)
+    const popup = page.getByRole('dialog', { name: 'MCP servers in this conversation' })
+    await check('popup on a phone: a sheet at the bottom with large lines; a server that is off for everyone stays off and one that needs a sign-in leads to it', async () => {
+      await openSwitches(page)
+      const box = await popup.boundingBox()
+      assert.deepEqual([box.x, box.width, Math.round(box.y + box.height)], [0, 390, 844])
+      assert.ok(await popup.locator('label').evaluateAll(rows => rows.every(row => row.getBoundingClientRect().height >= 43)), 'the lines are easy to touch')
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await popup.getByText('Switched off by an Administrator').waitFor()
+      const off = popup.getByRole('switch', { name: 'github' })
+      assert.deepEqual([await off.isChecked(), await off.isDisabled()], [false, true])
+      await shot('phone-390-chat-switches')
+      await popup.getByRole('button', { name: 'Enter it for tickets' }).click()
+      await page.locator('[data-view="account"]').getByRole('region', { name: 'Your MCP sign-ins' }).waitFor()
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   })
 
@@ -1384,7 +1531,7 @@ try {
       assert.deepEqual([await control.isVisible(), await page.locator('#conversation-model').isVisible()], [true, false])
     })
     await check('Sign in in the panel reads the server’s revision, opens the authorization page and waits for the result', async () => {
-      await control.click()
+      await openTools(page)
       await loaded(dialog)
       const row = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'linear' })
       await row.getByText('Sign-in required: Sign in to use this server’s tools.').waitFor()
@@ -1429,7 +1576,7 @@ try {
     await emitState(chat)
     const dialog = page.getByRole('dialog', { name: 'MCP tools' })
     await check('a User sees why each shared server is unavailable and how to retry its own connection, with no sign-in', async () => {
-      await page.locator('.conversation-mcp-button').click()
+      await openTools(page)
       await loaded(dialog)
       await dialog.getByText('Its tools cannot be called until an Administrator signs this server in; your selection here is kept.').first().waitFor()
       assert.equal(await dialog.getByRole('button', { name: /^Sign in/ }).count(), 0)
@@ -1450,7 +1597,7 @@ try {
     })
     await check('a removed server’s tools can be switched off but nothing of it switched on', async () => {
       Object.assign(state.servers.find(item => item.id === github), { removed: true, lastError: 'An Administrator removed MCP server \'github\'.' })
-      await page.locator('.conversation-mcp-button').click()
+      await openTools(page)
       await loaded(dialog)
       await dialog.getByText('An Administrator removed MCP server \'github\'. Its tools cannot be called.').waitFor()
       await dialog.getByRole('button', { name: 'Show github tools' }).click()
@@ -1467,14 +1614,14 @@ try {
       // The unchanged server switch is not sent, so the server does not read the change as switching it on.
       assert.deepEqual(state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/conversations/${chat}/mcp`).at(-1).body,
         { servers: [{ serverId: github, tools: [{ name: 'search_issues', enabled: false }] }] })
-      await page.locator('.conversation-mcp-button').click()
+      await openTools(page)
       await loaded(dialog)
       const githubSwitch = dialog.getByRole('switch', { name: 'github' })
       await githubSwitch.uncheck()
       assert.equal(await githubSwitch.isDisabled(), false, 'an unsaved switch-off can be undone')
       await dialog.getByRole('button', { name: 'Save' }).click()
       await dialog.waitFor({ state: 'detached' })
-      await page.locator('.conversation-mcp-button').click()
+      await openTools(page)
       await loaded(dialog)
       assert.equal(await dialog.getByRole('switch', { name: 'github' }).isDisabled(), true, 'a removed server that is off cannot be switched on')
       await page.keyboard.press('Escape')
@@ -1785,7 +1932,7 @@ try {
     await check(`${size}: the conversation names a server that needs the account’s own credential (a token here, so not “sign-in”), offers none of its tools and leads to Account`, async () => {
       await control.getByText('Needs your credential').waitFor()
       assert.equal(await control.getAttribute('title'), 'An enabled MCP server needs your own credential (Account → MCP servers)')
-      await control.click()
+      await openTools(page)
       await loaded(dialog)
       const row = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'tickets' })
       await row.locator('.status-chip', { hasText: 'Needs your credential' }).waitFor()
@@ -1962,7 +2109,7 @@ try {
       await emitState(chat)
       await check(`phone ${width}: the MCP control shares one row with the model button and the panel is a full-screen sheet`, async () => {
         const control = page.locator('.conversation-mcp-button')
-        await control.getByText('2 tools · ~3.1k tokens').waitFor()
+        await control.getByText('1 of 2 on').waitFor()
         // The header keeps to two rows on a phone, so that the messages get the height: the title, and these controls.
         const [toolbar, model, button] = await Promise.all(['.workspace-toolbar', '.conversation-settings-toggle', '.conversation-mcp-button']
           .map(selector => page.locator(`[data-view="chat"] .workspace-content > .workspace-header ${selector}`).boundingBox()))
@@ -1970,7 +2117,7 @@ try {
         assert.ok(model.height >= 40 && button.height >= 40 && button.width >= 80, 'both stay easy to touch')
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
         await shot(`phone-${width}-chat-header`)
-        await control.click()
+        await openTools(page)
         const dialog = page.getByRole('dialog', { name: 'MCP tools' })
         await loaded(dialog)
         await dialog.getByRole('button', { name: 'Show github tools' }).click()
@@ -2038,7 +2185,7 @@ try {
     await chatPage.page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
     await chatPage.emitState(chat)
     await check('forced colors: the panel has a system border and its server cards stay outlined', async () => {
-      await chatPage.page.locator('.conversation-mcp-button').click()
+      await openTools(chatPage.page)
       const dialog = chatPage.page.getByRole('dialog', { name: 'MCP tools' })
       await loaded(dialog)
       const canvasText = await chatPage.page.evaluate(() => { const probe = document.createElement('span'); probe.style.color = 'CanvasText'; document.body.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value })
@@ -2336,7 +2483,7 @@ try {
       await shot('desktop-chat-resource-links')
     })
     await check('M3 chat: the panel labels Harness’s resource tools', async () => {
-      await page.locator('.conversation-mcp-button').click()
+      await openTools(page)
       const panel = page.getByRole('dialog', { name: 'MCP tools' })
       await panel.getByRole('button', { name: 'Show github tools' }).click()
       const resourceTool = panel.getByRole('list', { name: 'github tools' }).getByRole('listitem').filter({ hasText: 'harness:read_resource' })
@@ -2351,18 +2498,17 @@ try {
     const { context, page, state } = await open({ navigation: chatNavigation, role, setup: value => { value.servers = [] } })
     await check(`${role}: the empty MCP selection offers configuration only to administrators`, async () => {
       await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
-      await page.locator('.conversation-mcp-button').click()
-      const dialog = page.getByRole('dialog', { name: 'MCP tools' })
-      await dialog.getByText(/No MCP servers are configured/).waitFor()
+      const dialog = await openSwitches(page)
+      await dialog.getByText(/No MCP servers are set up/).waitFor()
       if (role === 'Administrator') {
-        const settings = dialog.getByRole('link', { name: 'Open Settings → MCP servers' })
+        const settings = dialog.getByRole('link', { name: 'Add one in Settings → MCP servers' })
         assert.equal(await settings.getAttribute('href'), '#/settings/mcp')
         await settings.click()
         await dialog.waitFor({ state: 'detached' })
         await page.locator('[data-view="settings"] .workspace-content').getByRole('heading', { name: 'MCP servers', level: 3 }).waitFor()
         assert.equal(new URL(page.url()).hash, '#/settings/mcp')
       } else {
-        await dialog.getByText(/Ask an Administrator/).waitFor()
+        await dialog.getByText(/An Administrator can add one/).waitFor()
         assert.equal(await dialog.locator('a[href*="settings"]').count(), 0)
         assert.equal(state.requests.some(item => item.path.startsWith('/api/mcp/servers')), false)
       }
@@ -2375,7 +2521,7 @@ try {
     await check('header OAuth paste owns its flow through late poll failures and a held completion', async () => {
       await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
       await emitState(chat)
-      await page.locator('.conversation-mcp-button').click()
+      await openTools(page)
       const panel = page.getByRole('dialog', { name: 'MCP tools' })
       await loaded(panel)
       const row = panel.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'linear' })

@@ -3466,7 +3466,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 72;
+    internal const int SchemaVersion = 76;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3936,9 +3936,19 @@ internal sealed class DatabaseInitializer(
         // Schema 71: the checkpoints of a branched project conversation (ConversationBranchSchema.CheckpointsSql), after the coding tables.
         await using (var branchedCheckpoints = new NpgsqlCommand(ConversationBranchSchema.CheckpointsSql, connection, transaction))
             await branchedCheckpoints.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 73: a person's Stop ends one conversation's work and leaves its subagents (ConversationStop.SchemaSql), after the
+        // team functions of earlier steps, which it replaces.
+        await using (var conversationStop = new NpgsqlCommand(ConversationStop.SchemaSql, connection, transaction))
+            await conversationStop.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 76: a person's own order of the chats, the projects and a project's conversations (ListOrder.SchemaSql).
+        await using (var listOrder = new NpgsqlCommand(ListOrder.SchemaSql, connection, transaction))
+            await listOrder.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 75: providers used for several purposes (ProviderUsage.SchemaSql), before the import gives a row without the setting one.
+        await using (var providerPurposes = new NpgsqlCommand(ProviderUsage.SchemaSql, connection, transaction))
+            await providerPurposes.ExecuteNonQueryAsync(cancellationToken);
         await ProviderRegistryStore.ImportInstanceConfigurationAsync(connection, transaction, configuration, cancellationToken);
         await using (var version = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS harness_schema_version (

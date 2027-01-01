@@ -28,7 +28,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var catalog = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory)),
-            new VllmProviderAdapter(context, status, transport, embeddings)]);
+            new VllmProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory))]);
         return new EmbeddingSpaceGuard(InstanceScope.ConnectionString!, catalog,
             NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System)
         { OwnersPerPass = ownersPerPass };
@@ -62,12 +62,12 @@ public sealed partial class MemoryStorePostgreSqlTests
         return (reader.IsDBNull(0) ? null : reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetBoolean(2));
     }
 
-    private static async Task AssertFingerprintFormulasAgreeAsync(Guid owner)
+    private static async Task AssertFingerprintFormulasAgreeAsync(Guid owner, int generation = 1)
     {
         var configuration = PostgresTestSupport.Configuration(InstanceScope.ConnectionString!, "ignored", "Ignored");
         var provider = Assert.IsType<ProviderConfig>(
             await new ProviderRegistryStore(configuration).GetDefaultEmbeddingAsync(owner, CancellationToken.None));
-        Assert.True(provider.EmbeddingSpaceGeneration > 0);
+        Assert.Equal(generation, provider.EmbeddingSpaceGeneration);
         Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), (byte[])(await QueryAsync(
             "SELECT harness_embedding_profile_fingerprint(p) FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id IS NULL",
             owner))!);
@@ -217,6 +217,41 @@ public sealed partial class MemoryStorePostgreSqlTests
             Assert.Equal(4, (await fixture.ReadMemoryMetadataAsync(indexed)).Dimensions);
             Assert.Equal(4, (await fixture.ReadMemoryMetadataAsync(rejected)).Dimensions);
             Assert.Equal(2, (await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "after", 10, CancellationToken.None)).Count);
+        }
+
+        // Nobody types the dimensions: a default whose server could not be asked when it was saved is asked at the first use.
+        [PostgreSqlFact]
+        public async Task UnknownDimensionsAreFoundAtTheFirstUseAndTheWaitingSourcesAreIndexed()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            await QueryAsync("""
+                UPDATE providers p SET embedding_dimensions=NULL, configuration=p.configuration - 'embeddingDimensions'
+                FROM provider_defaults d WHERE d.owner_user_id IS NULL AND p.id=d.default_embedding_provider_id
+                """, fixture.OwnerA);
+            var down = true;
+            var embeddings = new EmbeddingHandler(_ => [0.5f, 0.5f]);
+            var handler = new DelegatingStub(async (request, token) => down
+                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : await embeddings.SendForTestAsync(request, token));
+            var store = fixture.Store(handler);
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "first alpha");
+            await store.EnqueueBackfillAsync(CancellationToken.None);
+            await fixture.PrioritizeJobsAsync(source);
+            await store.ProcessNextIndexJobAsync(CancellationToken.None);
+            Assert.False(await fixture.MemoryExistsAsync(source));
+
+            var guard = SpaceGuard(handler);
+            Assert.Equal(0, await guard.VerifyAsync(CancellationToken.None));
+            // Still unknown: asked again within a minute instead of after the usual interval.
+            Assert.InRange(guard.UntilDue, TimeSpan.Zero, EmbeddingSpaceGuard.MinimumRequestedInterval);
+
+            down = false;
+            Assert.Equal(0, await guard.VerifyAsync(CancellationToken.None, fixture.OwnerA));
+            Assert.Equal((0, 2, null), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+            await AssertFingerprintFormulasAgreeAsync(fixture.OwnerA, generation: 0);
+            await store.EnqueueBackfillAsync(CancellationToken.None);
+            await IndexAsync(fixture, store, source);
+            Assert.Equal(2, (await fixture.ReadMemoryMetadataAsync(source)).Dimensions);
+            Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None));
         }
 
         [PostgreSqlFact]

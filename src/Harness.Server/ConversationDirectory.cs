@@ -13,6 +13,8 @@ using System.Text.Json.Serialization;
 /// this page, another tab or device, a channel, a queued message's promotion, a timer or a scheduled result) as
 /// <c>activity</c> with the run's start, which is the conversation's <see cref="LastActivitySql"/> from then on, so
 /// every open page moves that conversation to the top of its list without rereading it.
+/// A change of a list's own order (<see cref="ListOrder"/>) goes the same way: <c>moved</c> with the row's new place, or
+/// <c>reordered</c> when the whole list has a new order.
 /// </summary>
 internal static class ConversationDirectory
 {
@@ -82,13 +84,17 @@ internal static class ConversationDirectory
 }
 
 /// <summary>One <c>conversations-changed</c> event: a conversation of <c>AgentId</c> was created, changed or deleted,
-/// a turn started in a conversation at <c>At</c> (<c>activity</c>: the conversation and the time, no agent), or
+/// a turn started in a conversation at <c>At</c> (<c>activity</c>: the conversation and the time, no agent), a row
+/// (<c>ItemId</c>) of <c>List</c> has a new place (<c>moved</c>), the whole <c>List</c> has a new order (<c>reordered</c>), or
 /// (<see cref="Resync"/>, no identifiers) changes may have been missed and the page rereads its list.</summary>
 internal sealed record ConversationDirectoryChange(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? AgentId,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ConversationId,
     string Change,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? List = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ItemId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? Position = null)
 {
     internal static readonly ConversationDirectoryChange Resync = new(null, null, "resync");
 }
@@ -114,6 +120,12 @@ internal sealed class ConversationDirectoryListener(
             broadcaster.NotifyConversationChanged(runOwner, new(null, active, "activity", at.ToUniversalTime()));
             return;
         }
+        if (notice is { Owner: var listOwner, List: { } list, Change: "reordered" or "moved" } && listOwner != Guid.Empty
+            && (notice.Change == "reordered" || notice is { Item: not null, Position: not null }))
+        {
+            broadcaster.NotifyConversationChanged(listOwner, new(null, null, notice.Change, List: list, ItemId: notice.Item, Position: notice.Position));
+            return;
+        }
         if (notice is not { Owner: var owner, Agent: var agent, Conversation: var conversation, Change: "created" or "changed" or "deleted" }
             || owner == Guid.Empty || agent == Guid.Empty || conversation == Guid.Empty)
         {
@@ -124,5 +136,6 @@ internal sealed class ConversationDirectoryListener(
         broadcaster.NotifyConversationChanged(owner, new(agent, conversation, notice.Change));
     }
 
-    private sealed record Notice(Guid Owner, Guid Agent, Guid Conversation, string Change, DateTimeOffset? At = null);
+    private sealed record Notice(Guid Owner, Guid Agent, Guid Conversation, string Change, DateTimeOffset? At = null,
+        string? List = null, Guid? Item = null, long? Position = null);
 }

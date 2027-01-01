@@ -69,7 +69,7 @@ public sealed class FeedbackCurationLiveTests(ITestOutputHelper output)
             var factory = new Factory(output);
             var discovery = new ThinkingControlDiscovery(factory);
             var context = new OpenAiCompatibleContextService(factory, discovery);
-            var catalog = new ProviderAdapterCatalog([new TensorFoldProviderAdapter(new(context, discovery), new(factory), new(factory, discovery))]);
+            var catalog = new ProviderAdapterCatalog([new TensorFoldProviderAdapter(new(context, discovery), new(factory), new(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))]);
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = cs }).Build();
             var store = new FeedbackCurationStore(configuration);
             var registry = new ProviderRegistryStore(configuration);

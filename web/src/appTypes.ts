@@ -304,6 +304,9 @@ export type Conversation = {
   lastActivityAt?: string | null
   /** When it was created, from the same reads; absent for a conversation that predates creation times. */
   createdAt?: string | null
+  /** Its place among the chats while they have the person's own order (listOrder.ts); null in a list read otherwise, and absent
+   * in every other answer. */
+  position?: number | null
   /** A multi-user conversation bound to a Cloak channel, which has channel chatter (channelChatter.ts). */
   channelChatter?: boolean
   /** The scheduled job whose conversation it is, from a read by ID: Cron shows it, never Chat. */
@@ -456,6 +459,19 @@ export type RegistryProviderStatus = {
     capability: { status: string; contextMaximum: number | null }
     compatibility: { status: string; detail: string | null }
   } | null
+  /** One tiny real request per purpose besides conversations, when an Administrator asks and the server is reachable. */
+  purposes: ProviderPurposeCheck[]
+}
+
+export type ProviderPurposeCheck = {
+  purpose: 'embedding' | 'reranking'
+  /** The model that was asked. */
+  model: string
+  /** `refused`: the server says it does not do this. `unavailable`: no answer now. */
+  status: 'ready' | 'refused' | 'unavailable'
+  detail: string | null
+  /** Embeddings only: the vector's length, also one found earlier. */
+  dimensions: number | null
 }
 
 export type Turn = { message: Message; run: Run }

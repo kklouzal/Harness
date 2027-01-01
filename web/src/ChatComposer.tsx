@@ -383,6 +383,8 @@ export const ChatComposer = memo(function ChatComposer({
         <span><button type="button" className="file-limits" aria-haspopup="dialog"
           onClick={() => setFileLimitsFor(selectedConversationId)}>File limits</button></span>
       </div>
+      {/* Each popup takes the focus of a press on its own text or space (tabIndex -1). Without that the press would focus the
+          page's main area around it, which looks here as if the focus had left by keyboard. */}
       <div className="composer-skill-attach" onBlur={(event) => {
         if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
           setDisplayOptionsFor(null)
@@ -403,7 +405,7 @@ export const ChatComposer = memo(function ChatComposer({
           onClick={() => { setSkillPickerFor(null); setDisplayOptionsFor(displayOptionsOpen ? null : selectedConversationId) }}
           title="Conversation display options" type="button"><Icon name="gear" /></button>
         {displayOptionsOpen && <div aria-label="Conversation display options" className="skill-picker composer-display-options"
-          id={displayOptionsId} ref={displayPanel} role="dialog" onKeyDown={(event) => {
+          id={displayOptionsId} ref={displayPanel} role="dialog" tabIndex={-1} onKeyDown={(event) => {
             if (event.key !== 'Escape') return
             event.preventDefault()
             event.stopPropagation()

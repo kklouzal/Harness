@@ -116,6 +116,12 @@ internal sealed record RunCancellationMutation(
 // Caller-specific authorization, response shaping, and notifications stay outside.
 internal static class RunCancellationPersistence
 {
+    /// <param name="suppressAutonomousWakes">Revokes the conversation's pending autonomous work too.</param>
+    /// <param name="teamGoesOn">
+    /// The run's subagents go on. With <paramref name="suppressAutonomousWakes"/> a person's Stop, after which the agent stays
+    /// quiet (<see cref="ConversationStop"/>); without it a message that interrupts the run and becomes the next turn.
+    /// Only in the conversation's own context: a scheduled job's occurrence has no next turn that could read their reports.
+    /// </param>
     internal static async Task<RunCancellationMutation?> CancelInTransactionAsync(
         Npgsql.NpgsqlConnection connection,
         Npgsql.NpgsqlTransaction transaction,
@@ -123,7 +129,8 @@ internal static class RunCancellationPersistence
         Guid runId,
         CancellationToken cancellationToken,
         bool suppressAutonomousWakes = false,
-        string? reason = null)
+        string? reason = null,
+        bool teamGoesOn = false)
     {
         const string cancelRunSql = """
             WITH active AS (
@@ -136,9 +143,11 @@ internal static class RunCancellationPersistence
                 SET status = 'cancelled',
                     completed_at = GREATEST(
                         clock_timestamp(), COALESCE(started_at, created_at)),
-                    error = @reason
+                    error = @reason,
+                    team_goes_on = @team_goes_on AND EXISTS (SELECT 1 FROM execution_scopes own_scope
+                        WHERE own_scope.id = runs.execution_scope_id AND own_scope.kind = 'ordinary')
                 FROM active WHERE runs.id = active.id
-                RETURNING runs.id, owner_user_id, conversation_id, started_at, execution_scope_id, waiting,
+                RETURNING runs.id, owner_user_id, conversation_id, started_at, execution_scope_id, waiting, team_goes_on,
                           provider_continuation_id IS NOT NULL AND provider_native_turn_id IS NULL AS native_turn_open
             ), reset_continuation AS (
                 -- The native thread a turn is in may hold any part of it until the provider confirms the stop; then
@@ -146,7 +155,9 @@ internal static class RunCancellationPersistence
                 UPDATE execution_scopes c
                 SET provider_continuation_id = CASE WHEN cancelled.native_turn_open THEN NULL ELSE c.provider_continuation_id END,
                     provider_continuation_fingerprint = CASE WHEN cancelled.native_turn_open THEN NULL ELSE c.provider_continuation_fingerprint END,
-                    autonomous_epoch = c.autonomous_epoch + CASE WHEN @suppress_wakes THEN 1 ELSE 0 END
+                    autonomous_epoch = c.autonomous_epoch + CASE WHEN @suppress_wakes THEN 1 ELSE 0 END,
+                    team_epoch = CASE WHEN @suppress_wakes AND cancelled.team_goes_on THEN COALESCE(c.team_epoch, c.autonomous_epoch) ELSE c.team_epoch END,
+                    stopped_at = CASE WHEN @suppress_wakes AND cancelled.team_goes_on THEN clock_timestamp() ELSE c.stopped_at END
                 FROM cancelled
                 WHERE c.id = cancelled.execution_scope_id
                   AND c.owner_user_id = cancelled.owner_user_id
@@ -180,6 +191,7 @@ internal static class RunCancellationPersistence
         {
             cancelRun.Parameters.AddWithValue("id", runId);
             cancelRun.Parameters.AddWithValue("suppress_wakes", suppressAutonomousWakes);
+            cancelRun.Parameters.AddWithValue("team_goes_on", teamGoesOn);
             // Why the run stopped, when nobody asked for that run to stop (a deleted skill); shown with the run.
             cancelRun.Parameters.AddWithValue("reason", NpgsqlTypes.NpgsqlDbType.Text, (object?)reason ?? DBNull.Value);
             cancelRun.Parameters.AddWithValue("owner_user_id", ownerUserId);

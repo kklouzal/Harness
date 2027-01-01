@@ -13,7 +13,7 @@ internal interface ICodexProviderReconciler
 internal sealed class CodexProviderReconciler(IConfiguration configuration) : ICodexProviderReconciler
 {
     internal const string ManagedProviderName = "Codex subscription";
-    internal const int ManagedProviderTimeoutSeconds = 120;
+    internal const int ManagedProviderTimeoutSeconds = 900;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 

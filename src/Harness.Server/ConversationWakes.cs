@@ -27,7 +27,7 @@ internal sealed record ConversationWakeCandidate(
     IReadOnlyList<ConversationWakeRecord> Wakes,
     Guid ExecutionScopeId,
     // The active run's snapshot, otherwise the conversation's provider now, as ProviderType.
-    ProviderUseFor ProviderUseFor = ProviderUseFor.Both,
+    ProviderUseFor ProviderUseFor = ProviderUsage.Unset,
     Guid? VoiceOriginRunId = null);
 
 internal sealed record ConversationWakeQueuedRun(
@@ -65,6 +65,8 @@ internal sealed class ConversationWakeStore(
     // Housekeeping stays durable for boundary delivery, not autonomous work.
     // Source authority survives completion and late job notification creation. A
     // stop advances the scope epoch; a later user turn cannot revive old wakes.
+    // What the subagents of a conversation send it stands longer: a person's Stop ends that conversation's own work
+    // only (ConversationStop, team_epoch).
     // Independent runtime housekeeping has no source run and remains passive.
     internal const string UnsuppressedWakeSql = """
         EXISTS (
@@ -76,7 +78,8 @@ internal sealed class ConversationWakeStore(
               AND (EXISTS (
                   SELECT 1 FROM runs wake_origin
                   WHERE wake_origin.execution_scope_id=wake_scope.id
-                    AND wake_origin.autonomous_epoch=wake_scope.autonomous_epoch
+                    AND wake_origin.autonomous_epoch >= CASE WHEN wake.kind IN ('subagent','team_notice')
+                        THEN COALESCE(wake_scope.team_epoch,wake_scope.autonomous_epoch) ELSE wake_scope.autonomous_epoch END
                     AND wake_origin.id = CASE wake.kind
                         WHEN 'timer' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
                         WHEN 'exec_job' THEN (SELECT job.originating_run_id FROM exec_jobs job
@@ -104,21 +107,20 @@ internal sealed class ConversationWakeStore(
                     AND (wake.kind <> 'goal' OR
         """ + "\n" + ConversationGoals.EventStandsSql + """
                     )
-                    -- A member's job notice stands while the activation that started the job does (a Stop of the root
-                    -- revokes the whole team); true for any other conversation's run.
+                    -- A member's job notice stands while the activation that started the job does; true for any other
+                    -- conversation's run.
                     AND (wake.kind <> 'exec_job' OR harness_activation_live(wake_origin.id)))
                   OR (wake.kind='runtime' AND wake_scope.kind='ordinary'
                       AND NOT EXISTS (SELECT 1 FROM runs WHERE id=wake.source_id))
-                  -- An agent message stands while the parent-side run that authorized it is in its scope's current
-                  -- epoch: a Stop of that scope revokes undelivered messages in both directions. Below the first level
-                  -- that run is itself an activation, which stands while the runs above it do (a Stop of the root
-                  -- revokes the whole team).
+                  -- An agent message stands while the team of the parent-side run that authorized it does: what ends that
+                  -- team revokes undelivered messages in both directions. Below the first level that run is itself an
+                  -- activation, which stands while the runs above it do.
                   OR (wake.kind='agent_message' AND EXISTS (
                       SELECT 1 FROM team_message_deliveries wake_delivery
                       JOIN runs wake_authority ON wake_authority.id=wake_delivery.authority_run_id
                       JOIN execution_scopes wake_authority_scope ON wake_authority_scope.id=wake_authority.execution_scope_id
                       WHERE wake_delivery.id=wake.source_id
-                        AND wake_authority.autonomous_epoch=wake_authority_scope.autonomous_epoch
+                        AND wake_authority.autonomous_epoch >= COALESCE(wake_authority_scope.team_epoch,wake_authority_scope.autonomous_epoch)
                         AND harness_activation_live(wake_authority.id))))
               -- Likewise a report to a member (a nested parent).
               AND (wake.kind <> 'subagent' OR harness_activation_live((SELECT report_task.parent_run_id FROM subagent_tasks report_task
@@ -127,7 +129,7 @@ internal sealed class ConversationWakeStore(
             SELECT 1 FROM runs voice_origin WHERE voice_origin.id=
         """ + EsphomeVoiceLineage.WakeOriginSql + """
 
-              AND (voice_origin.status='cancelled' OR NOT harness_esphome_voice_current(voice_origin.owner_user_id,
+              AND ((voice_origin.status='cancelled' AND NOT voice_origin.team_goes_on) OR NOT harness_esphome_voice_current(voice_origin.owner_user_id,
                   voice_origin.esphome_voice_device_id, voice_origin.esphome_voice_revision)))
         """;
     // A wake may start or steer a run. An idle subagent member is started only by an addressed message that wakes it, by
@@ -140,8 +142,9 @@ internal sealed class ConversationWakeStore(
     // only when it is a reminder, and is held while its agent waits in team wait: what ends the wait delivers it too. A job that
     // a restart interrupted wakes nobody, unless its command had moved to the background while a call waited for it
     // (ForegroundCommands), as that agent was told that the result arrives by itself, or a goal is active, whose follow-up
-    // waited for the job (ConversationGoals.FinishTurnAsync).
-    internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
+    // waited for the job (ConversationGoals.FinishTurnAsync). Nothing starts an agent that a person stopped but a message to it
+    // (ConversationStop.HeldWakeSql).
+    internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND NOT " + ConversationStop.HeldWakeSql + " AND " + """
         (NOT EXISTS (SELECT 1 FROM team_members wake_member
             WHERE wake_member.conversation_id=wake.conversation_id
               AND wake_member.owner_user_id=wake.owner_user_id)
@@ -183,11 +186,14 @@ internal sealed class ConversationWakeStore(
                      AND (held_wait.members IS NULL OR held_child.id=ANY(held_wait.members))
                      AND (EXISTS (SELECT 1 FROM subagent_tasks held_task
                               WHERE held_task.member_id=held_child.id AND held_task.reported_at IS NULL)
-                          OR EXISTS (SELECT 1 FROM conversation_wakes held_message
-                              JOIN team_message_deliveries held_delivery ON held_delivery.id=held_message.source_id
-                              WHERE held_message.conversation_id=held_child.conversation_id
-                                AND held_message.kind='agent_message' AND held_message.delivered_at IS NULL
-                                AND held_delivery.wake)
+                          -- SubagentStore.PendingWakeMessageSql: a message that a Stop holds starts nobody.
+                          OR EXISTS (SELECT 1 FROM conversation_wakes wake
+                              JOIN team_message_deliveries held_delivery ON held_delivery.id=wake.source_id
+                              WHERE wake.conversation_id=held_child.conversation_id
+                                AND wake.kind='agent_message' AND wake.delivered_at IS NULL
+                                AND held_delivery.wake AND NOT
+        """ + " " + ConversationStop.HeldWakeSql + """
+                              )
                           OR EXISTS (SELECT 1 FROM team_waits held_grandchildren
                               WHERE held_grandchildren.conversation_id=held_child.conversation_id AND held_grandchildren.on_children)))))
          OR (wake.kind = 'agent_message' AND EXISTS (
@@ -491,7 +497,7 @@ internal sealed class ConversationWakeStore(
             WITH active AS (
                 SELECT run.id, run.owner_user_id, run.conversation_id,
                        run.status, run.provider_type, run.execution_scope_id,
-                       run.channel_origin_event_id, run.provider_configuration->>'useFor' AS provider_use_for,
+                       run.channel_origin_event_id, (run.provider_configuration->'useFor')::text AS provider_use_for,
                        harness_esphome_run_origin(run.id,run.owner_user_id) AS voice_origin_run_id,
                        message.user_message_bytes
                 FROM runs run
@@ -547,7 +553,7 @@ internal sealed class ConversationWakeStore(
                    wake.kind, CASE WHEN octet_length(wake.content)<=@shown THEN wake.content ELSE '' END, wake.wake_at,
                    timer_source.run_id, active.user_message_bytes,
                    wake.channel_origin_event_id, wake.execution_scope_id,
-                   CASE WHEN active.id IS NULL THEN provider.configuration->>'useFor' ELSE active.provider_use_for END,
+                   CASE WHEN active.id IS NULL THEN (provider.configuration->'useFor')::text ELSE active.provider_use_for END,
                    candidate.voice_origin_run_id, octet_length(wake.content)::bigint, wake.part_ends
             FROM candidate
             INNER JOIN conversation_wakes wake
@@ -593,7 +599,7 @@ internal sealed class ConversationWakeStore(
         Guid conversationId = default;
         Guid executionScopeId = default;
         string? providerType = null;
-        var providerUseFor = ProviderUseFor.Both;
+        var providerUseFor = ProviderUsage.Unset;
         Guid? activeRunId = null;
         string? activeStatus = null;
         long? activeUserMessageBytes = null;
@@ -803,7 +809,7 @@ internal sealed class ConversationWakeStore(
         if (!await SubagentStore.AdmitActivationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken))
             return null;
         await using (var conversation = new NpgsqlCommand("""
-            SELECT provider.type, provider.configuration->>'useFor'
+            SELECT provider.type, (provider.configuration->'useFor')::text
             FROM conversations conversation
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
@@ -917,10 +923,58 @@ internal sealed class ConversationWakeStore(
         foreach (var wake in wakes) if (!LongWakes.IsLong(wake)) uncounted -= wake.Content.Length;
         var (taken, withheld, _) = LongWakes.Take(wakes, 0, new(() => uncounted, text => text.Length));
 
-        var runId = Guid.NewGuid();
         var member = await IsMemberAsync(connection, transaction, conversationId, cancellationToken);
         var content = BatchContent(taken, member,
             await LeadLinesAsync(connection, transaction, ownerUserId, conversationId, null, taken, member, cancellationToken));
+        if (await InsertRunAsync(connection, transaction, ownerUserId, conversationId, executionScopeId.Value, member, content, taken, withheld,
+                channelOriginEventId, voiceOriginRunId, cancellationToken) is not { } runId) return null;
+        await transaction.CommitAsync(cancellationToken);
+        // An outstanding activation keeps SubagentWorker on its active interval.
+        if (member) subagentWake?.Signal();
+        return new(runId, ownerUserId, conversationId);
+    }
+
+    /// <summary>
+    /// For a person's Stop of an idle subagent (<see cref="ConversationStop.StopIdleAsync"/>): queues the run that its undelivered
+    /// waking messages would start, whatever the limits on subagents at work say, as the caller stops it at once. The messages are
+    /// then part of its transcript, and its parent gets the usual report. Null when none would start it. The caller holds the team lock.
+    /// </summary>
+    internal static async Task<Guid?> QueuePendingMessagesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
+        Guid conversationId, CancellationToken cancellationToken)
+    {
+        var wakes = new List<ConversationWakeRecord>();
+        Guid scope;
+        await using (var pending = new NpgsqlCommand($"""
+            SELECT wake.id, wake.content, wake.wake_at, wake.execution_scope_id
+            FROM conversation_wakes wake JOIN team_message_deliveries delivery ON delivery.id=wake.source_id AND delivery.wake
+            WHERE wake.conversation_id=@conversation AND wake.owner_user_id=@owner AND wake.kind='agent_message' AND wake.delivered_at IS NULL
+              AND {UnsuppressedWakeSql} AND NOT {ConversationStop.HeldWakeSql}
+            ORDER BY wake.wake_at, wake.created_at, wake.id
+            FOR UPDATE OF wake
+            LIMIT @limit;
+            """, connection, transaction))
+        {
+            pending.Parameters.AddWithValue("conversation", conversationId);
+            pending.Parameters.AddWithValue("owner", ownerUserId);
+            pending.Parameters.AddWithValue("limit", MaximumBatchSize);
+            await using var reader = await pending.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            scope = reader.GetGuid(3);
+            do wakes.Add(new(reader.GetGuid(0), "agent_message", reader.GetString(1), reader.GetDateTime(2), null));
+            while (await reader.ReadAsync(cancellationToken));
+        }
+        var (taken, _, _) = LongWakes.Take(wakes, 0, WakeRoom.Unlimited);
+        return await InsertRunAsync(connection, transaction, ownerUserId, conversationId, scope, member: true, BatchContent(taken, member: true),
+            taken, [], null, null, cancellationToken);
+    }
+
+    // The queued run that takes these wakes, with its message and, for a subagent, its activation; null when none was queued.
+    private static async Task<Guid?> InsertRunAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
+        Guid conversationId, Guid scope, bool member, string content, IReadOnlyList<ConversationWakeRecord> taken,
+        IReadOnlyList<ConversationWakeRecord> withheld, Guid? channelOriginEventId, Guid? voiceOriginRunId, CancellationToken cancellationToken)
+    {
+        var runId = Guid.NewGuid();
+        ConversationWakeRecord[] wakes = [.. taken, .. withheld];
         await using (var queue = new NpgsqlCommand("""
             INSERT INTO runs (
                 id, owner_user_id, conversation_id, request_id, status,
@@ -974,7 +1028,7 @@ internal sealed class ConversationWakeStore(
             """, connection, transaction))
         {
             queue.Parameters.AddWithValue("run_id", runId);
-            queue.Parameters.AddWithValue("scope", executionScopeId.Value);
+            queue.Parameters.AddWithValue("scope", scope);
             queue.Parameters.AddWithValue("message_id", Guid.NewGuid());
             queue.Parameters.AddWithValue("owner_user_id", ownerUserId);
             queue.Parameters.AddWithValue("conversation_id", conversationId);
@@ -990,8 +1044,8 @@ internal sealed class ConversationWakeStore(
             queue.Parameters.Add("voice_origin_run_id", NpgsqlDbType.Uuid).Value =
                 (object?)voiceOriginRunId ?? DBNull.Value;
             var affected = await queue.ExecuteNonQueryAsync(cancellationToken);
-            if (affected != 2 + wakes.Count
-                && affected != 3 + wakes.Count)
+            if (affected != 2 + wakes.Length
+                && affected != 3 + wakes.Length)
                 return null;
         }
         if (member)
@@ -1012,14 +1066,12 @@ internal sealed class ConversationWakeStore(
             resumed.Parameters.AddWithValue("owner_user_id", ownerUserId);
             await resumed.ExecuteNonQueryAsync(cancellationToken);
         }
-        await transaction.CommitAsync(cancellationToken);
-        // An outstanding activation keeps SubagentWorker on its active interval.
-        if (member) subagentWake?.Signal();
-        return new(runId, ownerUserId, conversationId);
+        return runId;
     }
 
     /// <param name="passiveOnly">
-    /// Before the run's first request: only what starts no run by itself, and the long events this run was queued for.
+    /// Before the run's first request: only what starts no run by itself, the long events this run was queued for, and what a
+    /// Stop held for the agent's next turn (<see cref="ConversationStop.HeldForRunSql"/>).
     /// </param>
     /// <param name="room">How much of the long events may go (WakeRoom); null: every one a message can hold.</param>
     internal async Task<ConversationWakeBoundaryDelivery?> TryDeliverAtProviderBoundaryAsync(
@@ -1058,15 +1110,16 @@ internal sealed class ConversationWakeStore(
             FROM conversation_wakes wake
             LEFT JOIN tool_executions timer_source
               ON wake.kind='timer' AND timer_source.id=wake.source_id
-            CROSS JOIN LATERAL (SELECT {{BackgroundFiles.StoppedSql}} AS file) stopped
+            CROSS JOIN LATERAL (SELECT {{BackgroundFiles.StoppedSql}} AS file, {{ConversationStop.HeldForRunSql}} AS held) stopped
             WHERE wake.owner_user_id=@owner_user_id
               AND wake.conversation_id=@conversation_id
               AND wake.delivered_at IS NULL AND wake.wake_at <= @now
               AND NOT EXISTS (SELECT 1 FROM team_waits terminal_wait WHERE terminal_wait.run_id=@run_id)
-              AND wake.steering_run_id IS NULL
+              -- What a stopped run had reserved for a follow-up and not taken is this run's.
+              AND (wake.steering_run_id IS NULL OR (stopped.held AND wake.steering_run_id<>@run_id))
               AND wake.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
               AND (stopped.file OR {{UnsuppressedWakeSql}})
-              AND (NOT @passive_only OR wake.offered_run_id=@run_id OR NOT {{AutonomousWakeSql}})
+              AND (NOT @passive_only OR wake.offered_run_id=@run_id OR stopped.held OR NOT {{AutonomousWakeSql}})
               -- One part a turn: what a run took stays in its input, so a second part could not be compacted away for it.
               AND wake.part_run_id IS DISTINCT FROM @run_id
               -- Housekeeping without a channel event (a runtime notice with no source run, a cancelled timer's among them)
@@ -1077,7 +1130,7 @@ internal sealed class ConversationWakeStore(
                       harness_esphome_run_origin(@run_id,@owner_user_id))
                   OR (wake.kind='runtime' AND wake.channel_origin_event_id IS NULL
                       AND NOT EXISTS (SELECT 1 FROM runs housekeeping_source WHERE housekeeping_source.id=wake.source_id))
-                  OR stopped.file)
+                  OR stopped.file OR stopped.held)
               AND (wake.kind <> 'timer' OR timer_source.run_id IS DISTINCT FROM @run_id)
             ORDER BY wake.wake_at, wake.created_at, wake.id
             FOR UPDATE OF wake

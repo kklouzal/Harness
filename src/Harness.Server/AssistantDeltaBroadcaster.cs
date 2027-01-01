@@ -120,6 +120,13 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             hub.PublishToolCallStarted(runId, call);
     }
 
+    /// <summary>A piece of a call the provider is still writing (<see cref="LiveToolCalls"/>).</summary>
+    internal void PublishToolCallDelta(Guid ownerUserId, Guid conversationId, Guid runId, HarnessToolCallDelta delta)
+    {
+        if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
+            hub.PublishToolCallDelta(runId, delta);
+    }
+
     internal void AcknowledgeToolCallStarted(
         Guid ownerUserId,
         Guid conversationId,
@@ -169,12 +176,13 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     /// <summary>
     /// Ends the provider turn's transient stream. <paramref name="kept"/>: its text was saved as the run's output (a turn
     /// with tool calls, the output before a native tool call, a reply cut at the output limit); otherwise the turn is
-    /// retried, regenerated or rejected, and its text may be streamed again.
+    /// retried, regenerated or rejected, and its text may be streamed again. The calls it was writing end with it, unless
+    /// <paramref name="callsGoOn"/>: a native provider can still be writing the next call when one is recorded.
     /// </summary>
-    internal void ResetProviderTurn(Guid ownerUserId, Guid conversationId, Guid runId, bool kept = false)
+    internal void ResetProviderTurn(Guid ownerUserId, Guid conversationId, Guid runId, bool kept = false, bool callsGoOn = false)
     {
         if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
-            hub.ResetProviderTurn(runId);
+            hub.ResetProviderTurn(runId, kept, callsGoOn);
         SpeechTap?.TurnEnded(runId, kept);
     }
 
@@ -338,6 +346,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             ChannelReader<ToolCallStartedEvent> toolCalls,
             LatestEventStream<ProviderProgressEvent> providerProgress,
             LatestEventStream<ToolProgressEvent> toolProgress,
+            LiveToolCalls.Viewer liveToolCalls,
             ChannelReader<bool> durableStateChanges)
         {
             _hub = hub;
@@ -346,6 +355,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             ToolCalls = toolCalls;
             ProviderProgress = providerProgress;
             ToolProgress = toolProgress;
+            LiveToolCalls = liveToolCalls;
             DurableStateChanges = durableStateChanges;
         }
 
@@ -353,6 +363,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         internal ChannelReader<ToolCallStartedEvent> ToolCalls { get; }
         internal LatestEventStream<ProviderProgressEvent> ProviderProgress { get; }
         internal LatestEventStream<ToolProgressEvent> ToolProgress { get; }
+        internal LiveToolCalls.Viewer LiveToolCalls { get; }
         internal ChannelReader<bool> DurableStateChanges { get; }
         internal Guid[]? TakeChangedTools() => _hub.TakeChangedTools(_id);
         // The hub's current provider-turn boundary. A read item with an older boundary is
@@ -382,6 +393,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         private readonly StringBuilder _reasoningText = new();
         private readonly Dictionary<string, ToolCallStartedEvent> _toolCallStarts =
             new(StringComparer.Ordinal);
+        private readonly LiveToolCalls _liveToolCalls = new(key.ConversationId);
         private ProviderProgressEvent? _providerProgress;
         private int _textBytes;
         private int _reasoningTextBytes;
@@ -452,8 +464,9 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 });
                 var providerProgress = new LatestEventStream<ProviderProgressEvent>();
                 var toolProgress = new LatestEventStream<ToolProgressEvent>();
+                var liveToolCalls = _liveToolCalls.Watch();
                 _subscribers.Add(id, new Subscriber(
-                    channel, toolCalls, providerProgress, toolProgress, durableStateChanges, trackDurableToolChanges));
+                    channel, toolCalls, providerProgress, toolProgress, liveToolCalls, durableStateChanges, trackDurableToolChanges));
                 if (_runId is Guid runId)
                 {
                     channel.Writer.TryWrite(new DeltaEvent(
@@ -472,7 +485,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 }
                 return new Subscription(
                     this, id, channel.Reader, toolCalls.Reader,
-                    providerProgress, toolProgress, durableStateChanges.Reader);
+                    providerProgress, toolProgress, liveToolCalls, durableStateChanges.Reader);
             }
         }
 
@@ -528,12 +541,22 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             }
         }
 
+        internal void PublishToolCallDelta(Guid runId, HarnessToolCallDelta delta)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _runId != runId) return;
+                _liveToolCalls.Write(runId, delta);
+            }
+        }
+
         internal void AcknowledgeToolCallStarted(Guid runId, string providerCallId)
         {
             lock (_gate)
             {
                 if (_disposed || _runId != runId) return;
                 _toolCallStarts.Remove(providerCallId);
+                _liveToolCalls.End(providerCallId);
             }
         }
 
@@ -558,11 +581,12 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 return _subscribers.TryGetValue(id, out var subscriber) ? subscriber.TakeChangedTools() : null;
         }
 
-        internal void ResetProviderTurn(Guid runId)
+        internal void ResetProviderTurn(Guid runId, bool kept, bool callsGoOn)
         {
             lock (_gate)
             {
                 if (_disposed || _runId != runId) return;
+                if (!callsGoOn) _liveToolCalls.EndAll(kept);
                 var hadReasoning = _reasoningStarted;
                 _sequence = 0;
                 _reasoningSequence = 0;
@@ -645,6 +669,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             lock (_gate)
             {
                 if (_disposed || _runId != runId) return;
+                _liveToolCalls.EndAll(kept: false);
                 _boundary++;
                 DeltaEvent? reasoningCompletion = _reasoningStarted
                     ? new DeltaEvent(
@@ -736,6 +761,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                     subscriber.ToolCalls.Writer.TryComplete();
                     subscriber.ProviderProgress.Complete();
                     subscriber.ToolProgress.Complete();
+                    _liveToolCalls.Leave(subscriber.LiveToolCalls);
                     subscriber.DurableStateChanges.Writer.TryComplete();
                 }
             }
@@ -754,6 +780,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                     subscriber.ToolCalls.Writer.TryComplete();
                     subscriber.ProviderProgress.Complete();
                     subscriber.ToolProgress.Complete();
+                    _liveToolCalls.Leave(subscriber.LiveToolCalls);
                     subscriber.DurableStateChanges.Writer.TryComplete();
                 }
                 _subscribers.Clear();
@@ -773,6 +800,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             Channel<ToolCallStartedEvent> toolCalls,
             LatestEventStream<ProviderProgressEvent> providerProgress,
             LatestEventStream<ToolProgressEvent> toolProgress,
+            LiveToolCalls.Viewer liveToolCalls,
             Channel<bool> durableStateChanges,
             bool trackDurableToolChanges)
         {
@@ -780,6 +808,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             internal Channel<ToolCallStartedEvent> ToolCalls { get; } = toolCalls;
             internal LatestEventStream<ProviderProgressEvent> ProviderProgress { get; } = providerProgress;
             internal LatestEventStream<ToolProgressEvent> ToolProgress { get; } = toolProgress;
+            internal LiveToolCalls.Viewer LiveToolCalls { get; } = liveToolCalls;
             internal Channel<bool> DurableStateChanges { get; } = durableStateChanges;
             private HashSet<Guid>? _changedTools;
             private bool _unclassifiedChange;

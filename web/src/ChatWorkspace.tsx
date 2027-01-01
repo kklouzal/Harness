@@ -65,6 +65,10 @@ import {
 } from './conversationCreation.ts'
 import { awaitManualCompaction, manualCompactionNotice, manualCompactionPath } from './manualCompaction.ts'
 import { chatAfterDelete, listedChats } from './chatSelection.ts'
+import { CHATS_LIST, hasOwnOrder, PROJECTS_LIST, withMoves } from './listOrder.ts'
+import { useOpenProjects } from './projectFolds.ts'
+import { RailDivider } from './RailDivider.tsx'
+import { useListOrder } from './RailOrder.tsx'
 import { stampConversationActivity, type ConversationDirectoryView } from './conversationDirectory.ts'
 import type { ComposerSessionState, QueueEdit } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
@@ -114,7 +118,8 @@ import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { createLinkedReadCancellation } from './readCancellation.ts'
 import type { AttentionView } from './ConversationRail.tsx'
-import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
+import { attentionSummary } from './notifications.ts'
+import { isProviderProgress, workingActivity, type ProviderProgress } from './providerTelemetry.ts'
 import {
   RuntimeInspector,
   RuntimeInspectorBody,
@@ -142,7 +147,7 @@ import {
   type ProviderModelCatalog,
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
-import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
+import { AcknowledgedResponseError, ApiError, api, createRequestId, failureText, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
 import { JumpToLatest, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
@@ -150,6 +155,7 @@ import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { isMcpToolProgress, mcpPaths, mcpServerInUse, readMcpAttachResult, type McpConversationSelection, type McpElicitation } from './mcp.ts'
 import type { DeviceConfirmation } from './deviceProtections.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
+import { LiveToolCallContext, createLiveToolCallStore, isToolCallPiece } from './liveToolCalls.ts'
 import { AnswerClock } from './answerDeadline.ts'
 import type {
   Agent,
@@ -169,6 +175,7 @@ import type {
 import { editedTurnSkills, skillRefusalText, withSkill } from './skillChips.ts'
 import {
   acquireRequest,
+  applyToolCallPiece,
   applyToolCallStart,
   conversationSelectionMatches,
   decodeRunProviderMetrics,
@@ -188,6 +195,7 @@ import {
   reconcileToolExecutions,
   releaseRequest,
   RunProviderMetricsDecodeError,
+  settleToolCallStarts,
   transitionConversationLoad,
   type LiveToolCallStart,
   type RequestGuard,
@@ -198,6 +206,7 @@ import { waitingMessages, withoutWaiting, type LocalPendingSteering } from './pe
 import { QUEUE_ENTRY_GONE, applyQueueEdit, composeQueueList, sameServerQueue, serverQueuePath, serverQueuedAttachmentCount, withServerEntry, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
 import { ConversationFileDrop } from './ConversationFileDrop.tsx'
+import { MessageAttachingContext, type AttachableFile } from './attachableFile.ts'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
@@ -211,7 +220,7 @@ import { liveOrKeptPartial } from './providerWait.ts'
 import { useEscapeStop } from './escapeStop.ts'
 import { useTypeToMessage } from './typeToMessage.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
-import { ChatSetupNotice, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
+import { ChatSetupNotice, CONVERSATION_RAIL_ID, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { NewConversationDialog } from './NewConversationDialog.tsx'
 import type { ChatSetupNeed, ChatSetupTarget } from './chatSetup.ts'
 import { channelConversationNote, useChannelConversations } from './channelConversations.ts'
@@ -225,9 +234,10 @@ import type { CodingInspectorTab } from './CodingInspector.tsx'
 import { LazyView, splitView } from './ViewLoading.tsx'
 import { ConversationSubagentsField, useConversationSubagentNumber } from './SubagentNumberControls.tsx'
 import { SubagentList, SubagentReadOnlyNote, SubagentTranscript } from './SubagentViews.tsx'
+import { useStopAll } from './conversationStop.ts'
 import { PendingWakeNotice } from './PendingWakeNotice.tsx'
 import type { SubagentLinks } from './SubagentLink.tsx'
-import { decodeLinkedSubagents, mainStatus, subagentConversationTitle, type Subagent, type SubagentList as ListedSubagents } from './subagents.ts'
+import { decodeLinkedSubagents, isWorkingSubagent, mainStatus, stillWorkingText, subagentConversationTitle, type Subagent, type SubagentList as ListedSubagents } from './subagents.ts'
 import { Icon } from './icons.tsx'
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
@@ -272,6 +282,8 @@ export type ChatWorkspaceHandle = {
   projectsChangedElsewhere(projectIds: readonly string[] | null): void
   /** A turn started in a conversation of the project; `started` names it when that was just now. */
   projectActivity(projectId: string, at: string, started: string | null): void
+  /** The order of the projects, or of the conversations of the project with this ID, changed: one row's place, or (null) all. */
+  projectOrderChanged(list: string, placed: { id: string; position: number } | null): void
   /** A turn of the conversation ended, or its question still waits: its project's row is read again. */
   turnEnded(conversationId: string): void
   discardPendingAttachments(conversationId: string): void
@@ -348,6 +360,8 @@ type ChatWorkspaceProps = {
   administrator: boolean
   openSetup: (target: ChatSetupTarget) => void
   attention: AttentionView
+  /** The conversation that this tab showed last, before a reload. */
+  restoredConversationId: string | null
   agentMutations: RequestGuard
   ref?: Ref<ChatWorkspaceHandle>
 }
@@ -376,7 +390,7 @@ type ChatDialog =
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, directory: directoryView, selectedConversationId,
   loadingAgents, loadingConversations, openingConversation, providers, providersLoaded, providerPlugins, contextSettings, contextControlRevision, composerDrafts,
-  queuedTurnsByConversation, composerSession, editingQueuedTurn, agentsLoadFailed, setup, administrator, openSetup, attention, agentMutations, ref,
+  queuedTurnsByConversation, composerSession, editingQueuedTurn, agentsLoadFailed, setup, administrator, openSetup, attention, restoredConversationId, agentMutations, ref,
 }: ChatWorkspaceProps) {
   const {
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
@@ -385,8 +399,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     releaseAgentMutation, agentMutationsRef, selectView, openConversation, openProjectRules, openMemoryStatus,
   } = controls
   const { conversations } = directoryView
-  const shownChats = useMemo(() => listedChats(conversations, directoryView.reachesBackTo, selectedConversationId),
-    [conversations, directoryView.reachesBackTo, selectedConversationId])
+  const codingProjects = useCodingProjects(active)
+  const listOrder = useListOrder(directory, codingProjects)
+  const movedChats = listOrder.moves[CHATS_LIST]
+  const shownChats = useMemo(() => withMoves(listedChats(conversations, directoryView.reachesBackTo, selectedConversationId, directoryView.ownOrder),
+    movedChats, (conversation) => conversation.id), [conversations, directoryView.ownOrder, directoryView.reachesBackTo, movedChats, selectedConversationId])
   // Bindings are an Administrator's (the same role that gets openProjectRules); nobody else has channel conversations.
   const conversationListSignal = useMemo(() => shownChats.map((conversation) => conversation.id).sort().join(','), [shownChats])
   const channelConversations = useChannelConversations(active && openProjectRules !== null && directoryView.status !== 'loading', conversationListSignal, api)
@@ -420,7 +437,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     stagedOwnerRef.current = JSON.stringify([selectedAgentIdRef.current, selectedConversationIdRef.current])
     setStagedAttachmentState(next)
   }
-  const [uploadingAttachments, setUploadingAttachments] = useState(false)
+  const [uploadingFiles, setUploadingAttachments] = useState(false)
+  // The conversations that shown files are being attached to (attachShownFile), one entry per file.
+  const [attachingTo, setAttachingTo] = useState<readonly string[]>([])
+  const uploadingAttachments = uploadingFiles || attachingTo.includes(selectedConversationId ?? '')
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const [attachmentAdmissionError, setAttachmentAdmissionError] = useState<string | null>(null)
   const [pendingUploadView, setPendingUploadView] = useState<AttachmentUploadView | null>(null)
@@ -472,6 +492,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   // MCP tool progress (events), pending elicitations and device confirmations (snapshots) of the shown conversation; rows read them per tool.
   const [mcpLive] = useState(createMcpLiveStore)
+  // What the calls being written say so far (events); only their rows read it.
+  const [liveToolCalls] = useState(() => createLiveToolCallStore())
   const [pendingCards, setPendingCards] = useState<{ conversationId: string; elicitations: McpElicitation[]; deviceConfirmations: DeviceConfirmation[] } | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
@@ -727,11 +749,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const visibleProviderProgress = providerProgress?.runId === activeRun?.id
     ? providerProgress
     : null
-  const activeToolExecution = activeRun && toolExecutions.some((tool) =>
-    tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
-  const providerActivity = providerActivityText({ activeRun, providerProgress: visibleProviderProgress,
-    otherActivityVisible: visiblePartialReasoning !== null || visiblePartialAssistant !== null || visibleToolCallStarts.length > 0
-      || Boolean(activeToolExecution) || Boolean(pendingCompaction) || pausedRun !== null })
+  const toolsRunning = !activeRun ? 0 : toolExecutions.filter((tool) =>
+    tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running')).length
   // What this tab still holds itself (composerQueue.ts): sent from here, and kept across a reload.
   const localQueuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
@@ -808,7 +827,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     `${messages.length}:${toolExecutions.length}:${runs.length}:${activeRun?.id ?? ''}`, activeRun !== null)
   const inspection = selectedCoding && codingInspector.open && (codingInspector.tab === 'terminal' || codingInspector.tab === 'runtime')
     ? `${selectedConversationId}:${codingInspector.tab}` : null
-  const codingProjects = useCodingProjects(active)
   // Whether this installation can create branches is asked only by someone who has a project or starts one.
   const execution = useCodingExecution(active && (codingOpen || chatDialog?.kind === 'create-project'
     || codingProjects.projects?.status === 'loaded' && codingProjects.projects.value.length > 0), inspection)
@@ -1008,7 +1026,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     contextEstimate,
     editedQueuedTurn ? 'Edit queued message' : editedTurn ? 'Edit sent message' : 'New user message',
   )
-  const conciseLatestRunStatus = latestRun
+  // The subagents that work, also while the main agent is stopped: only Stop all reaches them.
+  const workingSubagents = listedSubagents?.items.filter(isWorkingSubagent).length ?? 0
+  const mainStopped = listedSubagents?.mainStopped === true
+  const conciseLatestRunStatus = !activeRun && mainStopped && workingSubagents > 0 ? stillWorkingText(workingSubagents) : latestRun
     ? conciseTerminalRunStatus(latestRun.status, latestRun.error)
     : null
   const failedQueuedTurn = localQueuedTurns[0]?.phase === 'failed' ? localQueuedTurns[0] : null
@@ -1300,6 +1321,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setListedPendingSteering(null)
     setServerQueue(EMPTY_SERVER_QUEUE)
     setToolCallStarts([])
+    liveToolCalls.clear()
     setProviderProgress(null)
     mcpLive.clearProgress()
     setPendingCards(null)
@@ -1455,7 +1477,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setServerQueue((current) => current.conversationId === conversationId && current.hold === (snapshot.queueHold ?? null)
         && sameServerQueue(current.entries, snapshot.queuedTurns ?? [])
         ? current : { conversationId, entries: snapshot.queuedTurns ?? [], hold: snapshot.queueHold ?? null })
-      setToolCallStarts((current) => reconcileToolCallStarts(
+      setToolCallStarts((current) => settleToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
       ))
       setProviderProgress((current) => current && snapshot.runs.some((run) =>
@@ -1602,6 +1624,20 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setProviderProgress((current) => current?.runId === parsed.runId ? null : current)
       setToolCallStarts((current) => applyToolCallStart(current, parsed))
     }
+    const consumeToolCallPiece = (event: Event) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse((event as MessageEvent).data)
+      } catch {
+        return
+      }
+      if (!isCurrentLifecycle() || !isToolCallPiece(parsed, conversationId)) return
+      // More text of a call changes only what its row reads from the store.
+      if (!liveToolCalls.apply(parsed)) return
+      const piece = parsed
+      setProviderProgress((current) => current?.runId === piece.runId ? null : current)
+      setToolCallStarts((current) => applyToolCallPiece(current, piece))
+    }
     const consumeProviderProgress = (event: Event) => {
       let parsed: unknown
       try {
@@ -1673,6 +1709,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         events.addEventListener('assistant-reset', (event) =>
           consumeDelta(event as MessageEvent, true))
         events.addEventListener('tool-call-started', consumeToolCallStart)
+        events.addEventListener('tool-call-delta', consumeToolCallPiece)
         events.addEventListener('provider-progress', consumeProviderProgress)
         events.addEventListener('tool-progress', consumeToolProgress)
       },
@@ -1688,6 +1725,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           requestHistoryReconciliation()
         if (isCurrentLifecycle()) {
           setToolCallStarts([])
+          liveToolCalls.clear()
           setProviderProgress(null)
           mcpLive.clearProgress()
         }
@@ -2381,8 +2419,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setStagedAttachments(next)
   }
 
-  /** MCP resources the server staged for this conversation's next turn (`…/mcp/resources/attach`), added like uploads. */
-  function stageMcpAttachments(conversationId: string, attachments: Attachment[]) {
+  /** Files the server staged for this conversation's next turn (`…/mcp/resources/attach`, `…/attachments/copy`), added like uploads. */
+  function addStagedAttachments(conversationId: string, attachments: Attachment[]) {
     // Another conversation's staged files are read with it when it is shown again.
     if (selectedConversationIdRef.current !== conversationId) return
     const current = stagedOwnerRef.current === currentAttachmentScope() ? stagedAttachmentsRef.current : []
@@ -2640,17 +2678,37 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (batch) void runAttachmentBatch(batch)
   }
 
+  function filesRefusedByEdit() {
+    if (editedQueuedTurn) return 'Finish or cancel queued-message editing before attaching files.'
+    // An edited message is sent as text only (turnEdit.ts): a file staged now would ride along with a later message.
+    return editedTurn ? 'An edited message is sent without files. Send or cancel the edit before attaching files.' : null
+  }
+
+  /** Attaches a file that the chat shows. The server has it and makes the copy, so nothing is uploaded. Resolves to why not. */
+  async function attachShownFile(file: AttachableFile): Promise<string | null> {
+    const conversationId = selectedConversationId
+    if (!conversationId) return 'Open a conversation to attach files.'
+    const editRefusal = filesRefusedByEdit()
+    if (editRefusal) return editRefusal
+    setAttachmentAdmissionError(null)
+    setAttachingTo(current => [...current, conversationId])
+    try {
+      addStagedAttachments(conversationId, [await api<Attachment>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments/copy`, jsonRequest(file))])
+      return null
+    } catch (reason) {
+      return failureText(reason, 'The file could not be attached.')
+    } finally {
+      setAttachingTo(current => { const own = current.indexOf(conversationId); return current.filter((_, index) => index !== own) })
+    }
+  }
+
   function uploadAttachments(files: Iterable<File> | null) {
     const conversationId = selectedConversationId
     const agentId = selectedAgentId
     if (!conversationId || !agentId || !files) return
-    if (editedQueuedTurn) {
-      setAttachmentAdmissionError('Finish or cancel queued-message editing before attaching files.')
-      return
-    }
-    // An edited message is sent as text only (turnEdit.ts): a file staged now would ride along with a later message.
-    if (editedTurn) {
-      setAttachmentAdmissionError('An edited message is sent without files. Send or cancel the edit before attaching files.')
+    const editRefusal = filesRefusedByEdit()
+    if (editRefusal) {
+      setAttachmentAdmissionError(editRefusal)
       return
     }
     if (pendingAttachmentBatchRef.current || attachmentUploadRef.current) {
@@ -3661,7 +3719,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   })
   const stableProjectActivity = useStableCallback((projectId: string, at: string, started: string | null) => {
     codingProjects.stampProject(projectId, at)
-    if (started) codingProjects.markWorking(projectId, started)
+    if (started) codingProjects.markWorking(projectId, started, at)
+  })
+  const stableProjectOrderChanged = useStableCallback((list: string, placed: { id: string; position: number } | null) => {
+    const rows = list === PROJECTS_LIST ? codingProjects.projects : codingProjects.conversations[list]
+    if (placed && rows?.status === 'loaded' && hasOwnOrder(rows.value)) codingProjects.placeRows(list, new Map([[placed.id, placed.position]]))
+    else stableProjectsChangedElsewhere(list === PROJECTS_LIST ? [] : [list])
   })
   const stableTurnEnded = useStableCallback((conversationId: string) => {
     // The selected conversation's row follows its live state (ProjectSection.tsx).
@@ -3697,7 +3760,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     focusComposerFor.current = null
     if (!active || selectedConversationId !== created) return
     const focused = document.activeElement
-    if (!focused || focused === document.body || focused.id === 'workspace' || focused.closest('.workspace-pane-switch, .conversation-start, .message-branch'))
+    if (!focused || focused === document.body || focused.id === 'workspace' || focused.closest('.workspace-pane-switch, .rail-new, .message-branch'))
       document.getElementById('message')?.focus()
   }, [active, contentRevision, selectedConversationId])
 
@@ -3713,6 +3776,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     listedCodingConversation: stableListedCodingConversation,
     projectsChangedElsewhere: stableProjectsChangedElsewhere,
     projectActivity: stableProjectActivity,
+    projectOrderChanged: stableProjectOrderChanged,
     turnEnded: stableTurnEnded,
     discardPendingAttachments: stableDiscardPendingAttachments,
     setContextEstimate: (value: null) => setContextEstimate(value),
@@ -3767,6 +3831,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [selectedConversationId, currentExecutionScopes, currentExecutionScopeRead])
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
   const stableUploadAttachments = useStableCallback(uploadAttachments)
+  const stableAttachShownFile = useStableCallback(attachShownFile)
+  const dropShownFile = useStableCallback((file: AttachableFile) => void attachShownFile(file).then(problem => { if (problem) setAttachmentAdmissionError(problem) }))
   const stableRemoveStagedAttachment = useStableCallback(removeStagedAttachment)
   const stableAttachSkill = useStableCallback((skill: SkillChip) => {
     if (selectedConversationId) setStagedSkills(selectedConversationId, withSkill(stagedSkills, skill))
@@ -3887,11 +3953,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       <ul>{codingNotice.details.map(path => <li key={path}><code>{path}</code></li>)}</ul></details>}
     <div className="coding-notice-actions"><button className="secondary-button" onClick={() => setCodingNotice(null)} type="button">Dismiss</button></div>
   </div> : null, [codingNotice])
-  const [expandedProjects, setExpandedProjects] = useState<ReadonlySet<string>>(() => new Set())
-  const projectSection = useMemo(() => ({ coding: codingProjects, execution, expanded: expandedProjects, newConversation: openNewCodingConversation,
+  const projectIds = useMemo(() => codingProjects.projects?.status === 'loaded' ? codingProjects.projects.value.map(project => project.id) : null, [codingProjects.projects])
+  const openProjects = useOpenProjects({ storage: viewPreferences, projectIds, conversationId: selectedConversationId, projectId: selectedCodingProjectId, restoredConversationId })
+  const projectSection = useMemo(() => ({ coding: codingProjects, execution, newConversation: openNewCodingConversation, open: openProjects,
     openConversation: openCodingConversation, openSettings: openProjectSettings, pressConversation: pressCodingConversation, revealProjectId: revealedProjectId, selected: codingRailSelected,
-    setExpanded: setExpandedProjects,
-  }), [codingProjects, codingRailSelected, execution, expandedProjects, openCodingConversation, openNewCodingConversation, openProjectSettings, pressCodingConversation, revealedProjectId])
+  }), [codingProjects, codingRailSelected, execution, openCodingConversation, openNewCodingConversation, openProjectSettings, openProjects, pressCodingConversation, revealedProjectId])
   const showOlderChats = useCallback(() => { void directory.loadOlder() }, [directory])
   const codingRuntime = useMemo(() => <RuntimeInspectorBody
     cancellingJobId={cancellingExecJobId}
@@ -3910,7 +3976,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   />, [cancellingExecJobId, execJobDetail, execJobDetailLoading, execJobError, shownJobNotice, interactiveSessions, selectedConversationId,
     selectedExecJobId, stableCancelExecJob, stableSettleExecJob, visibleExecJobs])
   // Subagents (docs/execution.md "Subagents"): Main's entry is this conversation's latest run.
-  const mainSubagentStatus = mainStatus(latestRun, activeRun, listedSubagents?.items ?? [])
+  const mainSubagentStatus = mainStatus(latestRun, activeRun, listedSubagents?.items ?? [], mainStopped)
+  const working = workingActivity({ activeRun, providerProgress: visibleProviderProgress, thinking: visiblePartialReasoning !== null,
+    callsWritten: visibleToolCallStarts.length, toolsRunning,
+    waitsForSubagents: mainSubagentStatus === 'waiting',
+    shownElsewhere: Boolean(pendingCompaction) || pausedRun !== null
+      || (visiblePartialAssistant !== null && visibleToolCallStarts.length === 0 && toolsRunning === 0) })
   const mainSubagentRate = latestRun?.providerMetrics?.derivedOutputTokensPerSecond ?? null
   const subagentMain = useMemo(() => ({ status: mainSubagentStatus, rate: mainSubagentRate }), [mainSubagentRate, mainSubagentStatus])
   const teamListShown = Boolean(listedSubagents || shownSubagent || teamViewOpen)
@@ -3947,7 +4018,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // The task ledger is no team report: its handles open a subagent and offer nothing else.
   const taskLedgerLinks = useMemo((): SubagentLinks | null => subagentLinks && { ...subagentLinks, showTeam: null }, [subagentLinks])
   const currentMcpSelection = mcpSelection?.conversationId === selectedConversationId && !shownSubagent ? mcpSelection.selection : null
-  const stableStageMcpAttachments = useStableCallback(stageMcpAttachments)
+  const stableStageMcpAttachments = useStableCallback(addStagedAttachments)
   // The transcript's "Attach" on MCP resource links: servers still in this conversation's selection only.
   const mcpResourceLinks = useMemo((): McpResourceLinkActions | null => {
     if (!currentMcpSelection || !selectedConversationId) return null
@@ -3961,6 +4032,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       },
     }
   }, [currentMcpSelection, selectedConversationId, stableStageMcpAttachments])
+  // A shown subagent takes no messages: its files go to the message for the main agent, which is out of sight then.
+  const messageAttaching = useMemo(() => ({ attach: stableAttachShownFile, done: shownSubagent === null ? 'Attached' : 'Attached for the main agent' }),
+    [shownSubagent === null, stableAttachShownFile])
   const settingsProject = chatDialog?.kind === 'settings' && codingProjects.projects?.status === 'loaded'
     ? codingProjects.projects.value.find(project => project.id === chatDialog.projectId) ?? null : null
 
@@ -3995,6 +4069,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setCancellingRunId(null)
     }
   }
+
+  const { stopAll, stoppingAll } = useStopAll(selectedConversationId, (conversationId, reason) => {
+    if (selectedConversationIdRef.current === conversationId)
+      setChannelError('mutation', reason instanceof Error ? reason.message : 'The agents could not be stopped.', { conversationId })
+  })
+  const stopNamesMain = shownSubagent !== null || workingSubagents > 0
 
   useTypeToMessage(active)
   const stopShownSubagent = useRef<(() => void) | null>(null)
@@ -4051,7 +4131,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         onClick={startNewConversation} type="button">New chat</button>}
       selectionEmpty={!selectedConversation && !loadingConversations && !loadingAgents && !openingConversation}
       view="chat"
-      rail={<ConversationRail
+      rail={<><ConversationRail
         administrator={administrator}
         agents={agents}
         agentsLoadFailed={agentsLoadFailed}
@@ -4069,12 +4149,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         openMemoryStatus={openMemoryStatus}
         openMessageHit={openMessageHit}
         openSetup={openSetup}
+        order={listOrder}
         pressConversation={pressConversation}
         projects={projectSection}
         selectedConversationId={selectedConversationId}
         setup={setup}
         showOlder={showOlderChats}
-      />}
+      />
+      <RailDivider railId={CONVERSATION_RAIL_ID} waiting={attentionSummary(attention.page).label} /></>}
     >
       <WorkspaceContent labelledBy="messages-title">
         <WorkspaceHeader
@@ -4105,6 +4187,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <div aria-label="Conversation settings" className="conversation-settings" data-open={conversationSettingsOpen || undefined}
               id="conversation-settings" onKeyDown={(event) => { if (event.key === 'Escape' && conversationSettingsOpen) { event.stopPropagation(); closeConversationSettings() } }}
               // Tabbing out of the sheet closes it: it is not modal, and nothing behind it should take focus while it is open.
+              // A press on its own text or space focuses the sheet itself, not the page behind it.
+              tabIndex={conversationSettingsOpen ? -1 : undefined}
               onBlur={(event) => { if (conversationSettingsOpen && event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setConversationSettingsOpen(false) }}
               ref={conversationSettingsRef} role={conversationSettingsOpen ? 'dialog' : 'group'}>
             <div className="conversation-settings-heading"><strong>Conversation settings</strong>
@@ -4181,11 +4265,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <McpConversationControl active={active} conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
               contextTokens={contextEstimateIdentity?.conversationId === selectedConversationId ? contextEstimate?.currentPromptTokens ?? null : null}
               onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
-            {activeRun && <button className="run-button" disabled={cancellingRunId !== null} onClick={cancelRun} type="button"
+            {activeRun && <button className={stopNamesMain ? 'run-button names-main' : 'run-button'} disabled={cancellingRunId !== null} onClick={cancelRun} type="button"
               aria-describedby={listedQueuedTurns.length > 0 && !shownSubagent ? 'queue-explanation' : undefined}
               aria-keyshortcuts={shownSubagent ? undefined : 'Escape'}
-              title={`Stop ${shownSubagent ? 'the main run' : 'this response (Esc or /stop)'}. The next queued message follows.`}>
-              {cancellingRunId === activeRun.id ? 'Stopping…' : shownSubagent ? 'Stop main' : <>Stop<kbd aria-hidden="true" className="stop-key">Esc</kbd></>}
+              title={`Stop ${stopNamesMain ? 'only the main agent' : 'this response'}${shownSubagent ? '' : ' (Esc or /stop)'}.${workingSubagents > 0 ? ' Its subagents go on working.' : ''} The next queued message follows.`}>
+              {cancellingRunId === activeRun.id ? 'Stopping…' : <>{stopNamesMain ? 'Stop main' : 'Stop'}{!shownSubagent && <kbd aria-hidden="true" className="stop-key">Esc</kbd>}</>}
             </button>}
           </>) : undefined}
         />
@@ -4233,10 +4317,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         )}
         {selectedConversation && !shownSubagent && !activeRun && latestRun && <PendingWakeNotice
           key={`${selectedConversation.id}:${latestRun.id}:${latestRun.status}`} conversationId={selectedConversation.id} />}
-        {shownSubagent ? <SubagentTranscript active={active} assistantName={shownSubagent.name ?? shownSubagent.title} back={showMain}
+        <MessageAttachingContext value={messageAttaching}>{shownSubagent ? <SubagentTranscript active={active} assistantName={shownSubagent.name ?? shownSubagent.title} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} stopRef={stopShownSubagent} />
-        : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider value={backgroundCommands}><div
+        : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><LiveToolCallContext.Provider value={liveToolCalls}><BackgroundCommandContext.Provider value={backgroundCommands}><div
           className="messages"
           ref={chatHistory.scrollerRef}
         >
@@ -4306,7 +4390,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               partialReasoning={visiblePartialReasoning}
               pausedRun={pausedRun}
               pendingCompaction={pendingCompaction}
-              providerActivity={providerActivity}
+              providerActivity={working?.text ?? null}
+              workingScene={working?.scene ?? null}
               sending={shownSentTurn}
               serverClockOffset={serverClockOffset}
               stepwise={stepwiseRun}
@@ -4317,7 +4402,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </div>
         </div>
         <JumpToLatest following={chatHistory.following} jump={chatHistory.jumpToLatest} />
-        </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock>}
+        </BackgroundCommandContext.Provider></LiveToolCallContext.Provider></McpLiveContext.Provider></AnswerClock>}</MessageAttachingContext>
         {!shownSubagent && <>
         {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p className="conversation-context-loading" id="conversation-context-status" role="status">{loadingMessages && transcriptRows.length > 0 ? 'Checking for newer messages…' : 'Loading conversation contexts…'}</p>}
         {selectedConversation && currentExecutionScopeRead?.error && <p id="conversation-context-status" role="status">
@@ -4415,7 +4500,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           uploadingAttachments={uploadingAttachments}
         />}
         {selectedConversation && (listedSubagents || shownSubagent || teamViewOpen) && <SubagentList main={subagentMain}
-          open={showSubagents} setOpen={setShowSubagents} select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
+          open={showSubagents} setOpen={setShowSubagents} select={selectSubagent} stopAll={stopAll} stoppingAll={stoppingAll} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
           setTeamOpen={setTeamOpen} teamConversationId={selectedConversation.id} teamOpen={teamViewOpen} teamRefreshKey={teamMessagesRefreshKey} teamTokens={listedSubagents?.teamTokens ?? null} truncated={listedSubagents?.truncated ?? false} />}
         {pendingUploadView && <section className="attachment-controls" aria-label="Pending file uploads" tabIndex={0}
           style={{ minWidth: 0, maxHeight: '45dvh', overflow: 'auto', flexShrink: 0 }}>
@@ -4465,7 +4550,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         <ConversationFileDrop blocked={!selectedConversation ? 'Open a conversation to attach files'
           : shownSubagent ? 'Files go to the main agent. Select Main to attach them.'
           : editedQueuedTurn || editedTurn ? 'Finish or cancel your edit before attaching files' : null}
-          onFiles={stableUploadAttachments} onRefused={setAttachmentAdmissionError} />
+          onFiles={stableUploadAttachments} onRefused={setAttachmentAdmissionError} onShownFile={dropShownFile} />
       </WorkspaceContent>
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
         <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector
@@ -4537,6 +4622,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         return (result, summary) => {
           codingProjects.upsertProject(result.project)
           setRevealedProjectId(result.project.id)
+          openProjects.open(result.project.id)
           setCodingNotice(result.worktreeError ? { tone: 'warning', details: result.omittedFiles,
             text: `${summary} Its worktree is not ready: ${result.worktreeError} Harness retries before the next turn.` }
             : { tone: 'success', text: summary, details: result.omittedFiles })

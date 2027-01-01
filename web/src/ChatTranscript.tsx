@@ -2,10 +2,11 @@ import { memo, useEffect, useMemo, useState } from 'react'
 import { ContextInjectionCard, ContextInputSpanCard } from './ContextInjectionCards.tsx'
 import { injectionsStatusText, placeInjections, type ContextInjectionState } from './contextInjections.ts'
 import { COMPOSER_MAX_LENGTH } from './appState.ts'
-import type { ConversationCompaction, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
+import type { Attachment, ConversationCompaction, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import type { CompactionText } from './compactionText.ts'
+import { AttachToMessage, useAttachableDrag } from './attachableFile.ts'
 import { MessageBody } from './messageBody.ts'
 import { MessageSkills } from './MessageSkills.tsx'
 import { messageUsageLabel } from './messageUsage.ts'
@@ -233,6 +234,32 @@ function BranchButton({ message, onBranch }: { message: Message; onBranch: (mess
       : 'Go on from just before this message in a new conversation, with its text ready to change. This one stays as it is.'}>{branching ? 'Branching…' : 'Branch'}</button>
 }
 
+/** A message's file. Its picture, its name and its Download link can be dragged into the message box. */
+function MessageFile({ attachment }: { attachment: Attachment }) {
+  const file = { attachmentId: attachment.id }
+  const drag = useAttachableDrag(file)
+  return <li>
+    <div className="attachment-item-main">
+      <AttachmentInlineMedia attachment={attachment} />
+      <span>
+        <strong {...drag}>{attachment.fileName}</strong>
+        <small>{attachmentKindLabel(attachment.kind)} · {attachment.mediaType ?? 'type unknown'} · {compactByteCount(attachment.byteLength)} · {attachment.workspacePath}</small>
+      </span>
+    </div>
+    <span className="message-file-actions">
+      <AttachToMessage className="link-button" file={file} name={attachment.fileName} />
+      <a
+        aria-label={`Download ${attachment.fileName}`}
+        download={attachment.fileName}
+        href={sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/content`)}
+        {...drag}
+      >
+        Download
+      </a>
+    </span>
+  </li>
+}
+
 /**
  * One durable message. SSE snapshots replace message objects with equal
  * decoded copies, so equality is by rendered value rather than identity; an
@@ -284,24 +311,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
       {message.role === 'user' && <MessageSkills skills={message.skills} />}
       {attachments.length > 0 && (
         <ul className="message-attachments" aria-label="Message files">
-          {attachments.map((attachment) => (
-            <li key={attachment.id}>
-              <div className="attachment-item-main">
-                <AttachmentInlineMedia attachment={attachment} />
-                <span>
-                  <strong>{attachment.fileName}</strong>
-                  <small>{attachmentKindLabel(attachment.kind)} · {attachment.mediaType ?? 'type unknown'} · {compactByteCount(attachment.byteLength)} · {attachment.workspacePath}</small>
-                </span>
-              </div>
-              <a
-                aria-label={`Download ${attachment.fileName}`}
-                download={attachment.fileName}
-                href={sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/content`)}
-              >
-                Download
-              </a>
-            </li>
-          ))}
+          {attachments.map((attachment) => <MessageFile attachment={attachment} key={attachment.id} />)}
         </ul>
       )}
     </article>

@@ -1,4 +1,4 @@
-import { conversationActivityTime, orderConversationsByActivity } from './conversationCreation.ts'
+import { inListOrder, listPlace } from './listOrder.ts'
 
 // Chat has one conversation list. What a conversation is decides where it is listed and how it opens: a chat in Chats,
 // a coding conversation (it has a project) under its project, a subagent's inside its parent and a scheduled job's in
@@ -12,23 +12,27 @@ export type ListedConversation = {
   cronJobId?: string | null
   lastActivityAt?: string | null
   createdAt?: string | null
+  /** Its place in the person's own order of the chats (listOrder.ts). */
+  position?: number | null
 }
 
 export function conversationKind(conversation: Pick<ListedConversation, 'projectId' | 'parentConversationId' | 'cronJobId'>): 'chat' | 'coding' | 'subagent' | 'scheduled' {
   return conversation.parentConversationId ? 'subagent' : conversation.cronJobId ? 'scheduled' : conversation.projectId ? 'coding' : 'chat'
 }
 
-/** Whether a chat lies within the loaded pages, which reach back to `reachesBackTo` (null: every chat is loaded). */
-export const withinLoadedPages = (conversation: ListedConversation, reachesBackTo: number | null): boolean =>
-  reachesBackTo === null || (conversationActivityTime(conversation) ?? Number.NEGATIVE_INFINITY) >= reachesBackTo
+/** Whether a chat lies within the loaded pages, which reach back to the place `reachesBackTo` (null: every chat is loaded). */
+export const withinLoadedPages = (conversation: ListedConversation, reachesBackTo: number | null, ownOrder = false): boolean =>
+  reachesBackTo === null || (listPlace(conversation, ownOrder) ?? Number.NEGATIVE_INFINITY) >= reachesBackTo
 
 /**
- * The Chats section: every held chat within the loaded pages, newest activity first, and the open chat wherever it is.
+ * The Chats section: every held chat within the loaded pages, newest activity first or in the person's own order
+ * (listOrder.ts), and the open chat wherever it is.
  * An older chat that is held only because it was opened or has a draft is not shown between chats that are not loaded.
  */
-export function listedChats<T extends ListedConversation>(conversations: readonly T[], reachesBackTo: number | null, openConversationId: string | null): T[] {
-  return orderConversationsByActivity(conversations.filter((conversation) => conversationKind(conversation) === 'chat'
-    && (conversation.id === openConversationId || withinLoadedPages(conversation, reachesBackTo))))
+export function listedChats<T extends ListedConversation>(conversations: readonly T[], reachesBackTo: number | null, openConversationId: string | null,
+  ownOrder = false): T[] {
+  return inListOrder(conversations.filter((conversation) => conversationKind(conversation) === 'chat'
+    && (conversation.id === openConversationId || withinLoadedPages(conversation, reachesBackTo, ownOrder))), ownOrder, (conversation) => conversation.id)
 }
 
 /** A subagent child is shown only inside its parent: navigating to it (a link or a notification) opens the parent with

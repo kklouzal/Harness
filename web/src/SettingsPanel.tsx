@@ -36,11 +36,17 @@ import {
   type ProviderCredentialKind,
   type ProviderRecord,
   fixedProviderModels,
+  providerEmbeddingChange,
+  providerEmbeddingRebuild,
+  providerModelFor,
+  providerPurposeModelFields,
+  providerPurposeNotes,
 } from './providerRegistry.ts'
 import { CredentialHeaderRows, StoredCredentialActions } from './CredentialFields.tsx'
 import { MAX_CREDENTIAL_TOKEN } from './httpCredential.ts'
 import { providerModelLabel } from './providerSelection.ts'
 import { providerDeletionBlocker, providerDeletionConsequences } from './providerDeletion.ts'
+import { timeoutReading } from './providerTimeout.ts'
 import { reservePercentage } from './runtimeSettings.ts'
 import type { HttpsCompanionStatus, HttpsTrustStatus } from './appTypes.ts'
 import { rootCertificatePath, transitionRootGeneration, trustPhaseLabels } from './httpsAutomation.ts'
@@ -305,6 +311,7 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
     setProviderForm, setProviderModelCatalog, visibleProviderFormErrors } = settings
   const { primary, advanced } = providerFormFieldGroups(providerFormPlugin)
   const discovers = providerSupports(providerFormPlugin, 'modelCatalog')
+  const embeddingRebuild = providerEmbeddingRebuild(providerForm, settings.editingProvider, providerFormPlugin)
   // An opaque identity, not a retained copy of the form or a closure over its secrets.
   const version = useMemo(() => Symbol(), [settings.editingProvider, providerForm, providerPlugins])
   const [review, setReview] = useState<{ version: symbol; baseUrl: string | null; model: string } | null>(null)
@@ -362,10 +369,12 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
           : <label>Model<div className="provider-model-control">{providerModelCatalog?.availability === 'available' && providerModelCatalog.models.length > 0 ? <select aria-describedby="provider-model-help" aria-label="Model" disabled={providerMutation !== null} id="provider-model" required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })}>{providerModelCatalog.models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}</select> : <input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.model ? 'provider-model-help provider-model-error' : 'provider-model-help'} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />}{discovers && <button className="secondary-button" disabled={providerMutation !== null || providerModelCatalogLoading} onClick={discoverProviderModels} type="button">{providerModelCatalogLoading ? 'Discovering…' : 'Discover models'}</button>}</div><small id="provider-model-help">{discovers
             ? 'Enter the connection settings, then Discover models to choose from what the server offers. You can also type the model name.'
             : 'The model name this server expects in its requests. This type cannot list its models.'}</small>{providerDiscoveryConnectionStatus && <small className={providerDiscoveryConnectionStatus === 'reachable' ? 'provider-discovery-success' : 'field-error'}>{providerDiscoveryConnectionStatus === 'reachable' ? 'Connection verified.' : 'Model catalog loaded, but the provider health check was unavailable.'}</small>}{selectedProviderFormModel && <small className="provider-model-metadata">{selectedProviderFormModel.contextMaximum ? `Context window: ${selectedProviderFormModel.contextMaximum.toLocaleString()} tokens.` : 'Context window was not advertised.'}{selectedProviderFormModel.supportedReasoningEfforts?.length ? ` Reasoning: ${selectedProviderFormModel.supportedReasoningEfforts.join(', ')}.` : ''}</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>}
-        <label>Timeout (seconds)<input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.requestTimeoutSeconds ? 'provider-timeout-help provider-timeout-error' : 'provider-timeout-help'} aria-invalid={Boolean(visibleProviderFormErrors.requestTimeoutSeconds)} id="provider-timeout" min="1" max={MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS} required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} /><small id="provider-timeout-help">1–{MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS}. A streamed reply fails after this long without any data; every other request (summaries, embeddings, speech, images, audio) must finish within it, queueing included.</small>{visibleProviderFormErrors.requestTimeoutSeconds && <small className="field-error" id="provider-timeout-error">{visibleProviderFormErrors.requestTimeoutSeconds}</small>}</label>
+        {providerPurposeModelFields(providerFormPlugin, providerForm.configuration).map((field) => <ProviderPurposeModelField field={field} key={field.key} settings={settings} />)}
+        <label>Timeout (seconds)<input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.requestTimeoutSeconds ? 'provider-timeout-help provider-timeout-error' : 'provider-timeout-help'} aria-invalid={Boolean(visibleProviderFormErrors.requestTimeoutSeconds)} id="provider-timeout" min="1" max={MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS} required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} /><small id="provider-timeout-help">{timeoutReading(providerForm.requestTimeoutSeconds)}How long the server may send nothing, not how long a reply may take: any sign of life starts the time again. Requests without a stream (summaries, embeddings, speech, images, audio) must finish within it, queueing included. At most {MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS.toLocaleString()} (24 hours).</small>{visibleProviderFormErrors.requestTimeoutSeconds && <small className="field-error" id="provider-timeout-error">{visibleProviderFormErrors.requestTimeoutSeconds}</small>}</label>
       </div>
       {advanced.length > 0 && <ProviderAdvancedFields fields={advanced} key={`${providerFormMode}:${settings.editingProvider?.id ?? ''}:${providerForm.type}`} settings={settings} />}
       <label className="provider-checkbox"><input disabled={providerMutation !== null} checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
+      {embeddingRebuild && <p className="provider-network-warning" role="status">{embeddingRebuild}</p>}
       <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{settings.providerFormSaving ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
     </form>
   </>
@@ -381,16 +390,24 @@ function ProviderConfigurationField({ settings, field }: { settings: SettingsCon
   const error = visibleProviderFormErrors.configuration?.[field.key]
   const described = [field.helpText ? `${id}-help` : null, error ? `${id}-error` : null].filter(Boolean).join(' ') || undefined
   const value = providerForm.configuration[field.key]
-  const set = (next: string | boolean) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: next } })
+  const set = (next: string | boolean | string[]) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: next } })
   // A connection setting makes a discovered catalog stale; the Use for choice does not.
   const setConnection = (next: string | boolean) => { set(next); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }
   const notes = <>
     {field.helpText && <small id={`${id}-help`}>{field.helpText}</small>}
     {error && <small className="field-error" id={`${id}-error`}>{error}</small>}
   </>
-  if (field.kind === 'choice') return <label>{field.label}<select disabled={providerMutation !== null} aria-describedby={described}
-    aria-invalid={Boolean(error)} aria-label={field.label} id={id} value={typeof value === 'string' ? value : ''} onChange={(event) => set(event.target.value)}>
-    {(field.options ?? []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>{notes}</label>
+  if (field.kind === 'choices') {
+    const options = field.options ?? []
+    const chosen = Array.isArray(value) ? value : []
+    return <fieldset aria-describedby={described} className="provider-use-for" disabled={providerMutation !== null} id={id} tabIndex={-1}>
+      <legend>{field.label}</legend>
+      <div>{options.map((option) => <label className="provider-checkbox" key={option.value}>
+        <input aria-invalid={Boolean(error)} checked={chosen.includes(option.value)} type="checkbox" onChange={(event) =>
+          set(options.map((item) => item.value).filter((item) => item === option.value ? event.target.checked : chosen.includes(item)))} /> {option.label}</label>)}</div>
+      {notes}
+    </fieldset>
+  }
   if (field.kind === 'boolean') return <div className="provider-boolean-field">
     <label className="provider-checkbox"><input disabled={providerMutation !== null} aria-describedby={described} aria-label={field.label}
       checked={value === true} id={id} onChange={(event) => setConnection(event.target.checked)} type="checkbox" /> {field.label}</label>{notes}</div>
@@ -399,6 +416,31 @@ function ProviderConfigurationField({ settings, field }: { settings: SettingsCon
     max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined}
     min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'}
     value={typeof value === 'string' ? value : ''} onChange={(event) => setConnection(event.target.value)} />{notes}</label>
+}
+
+/** The model of one purpose, when it is not the main model: typed, or chosen from the catalog Discover models read. */
+function ProviderPurposeModelField({ settings, field }: { settings: SettingsController; field: ProviderFormField }) {
+  const { providerForm, providerModelCatalog, providerMutation, setProviderForm, visibleProviderFormErrors } = settings
+  const id = `provider-configuration-${field.key}`
+  const error = visibleProviderFormErrors.configuration?.[field.key]
+  const stored = providerForm.configuration[field.key]
+  const value = typeof stored === 'string' ? stored : ''
+  const models = providerModelCatalog?.availability === 'available' ? providerModelCatalog.models : []
+  const control = {
+    'aria-describedby': error ? `${id}-help ${id}-error` : `${id}-help`, 'aria-invalid': Boolean(error), 'aria-label': field.label,
+    disabled: providerMutation !== null, id, value,
+    onChange: (event: { target: { value: string } }) =>
+      setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } }),
+  }
+  return <label>{field.label}{models.length > 0
+    ? <select {...control}>
+      <option value="">Same as Model</option>
+      {value && !models.some((model) => model.id === value) && <option value={value}>{value}</option>}
+      {models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}
+    </select>
+    : <input {...control} maxLength={field.maximumLength ?? undefined} placeholder="Same as Model" />}
+    <small id={`${id}-help`}>{field.helpText}</small>
+    {error && <small className="field-error" id={`${id}-error`}>{error}</small>}</label>
 }
 
 /** The optional fields of a type, collapsed until one is set: most providers need none of them. An invalid one opens them. */
@@ -536,6 +578,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
   const roleBadges = providerDefaultRoleBadges(provider)
   const outage = settings.providerOutages.find((item) => item.providerId === provider.id) ?? null
   const liveStatus = registryProviderStatus ? registryProviderStatusText(registryProviderStatus, providerServesConversations(provider.useFor)) : null
+  const embeddingChange = providerEmbeddingChange(provider)
   return (
   <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
     <WorkspaceSurfaceHeader
@@ -559,7 +602,13 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       {hasHealth && !registryStatusLoading && liveStatus && <span>{liveStatus.summary}</span>}
       {hasHealth && !registryStatusLoading && !liveStatus && <span>Could not be checked. Use Refresh status to try again.</span>}
       {hasHealth && !registryStatusLoading && liveStatus?.detail && <span className="provider-live-status-detail">{liveStatus.detail}</span>}
+      {!registryStatusLoading && providerPurposeNotes(provider, registryProviderStatus).map((note) =>
+        <span className={`provider-live-status-detail${note.problem ? ' provider-purpose-problem' : ''}`} key={note.purpose}>
+          {note.problem ? <><strong>{note.text}.</strong> {note.detail}</> : note.text}</span>)}
     </div>
+    {embeddingChange && <p className="provider-network-warning" role="note">
+      <strong>Since {formatDateTime(provider.embeddingSpaceChangedAt!)}.</strong> {embeddingChange}
+    </p>}
     <div className="provider-detail-actions">
       {hasHealth && <button aria-label={`Refresh status for ${provider.name}`} disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
       {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('chat', provider.id), 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
@@ -572,7 +621,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       {supportsMemoryCurator && (provider.isDefaultMemoryCurator
         ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('memory-curator'), 'DELETE', 'clear-memory-curator', 'Memory curation now follows its fallback chain.')} type="button">Use curator fallback</button>
         : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('memory-curator', provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>)}
-      {supportsEmbeddings && <button disabled={!provider.enabled || (plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions') && provider.embeddingDimensions === null) || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('embedding', provider.id), 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
+      {supportsEmbeddings && <button disabled={!provider.enabled || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('embedding', provider.id), 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
       {supportsSpeechToText && (provider.isDefaultSpeechToText
         ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('speech-to-text'), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button>
         : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('speech-to-text', provider.id), 'PUT', `default-speech-to-text:${provider.id}`, 'Default speech-to-text provider saved.')} type="button">Set STT default</button>)}
@@ -675,7 +724,7 @@ function ProviderRolesCard({ settings }: { settings: SettingsController }) {
                 {blocked || definition.clearable ? empty.label : eligible.length ? 'Choose a provider' : 'No eligible provider'}
               </option>}
               {invalid && <option disabled value={current.id}>{current.name} ({current.enabled ? 'ineligible' : 'disabled'})</option>}
-              {eligible.map(provider => <option key={provider.id} value={provider.id}>{provider.name} · {fixedProviderModels[provider.type]?.summary ?? provider.model}{definition.role === 'feedback-curation' && provider.leavesNetwork ? ' (outside your network)' : ''}</option>)}
+              {eligible.map(provider => <option key={provider.id} value={provider.id}>{provider.name} · {fixedProviderModels[provider.type]?.summary ?? providerModelFor(provider, plugin(provider), definition.purpose)}{definition.role === 'feedback-curation' && provider.leavesNetwork ? ' (outside your network)' : ''}</option>)}
             </select>
             {(note || outside) && <small className={outside || invalid || !current && empty.warning ? 'provider-role-warning' : undefined} id={`${id}-note`}>
               {note}

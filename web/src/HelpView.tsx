@@ -137,7 +137,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Send your first message</h4>
             <ol>
               <li>Open <strong>Chat</strong>. On a phone, use the menu beside the Harness logo.</li>
-              <li>Select <strong>New conversation</strong>, choose an agent and select <strong>Start chat</strong>. With one agent the chat starts at once.</li>
+              <li>Select <strong>New</strong> beside <strong>Chats</strong>, choose an agent and select <strong>Start chat</strong>. With one agent the chat starts at once.</li>
               <li>Type your message and select <strong>Send</strong> or press <kbd>Enter</kbd>.</li>
             </ol>
             <h4>Find a view or conversation</h4>
@@ -165,26 +165,36 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-chat">
             <WorkspaceSurfaceHeader title="Chat" description="Each conversation keeps its own provider, model, thinking level and number of subagents." />
             <h4>Start or find a conversation</h4>
-            <p><strong>Conversations</strong> lists everything in one place. <strong>Projects</strong> holds your coding conversations, each under its project. <strong>Chats</strong> holds the chats with all your agents, the latest first, with the agent’s name under the title. Select a conversation to open it. <strong>Show older</strong> lists earlier chats.</p>
-            <p><strong>New conversation</strong> asks which agent to talk with. The one you used last is already chosen, so <kbd>Enter</kbd> starts the chat. Your first message becomes the title unless you type one. On a phone, <strong>New chat</strong> above the messages does the same. Use <strong>Manage selected</strong> to rename or delete the open conversation.</p>
+            <p>The list on the left holds everything in one place. <strong>Projects</strong> holds your coding conversations, each under its project. <strong>Chats</strong> holds the chats with all your agents, the latest first, with the agent’s name under the title. Select a conversation to open it. <strong>Show older</strong> lists earlier chats.</p>
+            <p><strong>New</strong> beside <strong>Chats</strong> asks which agent to talk with. The one you used last is already chosen, so <kbd>Enter</kbd> starts the chat. Your first message becomes the title unless you type one. On a phone, <strong>New chat</strong> above the messages does the same. Use <strong>Manage selected</strong> to rename or delete the open conversation.</p>
             <p>The search box looks through titles, agent names and messages. A message result briefly highlights the matching message. <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
-            <p>A conversation moves to the top when a turn starts, even from another tab, device or channel. A badge marks conversations linked to Cloak. Messages you type here stay out of that channel.</p>
+            <p>A conversation moves to the top when a turn starts, even from another tab, device or channel, unless you gave the list your own order. A badge marks conversations linked to Cloak. Messages you type here stay out of that channel.</p>
+            <h4>Arrange the list</h4>
+            <ul>
+              <li>Drag a chat, a project or a project’s conversation to where you want it. On a touchscreen, hold it for a moment first. With the keyboard, focus it and press <kbd>Alt</kbd>+<kbd>↑</kbd> or <kbd>Alt</kbd>+<kbd>↓</kbd>.</li>
+              <li>Your order is the same on all your devices. New chats and projects come in at the top. <strong>Sort by latest activity</strong>, at the right of the heading, goes back to the automatic order.</li>
+              <li>Harness remembers which projects you opened and closed in this browser.</li>
+              <li>Drag the line between the list and the conversation to change the list’s width, or focus the line and use the arrow keys. Double-click it for the usual width. Drag it all the way to the left to close the list. The handle that stays opens it again, and shows a dot when an agent waits for you.</li>
+            </ul>
             <h4>Write and edit</h4>
             <ul>
               <li>Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line. Choose <strong>Attach files</strong>, drop files anywhere on the conversation, or paste a file into the box.</li>
+              <li>To send a picture, video, clip or file that is already in the chat again, drag it into the message box, or choose <strong>Attach</strong> beside or below it. The files of a subagent go to your message for the main agent.</li>
               <li>Click a picture or video to see it large. <strong>Actual size</strong> shows every pixel of a big picture. Press <kbd>Esc</kbd> or click beside the picture to close.</li>
               <li><strong>Copy</strong> copies a message’s Markdown source. Each code block has its own copy button.</li>
               <li><strong>Edit</strong> puts a message back in the box. Sending the edit hides the original message and everything after it, then continues from there.</li>
             </ul>
-            <p>Use the controls beside the title for the provider, model and thinking level. Where there is no room for them, choose the button with the model’s name: it opens all of them. If the list fails to load, choose <strong>Reload models</strong>. <strong>MCP</strong> selects the tool servers available to this conversation. You can filter by tool name inside a server. Clear the filter to select all tools or none.</p>
+            <p>Use the controls beside the title for the provider, model and thinking level. Where there is no room for them, choose the button with the model’s name: it opens all of them. If the list fails to load, choose <strong>Reload models</strong>.</p>
+            <p><strong>MCP</strong> shows how many tool servers are on in this conversation and opens a switch for each. A switch acts at once and only here. After a change the model reads the conversation again once, which costs tokens. <strong>Choose single tools</strong> opens the tools of each server. You can filter them by name there. Clear the filter to select all tools or none.</p>
             <p>You can change <strong>MCP</strong> at any time, also while the agent or its subagents work. A tool you switch off stops at once: a call already sent completes, and the next one is refused. A tool you switch on reaches the agent at its next step. With Codex and Claude Code it comes with the next turn, and a running subagent gets it with its next task. A server that an Administrator switched off is shown as off; what you chose for it is kept.</p>
+            <p>While the agent works, a small cat beside its name shows what it is doing: reading, thinking, using a tool or waiting for subagents. If your device is set to reduce motion, the cat holds still and new text appears without fading in.</p>
             <h4>Send another message while the agent works</h4>
             <ul>
               <li><strong>Queue</strong> adds a separate turn. You can edit or delete a waiting message until it is sent.</li>
               <li><strong>Steer</strong> gives the first waiting message to the running agent at its next step. A command, picture or video that has taken 5 seconds moves to the background, so the agent does not make you wait for it. Until the agent has the message, it stands at the end of the chat as waiting, and <strong>Take back</strong> returns it to the queue. Afterwards it stays in the chat where the agent got it. Messages with files always wait for their own turn.</li>
               <li><strong>Run in background</strong> appears on a command, picture or video that takes a while. The agent goes on without waiting for it and gets the result when it ends. The agent can also start such work in the background itself, or end its turn until the result is there. A picture or video made in the background comes with the agent’s next reply.</li>
               <li>With Claude Code, <strong>Interrupt</strong> stops the work and sends that message as the next turn.</li>
-              <li><strong>Stop</strong> or <kbd>Esc</kbd> ends the current run. What the agent did and wrote so far stays in the conversation, and it goes on from there after your next message. The next queued message follows. When viewing a subagent, <kbd>Esc</kbd> and <strong>Stop subagent</strong> stop only that subagent. <strong>Stop main</strong> stops the parent run.</li>
+              <li><strong>Stop</strong> or <kbd>Esc</kbd> ends the current run. What the agent did and wrote so far stays in the conversation, and it goes on from there after your next message. The next queued message follows. Only the agent on the screen stops: its subagents go on. When viewing a subagent, <kbd>Esc</kbd> and <strong>Stop subagent</strong> stop only that subagent, and <strong>Stop main</strong> stops only the main agent. <strong>Stop all</strong> in the list of subagents stops everybody.</li>
             </ul>
             <p>Up to 20 messages per conversation wait on the server, in order, across tabs and devices. They still run if you close the page. Additional messages wait in this tab for room.</p>
             <p>Editing a queued message keeps its place in line. If it changes in another tab, select <strong>Review the current message</strong> to compare it with your text. <strong>Use text as draft</strong> keeps your text without sending it or moving the queued files and skills. <strong>Cancel edit</strong> leaves the queue alone.</p>
@@ -197,7 +207,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>To give the conversation more room, choose the arrow at the top right of the conversation: it puts the provider, model, thinking, subagents, node and MCP controls away and brings them back. <strong>Stop</strong> stays, and so does <strong>MCP</strong> while a server needs your attention. After a reply, <strong>Usage</strong> at the end of the line at the message box does the same for token counts and speeds; on a phone they are away until you ask for them. This browser remembers both choices.</p>
             <p>Open the gear beside <strong>Skills</strong> to change what you see.</p>
             <ul>
-              <li><strong>Expand Tools</strong> opens tool groups, which start collapsed.</li>
+              <li><strong>Expand Tools</strong> opens tool groups, which start collapsed. Where the provider sends it, a tool call appears while the agent still writes it; open it to follow the command or file.</li>
               <li><strong>Expand Reasoning</strong> shows the model’s thinking.</li>
               <li><strong>Show Injections</strong> shows remembered facts, status and instructions Harness added to the prompt.</li>
             </ul>
@@ -211,7 +221,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <WorkspaceSurfaceHeader title="Slash commands" description="Type / at the start of a message; a menu lists what this conversation offers. The same commands work from a Cloak channel." />
             <dl className="help-flag-list">
               <div><dt><code>/new</code></dt><dd>Starts a new conversation with the same agent, provider, model, thinking level and number of subagents. The old one is kept.</dd></div>
-              <div><dt><code>/stop</code>, <code>/cancel</code></dt><dd>Cancels the queued or running response. With nothing running, stops pending follow-ups such as timers.</dd></div>
+              <div><dt><code>/stop</code>, <code>/cancel</code></dt><dd>Cancels the queued or running response. With nothing running, stops pending follow-ups such as timers. Subagents go on; <code>/stop all</code> stops them too.</dd></div>
               <div><dt><code>/model [id]</code></dt><dd>Lists the provider’s models, or selects one by its exact ID.</dd></div>
               <div><dt><code>/think [level|default]</code></dt><dd>Lists or sets the thinking level of the current model.</dd></div>
               <div><dt><code>/status</code></dt><dd>The conversation’s provider, model, thinking level and whether anything is running.</dd></div>
@@ -236,7 +246,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-coding">
             <WorkspaceSurfaceHeader title="Coding" description="Work with an agent on a Git repository managed by Harness." />
             <h4>Choose a project and branch</h4>
-            <p>In Chat, select <strong>New project</strong>. Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Open the project under <strong>Projects</strong> and select <strong>New conversation</strong> there. Each coding conversation has its own branch and working folder.</p>
+            <p>In Chat, select <strong>New</strong> beside <strong>Projects</strong>. Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Open the project under <strong>Projects</strong> and select <strong>New conversation</strong> there. Each coding conversation has its own branch and working folder.</p>
             <p>Coding works on a one-machine installation (k3s) and on Kubernetes clusters. A server that runs with Docker Compose has no execution environments, so it offers Chat only.</p>
             <p>The bar above the messages shows the branch and its state. Use <strong>Plan</strong> to read and propose changes without editing files. Switch to <strong>Build</strong> to carry them out. Harness commits file changes to the conversation’s branch when a turn finishes.</p>
             <p>The project’s files, commands and git stay on Harness. To let the agent use one of your computers as well, for its screen, its files or a test there, choose it under <strong>Device</strong> above the messages. In Plan mode the agent can only look at a device: it cannot run commands, change files or use the mouse and keyboard there.</p>
@@ -261,7 +271,8 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>In a coding conversation, the main agent leads. It splits larger work into parts, gives them to subagents, then checks and combines the results. It makes small changes itself. In a chat, the agent decides when a subagent helps.</p>
             <p>Each member’s row shows its state and token use. Open it to read the transcript, then choose <strong>Back to Main</strong> to return. Only the main conversation takes your messages. <strong>Team messages</strong> shows what members sent each other.</p>
             <p>Choose <strong>Subagents</strong> above the rows to close the list and give the messages its room. One line stays: it says how many members work, wait and are done, and keeps a button for a member that failed. This browser remembers your choice.</p>
-            <p><strong>Stop subagent</strong> stops that member’s current run. The main agent learns that you stopped it and may resume it later. An ended row shows who stopped it or which time or token limit it reached.</p>
+            <p><strong>Stop subagent</strong> stops that member only. Subagents it started go on. The agent that gave it the work learns that you stopped it and may continue it later. An ended row shows who stopped it or which time or token limit it reached.</p>
+            <p><strong>Stop main</strong> stops the main agent and leaves its subagents at work. The main agent then waits for you: it reads their reports with your next message. <strong>Stop all</strong>, or <code>/stop all</code>, stops the main agent and every subagent that still works.</p>
             <p><strong>You decide how many work at the same time.</strong> Set the number of subagents for an agent in <strong>Agents</strong>, or for one conversation in its <strong>Subagents</strong> field at the top. <strong>Automatic</strong> lets the agent decide. With <strong>None</strong> it does all the work itself. A number from 1 to 32 is the most that may be at work at once, counting subagents of subagents. You can change it while the agent works: subagents already at work go on, and the agent reads the new number with your next message.</p>
             <p>The <strong>turn budget</strong> covers the whole team. Once it runs out, all members stop and no others start. As many subagents work at once as the provider serves; the others wait for a place. Administrators set limits in Settings → Runtime → Subagents. Ended members retire after the configured inactivity period (one hour by default). Each row shows when, and Harness keeps the transcript.</p>
           </section>
@@ -418,9 +429,11 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Set up a new Harness</h4>
             <ol>
               <li>Choose <strong>Add provider</strong> in Settings → Providers. Connections also offers it on a new installation. <strong>Discover models</strong> lists models the server offers.</li>
+              <li>Under <strong>Use for</strong>, tick everything this llama.cpp, vLLM or TensorFold server should do: conversations, embeddings for memory search, and reranking for active memory. A server with several models can use its own model for each. Harness finds out the embedding dimensions itself, and the provider’s live status shows whether the server really does what you ticked.</li>
               <li>Harness uses the first chat-capable provider for new conversations. To change it, open <strong>Connections → Default providers</strong>. You can also assign providers for compaction, memory, embeddings, speech and other tasks.</li>
               <li>Harness runs as many conversations and subagents at once as the provider says it serves. If it does not say, or you may use only part of it, set <strong>Requests at once</strong> on the provider. After a provider limits its rate, Harness sends less until it accepts more.</li>
-              <li>Open <strong>Chat</strong> and select <strong>New conversation</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
+              <li>A provider’s <strong>Timeout</strong> is how long it may send nothing, at most 24 hours. A long reply is not cut off while the model writes. Raise it for a server that is silent while it reads a long prompt or writes a tool call.</li>
+              <li>Open <strong>Chat</strong> and select <strong>New</strong> beside <strong>Chats</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
             </ol>
             <p>Only administrators can add shared providers. Other users can ask an administrator or connect their own Codex or Claude Code subscription in Account.</p>
             <h4>Manage accounts</h4>
@@ -457,7 +470,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
 
           <section className={workspaceClasses.surface} id="provider-setup">
             <WorkspaceSurfaceHeader title="Provider setup contract" description="Harness probes capabilities, but server launch policy still controls what is available." />
-            <p>Serve the OpenAI-compatible API at the Base URL configured in Settings. The model catalog, health endpoint, exact tokenizer/template endpoint, chat completions, and any embedding endpoint you select must be reachable from Harness.</p>
+            <p>Serve the OpenAI-compatible API at the Base URL configured in Settings. The model catalog, health endpoint, exact tokenizer/template endpoint, chat completions, and any embedding or reranking endpoint you select must be reachable from Harness.</p>
             <p>Set the runtime context limit to the capacity that the server can actually sustain. Harness uses provider metadata for admission and compaction; a larger advertised value cannot create KV capacity.</p>
             <p>Tool and reasoning parsers are model-specific. An incorrect parser can return HTTP success while producing unusable tool calls or reasoning blocks.</p>
           </section>

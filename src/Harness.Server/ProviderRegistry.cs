@@ -52,8 +52,7 @@ internal sealed record ProviderConfig(
     {
         var supportsBaseUrl = descriptor.ConfigurationFields.Any(field =>
             field.Projection == ProviderConfigurationProjection.BaseUrl);
-        var supportsEmbeddingDimensions = descriptor.ConfigurationFields.Any(field =>
-            field.Projection == ProviderConfigurationProjection.EmbeddingDimensions);
+        var supportsEmbeddingDimensions = descriptor.TypeSupports(ProviderPurpose.Embedding);
         if (baseUrlValue is not null && !supportsBaseUrl
             || embeddingDimensions is not null && !supportsEmbeddingDimensions)
         {
@@ -145,6 +144,13 @@ internal sealed record ProviderConfig(
     /// <summary>The Use for setting; judge a purpose with <see cref="ProviderPluginDescriptor.Supports(ProviderPurpose, ProviderUseFor)"/>.</summary>
     internal ProviderUseFor UseFor => ProviderUsage.Read(ConfigurationJson);
 
+    /// <summary>
+    /// The provider as one purpose uses it: with the model that purpose names, or the main model. Everything that sends an
+    /// embedding or reranking request, or identifies what one returned, takes this view; taking it twice changes nothing.
+    /// </summary>
+    internal ProviderConfig For(ProviderPurpose purpose) =>
+        ProviderUsage.OwnModel(ConfigurationJson, purpose) is { } model ? this with { Model = model } : this;
+
     internal static ProviderConfig Read(NpgsqlDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset), reader.IsDBNull(offset + 1) ? null : reader.GetGuid(offset + 1), reader.GetString(offset + 2),
         reader.GetString(offset + 3), reader.IsDBNull(offset + 4) ? null : new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
@@ -161,7 +167,7 @@ internal sealed record ProviderConfig(
 internal sealed record ProviderConfigInput(
     string Name, string Type, string? BaseUrl, string Model,
     int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions,
-    string ConfigurationJson, ProviderUseFor UseFor = ProviderUseFor.Both);
+    string ConfigurationJson, ProviderUseFor UseFor = ProviderUsage.Unset);
 
 internal interface IProviderRegistryReader
 {
@@ -172,6 +178,7 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
         GetDefaultCompactionAsync(ownerUserId, cancellationToken);
+    /// <summary>The instance's embedding provider with its embedding model (<see cref="ProviderConfig.For"/>).</summary>
     Task<ProviderConfig?> GetDefaultEmbeddingAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
         Task.FromResult<ProviderConfig?>(null);
     Task<ProviderConfig?> GetDefaultSpeechToTextAsync(
@@ -189,7 +196,7 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetDefaultSoundEffectGenerationAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
-    /// <summary>The instance reranker (active memory's relevance gate); null when none is configured.</summary>
+    /// <summary>The instance reranker with its reranking model (active memory's relevance gate); null when none is configured.</summary>
     Task<ProviderConfig?> GetDefaultRerankingAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
@@ -275,10 +282,10 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultSkillLearningSelector, ownerUserId, cancellationToken);
 
-    public Task<ProviderConfig?> GetDefaultEmbeddingAsync(
+    public async Task<ProviderConfig?> GetDefaultEmbeddingAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken)
-        => GetDefaultAsync(DefaultEmbeddingSelector, ownerUserId, cancellationToken);
+        => (await GetDefaultAsync(DefaultEmbeddingSelector, ownerUserId, cancellationToken))?.For(ProviderPurpose.Embedding);
 
     public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(
         Guid ownerUserId,
@@ -310,10 +317,10 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultSoundEffectGenerationSelector, ownerUserId, cancellationToken);
 
-    public Task<ProviderConfig?> GetDefaultRerankingAsync(
+    public async Task<ProviderConfig?> GetDefaultRerankingAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken)
-        => GetDefaultAsync(DefaultRerankingSelector, ownerUserId, cancellationToken);
+        => (await GetDefaultAsync(DefaultRerankingSelector, ownerUserId, cancellationToken))?.For(ProviderPurpose.Reranking);
 
     public Task<ProviderConfig?> GetDefaultFeedbackCurationAsync(
         Guid ownerUserId,
@@ -436,7 +443,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                     UPDATE providers p
                     SET embedding_dimensions = @dimensions,
                         configuration = p.configuration ||
-                            jsonb_build_object('embeddingDimensions', @dimensions, 'useFor', 'both')
+                            jsonb_build_object('embeddingDimensions', @dimensions, 'useFor', '["conversations", "embeddings"]'::jsonb)
                     FROM reusable r
                     WHERE p.id = r.id
                     RETURNING p.id
@@ -476,14 +483,14 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             await embeddingCommand.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        // Last, so it settles the rows just imported too. Data only: the serving code treats a row without it as Both.
+        // Last, so it settles the rows just imported too. Data only: the serving code reads a row without it as ProviderUsage.Unset.
         await using var useFor = new NpgsqlCommand(ProviderUsage.BackfillSql, connection, transaction);
         useFor.Parameters.AddWithValue("types", ProviderUsage.SettingTypes);
         await useFor.ExecuteNonQueryAsync(cancellationToken);
     }
 
     // A section configured on one endpoint reuses a shared row with the same settings instead of adding a copy, but only
-    // one whose Use for serves conversations (ProviderUsage): an Embeddings or Reranking row on that endpoint is not one.
+    // one whose Use for serves conversations (ProviderUsage): a row for embeddings or reranking alone is not one.
     private static async Task ImportTextServiceAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, string flag, string column, string name, string type,
         Uri baseUrl, string model, TimeSpan timeout, CancellationToken cancellationToken)

@@ -45,6 +45,7 @@ const optionalSha = (value: unknown): value is string | null => value === null |
 const isTimestamp = (value: unknown): value is string =>
   typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value))
 const optionalTimestamp = (value: unknown): value is string | null => value === null || isTimestamp(value)
+const optionalPlace = (value: unknown): value is number | null | undefined => value === undefined || value === null || Number.isSafeInteger(value)
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 const isRevision = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 1
 const isText = (value: unknown, maximum: number): value is string =>
@@ -115,6 +116,8 @@ export type CodingProject = {
    * in the answer to a single-project request. */
   conversationCount: number | null
   lastActivityAt: string | null
+  /** Its place among the projects, from the project list only and while that has the person's own order (listOrder.ts). */
+  position: number | null
 }
 
 /** docs/language-packs.md#project-settings: `packs` null = every installed pack; `formatOnEdit`
@@ -146,7 +149,7 @@ export function decodeProject(value: unknown): CodingProject {
     || !Number.isSafeInteger(value.revision) || (value.revision as number) < 1
     || !isTimestamp(value.createdAt) || !isTimestamp(value.updatedAt)
     || !(value.conversationCount === undefined || value.conversationCount === null || isCount(value.conversationCount))
-    || !(value.lastActivityAt === undefined || optionalTimestamp(value.lastActivityAt))) invalid(label)
+    || !(value.lastActivityAt === undefined || optionalTimestamp(value.lastActivityAt)) || !optionalPlace(value.position)) invalid(label)
   return {
     id: value.id, name: value.name, defaultBranch: value.defaultBranch, defaultAgentId: value.defaultAgentId,
     defaultProviderId: value.defaultProviderId, defaultModel: value.defaultModel, storageKind: value.storageKind,
@@ -154,6 +157,7 @@ export function decodeProject(value: unknown): CodingProject {
     state: value.state, mainCommit: value.mainCommit, softQuotaBytes: value.softQuotaBytes as number, language,
     revision: value.revision as number, createdAt: value.createdAt, updatedAt: value.updatedAt,
     conversationCount: value.conversationCount ?? null, lastActivityAt: value.lastActivityAt ?? null,
+    position: value.position ?? null,
   }
 }
 
@@ -429,6 +433,8 @@ export type CodingConversationRow = CodingConversation & {
   running: boolean
   /** A question of the agent (`ask_user`) waits for the user's answer: the conversation list's "Needs input". */
   needsInput: boolean
+  /** Its place in the project's list while that has the person's own order (listOrder.ts). */
+  position: number | null
 }
 
 const pullRequestUrl = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/
@@ -438,7 +444,7 @@ function decodeCodingConversationRow(value: unknown, projectId: string): CodingC
   const conversation = decodeCodingConversation(value, projectId)
   if (!isRecord(value) || (value.ahead === null) !== (value.behind === null)
     || !(value.ahead === null || isCount(value.ahead)) || !(value.behind === null || isCount(value.behind))
-    || typeof value.running !== 'boolean' || typeof value.needsInput !== 'boolean') invalid(label)
+    || typeof value.running !== 'boolean' || typeof value.needsInput !== 'boolean' || !optionalPlace(value.position)) invalid(label)
   let pullRequest: PullRequestSummary | null = null
   if (value.pullRequest !== null) {
     const raw = value.pullRequest
@@ -448,7 +454,7 @@ function decodeCodingConversationRow(value: unknown, projectId: string): CodingC
     pullRequest = { number: raw.number as number, state: raw.state, url: raw.url }
   }
   return { ...conversation, ahead: value.ahead as number | null, behind: value.behind as number | null, pullRequest,
-    running: value.running, needsInput: value.needsInput }
+    running: value.running, needsInput: value.needsInput, position: value.position ?? null }
 }
 
 export const decodeCodingConversations = (value: unknown, projectId: string): CodingConversationRow[] =>

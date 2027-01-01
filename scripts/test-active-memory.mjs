@@ -148,7 +148,7 @@ const channelPlugin = { type: 'fixture-chat', displayName: 'Fixture Chat', capab
       scopeId: { label: 'Server ID', helpText: 'Server.', placeholder: null, required: true }, threadId: null, subconversations: null },
     discoverTopology: false } }
 const provider = { id: providerId, name: 'Fixture provider', type: 'fixture', baseUrl: null, model: 'fixture-model', requestTimeoutSeconds: 60,
-  enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true, isDefaultCompaction: false,
+  enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, useFor: null, isDefaultChat: true, isDefaultCompaction: false,
   isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
   isDefaultImageGeneration: false, isDefaultSkillLearning: false }
 const providerPlugin = { type: 'fixture', displayName: 'Fixture', capabilities: 0, capabilityNames: ['chat'], supportedPurposes: ['chat'], configurationFields: [] }

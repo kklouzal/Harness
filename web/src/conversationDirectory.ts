@@ -1,22 +1,26 @@
 import { conversationKind, listedChats, withinLoadedPages, type ListedConversation } from './chatSelection.ts'
-import { conversationActivityTime } from './conversationCreation.ts'
 import { CONVERSATION_PAGE } from './conversationPaths.ts'
 import { isRecord } from './jsonValues.ts'
+import { CHATS_LIST, hasOwnOrder, listPlace } from './listOrder.ts'
 
 // The conversations this page holds, across all agents (docs/api.md, GET /api/conversations). Chats arrive in pages by
-// newest activity; any other conversation (a coding one, a linked or an older chat, one with a draft) is read by its ID
+// newest activity, or in the person's own order (listOrder.ts); any other conversation (a coding one, a linked or an older chat, one with a draft) is read by its ID
 // when it is needed. A page never lists everything, so a conversation missing from a page says nothing about it: only a
 // `deleted` event, or an ID the ID read does not return, means that it was deleted.
 //
 // Changes made elsewhere arrive as the `conversations-changed` event of /api/notifications/events/v2: a conversation was
 // created, changed (title, provider, model, thinking level, moved into a project) or deleted by any writer, or a turn
-// started in it (`activity`). They cost at most one small ID read a second, whatever their number: a burst is one read,
+// started in it (`activity`); or a list's own order changed (`moved`, `reordered`). They cost at most one small ID read a second, whatever their number: a burst is one read,
 // and conversations that are not chats (subagents, scheduled jobs) are remembered and not read again.
 
 type ConversationDirectoryChange =
   | { change: 'created' | 'changed' | 'deleted'; agentId: string; conversationId: string }
   /** A run of the conversation started at `at`. */
   | { change: 'activity'; conversationId: string; at: string }
+  /** The person moved a row of this list to `position`, here or on another device. */
+  | { change: 'moved'; list: string; itemId: string; position: number }
+  /** The whole list has another order: its own for the first time, or the one by latest activity again. */
+  | { change: 'reordered'; list: string }
   /** Changes may have been missed (the stream reconnected or dropped events). */
   | { change: 'resync' }
 
@@ -29,6 +33,9 @@ export function decodeConversationDirectoryChange(data: unknown): ConversationDi
   try { value = JSON.parse(data) } catch { return null }
   if (!isRecord(value)) return null
   if (value.change === 'resync') return { change: 'resync' }
+  if (value.change === 'reordered') return isId(value.list) ? { change: 'reordered', list: value.list } : null
+  if (value.change === 'moved') return isId(value.list) && isId(value.itemId) && Number.isSafeInteger(value.position)
+    ? { change: 'moved', list: value.list, itemId: value.itemId, position: value.position as number } : null
   if (value.change === 'activity')
     return isId(value.conversationId) && typeof value.at === 'string' && value.at.length <= 64 && !Number.isNaN(Date.parse(value.at))
       ? { change: 'activity', conversationId: value.conversationId, at: value.at } : null
@@ -72,7 +79,9 @@ export type ConversationDirectoryView<T> = {
   /** The first page: until it is `ready` nothing says that there are no chats. */
   status: 'loading' | 'ready' | 'failed'
   error: string | null
-  /** The activity time the loaded pages reach back to; null when every chat is loaded. */
+  /** Whether the chats have the person's own order (listOrder.ts), as the last page read says. */
+  ownOrder: boolean
+  /** The place in the list (listPlace) that the loaded pages reach back to; null when every chat is loaded. */
   reachesBackTo: number | null
   older: { loading: boolean; error: string | null }
   /** IDs somebody asked for that the server does not know (any more). */
@@ -80,7 +89,7 @@ export type ConversationDirectoryView<T> = {
 }
 
 export const emptyConversationDirectory: ConversationDirectoryView<never> = {
-  conversations: [], status: 'loading', error: null, reachesBackTo: null, older: { loading: false, error: null }, missing: new Set(),
+  conversations: [], status: 'loading', error: null, ownOrder: false, reachesBackTo: null, older: { loading: false, error: null }, missing: new Set(),
 }
 
 type ConversationDirectoryOptions<T> = {
@@ -97,6 +106,8 @@ type ConversationDirectoryOptions<T> = {
   projectsChanged(projectIds: readonly string[] | null): void
   /** A turn started in a conversation of the project; `started` names it when that was just now. */
   projectActivity(projectId: string, at: string, started: string | null): void
+  /** The order of the projects, or of the conversations of the project with this ID, changed: this row's place, or (null) all. */
+  projectOrderChanged(list: string, placed: { id: string; position: number } | null): void
   timers?: { now(): number; set(callback: () => void, milliseconds: number): unknown; clear(handle: unknown): void }
 }
 
@@ -111,6 +122,10 @@ export type ConversationDirectory<T> = {
   find(conversationId: string): T | null
   held(): readonly T[]
   announce(change: ConversationDirectoryChange): void
+  /** Reads the chats that are shown again. */
+  rereadChats(): void
+  /** The server saved a move that the person made here: the chats have these places. */
+  placeChats(positions: ReadonlyMap<string, number>, movedId: string): void
   /** Applies a change this page made itself. */
   update(change: T[] | ((current: T[]) => T[])): void
   /** The server answered this page with the conversation: it was created here, or changed here. */
@@ -144,7 +159,10 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
   let reading = false
   let lastRead = Number.NEGATIVE_INFINITY
   let rereading = false
-  let rereadOwed = false
+  let rereadOwed: 'all' | 'chats' | null = null
+  /** Chats that were given a place, with the number of that change: a read begun before it may answer with the old one. */
+  const placed = new Map<string, { position: number; number: number }>()
+  let placings = 0
 
   const publish = (change: Partial<ConversationDirectoryView<T>>) => {
     view = { ...view, ...change }
@@ -156,6 +174,13 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
     else memory.add(key)
     if (memory.size > MAX_REMEMBERED) memory.delete(memory.keys().next().value as K)
   }
+
+  const place = (id: string, position: number) => remember(placed, id, { position, number: ++placings })
+  /** Rows of a read that began after `placings` such changes. */
+  const asPlaced = (rows: readonly T[], since: number): readonly T[] => placings === since ? rows : rows.map((row) => {
+    const later = placed.get(row.id)
+    return later && later.number > since ? { ...row, position: later.position } : row
+  })
 
   /** The held rows with those just read. A row nobody asked for is held only when it is a chat. */
   const merged = (rows: readonly T[], asked: ReadonlySet<string> | null, replace = true): T[] => {
@@ -217,6 +242,7 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
     // Learnt meanwhile by other means: this page created it, or another read returned it.
     for (const [id, reason] of pending) if (reason !== 'changed' && (find(id) || elsewhere.get(id) === null)) pending.delete(id)
     const asked = [...pending].slice(0, MAX_ID_READ)
+    const since = placings
     const ids = asked.map(([id]) => id)
     for (const id of ids) pending.delete(id)
     lastRead = timers.now()
@@ -234,7 +260,7 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
           if (reasons.get(row.id) === 'activity') { if (row.lastActivityAt) options.projectActivity(row.projectId, row.lastActivityAt, null) }
           else if (listed?.projectId !== row.projectId || listed.title !== row.title) staleProjects.add(row.projectId)
         }
-        publish({ conversations: merged(rows, null) })
+        publish({ conversations: merged(asPlaced(rows, since), null) })
         settleAbsent(absentFrom(ids, answer).filter((id) => !pending.has(id)), false)
       } catch {
         if (signal.aborted) return
@@ -254,11 +280,16 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
     schedule()
   }
 
+  /** The place that these pages, read to `cursor`, reach back to. */
+  const reach = (rows: readonly T[], cursor: string | null, ownOrder: boolean) => {
+    const last = rows.at(-1)
+    return cursor === null || !last ? null : listPlace(last, ownOrder) ?? Number.NEGATIVE_INFINITY
+  }
   const failure = (reason: unknown) => reason instanceof Error ? reason.message : 'The server did not answer.'
   const accept = (page: { conversations: T[]; nextCursor: string | null }) => {
     nextCursor = page.nextCursor
-    const last = page.conversations.at(-1)
-    return nextCursor === null || !last ? null : conversationActivityTime(last) ?? Number.NEGATIVE_INFINITY
+    const ownOrder = hasOwnOrder(page.conversations)
+    return { ownOrder, reachesBackTo: reach(page.conversations, nextCursor, ownOrder) }
   }
 
   const load = async () => {
@@ -274,23 +305,25 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
       settleAbsent(absentFrom(needed, rows.value), true)
     }
     if (page.status === 'rejected') publish({ status: 'failed', error: failure(page.reason) })
-    else publish({ conversations: merged(page.value.conversations, null, false), reachesBackTo: accept(page.value), status: 'ready' })
-    if (rereadOwed) void reread()
+    else publish({ conversations: merged(page.value.conversations, null, false), ...accept(page.value), status: 'ready' })
+    if (rereadOwed) void reread(rereadOwed)
   }
 
-  /** After missed changes: reads what is shown again and asks for what should have been there. */
-  const reread = async () => {
+  /** After missed changes: reads what is shown again and asks for what should have been there. With another order of the
+   * chats alone, the projects stay as they are. */
+  const reread = async (what: 'all' | 'chats' = 'all') => {
     const { signal } = lifetime
     if (signal.aborted) return
-    if (rereading || view.status === 'loading') { rereadOwed = true; return }
-    rereadOwed = false
+    if (rereading || view.status === 'loading') { rereadOwed = rereadOwed === 'all' ? 'all' : what; return }
+    rereadOwed = null
     if (view.status === 'failed') return load()
     rereading = true
     const started = ++generation
+    const since = placings
     if (view.older.loading) publish({ older: { loading: false, error: null } })
     const before = new Set(view.conversations.map((row) => row.id))
     try {
-      const wanted = Math.min(MAX_REREAD, listedChats(view.conversations, view.reachesBackTo, null).length)
+      const wanted = Math.min(MAX_REREAD, listedChats(view.conversations, view.reachesBackTo, null, view.ownOrder).length)
       const rows: T[] = []
       let page: { conversations: T[]; nextCursor: string | null }
       let cursor: string | null = null
@@ -300,11 +333,11 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
         rows.push(...page.conversations)
         cursor = page.nextCursor
       } while (cursor !== null && rows.length < wanted)
-      const last = rows.at(-1)
-      const reachesBackTo = cursor === null || !last ? null : conversationActivityTime(last) ?? Number.NEGATIVE_INFINITY
+      const ownOrder = hasOwnOrder(rows)
+      const reachesBackTo = reach(rows, cursor, ownOrder)
       const needed = new Set(options.needed())
       const doubtful = absentFrom([...new Set([
-        ...view.conversations.filter((row) => conversationKind(row) === 'chat' && withinLoadedPages(row, reachesBackTo)).map((row) => row.id),
+        ...view.conversations.filter((row) => conversationKind(row) === 'chat' && withinLoadedPages(row, reachesBackTo, ownOrder)).map((row) => row.id),
         ...needed,
       ])], rows).filter((id) => !gone.has(id))
       const confirmed = await readIds(doubtful, signal)
@@ -312,13 +345,13 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
       nextCursor = cursor
       const kept = new Set([...rows, ...confirmed].map((row) => row.id))
       // Chats beyond the pages just read leave memory without counting as deleted; one that arrived meanwhile stays.
-      publish({ conversations: merged([...rows, ...confirmed], needed)
-        .filter((row) => kept.has(row.id) || doubtful.includes(row.id) || !before.has(row.id)), reachesBackTo })
+      publish({ conversations: merged(asPlaced([...rows, ...confirmed], since), needed)
+        .filter((row) => kept.has(row.id) || doubtful.includes(row.id) || !before.has(row.id)), ownOrder, reachesBackTo })
       settleAbsent(absentFrom(doubtful, confirmed), false)
-      options.projectsChanged(null)
+      if (what === 'all') options.projectsChanged(null)
     } catch { /* A failed background read changes nothing; the next reconnect reads again. */ } finally {
       rereading = false
-      if (rereadOwed) void reread()
+      if (rereadOwed) void reread(rereadOwed)
       schedule()
     }
   }
@@ -333,7 +366,8 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
       generation += 1
       if (timer !== null) timers.clear(timer)
       timer = null
-      reading = rereading = rereadOwed = false
+      reading = rereading = false
+      rereadOwed = null
     },
     reload() { if (view.status === 'failed') void load() },
     async loadOlder() {
@@ -344,7 +378,13 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
       try {
         const page = await options.readPage(nextCursor, CONVERSATION_PAGE, signal)
         if (signal.aborted || started !== generation) return
-        publish({ conversations: merged(page.conversations, null, false), reachesBackTo: accept(page), older: { loading: false, error: null } })
+        // The chats were ordered or sorted meanwhile: this page is not the next one of what is shown.
+        if (page.conversations.length > 0 && hasOwnOrder(page.conversations) !== view.ownOrder) {
+          publish({ older: { loading: false, error: null } })
+          void reread('chats')
+          return
+        }
+        publish({ conversations: merged(page.conversations, null, false), ...accept(page), older: { loading: false, error: null } })
       } catch (reason) {
         if (!signal.aborted && started === generation) publish({ older: { loading: false, error: failure(reason) } })
       }
@@ -362,6 +402,23 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
     held: () => view.conversations,
     announce(change) {
       if (change.change === 'resync') { void reread(); return }
+      if (change.change === 'reordered') {
+        if (change.list === CHATS_LIST) void reread('chats')
+        else options.projectOrderChanged(change.list, null)
+        return
+      }
+      if (change.change === 'moved') {
+        const { list, itemId, position } = change
+        if (list !== CHATS_LIST) options.projectOrderChanged(list, { id: itemId, position })
+        else if (!gone.has(itemId)) {
+          place(itemId, position)
+          // Its first order was missed, or is being read.
+          if (!view.ownOrder) void reread('chats')
+          else if (find(itemId)) publish({ conversations: view.conversations.map((row) => row.id === itemId ? { ...row, position } : row) })
+          else { pending.set(itemId, 'changed'); schedule() }
+        }
+        return
+      }
       const id = change.conversationId
       const held = find(id)
       const projectId = held?.projectId ?? options.inProject(id)?.projectId ?? elsewhere.get(id)
@@ -389,6 +446,21 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
     update(change) {
       const next = typeof change === 'function' ? change(view.conversations) : change
       if (next !== view.conversations) publish({ conversations: next })
+    },
+    rereadChats() { void reread('chats') },
+    placeChats(positions, movedId) {
+      // One place for a list that this page has in the order by activity: another device ordered it just now, and that is announced.
+      if (!view.ownOrder && positions.size < 2) return
+      for (const [id, position] of positions) place(id, position)
+      const loaded = new Set(listedChats(view.conversations, view.reachesBackTo, null, view.ownOrder).map((row) => row.id)).add(movedId)
+      const conversations = view.conversations.map((row) => positions.has(row.id) ? { ...row, position: positions.get(row.id)! } : row)
+      // The row went directly below one that is loaded, so what is loaded reaches back to the lowest of them.
+      const lowest = conversations.reduce((least, row) => loaded.has(row.id) ? Math.min(least, listPlace(row, true) ?? least) : least,
+        view.ownOrder ? view.reachesBackTo ?? 0 : Number.POSITIVE_INFINITY)
+      const partly = view.reachesBackTo !== null, first = !view.ownOrder
+      publish({ conversations, ownOrder: true, reachesBackTo: partly ? lowest : null })
+      // The next page is asked for by a place, and those were activity times until now.
+      if (first && partly) void reread('chats')
     },
     put(conversation) { publish({ conversations: merged([conversation], new Set([conversation.id])) }) },
     remove: forget,

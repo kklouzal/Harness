@@ -3,10 +3,11 @@ using System.Text.RegularExpressions;
 using Npgsql;
 
 /// <summary>
-/// A position in the conversation list's order (newest activity first, conversations without a time last, then the ID),
-/// not a capability: every read stays owner-scoped, and the position of a deleted conversation stays a valid one.
+/// A position in the conversation list's order (the latest place first: the newest activity, or the person's own order,
+/// <see cref="ListOrder"/>; conversations without a time last; then the ID), not a capability: every read stays owner-scoped,
+/// and the position of a deleted conversation stays a valid one.
 /// </summary>
-internal readonly partial record struct ConversationListCursor(DateTime? LastActivityAt, Guid ConversationId)
+internal readonly partial record struct ConversationListCursor(DateTime? Place, Guid ConversationId)
 {
     internal const int MaxLength = 64;
 
@@ -14,7 +15,7 @@ internal readonly partial record struct ConversationListCursor(DateTime? LastAct
     private static partial Regex Shape();
 
     internal string Format() => string.Create(CultureInfo.InvariantCulture,
-        $"{(LastActivityAt is { } at ? ((at.Ticks - DateTime.UnixEpoch.Ticks) / 10).ToString(CultureInfo.InvariantCulture) : "n")}.{ConversationId:N}");
+        $"{(Place is { } at ? ListOrder.Microseconds(at).ToString(CultureInfo.InvariantCulture) : "n")}.{ConversationId:N}");
 
     internal static bool TryParse(string? value, out ConversationListCursor cursor)
     {
@@ -39,8 +40,9 @@ internal readonly partial record struct ConversationListCursor(DateTime? LastAct
 
 /// <summary>
 /// <c>GET /api/conversations</c>: the conversation list the web shows for all of the caller's agents. It has two forms.
-/// A page (<c>limit</c>, <c>before</c>, <c>agentId</c>) lists chats, newest activity first: no coding conversations (their
-/// project lists them), no scheduled job's own conversation and no subagent's. A read by ID (<c>ids</c>) returns any of the
+/// A page (<c>limit</c>, <c>before</c>, <c>agentId</c>) lists chats, newest activity first or in the person's own order
+/// (<see cref="ListOrder.Chats"/>): no coding conversations (their project lists them), no scheduled job's own conversation
+/// and no subagent's. A read by ID (<c>ids</c>) returns any of the
 /// caller's conversations, whatever their kind, so a page can follow a link or one live change without reading the list
 /// again; an ID it does not return no longer exists for this caller.
 /// </summary>
@@ -62,13 +64,23 @@ internal static class ConversationListEndpoints
     private static string ListSql(string conversations) => $"""
         SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
                c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id,
-               c.last_activity_at, c.created_at, {ChannelChatterEndpoints.ChatterConversationSql}, c.cron_job_id,
+               CASE WHEN c.own_order THEN {ConversationDirectory.LastActivitySql} ELSE c.place END,
+               c.created_at, {ChannelChatterEndpoints.ChatterConversationSql}, c.cron_job_id,
+               CASE WHEN c.own_order AND cc.project_id IS NULL AND t.parent_conversation_id IS NULL AND c.cron_job_id IS NULL THEN c.place END,
                {ConversationOrigin.ColumnsSql("c")}
         FROM ({conversations}) c
         INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
         LEFT JOIN coding_conversations cc ON cc.conversation_id=c.id
         LEFT JOIN team_members t ON t.conversation_id=c.id
-        ORDER BY c.last_activity_at DESC NULLS LAST, c.id DESC;
+        ORDER BY c.place DESC NULLS LAST, c.id DESC;
+        """;
+
+    // Where a chat stands in the list, from here: the list's own order is one lookup, before the rows. OFFSET 0 keeps the
+    // probe of a conversation's newest run from being repeated for each comparison with the position.
+    private static readonly string PlacedConversationsSql = $"""
+        FROM (SELECT {ListOrder.Chats.OwnSql} AS own_order OFFSET 0) mode
+        CROSS JOIN conversations c
+        CROSS JOIN LATERAL (SELECT {ListOrder.Chats.PlaceSql("mode.own_order")} AS place OFFSET 0) placed
         """;
 
     internal static void MapConversationList(this WebApplication app) => app.MapGet("/api/conversations", ListAsync);
@@ -121,33 +133,29 @@ internal static class ConversationListEndpoints
         if (before is { } position)
         {
             command.Parameters.AddWithValue("id", position.ConversationId);
-            if (position.LastActivityAt is { } at) command.Parameters.AddWithValue("at", at);
+            if (position.Place is { } at) command.Parameters.AddWithValue("at", at);
         }
         var conversations = await ReadRowsAsync(command, cancellationToken);
         if (conversations.Count <= limit) return new(conversations, null);
         // The extra row only proves that there are more.
         conversations.RemoveAt(limit);
-        return new(conversations, new ConversationListCursor(conversations[^1].LastActivityAt, conversations[^1].Id).Format());
+        var last = conversations[^1];
+        return new(conversations, new ConversationListCursor(last.Position is { } own ? DateTime.UnixEpoch.AddMicroseconds(own) : last.LastActivityAt, last.Id).Format());
     }
 
     // The page comes first, from the owner's conversations and each one's newest run: one index probe each, 34 ms for
-    // 5,000 conversations with 50,000 runs, so the list needs no stored time. OFFSET 0 keeps the probe from being
-    // repeated for each comparison with the position.
+    // 5,000 conversations with 50,000 runs, so the list needs no stored time. In the person's own order it needs no run.
     internal static string PageSql(bool oneAgent, ConversationListCursor? before) => ListSql($"""
-        SELECT {ConversationColumns}, activity.last_activity_at, NULL::uuid AS cron_job_id
-        FROM conversations c
-        CROSS JOIN LATERAL (SELECT {ConversationDirectory.LastActivitySql} AS last_activity_at OFFSET 0) activity
-        WHERE c.owner_user_id=@owner{(oneAgent ? " AND c.agent_id=@agent" : "")}
-          AND NOT EXISTS (SELECT 1 FROM coding_conversations coding WHERE coding.conversation_id=c.id)
-          AND NOT EXISTS (SELECT 1 FROM cron_jobs job WHERE job.conversation_id=c.id)
-          AND NOT EXISTS (SELECT 1 FROM team_members member WHERE member.conversation_id=c.id)
+        SELECT {ConversationColumns}, placed.place, mode.own_order, NULL::uuid AS cron_job_id
+        {PlacedConversationsSql}
+        WHERE {ListOrder.Chats.Where}{(oneAgent ? " AND c.agent_id=@agent" : "")}
           {before switch
     {
         null => "",
-        { LastActivityAt: null } => "AND activity.last_activity_at IS NULL AND c.id < @id",
-        _ => "AND (activity.last_activity_at IS NULL OR (activity.last_activity_at, c.id) < (@at, @id))"
+        { Place: null } => "AND placed.place IS NULL AND c.id < @id",
+        _ => "AND (placed.place IS NULL OR (placed.place, c.id) < (@at, @id))"
     }}
-        ORDER BY activity.last_activity_at DESC NULLS LAST, c.id DESC
+        ORDER BY placed.place DESC NULLS LAST, c.id DESC
         LIMIT @limit
         """);
 
@@ -156,9 +164,10 @@ internal static class ConversationListEndpoints
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand(ListSql($"""
-            SELECT {ConversationColumns}, {ConversationDirectory.LastActivitySql} AS last_activity_at,
+            SELECT {ConversationColumns}, placed.place, mode.own_order,
                    (SELECT job.id FROM cron_jobs job WHERE job.conversation_id=c.id) AS cron_job_id
-            FROM conversations c WHERE c.owner_user_id=@owner AND c.id=ANY(@ids)
+            {PlacedConversationsSql}
+            WHERE c.owner_user_id=@owner AND c.id=ANY(@ids)
             """), ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("ids", ids);
@@ -176,7 +185,8 @@ internal static class ConversationListEndpoints
                 CreatedAt = reader.IsDBNull(11) ? null : reader.GetDateTime(11),
                 ChannelChatter = reader.GetBoolean(12),
                 CronJobId = reader.IsDBNull(13) ? null : reader.GetGuid(13),
-                BranchedFrom = ConversationOrigin.Read(reader, 14),
+                Position = reader.IsDBNull(14) ? null : ListOrder.Microseconds(reader.GetDateTime(14)),
+                BranchedFrom = ConversationOrigin.Read(reader, 15),
             });
         return conversations;
     }

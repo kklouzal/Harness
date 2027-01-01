@@ -131,7 +131,7 @@ public sealed class PrivateFunctionSubmissionTests
     {
         var factory = new NoHttpFactory();
         OpenAiCompatibleProviderAdapter adapter = vllm
-            ? new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory))
+            ? new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory), new LlamaCppRerankTransport(factory))
             : new LlamaCppProviderAdapter(new(factory), new(factory), new(factory), new(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "test", adapter.ProviderType,
             new Uri("http://invalid.invalid/"), "model", TimeSpan.FromSeconds(5), true, 0);

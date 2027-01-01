@@ -724,6 +724,12 @@ internal sealed partial class MemoryStore
     /// <summary>Wakes the index worker after a committed change it should index (Wiki passages are queued by trigger).</summary>
     internal void SignalIndex() => _indexWake?.Signal();
 
+    internal void RequestEmbeddingSpaceVerification()
+    {
+        Volatile.Write(ref _embeddingSpaceVerificationRequested, 1);
+        _indexWake?.Signal();
+    }
+
     internal bool TakeEmbeddingSpaceVerificationRequest() =>
         Interlocked.Exchange(ref _embeddingSpaceVerificationRequested, 0) != 0;
 
@@ -756,13 +762,10 @@ internal sealed partial class MemoryStore
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
             && ConversationRecallUnavailableException.TryCreate(exception) is { } unavailable)
         {
-            // A served width other than the configured one is the same direct evidence
-            // the index worker uses to verify the embedding space promptly.
-            if (exception is EmbeddingDimensionMismatchException)
-            {
-                Volatile.Write(ref _embeddingSpaceVerificationRequested, 1);
-                _indexWake?.Signal();
-            }
+            // A served width other than the stored one is the same direct evidence the index worker uses to verify the
+            // embedding space promptly; dimensions that are still unknown are found out the same way.
+            if (exception is EmbeddingDimensionMismatchException or EmbeddingConfigurationFailure { Code: UnknownDimensions })
+                RequestEmbeddingSpaceVerification();
             throw unavailable;
         }
     }
@@ -1067,10 +1070,10 @@ internal sealed partial class MemoryStore
     private readonly OwnerRotation _backfillRotation = new();
     private readonly OwnerRotation _indexClaimRotation = new();
 
-    private const string EmbeddingProfilesSql = """
+    private static readonly string EmbeddingProfilesSql = $$"""
         embedding_profiles AS MATERIALIZED (
             -- Named columns: the row also holds the provider's credential ciphertext, which never belongs here.
-            SELECT p.id,p.model,p.embedding_dimensions,@owner::uuid AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
+            SELECT p.id,{{ProviderUsage.ModelSql("p", ProviderPurpose.Embedding)}} AS model,p.embedding_dimensions,@owner::uuid AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
                 harness_embedding_attempt_fingerprint(p) AS attempt_fingerprint
             FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
                 AND p.owner_user_id IS NULL AND p.enabled AND p.embedding_dimensions IS NOT NULL
@@ -1271,10 +1274,10 @@ internal sealed partial class MemoryStore
             }
 
             embeddingProvider = provider.Provider;
-            // The embedding provider is down (shared tracker): the job waits for its next attempt without spending one.
-            if (_outages?.Get(provider.ProviderId) is { } outage)
+            // The embedding provider is down or refuses its embedding work: the job waits without spending an attempt.
+            if (EmbeddingPause(provider.ProviderId) is { } paused)
             {
-                await DeferIndexJobAsync(job, outage.NextAttemptAt, workToken);
+                await DeferIndexJobAsync(job, paused, workToken);
                 return true;
             }
             using var operation = CancellationTokenSource.CreateLinkedTokenSource(workToken);
@@ -1301,20 +1304,41 @@ internal sealed partial class MemoryStore
         {
             if (exception is EmbeddingDimensionMismatchException)
                 Volatile.Write(ref _embeddingSpaceVerificationRequested, 1);
-            // The embedding provider went down during this job: the outage is recorded on the shared tracker and the job
-            // waits for its next attempt instead of spending its bounded retries (and being quarantined) on an outage.
-            var outageFailure = embeddingProvider is not null && _outages is not null
-                && ProviderOutageSchedule.Participates(embeddingProvider.Type) && !cancellationToken.IsCancellationRequested
-                ? EmbeddingOutage(exception) : null;
-            if (outageFailure is not null)
+            // The embedding provider went down during this job: it waits for the next attempt instead of spending its
+            // bounded retries (and being quarantined) on an outage.
+            if (await PauseEmbeddingAsync(embeddingProvider, job.OwnerUserId, exception, cancellationToken) is { } paused)
             {
-                var outage = await _outages!.ReportAsync(embeddingProvider!, job.OwnerUserId, outageFailure, cancellationToken);
-                await DeferIndexJobAsync(job, outage.NextAttemptAt, cancellationToken);
+                await DeferIndexJobAsync(job, paused, cancellationToken);
                 return true;
             }
             await RetryIndexJobAsync(job, MemoryIndexFailurePolicy.Classify(exception), cancellationToken);
             return true;
         }
+    }
+
+    // How long the embedding work of a provider that also chats waits after its embedding route failed.
+    internal static readonly TimeSpan EmbeddingHold = TimeSpan.FromMinutes(1);
+    // Single consumer: MemoryIndexWorker's loop.
+    private (Guid Provider, DateTime Until)? _embeddingHold;
+
+    private DateTime? EmbeddingPause(Guid provider) => _outages?.Get(provider)?.NextAttemptAt
+        ?? (_embeddingHold is { } hold && hold.Provider == provider && hold.Until > DateTime.UtcNow ? hold.Until : null);
+
+    /// <summary>
+    /// Until when the embedding work waits after <paramref name="exception"/>, or null when it is no outage. A provider
+    /// that cannot be reached is down for everybody, so the shared tracker records it. An answer of the embedding route
+    /// itself (HTTP 5xx, 429) says nothing about the conversations of a provider that also chats, so it pauses none of
+    /// them: only the embedding work waits (docs/providers.md#one-provider-for-several-purposes).
+    /// </summary>
+    private async Task<DateTime?> PauseEmbeddingAsync(ProviderConfig? provider, Guid owner, Exception exception, CancellationToken cancellationToken)
+    {
+        if (provider is null || _outages is null || !ProviderOutageSchedule.Participates(provider.Type)
+            || cancellationToken.IsCancellationRequested || EmbeddingOutage(exception) is not { } failure) return null;
+        if (failure.Kind == ProviderTransientRetry.FailureKind.Connection || !ProviderUsage.ServesConversations(provider.UseFor))
+            return (await _outages.ReportAsync(provider, owner, failure, cancellationToken)).NextAttemptAt;
+        var until = DateTime.UtcNow + EmbeddingHold;
+        _embeddingHold = (provider.Id, until);
+        return until;
     }
 
     // A connection failure, HTTP 5xx or 429 from the embedding provider (not a request-size rejection or a timeout).
@@ -1623,6 +1647,8 @@ internal sealed partial class MemoryStore
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    private const string UnknownDimensions = "unknown_dimensions";
+
     private async Task<EmbeddingProviderSnapshot> ResolveProviderAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         var provider = await _providerRegistry.GetDefaultEmbeddingAsync(ownerUserId, cancellationToken);
@@ -1631,6 +1657,8 @@ internal sealed partial class MemoryStore
         if (!_providerAdapters.TryResolveCapability<IProviderEmbeddingCapability>(
                 provider.Type, out var embedding))
             throw new EmbeddingConfigurationFailure("unsupported_provider");
+        // Until its server could be asked (EmbeddingSpaceGuard).
+        if (provider.EmbeddingDimensions is null) throw new EmbeddingConfigurationFailure(UnknownDimensions);
         return new EmbeddingProviderSnapshot(
             provider,
             ProviderResultContract.ValidateEmbeddingDimensions(

@@ -15,7 +15,8 @@ internal sealed class TensorFoldContextService(
         var result = ReadModels(models.RootElement);
         var selected = result.FirstOrDefault(model => model.Id == provider.Model)
             ?? (result.Count == 1 ? result[0] : null);
-        if (selected is null) return result;
+        // Without conversations the model needs no chat template, so its thinking controls are not probed.
+        if (selected is null || !ProviderUsage.ServesConversations(provider.UseFor)) return result;
         using var health = await SendAsync(provider, "health", null, cancellationToken);
         var context = ReadContext(health.RootElement);
         var profile = await thinkingDiscovery.ResolveProfileAsync(
@@ -41,6 +42,8 @@ internal sealed class TensorFoldContextService(
                 ? provider.RequestTimeout : TimeSpan.FromSeconds(2));
             var metadata = await GetOrchestrationMetadataAsync(provider, timeout.Token);
             capability = metadata.Capability;
+            if (!ProviderUsage.ServesConversations(provider.UseFor))
+                return metadata with { Compatibility = new(ProviderCompatibilityState.Unavailable, OpenAiCompatibleContextService.NotUsedForConversations) };
             // Metadata checks the required endpoint without optional thinking probes.
             var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
                 provider.Model, [HarnessMessage.User("Harness compatibility probe.")],

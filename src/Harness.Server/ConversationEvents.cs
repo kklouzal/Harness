@@ -79,6 +79,7 @@ internal static class ConversationEvents
         Task<AssistantDeltaBroadcaster.ToolCallStartedEvent>? pendingToolCall = null;
         Task<AssistantDeltaBroadcaster.ProviderProgressEvent>? pendingProviderProgress = null;
         Task<AssistantDeltaBroadcaster.ToolProgressEvent>? pendingToolProgress = null;
+        Task<bool>? pendingToolCallPiece = null;
         Task<bool>? pendingDurableStateChange = null;
         Task? heartbeatDelay = null;
         Exception? primary = null;
@@ -177,11 +178,12 @@ internal static class ConversationEvents
                 pendingProviderProgress ??=
                     subscription.ProviderProgress.ReadAsync(cancellationToken).AsTask();
                 pendingToolProgress ??= subscription.ToolProgress.ReadAsync(cancellationToken).AsTask();
+                pendingToolCallPiece ??= subscription.LiveToolCalls.WaitAsync(cancellationToken);
                 pendingDurableStateChange ??=
                     subscription.DurableStateChanges.ReadAsync(cancellationToken).AsTask();
                 await Task.WhenAny(
                     pendingToolCall, pendingProviderProgress, pendingToolProgress,
-                    pendingDurableStateChange, pendingDelta, heartbeatDelay);
+                    pendingDurableStateChange, pendingToolCallPiece, pendingDelta, heartbeatDelay);
 
                 // A provider tool-call start is intentionally transient: publish it before
                 // an authoritative snapshot so the browser can render activity while the
@@ -216,6 +218,9 @@ internal static class ConversationEvents
                     pendingDurableStateChange = null;
                     var changedTools = targetedHistory ? subscription.TakeChangedTools() : null;
                     if (changedTools is { Length: 0 }) continue;
+                    // A call that is recorded by now says so before the state that has it: the state then takes its place.
+                    while (subscription.LiveToolCalls.TryReadEnd(out var end))
+                        await WriteToolCallPieceAsync(context.Response, end, cancellationToken);
                     var current = await ReadSnapshotAsync(
                         connectionString,
                         conversationId,
@@ -291,6 +296,16 @@ internal static class ConversationEvents
                     continue;
                 }
 
+                // One piece has all that was written of a call since the last one, so it can wait for the text before it.
+                if (pendingToolCallPiece.IsCompleted)
+                {
+                    await pendingToolCallPiece;
+                    pendingToolCallPiece = null;
+                    if (subscription.LiveToolCalls.TryRead(out var piece))
+                        await WriteToolCallPieceAsync(context.Response, piece, cancellationToken);
+                    continue;
+                }
+
                 await heartbeatDelay;
                 if (!snapshot.InteractiveSessionsAvailable
                     || snapshot.InteractiveSessions.Any(session => session.CompletedAt is null))
@@ -346,7 +361,7 @@ internal static class ConversationEvents
         }
         finally
         {
-            var waits = new Task?[] { pendingDelta, pendingToolCall, pendingProviderProgress, pendingToolProgress,
+            var waits = new Task?[] { pendingDelta, pendingToolCall, pendingProviderProgress, pendingToolProgress, pendingToolCallPiece,
                 pendingDurableStateChange, heartbeatDelay }.OfType<Task>()
                 .Select(task => ObserveStreamWaitAsync(task, cancellationToken))
                 .Append(RequestCancellation());
@@ -500,6 +515,9 @@ internal static class ConversationEvents
         await WriteEventAsync(
             response, "tool-call-started", serialized, cancellationToken);
     }
+
+    private static Task WriteToolCallPieceAsync(HttpResponse response, LiveToolCalls.Piece piece, CancellationToken cancellationToken) =>
+        WriteEventAsync(response, "tool-call-delta", JsonSerializer.SerializeToUtf8Bytes(piece, JsonOptions), cancellationToken);
 
     private static async Task WriteProviderProgressAsync(
         HttpResponse response,

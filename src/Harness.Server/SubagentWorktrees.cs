@@ -64,7 +64,7 @@ internal static class SubagentWorktreeSchema
         CREATE INDEX IF NOT EXISTS coding_conversations_sync_source_idx ON coding_conversations(sync_source_conversation_id)
             WHERE sync_source_conversation_id IS NOT NULL;
 
-        -- A Harness notice to an agent: its wake's authority (a Stop of that run's scope revokes it) and whether it wakes an
+        -- A Harness notice to an agent: its wake's authority (a rewind of that run's scope revokes it) and whether it wakes an
         -- idle agent (a reminder) or waits for its next delivery (a parked branch).
         CREATE TABLE IF NOT EXISTS team_notices (
             id uuid PRIMARY KEY,
@@ -243,9 +243,10 @@ internal static class SubagentWorktrees
 
     // ---- Expiry reminders ----
 
-    // ParentPlan: the parent is in Plan mode (its own, or that of a coding conversation above it), where git_sync is refused.
+    // ParentHeld: the parent is in Plan mode (its own, or that of a coding conversation above it), where git_sync is refused, or
+    // a person stopped it and nobody wrote to it since (ConversationStop).
     private sealed record ReminderCandidate(Guid Member, string Handle, Guid Parent, string Branch, Unmerged Work, DateTime Activity,
-        DateTime NextMark, bool ParentPlan);
+        DateTime NextMark, bool ParentHeld);
 
     /// <summary>
     /// Sends the due expiry reminders of one owner (plan section 6) and returns the time until the next one (null: none).
@@ -254,7 +255,7 @@ internal static class SubagentWorktrees
     /// 1/12 of the setting of a due one shares its reminder. The reminder wakes an idle parent, reaches a running one at its
     /// next boundary, and is held while the parent waits in team wait (ConversationWakeStore.AutonomousWakeSql: the report or
     /// timeout that ends the wait delivers it with them). No reminder is sent while the parent is in Plan mode, where it
-    /// cannot merge; the latest mark passed meanwhile is sent when it is back in Build mode.
+    /// cannot merge, or stopped by the user; the latest mark passed meanwhile is sent when it is back in Build mode or works again.
     /// </summary>
     internal static async Task<(bool Sent, TimeSpan? Next)> RemindDueAsync(string connectionString, Guid owner, CancellationToken token)
     {
@@ -287,8 +288,8 @@ internal static class SubagentWorktrees
             var members = locked.Select(item => item.Candidate).ToList();
             // A parent in Plan mode cannot merge (git_sync is refused there): a reminder would wake it, up to three times
             // per member, for nothing it can do. The marks are held; the latest one passed is sent once it is in Build
-            // mode again, and at retirement the branch is parked for the user as always.
-            var held = members.Any(candidate => candidate.ParentPlan);
+            // mode again, and at retirement the branch is parked for the user as always. The same for a stopped parent.
+            var held = members.Any(candidate => candidate.ParentHeld);
             var included = !held && members.Any(candidate => candidate.NextMark <= at)
                 ? members.Where(candidate => candidate.NextMark <= at + window).ToList() : [];
             if (included.Count > 0)
@@ -320,7 +321,7 @@ internal static class SubagentWorktrees
             foreach (var candidate in members)
             {
                 var next = included.Contains(candidate) ? NextMark(candidate.Activity, candidate.NextMark, retirement, at) : candidate.NextMark;
-                // A held mark is looked at again after a while (a mode switch does not signal this worker), not on every pass.
+                // A held mark is looked at again after a while (a mode switch or a new turn does not signal this worker), not on every pass.
                 if (held && next is { } passed && passed <= at) next = at + SubagentStore.DeferredRetirementInterval;
                 if (next is { } due && (soonest is null || due < soonest)) soonest = due;
             }
@@ -342,6 +343,8 @@ internal static class SubagentWorktrees
                 EXISTS (WITH RECURSIVE {CodingStore.ParentChainSql("m.parent_conversation_id")}
                     SELECT 1 FROM parent_chain JOIN coding_conversations plan_mode ON plan_mode.conversation_id=parent_chain.conversation_id
                     WHERE plan_mode.mode='plan')
+                OR EXISTS (SELECT 1 FROM execution_scopes quiet WHERE quiet.conversation_id=m.parent_conversation_id AND quiet.kind='ordinary'
+                    AND quiet.stopped_at IS NOT NULL)
             FROM team_members m JOIN project_branches b ON b.conversation_id=m.conversation_id AND b.owner_user_id=m.owner_user_id
             WHERE m.owner_user_id=@owner AND (@parent::uuid IS NULL OR m.parent_conversation_id=@parent)
               AND m.isolation='worktree' AND m.retire_requested_at IS NULL AND {SubagentStore.RetirableSql("m")}

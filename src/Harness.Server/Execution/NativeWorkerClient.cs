@@ -219,11 +219,12 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
 
     // ---- The pump's three requests.
 
-    internal async Task<HttpResponseMessage> OpenTurnAsync(NativeCall call, byte[] start, CancellationToken cancellationToken)
+    internal async Task<HttpResponseMessage> OpenTurnAsync(NativeCall call, byte[] start, bool arguments, CancellationToken cancellationToken)
     {
         using var message = Message(HttpMethod.Post, "v1/turns", call, JsonBytes(start));
         message.Headers.Add(NativeBridgeLimits.StepsHeader, "1");
         message.Headers.Add(NativeBridgeLimits.KeptHeader, "1");
+        if (arguments) message.Headers.Add(NativeBridgeLimits.ArgumentsHeader, "1");
         var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         try
         {
@@ -334,7 +335,7 @@ internal sealed class NativeTurnPump
             using (var opening = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token))
             {
                 opening.CancelAfter(_worker.StreamSilence);
-                try { response = await _worker.OpenTurnAsync(_call, start, opening.Token); }
+                try { response = await _worker.OpenTurnAsync(_call, start, _request.ToolCallDeltaCallback is not null, opening.Token); }
                 catch (Exception exception) when (exception is IOException or HttpRequestException or System.Net.Sockets.SocketException)
                 {
                     // The worker may have received it, so a lost open is no cleaner than a lost stream.
@@ -379,7 +380,7 @@ internal sealed class NativeTurnPump
                     if (Volatile.Read(ref _bridgeFailure) is { } unanswered) throw await LostAsync(unanswered);
                     continue;
                 }
-                if (read.Frame.Type != NativeFrameTypes.Tool)
+                if (read.Frame.Type is not (NativeFrameTypes.Tool or NativeFrameTypes.ToolArguments))
                 {
                     _streamBytes += read.Bytes;
                     if (_streamBytes > NativeBridgeLimits.MaxStreamBytes) throw Violation("The native worker's stream exceeded its size limit.");
@@ -531,6 +532,10 @@ internal sealed class NativeTurnPump
                 ProviderResultContract.ValidateToolCallStart(new(start.CallId, start.Name));
                 await EventAsync(() => started(new(start.CallId, start.Name)));
                 break;
+            case NativeFrameTypes.ToolArguments when _request.ToolCallDeltaCallback is { } written:
+                var piece = Piece(frame);
+                await EventAsync(() => written(piece));
+                break;
             case NativeFrameTypes.Subagent when _request.SubagentActivityCallback is { } subagent:
                 var activity = frame.Subagent ?? throw Violation("A subagent frame named no activity.");
                 await EventAsync(() => subagent(activity));
@@ -591,6 +596,19 @@ internal sealed class NativeTurnPump
     }
 
     private static string Text(NativeFrame frame) => frame.Text ?? "";
+
+    private HarnessToolCallDelta Piece(NativeFrame frame)
+    {
+        if (frame with { Target = null, Call = null, Text = null, Flag = null } != new NativeFrame(frame.Seq, NativeFrameTypes.ToolArguments)
+            || frame.Target is not (>= 0 and <= int.MaxValue and { } index))
+            throw Violation("A native worker's piece of a tool call was malformed.");
+        if (frame.Call is { } call)
+        {
+            if (!_advertised.Contains(call.Name)) throw Violation("A native worker started a tool this turn did not advertise.");
+            ProviderResultContract.ValidateToolCallStart(new(call.CallId, call.Name));
+        }
+        return new((int)index, frame.Call?.CallId, frame.Call?.Name, Text(frame), Dropped: frame.Flag == true);
+    }
 
     private GuidanceOffer Offer(NativeFrame frame)
     {

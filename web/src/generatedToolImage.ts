@@ -1,5 +1,6 @@
-import { createElement, useCallback, useEffect, useRef, useState, type SyntheticEvent } from 'react'
+import { createElement, Fragment, useCallback, useEffect, useRef, useState, type SyntheticEvent } from 'react'
 import type { ToolExecution } from './appTypes.ts'
+import { AttachToMessage } from './attachableFile.ts'
 import { MediaThumbnail } from './mediaThumbnail.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
@@ -18,7 +19,7 @@ export function GeneratedToolImage({ tool, expanded }: {
   if (!expanded || !kind || tool.status !== 'succeeded') return null
   const source = sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/${kind}`)
   if (failed) return unavailable(kind, source, () => { retrying.current = true; setFailed(false) })
-  return createElement(MediaThumbnail, { media: { kind, name: `Generated ${kind}`, source, download: source }, onError: () => setFailed(true),
+  return createElement(MediaThumbnail, { media: { kind, name: `Generated ${kind}`, source, download: source, file: { toolExecutionId: tool.id } }, onError: () => setFailed(true),
     ref: (thumbnail: HTMLButtonElement | null) => {
       if (thumbnail && retrying.current) { retrying.current = false; thumbnail.focus({ preventScroll: true }) }
     } })
@@ -96,7 +97,7 @@ export function GeneratedToolAudio({ tool }: { tool: Pick<ToolExecution, 'id' | 
   if (tool.providerToolName !== 'generate_audio' || tool.status !== 'succeeded') return null
   const source = sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/audio`)
   if (failed) return unavailable('audio', source, () => { retrying.current = true; setFailed(false) })
-  return createElement('audio', {
+  return createElement(Fragment, null, createElement('audio', {
     ref: bind, className: 'attachment-audio generated-audio', 'aria-label': 'Generated audio', controls: true, preload: 'metadata',
     src: source, onEnded: ended,
     onPlay: (event: SyntheticEvent<HTMLAudioElement>) => {
@@ -105,5 +106,5 @@ export function GeneratedToolAudio({ tool }: { tool: Pick<ToolExecution, 'id' | 
       if (history && element.dataset.playback === 'queued') clearPlayback(history)
     },
     onError: () => setFailed(true),
-  })
+  }), createElement(AttachToMessage, { className: 'link-button attach-clip', file: { toolExecutionId: tool.id } }))
 }

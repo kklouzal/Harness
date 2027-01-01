@@ -3,6 +3,7 @@ import { createElement, memo, useEffect, useLayoutEffect, useRef, useState, type
 import ReactMarkdown, { defaultUrlTransform, type Components, type Options } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { CopyButton } from './CopyButton.ts'
+import { useArrivingText } from './arrivingText.ts'
 
 type MessageBodyKind = 'assistant' | 'message' | 'wiki' | 'plain'
 type MessageBodyProps = { content: string; kind: MessageBodyKind; onWikiNavigate?: (path: string) => void }
@@ -211,7 +212,7 @@ const StreamedBlock = memo(function StreamedBlock({ text }: { text: string }) { 
  * every render, so re-rendering the response for each delta costs time that grows with its length: a long
  * response keeps the main thread busy and delays input. Here complete top-level blocks are rendered once
  * (promoteStreamedBlocks) and each delta re-parses only the last block. A text with a definition is
- * rendered whole, as are wiki and durable messages (MessageBody).
+ * rendered whole, as are wiki and durable messages (MessageBody). New letters fade in (arrivingText.ts).
  */
 export const StreamingAssistantBody = memo(function StreamingAssistantBody({ content }: { content: string }) {
   const [blocks, setBlocks] = useState(NO_STREAMED_BLOCKS)
@@ -228,12 +229,14 @@ export const StreamingAssistantBody = memo(function StreamingAssistantBody({ con
     if (next === null) setWhole(true)
     else if (next !== blocks) setBlocks(next)
   })
-  if (whole) return createElement('div', { className: 'assistant-message-body' }, markdown(content))
+  const element = useRef<HTMLDivElement>(null)
+  useArrivingText(element)
+  if (whole) return createElement('div', { className: 'assistant-message-body', ref: element }, markdown(content))
   // Markdown separates top-level elements with a line break; the pieces keep that markup.
   const tail = content.slice(current.prefix.length)
   const children: ReactNode[] = []
   current.texts.forEach((text, index) => { if (index > 0) children.push('\n'); children.push(createElement(StreamedBlock, { key: index, text })) })
   if (children.length > 0 && /[^ \t\r\n]/.test(tail)) children.push('\n')
   children.push(createElement(ReactMarkdown, { key: 'tail', remarkPlugins: capture, urlTransform: defaultUrlTransform, components: messageComponents }, tail))
-  return createElement('div', { className: 'assistant-message-body' }, children)
+  return createElement('div', { className: 'assistant-message-body', ref: element }, children)
 })

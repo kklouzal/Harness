@@ -1,6 +1,6 @@
 namespace Harness.Server.Tests;
 
-// Restores the schema-69 catalog from schema 72: what came after (71 and 72), and schema 70, which only added indexes and functions (and gave back unused space).
+// Restores the schema-69 catalog from schema 76: what came after (71 to 76), and schema 70, which only added indexes and functions (and gave back unused space).
 public static class BackgroundWorkSchemaRollback
 {
     internal const string Sql = BranchedCheckpointsSchemaRollback.Sql + """

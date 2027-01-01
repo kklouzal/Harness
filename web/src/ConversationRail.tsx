@@ -8,7 +8,12 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { channelConversationBadge, type ChannelConversation } from './channelConversations.ts'
 import type { ConversationDirectoryView } from './conversationDirectory.ts'
 import { ProjectSection, type ProjectSectionProps } from './ProjectSection.tsx'
-import { ConfirmButton, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { ConfirmButton, WorkspaceEmptyState, WorkspaceRail } from './AppPrimitives.tsx'
+import { withinLoadedPages } from './chatSelection.ts'
+import { CHATS_LIST } from './listOrder.ts'
+import { attachReorder, type RowMove } from './listReorder.ts'
+import { NewButton, OrderFailure, reorderGrip, SortByActivity, type ListOrder } from './RailOrder.tsx'
+import { useStableCallback } from './workspaceControls.ts'
 import { onMousePress } from './earlyReads.ts'
 import { useFocusAfter } from './focusRestore.ts'
 import { Icon } from './icons.tsx'
@@ -26,12 +31,14 @@ export type AttentionView = {
 
 type ConversationRailProps = {
   agents: Agent[]
-  /** The Chats section: chats of every agent, newest activity first (chatSelection.ts listedChats). */
-  chats: Conversation[]
-  directory: Pick<ConversationDirectoryView<Conversation>, 'status' | 'reachesBackTo' | 'older'>
+  /** The Chats section: chats of every agent, newest activity first or in the person's own order (chatSelection.ts listedChats). */
+  chats: readonly Conversation[]
+  directory: Pick<ConversationDirectoryView<Conversation>, 'status' | 'ownOrder' | 'reachesBackTo' | 'older'>
+  /** What the person moved in the lists. */
+  order: ListOrder
   showOlder: () => void
   /** The Projects section. */
-  projects: Omit<ProjectSectionProps, 'agents' | 'selectedConversationId'>
+  projects: Omit<ProjectSectionProps, 'agents' | 'newProject' | 'order' | 'selectedConversationId'>
   /** The conversations a channel binding writes to, by conversation ID (empty for a User). */
   channelConversations: ReadonlyMap<string, ChannelConversation>
   attention: AttentionView
@@ -69,13 +76,16 @@ function activityLabel(conversation: Conversation): string {
   return new Date(at).toDateString() === new Date().toDateString() ? formatTime(at) : formatDate(at)
 }
 
+/** The rail in the page, which RailDivider.tsx makes wider or narrower. */
+export const CONVERSATION_RAIL_ID = 'conversation-rail'
+
 /**
  * The one conversation list: what waits for the person, projects with their coding conversations, and the chats of
- * every agent. The chosen conversation decides whether the page shows the coding controls. Memoized so transcript
+ * every agent. Projects, a project's conversations and chats can be moved by hand (listReorder.ts). The chosen conversation decides whether the page shows the coding controls. Memoized so transcript
  * streaming and composer typing in the chat owner do not re-render it.
  */
 export const ConversationRail = memo(function ConversationRail({
-  agents, chats, directory, showOlder, projects, channelConversations, attention, selectedConversationId, agentsLoadFailed, loadingConversations,
+  agents, chats, directory, order, showOlder, projects, channelConversations, attention, selectedConversationId, agentsLoadFailed, loadingConversations,
   setup, administrator, openSetup, creating, newConversation, newProject, openConversation, pressConversation, openMemoryStatus, openMessageHit, notice, manageControls,
 }: ConversationRailProps) {
   const page = attention.page
@@ -111,22 +121,21 @@ export const ConversationRail = memo(function ConversationRail({
   if (!projectsRead && (projectsStatus === 'loaded' || projectsStatus === 'failed')) setProjectsRead(true)
   const loading = loadingConversations || directory.status === 'ready' && !projectsRead
   const readOlder = () => { focusAfterOlder(); showOlder() }
+  const list = useRef<HTMLDivElement>(null)
+  const [announcement, setAnnouncement] = useState('')
+  const moved = useStableCallback((move: RowMove) => {
+    order.mover.move(move.list, { id: move.id, after: move.after })
+    setAnnouncement(`Moved ${move.name} to place ${move.place} of ${move.total}.`)
+  })
+  useEffect(() => attachReorder(list.current!, moved), [moved])
   return (
-    <WorkspaceRail className="conversation-rail" labelledBy="conversations-title">
-      <WorkspaceHeader title="Conversations" titleId="conversations-title" />
+    <WorkspaceRail className="conversation-rail" id={CONVERSATION_RAIL_ID} labelledBy="conversations-title">
+      <h2 className="visually-hidden" id="conversations-title">Conversations</h2>
       {agents.length > 0 && providerNeeded && <div className="chat-setup-rail" data-shown={selectedConversationId ? 'always' : undefined}><ChatSetupNotice administrator={administrator} headingLevel="h3" need={setup!} open={openSetup} /></div>}
-      {agents.length > 0 && <div className="conversation-start">
-        {!providerNeeded && <button aria-haspopup={onlyAgent ? undefined : 'dialog'} className="rail-new-conversation" disabled={creating} onClick={newConversation}
-          title={onlyAgent ? `Start a new conversation with ${onlyAgent.name}. Its first message becomes its title.` : 'Choose an agent and start a new conversation'} type="button">
-          <Icon name="chat" /><span>New conversation</span>
-        </button>}
-        <button aria-haspopup="dialog" className="rail-new-conversation" onClick={newProject} title="Code with an agent in a Git repository: a new one, your files or a clone" type="button">
-          <Icon name="code" /><span>New project</span>
-        </button>
-      </div>}
       {agents.length > 0 && <ConversationSearch open={openConversation} openMessage={openMessageHit} selectedConversationId={selectedConversationId} />}
       {notice}
-      <div className={workspaceClasses.list}>
+      <span className="visually-hidden" role="status">{announcement}</span>
+      <div className={workspaceClasses.list} ref={list}>
       {approvalTotal > 0 && <>
         <h3 className="context-label">Needs approval ({approvalTotal})</h3>
         <div aria-label="Conversations with device actions waiting for approval">
@@ -207,17 +216,26 @@ export const ConversationRail = memo(function ConversationRail({
           ? <WorkspaceEmptyState description="The agent list could not be read, so no conversation can be shown. Check your connection and choose Retry loading agents." headingLevel="h3" title="Agents could not be loaded" />
           : <div className="chat-setup-rail"><ChatSetupNotice administrator={administrator} headingLevel="h3" need="agent" open={openSetup} /></div>
       : <>
-        {!loading && <ProjectSection {...projects} agents={agents} selectedConversationId={selectedConversationId} />}
-        <section aria-labelledby="chats-title" className="rail-section">
-          <div className="rail-section-heading"><h3 className="context-label" id="chats-title">Chats</h3></div>
+        {!loading && <ProjectSection {...projects} agents={agents} newProject={newProject} order={order} selectedConversationId={selectedConversationId} />}
+        <section aria-labelledby="chats-title" className="rail-section" data-reorder-list={CHATS_LIST}>
+          <div className="rail-section-heading">
+            <h3 className="context-label" id="chats-title">Chats</h3>
+            {!providerNeeded && <NewButton dialog={!onlyAgent} disabled={creating} icon="chat" onClick={newConversation} what="conversation"
+              title={onlyAgent ? `Start a new conversation with ${onlyAgent.name}. Its first message becomes its title.` : 'Choose an agent and start a new conversation'} />}
+            {directory.ownOrder && <SortByActivity list={CHATS_LIST} name="chats" order={order} />}
+          </div>
+          <OrderFailure list={CHATS_LIST} order={order} />
           {loading ? <p className="muted" role="status">Loading conversations…</p>
             : directory.status === 'failed' && rows.length === 0 ? <p className="muted" role="status">Conversation list unavailable</p>
             : rows.length === 0 && directory.reachesBackTo === null && <p className="muted">No chats yet.</p>}
           {!loading && rows.map(({ conversation, detail, alike }) => (
             <button
+              {...reorderGrip}
               aria-current={conversation.id === selectedConversationId ? 'true' : undefined}
               className={`${workspaceClasses.row} conversation-row${pendingConversations.has(conversation.id) || approvalConversations.has(conversation.id)
                 ? ' conversation-needs-input' : ''}`}
+              data-reorder-extra={withinLoadedPages(conversation, directory.reachesBackTo, directory.ownOrder) ? undefined : ''}
+              data-reorder-id={conversation.id}
               key={conversation.id}
               onClick={() => openConversation(conversation.id)}
               onPointerDown={onMousePress(() => pressConversation(conversation.id))}

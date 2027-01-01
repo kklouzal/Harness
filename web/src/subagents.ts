@@ -58,7 +58,9 @@ export type UnmergedWork = { commits: number; files: number; insertions: number;
  * (SubagentStore.ReadListAsync): the view rereads on its change, not on every snapshot. */
 export type SubagentList = { items: Subagent[]; truncated: boolean; teamMessagesVersion: string
   /** With a team token budget set: the members' tokens in the main conversation's current turn, and the budget. */
-  teamTokens?: TeamTokenUse | null }
+  teamTokens?: TeamTokenUse | null
+  /** Main is quiet since it was stopped: no report starts it before the next message (docs/execution.md#after-a-stop). */
+  mainStopped?: boolean }
 export type TeamTokenUse = { used: number; budget: number }
 const isTeamTokenUse = (value: unknown): value is TeamTokenUse => isRecord(value) && isCount(value.used) && isCount(value.budget) && value.budget > 0
 
@@ -135,7 +137,8 @@ export function isSubagentList(value: unknown, parentConversationId: string): va
     || typeof value.teamMessagesVersion !== 'string' || value.teamMessagesVersion.length === 0
     || value.teamMessagesVersion.length > MAX_TEAM_MESSAGES_VERSION
     || value.items.length === 0 || value.items.some(item => item.status === 'retired')
-    || !(value.teamTokens === undefined || value.teamTokens === null || isTeamTokenUse(value.teamTokens))) return false
+    || !(value.teamTokens === undefined || value.teamTokens === null || isTeamTokenUse(value.teamTokens))
+    || !(value.mainStopped === undefined || typeof value.mainStopped === 'boolean')) return false
   const items = value.items
   return items.every((item, index) => index === 0 || Date.parse(items[index - 1]!.createdAt) >= Date.parse(item.createdAt))
 }
@@ -147,16 +150,24 @@ export const isActiveSubagent = (status: MainStatus): boolean => status === 'que
  * it holds its place in the team until a reply or its own subagents' reports resume it. */
 export const isLiveSubagent = (status: MainStatus): boolean => isActiveSubagent(status) || status === 'waiting'
 
+/** At work, and not merely ending: one that was stopped or failed stays `running` until that is settled. */
+export const isWorkingSubagent = (item: Pick<Subagent, 'status' | 'error'>): boolean =>
+  isLiveSubagent(item.status) && !(item.status === 'running' && item.error !== null)
+
 /**
  * Main's entry: the parent's active run, else waiting while a listed child still works (its report will resume the
- * parent), else the latest run's outcome, else idle.
+ * parent, unless it was stopped), else the latest run's outcome, else idle.
  */
 export function mainStatus(latestRun: Pick<Run, 'status'> | null, activeRun: Pick<Run, 'status'> | null,
-  subagents: readonly Pick<Subagent, 'status'>[]): MainStatus {
+  subagents: readonly Pick<Subagent, 'status'>[], stopped = false): MainStatus {
   if (activeRun) return activeRun.status === 'queued' ? 'queued' : 'running'
-  if (subagents.some(item => isActiveSubagent(item.status))) return 'waiting'
+  if (!stopped && subagents.some(item => isActiveSubagent(item.status))) return 'waiting'
   return childRunStatus(latestRun) ?? 'idle'
 }
+
+/** What the page says while the subagents of a stopped main agent go on. */
+export const stillWorkingText = (working: number): string =>
+  `Stopped. ${working === 1 ? '1 subagent is' : `${working} subagents are`} still working; Stop all, below, stops ${working === 1 ? 'it' : 'them'} too.`
 
 const statusLabels: Record<MainStatus, string> = {
   idle: 'Idle', queued: 'Queued', running: 'Running', waiting: 'Waiting', finished: 'Finished', failed: 'Failed', cancelled: 'Cancelled',

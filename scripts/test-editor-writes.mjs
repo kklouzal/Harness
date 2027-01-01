@@ -65,7 +65,7 @@ const results = [], held = new Set(), scenarios = sectionPool()
 // A context estimate is a read whose candidate travels in a POST body: it is not a write, and it
 // must not take a held receipt meant for the write under test.
 const isWrite = (method, path) => method !== 'GET' && path.startsWith('/api/') && !path.endsWith('/context-estimate')
-// The list's first button: with one agent it creates a conversation at once.
+// New beside Chats: with one agent it creates a conversation at once.
 const startChat = page => page.locator('.workspace-rail').getByRole('button', { name: 'New conversation', exact: true })
 // A gate is owned by the scenario that made it (`owned`) and by the run (`held`), so each can release its own.
 function gate(owned) {
@@ -575,7 +575,7 @@ try {
         await page.locator('#message').fill('Keep this draft')
       }
       await release(pending)
-      await page.waitForFunction(() => !document.querySelector('.rail-new-conversation')?.disabled)
+      await page.waitForFunction(() => !document.querySelector('.rail-new[aria-label="New conversation"]')?.disabled)
       await page.getByRole('heading', { name: chooseAnother ? other : 'New conversation', exact: true }).waitFor()
       if (!chooseAnother) await page.waitForFunction(() => document.activeElement?.id === 'message')
       assert.equal(await page.locator('#message').isVisible(), true)

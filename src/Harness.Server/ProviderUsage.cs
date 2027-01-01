@@ -3,25 +3,31 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 
 /// <summary>
-/// A provider's Use for setting, on provider types that serve both conversations and embeddings (llama.cpp, vLLM):
-/// a llama.cpp server started with <c>--embeddings</c> serves only vectors, one started with <c>--reranking</c> only
-/// relevance scores, and nothing either reports says so. Reranking is offered only where the type reranks (llama.cpp).
+/// What a provider may be used for, on provider types that serve several purposes (llama.cpp, vLLM, TensorFold): any
+/// combination of the three, at least one. Nothing a server reports reliably says what its models are for, so a person chooses.
 /// </summary>
+[Flags]
 internal enum ProviderUseFor
 {
-    Conversations,
-    Embeddings,
-    Both,
-    Reranking
+    None = 0,
+    Conversations = 1 << 0,
+    Embeddings = 1 << 1,
+    Reranking = 1 << 2
 }
 
 /// <summary>
-/// The Use for setting is stored in the provider's configuration (<see cref="ConfigurationKey"/>) and narrows its type's
-/// purposes: Conversations is the chat family (<see cref="ConversationPurposes"/>), Embeddings the embedding one, Both
-/// the two together. Reranking is exclusive: it serves the Reranking purpose alone, and no other value includes it. A
-/// configuration without the key, which only a row from before the setting has, is Both; a type without the setting
-/// is not narrowed at all (<see cref="ProviderPluginDescriptor.Supports(ProviderPurpose, ProviderUseFor)"/>).
-/// It never changes what a provider generates, so it is left out of every identity hash (<see cref="WithoutRouting"/>).
+/// The Use for setting is stored in the provider's configuration (<see cref="ConfigurationKey"/>) as an array of its
+/// values and narrows its type's purposes: Conversations is the chat family (<see cref="ConversationPurposes"/>),
+/// Embeddings and Reranking are the purpose of their name. A configuration without the key, which only a row from before
+/// the setting has, is <see cref="Unset"/>; a type without the setting is not narrowed at all
+/// (<see cref="ProviderPluginDescriptor.Supports(ProviderPurpose, ProviderUseFor)"/>).
+///
+/// One server can serve several models under one address, so Embeddings and Reranking may each name their own
+/// (<see cref="ModelKey"/>); without one they use the provider's main model. <see cref="ProviderConfig.For"/> is the one
+/// place that resolves it, and <see cref="ModelSql"/> its SQL.
+///
+/// None of these settings changes what the provider generates in a conversation, so they are left out of every identity
+/// hash (<see cref="WithoutRouting"/>).
 /// </summary>
 internal static class ProviderUsage
 {
@@ -31,8 +37,17 @@ internal static class ProviderUsage
         "This provider is not used for conversations (its type, or its Use for setting in Settings → Providers). Choose another provider.";
     private const string ConversationsValue = "conversations";
     private const string EmbeddingsValue = "embeddings";
-    private const string BothValue = "both";
     private const string RerankingValue = "reranking";
+    // The single word an API client from before the setting took several values still sends for the first two.
+    private const string FormerBothValue = "both";
+
+    /// <summary>What a configuration without the setting is used for: what its type did before the setting existed.</summary>
+    internal const ProviderUseFor Unset = ProviderUseFor.Conversations | ProviderUseFor.Embeddings;
+
+    private static readonly (string Value, ProviderUseFor UseFor)[] Values =
+    [
+        (ConversationsValue, ProviderUseFor.Conversations), (EmbeddingsValue, ProviderUseFor.Embeddings), (RerankingValue, ProviderUseFor.Reranking)
+    ];
 
     /// <summary>Chat and the background work that runs on a chat model.</summary>
     internal static readonly IReadOnlyList<ProviderPurpose> ConversationPurposes =
@@ -41,44 +56,58 @@ internal static class ProviderUsage
         ProviderPurpose.SkillLearning, ProviderPurpose.FeedbackCuration
     ];
 
-    // What each choice means, in the words Settings shows under the field.
-    private const string ConversationsHelp =
-        "Conversations: the model chats; it serves conversations and the background work on a chat model (compaction, memory curation, skill learning, feedback curation).";
-    private const string EmbeddingsHelp =
-        "Embeddings: the model only turns text into vectors for memory search (llama.cpp started with --embeddings); it is never offered for conversations.";
-    private const string BothHelp = "Both: one server does both.";
-    private const string RerankingHelp =
-        "Reranking: the model only scores relevance for active memory (a server started with --reranking) and is used for nothing else.";
-
-    /// <summary>The setting on a type that serves conversations and embeddings.</summary>
+    /// <summary>The setting, on a type that serves several of the three purposes.</summary>
     internal static readonly ProviderConfigurationFieldDescriptor Field = new(
-        ConfigurationKey, "Use for", ProviderConfigurationFieldType.Choice,
-        HelpText: ConversationsHelp + " " + EmbeddingsHelp + " " + BothHelp,
+        ConfigurationKey, "Use for", ProviderConfigurationFieldType.Choices,
+        HelpText: "Conversations: chats, and the background work on a chat model (compaction, memory curation, skill learning, feedback curation). "
+            + "Embeddings: turns text into vectors for memory search. Reranking: scores relevance for active memory.",
         Projection: ProviderConfigurationProjection.UseFor,
-        Options:
-        [
-            new(ConversationsValue, "Conversations"),
-            new(EmbeddingsValue, "Embeddings"),
-            new(BothValue, "Both")
-        ]);
+        Options: [new(ConversationsValue, "Conversations"), new(EmbeddingsValue, "Embeddings"), new(RerankingValue, "Reranking")]);
 
-    /// <summary>The setting on a type that also reranks (llama.cpp): <see cref="Field"/> with Reranking.</summary>
-    internal static readonly ProviderConfigurationFieldDescriptor RerankingField = Field with
+    /// <summary>What a llama.cpp server needs for them; Settings shows it under the field.</summary>
+    internal static readonly ProviderConfigurationFieldDescriptor LlamaCppField = Field with
     {
-        HelpText = ConversationsHelp + " " + EmbeddingsHelp + " " + BothHelp + " " + RerankingHelp,
-        Options = [.. Field.Options!, new(RerankingValue, "Reranking")]
+        HelpText = Field.HelpText + " A llama.cpp server must be started with --embeddings or --reranking for the last two."
     };
 
-    /// <summary>The setting a type offering it must carry: with Reranking exactly when the type reranks.</summary>
-    internal static ProviderConfigurationFieldDescriptor FieldFor(ProviderPluginDescriptor descriptor) =>
-        descriptor.TypeSupports(ProviderPurpose.Reranking) ? RerankingField : Field;
+    /// <summary>The model of one purpose; empty means the provider's main model.</summary>
+    internal static readonly ProviderConfigurationFieldDescriptor EmbeddingModelField = new(
+        "embeddingModel", "Embedding model", ProviderConfigurationFieldType.String,
+        HelpText: "The model this server uses for embeddings. Leave empty to use the same as Model. Another one makes every memory vector again.",
+        MaximumLength: ProviderConfig.MaxModelLength, Projection: ProviderConfigurationProjection.EmbeddingModel);
+
+    /// <inheritdoc cref="EmbeddingModelField"/>
+    internal static readonly ProviderConfigurationFieldDescriptor RerankingModelField = new(
+        "rerankingModel", "Reranking model", ProviderConfigurationFieldType.String,
+        HelpText: "The model this server uses for reranking. Leave empty to use the same as Model.",
+        MaximumLength: ProviderConfig.MaxModelLength, Projection: ProviderConfigurationProjection.RerankingModel);
+
+    /// <summary>The configuration key that names a purpose's own model; null where the main model is the only one.</summary>
+    internal static string? ModelKey(ProviderPurpose purpose) => purpose switch
+    {
+        ProviderPurpose.Embedding => EmbeddingModelField.Key,
+        ProviderPurpose.Reranking => RerankingModelField.Key,
+        _ => null
+    };
+
+    /// <summary>A purpose's own model as configured, or null when it uses the main one.</summary>
+    internal static string? OwnModel(string configurationJson, ProviderPurpose purpose)
+    {
+        if (ModelKey(purpose) is not { } key || !configurationJson.Contains(key, StringComparison.Ordinal)) return null;
+        using var document = JsonDocument.Parse(configurationJson);
+        return document.RootElement.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    }
+
+    /// <summary>The model of a purpose as SQL over a <c>providers</c> row (<see cref="ProviderConfig.For"/>).</summary>
+    internal static string ModelSql(string provider, ProviderPurpose purpose) =>
+        $"COALESCE({provider}.configuration->>'{ModelKey(purpose)}', {provider}.model)";
 
     /// <summary>The installed types that offer the setting (ProviderUsageTests checks this against the catalog).</summary>
-    internal static readonly string[] SettingTypes = [ProviderTypes.LlamaCpp, ProviderTypes.Vllm];
+    internal static readonly string[] SettingTypes = [ProviderTypes.LlamaCpp, ProviderTypes.Vllm, ProviderTypes.TensorFold];
 
     /// <summary>
     /// The migration job's backfill of a row without the setting, once: a provider that has embedding dimensions or is the
-    /// embedding default starts as Embeddings, or as Both while anything selects it for conversation work (a default of
+    /// embedding default starts as Embeddings, and as Conversations too while anything selects it for conversation work (a default of
     /// that family, a personal Chat preference, a conversation, which channel bindings and cron jobs run through, a project,
     /// or queued and running work); any other starts as Conversations. A row that has the key is never touched.
     /// </summary>
@@ -87,7 +116,7 @@ internal static class ProviderUsage
         SET configuration = p.configuration || jsonb_build_object('useFor', CASE
             WHEN NOT (p.embedding_dimensions IS NOT NULL
                 OR EXISTS (SELECT 1 FROM provider_defaults d WHERE d.default_embedding_provider_id = p.id))
-                THEN 'conversations'
+                THEN '["conversations"]'::jsonb
             WHEN EXISTS (SELECT 1 FROM provider_defaults d WHERE p.id IN (d.default_chat_provider_id,
                     d.default_compaction_provider_id, d.default_memory_curator_provider_id,
                     d.default_skill_learning_provider_id))
@@ -97,9 +126,23 @@ internal static class ProviderUsage
                 OR EXISTS (SELECT 1 FROM conversation_compactions cc WHERE cc.provider_id = p.id AND cc.status = 'pending')
                 OR EXISTS (SELECT 1 FROM skill_learning_calls call WHERE call.provider_id = p.id AND call.status = 'started')
                 OR EXISTS (SELECT 1 FROM side_question_calls side WHERE side.provider_id = p.id AND side.status = 'started')
-                THEN 'both'
-            ELSE 'embeddings' END)
+                THEN '["conversations", "embeddings"]'::jsonb
+            ELSE '["embeddings"]'::jsonb END)
         WHERE p.type = ANY(@types) AND NOT p.configuration ? 'useFor';
+        """;
+
+    /// <summary>
+    /// Schema 75: the setting was one word and becomes an array, before <see cref="BackfillSql"/> settles the rows without
+    /// one. A run's snapshot of its provider keeps the word (<see cref="TryRead"/>). The two columns are what
+    /// <see cref="EmbeddingSpaceGuard.RecordAsync"/> notes about another model that answers under unchanged settings.
+    /// </summary>
+    internal const string SchemaSql = """
+        ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_space_changed_at timestamptz;
+        ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_previous_dimensions integer;
+        UPDATE providers SET configuration = jsonb_set(configuration, '{useFor}', CASE configuration->>'useFor'
+            WHEN 'both' THEN '["conversations", "embeddings"]'::jsonb
+            ELSE jsonb_build_array(configuration->'useFor') END)
+        WHERE jsonb_typeof(configuration->'useFor') = 'string';
         """;
 
     /// <summary>
@@ -108,88 +151,117 @@ internal static class ProviderUsage
     /// the provider is disabled, instead of being queued to fail.
     /// </summary>
     internal static string ServesConversationsSql(string provider) =>
-        $"COALESCE({provider}.configuration->>'{ConfigurationKey}', '{BothValue}') IN ('{ConversationsValue}', '{BothValue}')";
+        $"COALESCE({provider}.configuration->'{ConfigurationKey}' ? '{ConversationsValue}', TRUE)";
 
     /// <summary>
     /// Whether the provider takes chat prompts: one for Embeddings or Reranking only runs no chat template, so its thinking
     /// controls and prompt metrics are never probed.
     /// </summary>
-    internal static bool ServesConversations(ProviderUseFor useFor) => Allows(useFor, ProviderPurpose.Chat);
+    internal static bool ServesConversations(ProviderUseFor useFor) => useFor.HasFlag(ProviderUseFor.Conversations);
 
-    internal static bool Allows(ProviderUseFor useFor, ProviderPurpose purpose) => useFor switch
+    internal static bool Allows(ProviderUseFor useFor, ProviderPurpose purpose) => purpose switch
     {
-        ProviderUseFor.Both => purpose != ProviderPurpose.Reranking,
-        ProviderUseFor.Conversations => purpose is not (ProviderPurpose.Embedding or ProviderPurpose.Reranking),
-        ProviderUseFor.Embeddings => purpose != ProviderPurpose.Reranking && !ConversationPurposes.Contains(purpose),
-        ProviderUseFor.Reranking => purpose == ProviderPurpose.Reranking,
-        _ => throw new ArgumentOutOfRangeException(nameof(useFor))
+        ProviderPurpose.Embedding => useFor.HasFlag(ProviderUseFor.Embeddings),
+        ProviderPurpose.Reranking => useFor.HasFlag(ProviderUseFor.Reranking),
+        // Speech, pictures and sound are no choice of this setting.
+        _ => !ConversationPurposes.Contains(purpose) || ServesConversations(useFor)
     };
 
-    internal static string Value(ProviderUseFor useFor) => useFor switch
-    {
-        ProviderUseFor.Conversations => ConversationsValue,
-        ProviderUseFor.Embeddings => EmbeddingsValue,
-        ProviderUseFor.Both => BothValue,
-        ProviderUseFor.Reranking => RerankingValue,
-        _ => throw new ArgumentOutOfRangeException(nameof(useFor))
-    };
+    /// <summary>The values as stored and as the API returns them, always in the same order.</summary>
+    internal static string[] ToValues(ProviderUseFor useFor) =>
+        [.. Values.Where(item => useFor.HasFlag(item.UseFor)).Select(item => item.Value)];
 
-    internal static bool TryParse(string? value, out ProviderUseFor useFor)
+    /// <summary>
+    /// The setting from JSON: an array of one or more different values, or the single word of a client or a run's
+    /// snapshot from before it took several.
+    /// </summary>
+    internal static bool TryRead(JsonElement json, out ProviderUseFor useFor)
     {
-        switch (value)
+        useFor = ProviderUseFor.None;
+        if (json.ValueKind == JsonValueKind.String) return TryReadWord(json, out useFor);
+        if (json.ValueKind != JsonValueKind.Array) return false;
+        foreach (var item in json.EnumerateArray())
         {
-            case ConversationsValue: useFor = ProviderUseFor.Conversations; return true;
-            case EmbeddingsValue: useFor = ProviderUseFor.Embeddings; return true;
-            case BothValue: useFor = ProviderUseFor.Both; return true;
-            case RerankingValue: useFor = ProviderUseFor.Reranking; return true;
-            default: useFor = default; return false;
+            if (item.ValueKind != JsonValueKind.String || !TryValue(item, out var value) || useFor.HasFlag(value)) return false;
+            useFor |= value;
         }
+        return useFor != ProviderUseFor.None;
+    }
+
+    private static bool TryReadWord(JsonElement word, out ProviderUseFor useFor)
+    {
+        if (!word.ValueEquals(FormerBothValue)) return TryValue(word, out useFor);
+        useFor = Unset;
+        return true;
+    }
+
+    private static bool TryValue(JsonElement text, out ProviderUseFor useFor)
+    {
+        foreach (var (value, one) in Values)
+        {
+            if (!text.ValueEquals(value)) continue;
+            useFor = one;
+            return true;
+        }
+        useFor = ProviderUseFor.None;
+        return false;
     }
 
     /// <summary>A new configuration that does not choose: the backfill's rule for a provider nothing references yet.</summary>
     internal static ProviderUseFor DefaultFor(int? embeddingDimensions) =>
         embeddingDimensions is null ? ProviderUseFor.Conversations : ProviderUseFor.Embeddings;
 
-    /// <summary>The stored value (<c>configuration-&gt;&gt;'useFor'</c>); absent imposes nothing.</summary>
-    internal static ProviderUseFor FromStored(string? value) =>
-        value is null ? ProviderUseFor.Both
-        : TryParse(value, out var useFor) ? useFor
-        : throw new InvalidOperationException("Stored provider Use for setting is invalid.");
+    /// <summary>The stored JSON (<c>(configuration-&gt;'useFor')::text</c>); absent imposes nothing.</summary>
+    internal static ProviderUseFor FromStored(string? json)
+    {
+        if (json is null) return Unset;
+        using var document = JsonDocument.Parse(json);
+        return FromStored(document.RootElement);
+    }
+
+    private static ProviderUseFor FromStored(JsonElement json) =>
+        TryRead(json, out var useFor) ? useFor : throw new InvalidOperationException("Stored provider Use for setting is invalid.");
 
     internal static ProviderUseFor Read(string configurationJson)
     {
-        if (!configurationJson.Contains(ConfigurationKey, StringComparison.Ordinal)) return ProviderUseFor.Both;
+        if (!configurationJson.Contains(ConfigurationKey, StringComparison.Ordinal)) return Unset;
         using var document = JsonDocument.Parse(configurationJson);
-        return document.RootElement.TryGetProperty(ConfigurationKey, out var value)
-            ? FromStored(value.ValueKind == JsonValueKind.String ? value.GetString()
-                : throw new InvalidOperationException("Stored provider Use for setting is invalid."))
-            : ProviderUseFor.Both;
+        return document.RootElement.TryGetProperty(ConfigurationKey, out var value) ? FromStored(value) : Unset;
     }
 
     /// <summary>The API's <c>useFor</c>: the effective setting, or null for a type without one.</summary>
-    internal static string? ApiValue(ProviderPluginDescriptor? descriptor, string configurationJson) =>
-        descriptor?.OffersUseFor == true ? Value(Read(configurationJson)) : null;
+    internal static string[]? ApiValue(ProviderPluginDescriptor? descriptor, string configurationJson) =>
+        descriptor?.OffersUseFor == true ? ToValues(Read(configurationJson)) : null;
 
     /// <summary>
-    /// A stored configuration as the API returns it: a row from before the setting reports the <see cref="ProviderUseFor.Both"/>
-    /// it behaves as, so a form saved back unchanged keeps it.
+    /// A stored configuration as the API returns it, with the type's fields only: a row from before the setting reports the
+    /// <see cref="Unset"/> it behaves as, so a form saved back unchanged keeps it, and dimensions stored beside their
+    /// column (<see cref="ProviderConfiguration.EmbeddingDimensionsKey"/>) are reported once, as the provider's own.
     /// </summary>
     internal static JsonElement ApiConfiguration(ProviderPluginDescriptor? descriptor, string configurationJson)
     {
         var configuration = ProviderConfiguration.Parse(configurationJson);
-        if (descriptor?.OffersUseFor != true || configuration.TryGetProperty(ConfigurationKey, out _)) return configuration;
-        var filled = JsonNode.Parse(configurationJson)!.AsObject();
-        filled[ConfigurationKey] = BothValue;
-        return JsonSerializer.SerializeToElement(filled);
+        if (descriptor?.OffersUseFor != true) return configuration;
+        var chosen = configuration.TryGetProperty(ConfigurationKey, out _);
+        if (chosen && !configuration.TryGetProperty(ProviderConfiguration.EmbeddingDimensionsKey, out _)) return configuration;
+        var shown = JsonNode.Parse(configurationJson)!.AsObject();
+        shown.Remove(ProviderConfiguration.EmbeddingDimensionsKey);
+        if (!chosen) shown[ConfigurationKey] = JsonSerializer.SerializeToNode(ToValues(Unset));
+        return JsonSerializer.SerializeToElement(shown);
     }
 
     /// <summary>
-    /// The configuration text without the settings that only decide what work a provider gets (Use for, Requests at once):
-    /// neither changes what it generates. It equals PostgreSQL's <c>(configuration - 'useFor' - 'requestsAtOnce')::text</c>
-    /// for stored text and is unchanged when both are absent.
+    /// The configuration text without the settings that only decide what work a provider gets and which model an
+    /// embedding or reranking request names (<see cref="RoutingKeys"/>): none changes what a conversation gets. It equals
+    /// PostgreSQL's <c>(<see cref="WithoutRoutingSql"/>)::text</c> for stored text and is unchanged when all are absent.
     /// </summary>
-    internal static string WithoutRouting(string configurationJson) =>
-        Without(Without(configurationJson, ConfigurationKey), ProviderRequestsAtOnce.ConfigurationKey);
+    internal static string WithoutRouting(string configurationJson) => RoutingKeys.Aggregate(configurationJson, Without);
+
+    private static readonly string[] RoutingKeys =
+        [ConfigurationKey, ProviderRequestsAtOnce.ConfigurationKey, EmbeddingModelField.Key, RerankingModelField.Key];
+
+    internal static string WithoutRoutingSql(string provider) =>
+        $"{provider}.configuration{string.Concat(RoutingKeys.Select(key => $" - '{key}'"))}";
 
     // Without one top-level property and its separator, byte for byte otherwise.
     private static string Without(string configurationJson, string key)

@@ -96,8 +96,8 @@ public sealed class MemoryToolsTests
         Assert.Equal(TimeSpan.FromSeconds(900), EmbeddingSettings.FromConfiguration(
             Configuration("http://provider.invalid", "embed", "3", "900")).RequestTimeout);
         var longTimeout = Assert.Throws<InvalidOperationException>(() => EmbeddingSettings.FromConfiguration(
-            Configuration("http://provider.invalid", "embed", "3", "901")));
-        Assert.Contains("1 to 900", longTimeout.Message, StringComparison.Ordinal);
+            Configuration("http://provider.invalid", "embed", "3", "86401")));
+        Assert.Contains("1 to 86400", longTimeout.Message, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -71,7 +71,12 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
 export function decodeConversationPage(value: unknown, agentId?: string): { conversations: Conversation[]; nextCursor: string | null } {
   if (!isRecord(value) || !(value.nextCursor === null || id(value.nextCursor))) throw new Error('Conversation list returned an invalid response.')
   return {
-    conversations: decodeList(value.conversations, (item) => decodeConversation(item, agentId), (conversation) => conversation.id, 'Conversation list'),
+    conversations: decodeList(value.conversations, (item) => {
+      const position = (item as { position?: unknown } | null)?.position
+      if (!(position === undefined || Number.isSafeInteger(position))) throw new Error('Conversation list returned an invalid response.')
+      // Always set, so a held row loses its place once the list has none.
+      return { ...decodeConversation(item, agentId), position: position as number | undefined ?? null }
+    }, (conversation) => conversation.id, 'Conversation list'),
     nextCursor: value.nextCursor,
   }
 }

@@ -3,10 +3,14 @@ import type { ConversationCompaction, MaintenanceFailure, Run } from './appTypes
 import type { LiveToolCallStart } from './appState.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MessageBody, StreamingAssistantBody } from './messageBody.ts'
-import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInitial } from './AppPrimitives.tsx'
+import { ArrivingPlainText } from './arrivingText.ts'
+import { ConversationCompactionBubble, assistantInitial } from './AppPrimitives.tsx'
+import { LiveToolCallGroup } from './LiveToolCallGroup.tsx'
 import { McpUnhostedElicitations } from './McpElicitations.tsx'
 import { DeviceUnhostedConfirmations } from './DeviceConfirmations.tsx'
 import { ProviderWaitNotice } from './ProviderWaitNotice.tsx'
+import type { WorkingScene } from './providerTelemetry.ts'
+import { WorkingFigure } from './workingFigure.ts'
 import { MessageSkills } from './MessageSkills.tsx'
 import type { QueuedTurn } from './composerQueue.ts'
 import { waitingText, type WaitingMessage, type WaitingMessages } from './pendingSteering.ts'
@@ -14,7 +18,6 @@ import { waitingText, type WaitingMessage, type WaitingMessages } from './pendin
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
 const MaintenanceNotices = memo(MaintenanceFailureNotices)
-const ToolCallsStarted = memo(ToolCallStartedGroupBubble)
 const CompactionBubble = memo(ConversationCompactionBubble)
 
 type ChatLiveTailProps = {
@@ -29,8 +32,9 @@ type ChatLiveTailProps = {
   latestFailedCompaction: ConversationCompaction | null
   maintenanceFailures: MaintenanceFailure[]
   conversationId: string | null
-  /** What the working agent is doing, or null when the indicator is hidden. */
+  /** What the working agent is doing and the scene its figure plays (workingActivity), or null when their box is hidden. */
   providerActivity: string | null
+  workingScene: WorkingScene | null
   /** The active run when it is paused for its provider (it carries `providerWait`); null otherwise. */
   pausedRun: Run | null
   /** The conversation's agent, which labels the streaming response; null shows the role. */
@@ -52,16 +56,15 @@ type ChatLiveTailProps = {
  * complete markdown blocks are not parsed again (StreamingAssistantBody). */
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, expandTools, toolCallStarts, pendingCompaction,
-  latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, pausedRun, assistantName,
+  latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, workingScene, pausedRun, assistantName,
   serverClockOffset, sending, waitingSteering, stepwise = true, takeBackSteering,
 }: ChatLiveTailProps) {
-  const workingName = assistantName ?? 'Assistant'
   return <>
     {sending && <Sending turn={sending} />}
-    {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
+    {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} over={partialAssistant !== null || toolCallStarts.length > 0} />}
     {partialAssistant !== null && <PartialAssistant assistantName={assistantName} content={partialAssistant} />}
     {toolCallStarts.length > 0 && (
-      <ToolCallsStarted expandTools={expandTools} toolCalls={toolCallStarts} />
+      <LiveToolCallGroup expandTools={expandTools} toolCalls={toolCallStarts} />
     )}
     {pendingCompaction && (
       <CompactionBubble compaction={pendingCompaction} />
@@ -71,18 +74,26 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     )}
     <MaintenanceNotices conversationId={conversationId} failures={maintenanceFailures} />
     {pausedRun?.providerWait && <ProviderWaitNotice providerName={pausedRun.providerName} serverClockOffset={serverClockOffset} wait={pausedRun.providerWait} />}
-    {providerActivity !== null && (
-      <article className="provider-activity" aria-label={`${workingName} working`} role="status">
-        <div className="message-header"><strong>{workingName} working…</strong></div>
-        <p>{providerActivity}</p>
-      </article>
-    )}
+    {providerActivity !== null && workingScene !== null && <Working activity={providerActivity} name={assistantName ?? 'Assistant'} scene={workingScene} />}
     {/* MCP requests and device approvals whose tool call the transcript does not show (read from the conversation's live store). */}
     <McpUnhostedElicitations />
     <DeviceUnhostedConfirmations />
     {waitingSteering.unlisted > 0 && <p className="muted" role="status">{waitingSteering.unlisted} earlier {waitingSteering.unlisted === 1 ? 'message waits' : 'messages wait'} for the agent too.</p>}
     {waitingSteering.items.map((message) => <WaitingSteering key={message.requestId} message={message} paused={pausedRun !== null} stepwise={stepwise} takeBack={takeBackSteering} />)}
   </>
+})
+
+/** That the agent works, with what it does now. Only the headline is announced: the rest changes with every step, and the
+ * transcript says it too. */
+const Working = memo(function Working({ name, activity, scene }: { name: string; activity: string; scene: WorkingScene }) {
+  const headline = scene === 'team' ? `${name} waits for subagents` : `${name} working…`
+  return (
+    <article className="provider-activity working" aria-label={scene === 'team' ? headline : `${name} working`}>
+      <WorkingFigure scene={scene} />
+      <div className="message-header" role="status"><strong>{headline}</strong></div>
+      <p>{activity}</p>
+    </article>
+  )
 })
 
 /** As the message will stand there once the server has accepted it, "Sending…" in the place of its time. */
@@ -127,12 +138,13 @@ const WaitingSteering = memo(function WaitingSteering({ message, paused, stepwis
   )
 })
 
-const PartialReasoning = memo(function PartialReasoning({ content, expand }: { content: string; expand: boolean }) {
+/** `over`: the model writes its answer or a call by now. */
+const PartialReasoning = memo(function PartialReasoning({ content, expand, over }: { content: string; expand: boolean; over: boolean }) {
   return (
-    <article className="reasoning-bubble partial-reasoning" aria-label="Reasoning in progress">
+    <article className="reasoning-bubble partial-reasoning" aria-label={over ? 'Reasoning' : 'Reasoning in progress'}>
       <details open={expand ? true : undefined}>
-        <summary>Reasoning <span>thinking…</span></summary>
-        <MessageBody content={content} kind="plain" />
+        <summary>Reasoning {!over && <span>thinking…</span>}</summary>
+        <ArrivingPlainText as="p" className="plain-message-body" text={content} />
       </details>
     </article>
   )

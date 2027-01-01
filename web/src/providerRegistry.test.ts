@@ -27,6 +27,11 @@ import {
   providerDefaultRoleServerName,
   providerEligibleForRole,
   providerFormFieldGroups,
+  providerEmbeddingChange,
+  providerEmbeddingRebuild,
+  providerModelFor,
+  providerPurposeModelFields,
+  providerPurposeNotes,
   defaultProviderTimeoutSeconds,
   registryProviderStatusText,
   withoutProviderCredentialSecrets,
@@ -39,11 +44,6 @@ const httpConfigurationFields = [
     key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true,
     helpText: null, minimum: null, maximum: null, maximumLength: 2000,
     projectionName: 'baseUrl',
-  },
-  {
-    key: 'embeddingDimensions', label: 'Embedding dimensions', kind: 'integer', required: false,
-    helpText: null, minimum: 1, maximum: 4096, maximumLength: null,
-    projectionName: 'embeddingDimensions',
   },
 ]
 
@@ -244,25 +244,25 @@ test('TensorFold records round-trip through descriptor-driven configuration and 
   const plugin = plugins.find((item) => item.type === 'tensorfold')
   assert.equal(plugin?.displayName, 'TensorFold')
   for (const purpose of ['chat', 'skillLearning', 'compaction', 'memoryCurator'] as const) {
-    assert.equal(providerSupportsPurpose(plugin, purpose), true)
+    assert.equal(providerSupportsPurpose(plugin, purpose, null), true)
   }
   for (const purpose of ['embedding', 'speechToText', 'textToSpeech', 'imageGeneration'] as const) {
-    assert.equal(providerSupportsPurpose(plugin, purpose), false)
+    assert.equal(providerSupportsPurpose(plugin, purpose, null), false)
   }
   assert.equal(providerSupports(plugin, 'health'), true)
   assert.equal(providerSupports(plugin, 'interactiveAuthentication'), false)
   assert.ok(validateProviderDraft({ ...draft, configuration: { baseUrl: '' } }).configuration?.baseUrl)
 })
 
-test('provider timeouts accept the shared 900-second maximum and refuse longer values', () => {
-  assert.equal(MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, 900)
-  const [provider] = decodeProviders([rawProvider({ requestTimeoutSeconds: 900 })])
-  assert.equal(provider.requestTimeoutSeconds, 900)
+test('provider timeouts accept the shared maximum of a day and refuse longer values', () => {
+  assert.equal(MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, 86_400)
+  const [provider] = decodeProviders([rawProvider({ requestTimeoutSeconds: 86_400 })])
+  assert.equal(provider.requestTimeoutSeconds, 86_400)
   const draft = providerDraft(provider)
   assert.deepEqual(validateProviderDraft(draft), {})
-  assert.equal(providerRequest(draft, 0).requestTimeoutSeconds, 900)
-  assert.equal(validateProviderDraft({ ...draft, requestTimeoutSeconds: '901' }).requestTimeoutSeconds,
-    'Enter a whole number from 1 to 900.')
+  assert.equal(providerRequest(draft, 0).requestTimeoutSeconds, 86_400)
+  assert.equal(validateProviderDraft({ ...draft, requestTimeoutSeconds: '86401' }).requestTimeoutSeconds,
+    'Enter a whole number from 1 to 86,400.')
 })
 
 test('provider decoding enforces plugin-specific URL bounds', () => {
@@ -300,9 +300,9 @@ test('provider decoding rejects unsupported and malformed records', () => {
   assert.throws(() => decodeProviders([rawProvider({ enabled: 'yes' })]), /state is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ isDefaultMemoryCurator: undefined })]), /state is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ id: '' })]), /id is invalid/)
-  assert.throws(() => decodeProviders([rawProvider({ requestTimeoutSeconds: 901 })]), /timeout is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ requestTimeoutSeconds: 86_401 })]), /timeout is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: 'https://invalid.example/', configuration: {} })]), /base URL is invalid/)
-  assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: null, embeddingDimensions: 3, configuration: {} })]), /embedding dimensions are invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ embeddingDimensions: 0 })]), /embedding dimensions are invalid/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'vllm', baseUrl: null, configuration: {} })]), /required/)
   assert.throws(() => decodeProviders([rawProvider({ name: ` ${'x'.repeat(2)}` })]), /name is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ model: 'x'.repeat(501) })]), /model is invalid/)
@@ -462,20 +462,19 @@ test('Codex drafts use the backend local-app-server request shape', () => {
   })
 })
 
-test('HTTP provider drafts retain URL validation and embedding request fields', () => {
+test('HTTP provider drafts retain URL validation', () => {
   const draft = {
     ...providerDraft(),
     name: 'HTTP embeddings',
     type: 'llama.cpp' as const,
     configuration: {
       baseUrl: 'https://provider.invalid',
-      embeddingDimensions: '768',
     },
     model: 'embedding-model',
   }
   assert.deepEqual(validateProviderDraft(draft), {})
   assert.deepEqual(providerRequest(draft, 0).configuration, {
-    baseUrl: 'https://provider.invalid', embeddingDimensions: 768,
+    baseUrl: 'https://provider.invalid',
   })
   assert.ok(validateProviderDraft({ ...draft, configuration: { baseUrl: '' } }).configuration?.baseUrl)
 })
@@ -740,97 +739,155 @@ test('a base URL ending in /v1 is refused except for TensorFold, which splits it
 })
 
 const useForField = {
-  key: 'useFor', label: 'Use for', kind: 'choice', required: false, helpText: 'What Harness may use this provider for.',
+  key: 'useFor', label: 'Use for', kind: 'choices', required: false, helpText: 'What Harness may use this provider for.',
   minimum: null, maximum: null, maximumLength: null, projectionName: 'useFor',
-  options: [{ value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'both', label: 'Both' }],
+  options: [{ value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'reranking', label: 'Reranking' }],
 }
+const purposeModelField = (key: 'embeddingModel' | 'rerankingModel') => ({ key, label: key, kind: 'string', required: false, helpText: null,
+  minimum: null, maximum: null, maximumLength: 500, projectionName: key, options: null })
+const allPurposes = ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'feedbackCuration', 'embedding', 'reranking']
 const useForPlugins = decodeProviderPlugins([{
-  type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: ['health'],
-  supportedPurposes: ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
-  configurationFields: [...httpConfigurationFields.map((field) => ({ ...field, options: null })), useForField],
+  type: 'tensorfold', displayName: 'TensorFold', capabilities: 0, capabilityNames: ['health', 'modelCatalog'], supportedPurposes: allPurposes,
+  configurationFields: [{ ...httpConfigurationFields[0], options: null }, useForField, purposeModelField('embeddingModel'), purposeModelField('rerankingModel')],
 }, {
-  type: 'tensorfold', displayName: 'TensorFold', capabilities: 0, capabilityNames: ['health'],
-  supportedPurposes: ['chat', 'compaction'], configurationFields: [{ ...httpConfigurationFields[0], options: null }],
+  type: 'automatic1111', displayName: 'A1111', capabilities: 0, capabilityNames: ['health'],
+  supportedPurposes: ['imageGeneration'], configurationFields: [{ ...httpConfigurationFields[0], options: null }],
 }])
+const [tensorFold, a1111] = useForPlugins
+const base = { baseUrl: 'http://models.invalid/' }
+/** A stored TensorFold provider used for the given purposes, the main model "chat". */
+const usedFor = (useFor: string[], overrides: Record<string, unknown> = {}, models: Record<string, string> = {}) => decodeProviderRecords([rawProvider({
+  type: 'tensorfold', model: 'chat', useFor, baseUrl: base.baseUrl, configuration: { ...base, useFor, ...models }, ...overrides })], useForPlugins)[0]!
 
-test('Use for narrows a provider to its family; a type without the setting is unrestricted', () => {
-  const [llama, tensorFold] = useForPlugins
-  const conversation = ['chat', 'compaction', 'memoryCurator', 'skillLearning'] as const
-  for (const purpose of conversation) {
-    assert.equal(providerSupportsPurpose(llama, purpose, 'conversations'), true)
-    assert.equal(providerSupportsPurpose(llama, purpose, 'both'), true)
-    assert.equal(providerSupportsPurpose(llama, purpose, 'embeddings'), false, purpose)
+test('a provider serves exactly what its Use for includes, in any combination; a type without the setting is unrestricted', () => {
+  const conversation = ['chat', 'compaction', 'memoryCurator', 'skillLearning', 'feedbackCuration'] as const
+  for (const useFor of [['conversations'], ['embeddings'], ['reranking'], ['conversations', 'embeddings'], ['embeddings', 'reranking'], ['conversations', 'embeddings', 'reranking']] as const) {
+    for (const purpose of conversation) assert.equal(providerSupportsPurpose(tensorFold, purpose, useFor), (useFor as readonly string[]).includes('conversations'), `${purpose} ${useFor}`)
+    assert.equal(providerSupportsPurpose(tensorFold, 'embedding', useFor), (useFor as readonly string[]).includes('embeddings'))
+    assert.equal(providerSupportsPurpose(tensorFold, 'reranking', useFor), (useFor as readonly string[]).includes('reranking'))
+    // Only a provider that takes chat prompts reports prompt-template compatibility.
+    assert.equal(providerServesConversations(useFor), (useFor as readonly string[]).includes('conversations'))
   }
-  assert.equal(providerSupportsPurpose(llama, 'embedding', 'embeddings'), true)
-  assert.equal(providerSupportsPurpose(llama, 'embedding', 'both'), true)
-  assert.equal(providerSupportsPurpose(llama, 'embedding', 'conversations'), false)
+  assert.equal(providerServesConversations(null), true)
   // The setting never adds what the type lacks.
-  assert.equal(providerSupportsPurpose(tensorFold, 'embedding', null), false)
-  assert.equal(providerSupportsPurpose(tensorFold, 'chat', null), true)
-  assert.equal(providerSupportsPurpose(undefined, 'chat', 'both'), false)
+  assert.equal(providerSupportsPurpose(a1111, 'embedding', null), false)
+  assert.equal(providerSupportsPurpose(a1111, 'imageGeneration', null), true)
+  assert.equal(providerSupportsPurpose(tensorFold, 'imageGeneration', ['conversations']), false)
+  assert.equal(providerSupportsPurpose(undefined, 'chat', ['conversations']), false)
 })
 
-test('choice descriptors decode with their options, and the Use for field must offer its three values and no unknown one', () => {
-  const field = useForPlugins[0].configurationFields.find((item) => item.key === 'useFor')
-  assert.deepEqual(field?.options?.map((option) => option.label), ['Conversations', 'Embeddings', 'Both'])
-  assert.equal(field?.projectionName, 'useFor')
-  const descriptor = (configurationField: Record<string, unknown>) => [{
-    type: 'custom', displayName: 'Custom', capabilities: 0, capabilityNames: [], supportedPurposes: [],
-    configurationFields: [configurationField],
+test('Use for decodes with its three choices, only on a type that serves all three', () => {
+  const field = tensorFold!.configurationFields.find((item) => item.key === 'useFor')
+  assert.deepEqual(field?.options?.map((option) => option.label), ['Conversations', 'Embeddings', 'Reranking'])
+  const descriptor = (configurationField: Record<string, unknown>, supportedPurposes = allPurposes) => [{
+    type: 'custom', displayName: 'Custom', capabilities: 0, capabilityNames: [], supportedPurposes, configurationFields: [configurationField],
   }]
-  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: null })), /choices are invalid/)
-  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: [] })), /choices are invalid/)
-  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: [useForField.options[0], useForField.options[0]] })), /choices are invalid/)
+  assert.equal(decodeProviderPlugins(descriptor(useForField))[0].configurationFields[0].kind, 'choices')
+  for (const options of [null, [], [useForField.options[0], useForField.options[0]]])
+    assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options })), /choices are invalid/)
   assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: useForField.options.slice(0, 2) })), /bounds are invalid/)
   assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, kind: 'string', options: null })), /bounds are invalid/)
-  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: [...useForField.options, { value: 'chat', label: 'Chat' }] })),
-    /bounds are invalid/)
+  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, projectionName: null })), /bounds are invalid/)
   assert.throws(() => decodeProviderPlugins(descriptor({ ...httpConfigurationFields[0], options: useForField.options })), /field is invalid/)
-  assert.equal(decodeProviderPlugins(descriptor({ ...useForField, projectionName: null, key: 'flavour',
-    options: [{ value: 'plain', label: 'Plain' }] }))[0].configurationFields[0].kind, 'choice')
+  assert.throws(() => decodeProviderPlugins(descriptor(useForField, ['chat', 'embedding'])), /bounds are invalid/)
+  assert.throws(() => decodeProviderPlugins(descriptor({ ...purposeModelField('embeddingModel'), required: true })), /bounds are invalid/)
 })
 
 test('provider records carry Use for, consistent with configuration, for shared rows in the consumer view too', () => {
-  const withUseFor = (useFor: unknown, configuration: unknown = { baseUrl: 'http://local.invalid/root/', useFor }) =>
-    rawProvider({ useFor, configuration, isDefaultImageGeneration: false, isDefaultSkillLearning: false })
-  const [record] = decodeProviderRecords([withUseFor('embeddings')], useForPlugins)
-  assert.equal(record.useFor, 'embeddings')
-  assert.equal(record.configuration.useFor, 'embeddings')
-  assert.throws(() => decodeProviderRecords([withUseFor('chat')], useForPlugins), /Use for (setting )?is invalid/)
-  assert.throws(() => decodeProviderRecords([withUseFor('both', { baseUrl: 'http://local.invalid/root/', useFor: 'embeddings' })], useForPlugins),
-    /Use for setting is invalid/)
-  assert.throws(() => decodeProviderRecords([withUseFor(undefined, { baseUrl: 'http://local.invalid/root/' })], useForPlugins), /Use for setting is invalid/)
+  const both = usedFor(['conversations', 'embeddings'])
+  assert.deepEqual(both.useFor, ['conversations', 'embeddings'])
+  assert.deepEqual(both.configuration.useFor, ['conversations', 'embeddings'])
+  for (const useFor of [undefined, null, [], ['chat'], ['embeddings', 'embeddings'], 'embeddings'])
+    assert.throws(() => usedFor(useFor as never), /Use for (setting )?is invalid|configuration/, String(useFor))
+  assert.throws(() => usedFor(['embeddings'], { useFor: ['reranking'] }), /Use for setting is invalid/)
   // A type without the setting reports null and may not claim one.
-  const tensorFold = rawProvider({ type: 'tensorfold', isDefaultImageGeneration: false, isDefaultSkillLearning: false })
-  assert.equal(decodeProviderRecords([tensorFold], useForPlugins)[0].useFor, null)
-  assert.throws(() => decodeProviderRecords([{ ...tensorFold, useFor: 'both' }], useForPlugins), /Use for setting is invalid/)
+  const pictures = rawProvider({ type: 'automatic1111', isDefaultChat: false })
+  assert.equal(decodeProviderRecords([pictures], useForPlugins)[0].useFor, null)
+  assert.throws(() => decodeProviderRecords([{ ...pictures, useFor: ['embeddings'] }], useForPlugins), /Use for setting is invalid/)
 
   const visible = {
-    id: 'shared', scope: 'instance', name: 'Embeddings', type: 'llama.cpp', model: 'embed', requestTimeoutSeconds: 30, enabled: true,
+    id: 'shared', scope: 'instance', name: 'Embeddings', type: 'tensorfold', model: 'embed', requestTimeoutSeconds: 30, enabled: true,
     displayOrder: 0, embeddingDimensions: 768, configuration: null, isDefaultChat: false, isPersonalDefaultChat: false,
     isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: true, isDefaultSpeechToText: false,
-    isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false, useFor: 'embeddings',
+    isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false, useFor: ['embeddings'],
   }
   const [shared] = decodeVisibleProviders([visible], useForPlugins)
-  assert.equal(shared.useFor, 'embeddings')
+  assert.deepEqual(shared.useFor, ['embeddings'])
   assert.deepEqual(shared.configuration, {})
-  assert.equal(providerSupportsPurpose(useForPlugins[0], 'chat', shared.useFor), false)
+  assert.equal(providerSupportsPurpose(tensorFold, 'chat', shared.useFor), false)
   assert.throws(() => decodeVisibleProviders([{ ...visible, useFor: null }], useForPlugins), /Use for setting is invalid/)
 })
 
-test('the provider form starts Use for on Conversations, validates it, and sends it in configuration', () => {
-  assert.deepEqual(initialProviderConfiguration(useForPlugins[0]), { useFor: 'conversations' })
-  const draft = makeProviderDraft(undefined, useForPlugins)
-  assert.equal(draft.configuration.useFor, 'conversations')
-  const complete = { ...draft, name: 'Embeddings', model: 'embed', configuration: { ...draft.configuration, baseUrl: 'http://embed.invalid/', useFor: 'embeddings' } }
-  assert.deepEqual(validateDraft(complete, useForPlugins), {})
-  assert.deepEqual(validateDraft({ ...complete, configuration: { ...complete.configuration, useFor: 'chat' } }, useForPlugins).configuration,
-    { useFor: 'Choose one of the listed options.' })
-  assert.deepEqual(makeProviderRequest(complete, 0, useForPlugins).configuration, { baseUrl: 'http://embed.invalid/', useFor: 'embeddings' })
-  // Editing keeps the saved choice.
-  const [saved] = decodeProviderRecords([rawProvider({ useFor: 'both', configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'both' },
-    isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins)
-  assert.equal(makeProviderDraft(saved, useForPlugins).configuration.useFor, 'both')
+test('the form asks for a model of its own only for a chosen purpose beside another one, and sends what it shows', () => {
+  assert.deepEqual(initialProviderConfiguration(tensorFold), { useFor: ['conversations'] })
+  const draft = { ...makeProviderDraft(undefined, useForPlugins), name: 'Everything', model: 'chat' }
+  const using = (useFor: string[], models: Record<string, string> = {}) => ({ ...draft, configuration: { ...base, useFor, ...models } })
+  const shown = (useFor: string[], models?: Record<string, string>) => providerPurposeModelFields(tensorFold, using(useFor, models).configuration).map((field) => field.key)
+  assert.deepEqual(shown(['conversations']), [])
+  assert.deepEqual(shown(['embeddings']), [])
+  assert.deepEqual(shown(['reranking']), [])
+  assert.deepEqual(shown(['conversations', 'embeddings']), ['embeddingModel'])
+  assert.deepEqual(shown(['conversations', 'embeddings', 'reranking']), ['embeddingModel', 'rerankingModel'])
+  // A model that is set stays in sight, also while it is being emptied; one of a purpose no longer chosen is not kept unseen.
+  assert.deepEqual(shown(['embeddings'], { embeddingModel: 'embed' }), ['embeddingModel'])
+  assert.deepEqual(shown(['embeddings'], { embeddingModel: '' }), ['embeddingModel'])
+  assert.deepEqual(shown(['conversations'], { embeddingModel: 'embed' }), [])
+  assert.deepEqual(makeProviderRequest(using(['conversations'], { embeddingModel: 'embed' }), 0, useForPlugins).configuration, { ...base, useFor: ['conversations'] })
+  assert.deepEqual(makeProviderRequest(using(['conversations', 'embeddings', 'reranking'], { embeddingModel: ' embed ', rerankingModel: ' ' }), 0, useForPlugins).configuration,
+    { ...base, useFor: ['conversations', 'embeddings', 'reranking'], embeddingModel: 'embed' })
+  assert.deepEqual(validateDraft(using(['embeddings', 'reranking']), useForPlugins), {})
+  assert.deepEqual(validateDraft(using([]), useForPlugins).configuration, { useFor: 'Choose at least one.' })
+  // Neither is among the ordinary fields: they follow the main model.
+  const groups = providerFormFieldGroups(tensorFold)
+  assert.deepEqual([groups.primary.map((field) => field.key), groups.advanced], [['baseUrl', 'useFor'], []])
+  // Editing starts from the saved choice, and saving it unchanged sends the same.
+  const saved = usedFor(['conversations', 'reranking'], {}, { rerankingModel: 'score' })
+  assert.deepEqual(makeProviderRequest(makeProviderDraft(saved, useForPlugins), 0, useForPlugins).configuration, saved.configuration)
+  assert.deepEqual(['chat', 'embedding', 'reranking'].map((purpose) => providerModelFor(saved, tensorFold, purpose as never)), ['chat', 'chat', 'score'])
+})
+
+test('Settings says what the server really does for each purpose, and which dimensions were found', () => {
+  const status = (purposes: unknown[]) => decodeRegistryProviderStatus({ providerId: 'provider-1', status: 'reachable', metadata: null, purposes }, 'provider-1')
+  const check = (purpose: string, state: string, detail: string | null = null, dimensions: number | null = null) => ({ purpose, model: 'm', status: state, detail, dimensions })
+  const all = usedFor(['conversations', 'embeddings', 'reranking'])
+  assert.deepEqual(providerPurposeNotes(all, status([check('embedding', 'ready', null, 1024), check('reranking', 'ready')])).map((note) => [note.text, note.problem]),
+    [['Embeddings: 1,024 dimensions, found automatically', false], ['Reranking: works', false]])
+  assert.deepEqual(providerPurposeNotes(all, status([check('embedding', 'refused', 'No such route.'), check('reranking', 'unavailable', 'Still loading.')])).map((note) => [note.text, note.detail, note.problem]),
+    [['Embeddings do not work', 'No such route.', true], ['Reranking could not be checked', 'Still loading.', true]])
+  // Not asked, or not answering: what was found before stays known, and an unknown number says when it will be.
+  assert.deepEqual(providerPurposeNotes(usedFor(['embeddings'], { embeddingDimensions: 768 }), null).map((note) => note.text), ['Embeddings: 768 dimensions, found automatically'])
+  assert.match(providerPurposeNotes(all, null)[0]!.text, /not known yet/)
+  assert.deepEqual(providerPurposeNotes(usedFor(['conversations']), status([])), [])
+  assert.deepEqual(decodeRegistryProviderStatus({ providerId: 'p', status: 'reachable', metadata: null }, 'p').purposes, [])
+  for (const bad of [check('chat', 'ready'), check('embedding', 'broken'), check('embedding', 'ready', null, 0)])
+    assert.throws(() => status([bad]), /invalid response/)
+
+  const swapped = { embeddingDimensions: 1024, embeddingPreviousDimensions: 768, embeddingSpaceChangedAt: '2026-12-31T10:00:00Z' }
+  assert.equal(providerEmbeddingChange(all), null)
+  assert.match(providerEmbeddingChange(usedFor(['embeddings'], swapped))!, /\(768 dimensions before, 1,024 now\)\.$/)
+  assert.match(providerEmbeddingChange(usedFor(['embeddings'], { ...swapped, isDefaultEmbedding: true }))!, /makes the ones for memory search again/)
+  assert.throws(() => usedFor(['embeddings'], { embeddingSpaceChangedAt: 'yesterday' }), /state is invalid/)
+})
+
+test('the form says before saving when memory search would get other vectors', () => {
+  const warns = (saved: ReturnType<typeof usedFor>, change: Record<string, unknown> = {}, configuration: Record<string, string> = {}) => {
+    const draft = makeProviderDraft(saved, useForPlugins)
+    return providerEmbeddingRebuild({ ...draft, ...change, configuration: { ...draft.configuration, ...configuration } }, saved, tensorFold)
+  }
+  const both = usedFor(['conversations', 'embeddings'], { isDefaultEmbedding: true })
+  assert.equal(warns(both), null)
+  // Without a model of its own, Embeddings follows the main one; naming the old one keeps the vectors.
+  assert.match(warns(both, { model: 'next' })!, /again with “next”.*set embeddingModel to “chat”/)
+  assert.equal(warns(both, { model: 'next' }, { embeddingModel: ' chat ' }), null)
+  const own = usedFor(['conversations', 'embeddings'], { isDefaultEmbedding: true }, { embeddingModel: 'embed' })
+  assert.equal(warns(own, { model: 'next' }), null)
+  assert.match(warns(own, {}, { embeddingModel: '' })!, /again with “chat”.*to “embed”/)
+  assert.match(warns(usedFor(['embeddings'], { isDefaultEmbedding: true }), { model: 'next' })!, /set Model to “chat”/)
+  assert.match(warns(both, {}, { baseUrl: 'http://192.0.2.9:8080' })!, /from the new address/)
+  assert.equal(warns(both, {}, { baseUrl: 'http://models.invalid' }), null)
+  // Nothing is made again for a provider that memory search does not use, and an unfinished form says nothing yet.
+  assert.equal(warns(usedFor(['conversations', 'embeddings']), { model: 'next' }), null)
+  assert.equal(warns(both, { model: '' }), null)
 })
 
 test('music and sound-effect generation are separate default roles with fixed server models', () => {
@@ -863,67 +920,17 @@ test('music and sound-effect generation are separate default roles with fixed se
   assert.equal(defaultProviderPath('sound-effect-generation'), '/api/providers/default-sound-effect-generation')
 })
 
-test('reranking is its own default role, served by a llama.cpp provider whose Use for is Reranking alone', () => {
-  const rerankingUseFor = { ...useForField, options: [...useForField.options, { value: 'reranking', label: 'Reranking' }] }
-  const rerankPlugins = decodeProviderPlugins([{
-    type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: ['reranking', 'modelCatalog', 'health'],
-    supportedPurposes: ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'reranking'],
-    configurationFields: [...httpConfigurationFields.map((field) => ({ ...field, options: null })), rerankingUseFor],
-  }])
-  const [llama] = rerankPlugins
-  // Reranking serves only reranking, and no other setting includes it.
-  assert.equal(providerSupportsPurpose(llama, 'reranking', 'reranking'), true)
-  for (const purpose of ['chat', 'compaction', 'memoryCurator', 'skillLearning', 'embedding'] as const)
-    assert.equal(providerSupportsPurpose(llama, purpose, 'reranking'), false, purpose)
-  for (const useFor of ['conversations', 'embeddings', 'both'] as const)
-    assert.equal(providerSupportsPurpose(llama, 'reranking', useFor), false, useFor)
-  const [reranker] = decodeProviderRecords([
-    rawProvider({ type: 'llama.cpp', model: 'qwen3-reranker', isDefaultChat: false, isDefaultReranking: true, useFor: 'reranking',
-      configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'reranking' } }),
-  ], rerankPlugins)
-  assert.equal(reranker.isDefaultReranking, true)
-  assert.equal(reranker.useFor, 'reranking')
-  // A type that does not rerank cannot report or offer Reranking.
-  assert.throws(() => decodeProviderRecords([rawProvider({ useFor: 'reranking', configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'reranking' },
-    isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins), /Use for (setting )?is invalid/)
-  assert.throws(() => decodeProviderRecords([rawProvider({ useFor: 'reranking', configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'both' },
-    isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins), /Use for setting is invalid/)
-  assert.throws(() => decodeProviderPlugins([{ type: 'vllm', displayName: 'vLLM', capabilities: 0, capabilityNames: [],
-    supportedPurposes: ['chat', 'embedding'], configurationFields: [rerankingUseFor] }]), /bounds are invalid/)
-  assert.throws(() => decodeProviderPlugins([{ type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: [],
-    supportedPurposes: ['chat', 'embedding', 'reranking'], configurationFields: [useForField] }]), /bounds are invalid/)
+test('reranking is its own default role, beside the others on one provider', () => {
+  const everything = usedFor(['conversations', 'embeddings', 'reranking'], { isDefaultEmbedding: true, isDefaultReranking: true })
+  assert.deepEqual(providerDefaultRoleBadges(everything), ['Chat default', 'Embedding default', 'Reranking default'])
   // Older responses without the flag read as not a default; a malformed flag is refused.
   assert.equal(decodeProviders([rawProvider()])[0].isDefaultReranking, false)
   assert.throws(() => decodeProviders([rawProvider({ isDefaultReranking: 'yes' })]), /state is invalid/)
-  // The model is the server's alias, typed or discovered: no fixed model; Reranking is sent in configuration.
-  const draft = { ...makeProviderDraft(undefined, rerankPlugins), name: 'Reranker', model: ' qwen3-reranker ',
-    configuration: { baseUrl: 'http://192.168.1.250:18082/', useFor: 'reranking' } }
-  assert.deepEqual(validateDraft(draft, rerankPlugins), {})
-  const request = makeProviderRequest(draft, 0, rerankPlugins)
-  assert.equal(request.model, 'qwen3-reranker')
-  assert.deepEqual(request.configuration, { baseUrl: 'http://192.168.1.250:18082/', useFor: 'reranking' })
   assert.equal(defaultProviderPath('reranking', 'p 1'), '/api/providers/default-reranking/p%201')
   assert.equal(defaultProviderPath('reranking'), '/api/providers/default-reranking')
 })
 
-test('only a provider that takes chat prompts reports prompt-template compatibility', () => {
-  assert.equal(providerServesConversations(null), true)
-  assert.equal(providerServesConversations('conversations'), true)
-  assert.equal(providerServesConversations('both'), true)
-  assert.equal(providerServesConversations('embeddings'), false)
-  assert.equal(providerServesConversations('reranking'), false)
-})
-
 test('feedback curation is an instance role for conversation providers, with its route and an outside-network flag', () => {
-  const [llama] = useForPlugins
-  const [curating] = decodeProviderPlugins([{ type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: ['health'],
-    supportedPurposes: ['chat', 'compaction', 'embedding', 'feedbackCuration'],
-    configurationFields: [...httpConfigurationFields.map((field) => ({ ...field, options: null })), useForField] }])
-  // Like every conversation purpose: on Conversations or Both, never on an embeddings-only server.
-  assert.equal(providerSupportsPurpose(curating, 'feedbackCuration', 'conversations'), true)
-  assert.equal(providerSupportsPurpose(curating, 'feedbackCuration', 'both'), true)
-  assert.equal(providerSupportsPurpose(curating, 'feedbackCuration', 'embeddings'), false)
-  assert.equal(providerSupportsPurpose(llama, 'feedbackCuration', 'both'), false)
   assert.equal(defaultProviderPath('feedback-curation', 'p-1'), '/api/providers/default-feedback-curation/p-1')
   assert.equal(defaultProviderPath('feedback-curation'), '/api/providers/default-feedback-curation')
   const [record] = decodeProviders([rawProvider({ isDefaultFeedbackCuration: true, leavesNetwork: true })])
@@ -952,19 +959,19 @@ test('default-role badges name every role a provider holds with one wording, spe
   assert.deepEqual(providerDefaultRoles.filter((role) => !role.clearable).map((role) => role.role), ['embedding'])
 })
 
-test('a provider is offered for a role only when enabled, serving its purpose and, for embeddings, with dimensions', () => {
+test('a provider is offered for a role only when enabled and serving its purpose', () => {
   const llama = plugins.find((plugin) => plugin.type === 'llama.cpp')!
   const role = (name: string) => providerDefaultRoles.find((definition) => definition.role === name)!
   const record = (values: Partial<ProviderRecord>) => ({ enabled: true, useFor: null, embeddingDimensions: null, ...values }) as ProviderRecord
   assert.equal(isEnabledChatProvider(record({ type: llama.type }), plugins), true)
   assert.equal(isEnabledChatProvider(record({ type: llama.type, enabled: false }), plugins), false)
-  assert.equal(isEnabledChatProvider(record({ type: llama.type, useFor: 'embeddings' }), plugins), false)
+  assert.equal(isEnabledChatProvider(record({ type: llama.type, useFor: ['embeddings'] }), plugins), false)
   assert.equal(isEnabledChatProvider(record({ type: llama.type }), []), false)
   assert.equal(providerEligibleForRole(record({}), llama, role('chat')), true)
   assert.equal(providerEligibleForRole(record({ enabled: false }), llama, role('chat')), false)
   assert.equal(providerEligibleForRole(record({}), llama, role('speech-to-text')), false)
-  assert.equal(providerEligibleForRole(record({}), llama, role('embedding')), false)
-  assert.equal(providerEligibleForRole(record({ embeddingDimensions: 768 }), llama, role('embedding')), true)
+  // Nobody has to find out the dimensions first: the server is asked when the default is set.
+  assert.equal(providerEligibleForRole(record({}), llama, role('embedding')), true)
   assert.equal(providerEligibleForRole(record({}), undefined, role('chat')), false)
 })
 
@@ -977,10 +984,9 @@ test('the form shows required and projected fields first and the optional rest a
       { ...httpConfigurationFields[0] },
       field('defaultVoice', { required: true }),
       field('flag', { kind: 'boolean', maximumLength: null }),
-      { ...httpConfigurationFields[1] },
     ] }])
   const groups = providerFormFieldGroups(plugin)
-  assert.deepEqual(groups.primary.map((item) => item.key), ['baseUrl', 'defaultVoice', 'embeddingDimensions'])
+  assert.deepEqual(groups.primary.map((item) => item.key), ['baseUrl', 'defaultVoice'])
   assert.deepEqual(groups.advanced.map((item) => item.key), ['thinkingKeyword', 'flag'])
   assert.deepEqual(providerFormFieldGroups(undefined), { primary: [], advanced: [] })
   // Model discovery is offered only where the type lists models.

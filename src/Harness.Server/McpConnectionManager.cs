@@ -28,6 +28,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     internal const int FailureLimit = 5;
     internal static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(10);
     internal const int MaxConcurrentCalls = 8;
+    internal const int MaxCallTimeoutSeconds = 900;
     private static readonly TimeSpan ListChangeDebounce = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
     // Consumer null is the discovery session.
@@ -724,7 +725,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
 
     /// <summary>
     /// Calls a tool with the server's call timeout. Progress notifications restart that timeout,
-    /// but a call never runs longer than <see cref="HarnessProviderLimits.MaxRequestTimeoutSeconds"/>.
+    /// but a call never runs longer than <see cref="MaxCallTimeoutSeconds"/>.
     /// </summary>
     internal async Task<McpCallResult> CallAsync(McpServerConfig server, Guid consumer, string toolName, JsonElement arguments,
         Action<McpProgress>? progress, IMcpElicitor? elicitor, CancellationToken token)
@@ -787,7 +788,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds));
+            deadline.CancelAfter(TimeSpan.FromSeconds(MaxCallTimeoutSeconds));
             using var inactivity = new CancellationTokenSource(idle, clock);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, inactivity.Token, lifetime);
             try
@@ -799,7 +800,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             {
                 throw new McpCallTimeoutException(inactivity.IsCancellationRequested
                     ? $"no result or progress within {Math.Ceiling(idle.TotalSeconds):0} s"
-                    : $"the call exceeded the {HarnessProviderLimits.MaxRequestTimeoutSeconds} s maximum");
+                    : $"the call exceeded the {MaxCallTimeoutSeconds} s maximum");
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {

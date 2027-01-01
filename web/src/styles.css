@@ -1304,7 +1304,7 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .provider-wide-field { grid-column: 1 / -1; }
 @container page-content (min-width: 78rem) {
   .provider-form-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  label.provider-wide-field { grid-column: span 2; }
+  label.provider-wide-field, .provider-use-for { grid-column: span 2; }
 }
 @container page-content (min-width: 130rem) { .provider-form-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
 div.provider-wide-field { display: grid; gap: 0.2rem; margin-bottom: var(--space-3); font-size: var(--text-xs); }
@@ -1316,6 +1316,11 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .provider-discovery-success { display: block; margin-top: 0.25rem; color: var(--color-success); font-weight: 550; }
 .provider-model-metadata { display: block; margin-top: 0.25rem; color: var(--color-muted); }
 .provider-checkbox { display: flex; align-items: center; gap: var(--space-2); }
+.provider-use-for { display: grid; grid-column: 1 / -1; gap: 0.25rem; min-width: 0; margin: 0 0 var(--space-3); padding: 0; border: 0; outline-offset: 0.25rem; }
+.provider-use-for > legend { padding: 0; color: var(--color-label); font-size: var(--text-sm); font-weight: 550; }
+.provider-use-for > div { display: flex; flex-wrap: wrap; gap: 0 var(--space-4); }
+.provider-use-for .provider-checkbox { min-height: 2.25rem; margin: 0; }
+.provider-use-for small:not(.field-error) { color: var(--color-muted); font-size: var(--text-xs); line-height: 1.45; }
 .provider-credential { display: grid; min-width: 0; margin-bottom: var(--space-3); padding: var(--space-3); border-color: var(--color-divider); border-radius: var(--radius-control); }
 .provider-credential > legend { color: var(--color-label); font-size: var(--text-sm); font-weight: 550; }
 .provider-credential .mcp-credential-actions { margin: 0 0 var(--space-3); }
@@ -1345,6 +1350,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .provider-live-status { display: flex; gap: var(--space-2) var(--space-3); margin-top: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); color: var(--color-muted-strong); background: var(--color-frame); font-size: var(--text-xs); flex-wrap: wrap; }
 .provider-live-status-detail { flex-basis: 100%; overflow-wrap: anywhere; }
 .provider-live-status strong { color: var(--color-accent-soft); font-weight: 600; }
+.provider-live-status .provider-purpose-problem, .provider-live-status .provider-purpose-problem strong { color: var(--color-warning); }
 .provider-detail-actions { display: flex; gap: var(--space-2); margin-top: var(--space-3); flex-wrap: wrap; }
 .provider-detail-actions button, .provider-auth-card .secondary-button, .provider-auth-login-flow .secondary-button { min-height: var(--control-height-sm); padding: 0 var(--space-3); font-size: var(--text-xs); }
 /* One compact danger row for agents and providers: the action is visible and asks once. */
@@ -1656,6 +1662,9 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .conversation-mcp-button { display: inline-flex; align-items: center; min-width: 0; max-width: 17rem; height: 2rem; min-height: 0; gap: 0.375rem; padding: 0 0.625rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); color: var(--color-text-item); background: var(--color-surface); box-shadow: none; font-size: var(--text-xs); font-weight: 550; }
 .conversation-mcp-label { color: var(--color-muted); font-size: var(--text-2xs); letter-spacing: 0.02em; }
 .conversation-mcp-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The same in short ("2/3"), where a narrow pane has no room for the words. */
+.conversation-mcp-count { display: none; }
+.conversation-mcp-count::before { content: attr(data-count); }
 .conversation-mcp-signin { flex: none; color: var(--color-attention); white-space: nowrap; }
 .conversation-mcp-button[data-attention]::before { content: ""; width: 0.375rem; height: 0.375rem; flex: none; border-radius: 50%; background: var(--color-attention); }
 /* The button that puts the header's controls away keeps the top right corner in every layout; the header leaves it room
@@ -1687,7 +1696,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
    opening it again loses nothing. */
 .workspace-header[data-collapsed] { min-height: 0; padding-block: var(--space-1); }
 .workspace-header[data-collapsed] :is(.workspace-toolbar, .conversation-mcp-button) { flex: none; }
-.workspace-header[data-collapsed] :is(.conversation-settings-toggle, .conversation-settings, .conversation-mcp-button:not([data-attention], :focus, :has(+ .mcp-dialog))) { display: none; }
+.workspace-header[data-collapsed] :is(.conversation-settings-toggle, .conversation-settings, .conversation-mcp-button:not([data-attention], :focus, :has(+ :is(.mcp-dialog, .mcp-switches)))) { display: none; }
 /* The disabled controls show that the selection is locked and say why in their tooltips and at the top of the opened settings; this sentence is for screen readers. */
 .conversation-settings > .provider-switch-note.selection-locked { display: none; }
 .workspace-header[data-collapsed] ~ .provider-switch-note.selection-locked { display: none; }
@@ -1706,6 +1715,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
   .conversation-settings:not([data-open]) > :is([for="conversation-provider"], [for="conversation-model"], [for="conversation-thinking"]) { display: none; }
   .conversation-selection-field select { max-width: 10rem; }
   .conversation-mcp-button { flex: 0 1 auto; max-width: 11rem; }
+  .conversation-mcp-button:not(:has(> .conversation-mcp-signin)) { flex: none; }
 }
 /* The open inspector, a tablet and a phone: the node goes into the sheet too. */
 @container chat-content (max-width: 52rem) {
@@ -1714,12 +1724,14 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] select { max-width: 7rem; padding-right: 1.5rem; }
   .conversation-settings-toggle > .conversation-settings-thinking { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .workspace-toolbar:has(> .run-button) > .conversation-mcp-button > .conversation-mcp-value { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .workspace-toolbar:has(> .run-button) > .conversation-mcp-button > .conversation-mcp-count { display: inline; }
   /* Put away, the MCP control is its name and the attention dot, before Stop as on wide panes: its words (still read out)
      would take the title's room and run over Stop. */
   .workspace-header[data-collapsed] .conversation-mcp-button { order: 0; }
   .workspace-header[data-collapsed] :is(.conversation-mcp-value, .conversation-mcp-signin) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .workspace-header[data-collapsed] > .workspace-toolbar > .conversation-mcp-button > .conversation-mcp-count { display: none; }
 }
-@container chat-content (max-width: 44rem) {
+@container chat-content (max-width: 48rem) {
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] > .icon { display: block; }
   .run-button > .stop-key { display: none; }
@@ -1727,10 +1739,17 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 @container chat-content (max-width: 33rem) {
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] select { max-width: 6rem; }
   .conversation-mcp-button > .conversation-mcp-value { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .conversation-mcp-button > .conversation-mcp-count { display: inline; }
+  /* Beside Stop the model's name needs the room. */
+  .workspace-toolbar:has(> .run-button) > .conversation-mcp-button > .conversation-mcp-count { display: none; }
   .workspace-toolbar:has(.conversation-mcp-signin) > .conversation-settings:not([data-open]) > [for="conversation-subagents"] { display: none; }
+  /* Beside Stop main one letter of it would be left. */
+  .workspace-toolbar:has(> .names-main) > .conversation-settings-toggle > .conversation-settings-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   @media (min-width: 721px) {
     .conversation-settings:not([data-open]) > [for="conversation-subagents"] { display: none; }
     .workspace-toolbar:has(> .run-button) > .conversation-settings-toggle > :is(.conversation-settings-name, .conversation-settings-thinking) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    /* Beside Stop the timer would leave one letter of the title. */
+    .workspace-header:has(.run-button) .turn-timer { display: none; }
   }
 }
 @container chat-content (max-width: 21rem) {
@@ -1797,14 +1816,37 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .tool-result-summary p { margin: 0 0 var(--space-1); }
 .tool-result-summary ul { margin: 0 0 var(--space-2); padding-left: 1.25rem; }
 .tool-result-summary li { overflow-wrap: anywhere; }
-/* The conversation list (ConversationRail.tsx): the two ways to start, then its sections in one scrolling list. */
-.conversation-start { display: flex; flex: none; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-2) var(--space-3) 0; }
+/* The conversation list (ConversationRail.tsx): the search box, then its sections in one scrolling list. */
 .rail-section { padding-bottom: var(--space-2); }
 .rail-section + .rail-section { border-top: 1px solid var(--color-divider); }
 .rail-section > .muted { margin: 0; padding: var(--space-2) var(--space-4); font-size: var(--text-sm); }
 .rail-section > .coding-notice { margin: 0 var(--space-3) var(--space-2); }
-.rail-section-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.rail-section-heading > .context-label { flex: none; padding-right: 0; }
+/* The section's name, New directly beside it, and at the far end the way back to the order by activity. */
+.rail-section-heading { display: flex; align-items: center; gap: var(--space-2); min-height: 2.25rem; padding: var(--space-1) var(--space-3) 0 var(--space-4); }
+.rail-section-heading > .context-label { flex: none; padding: 0; }
+.rail-new { display: inline-flex; flex: none; align-items: center; gap: 0.25rem; min-height: 1.625rem; padding: 0 var(--space-2); border-color: var(--color-border-interactive); color: var(--color-accent-soft); background: var(--color-accent-tint); font-size: var(--text-xs); white-space: nowrap; }
+.rail-new:hover:not(:disabled) { background: var(--color-surface-selected); border-color: var(--color-accent-border); }
+.rail-new svg { width: 0.875rem; height: 0.875rem; }
+.rail-sort { flex: none; min-width: 1.75rem; min-height: 1.625rem; margin-left: auto; padding: 0 0.375rem; border-color: transparent; color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-xs); }
+.rail-sort:hover:not(:disabled) { border-color: var(--color-border); color: var(--color-text); background: var(--color-surface-hover); }
+.rail-sort svg { width: 1rem; height: 1rem; }
+/* The question takes the whole end of the row, New's place included where it is narrow. */
+.confirm-action[data-armed]:has(> .rail-sort) { margin-left: auto; gap: var(--space-1); }
+.rail-section-heading:has(.confirm-action[data-armed]) > .rail-new { display: none; }
+:is(.rail-section-heading, .project-actions):has(.confirm-action[data-armed]) { flex-wrap: wrap; }
+.confirm-action[data-armed]:has(> .rail-sort) + .visually-hidden { position: static; width: 100%; height: auto; clip-path: none; color: var(--color-muted-strong); font-size: var(--text-xs); white-space: normal; }
+@media (max-width: 720px), (pointer: coarse) {
+  .rail-section-heading { min-height: 2.75rem; }
+  .rail-new { min-height: 2.5rem; padding-inline: var(--space-3); font-size: var(--text-sm); }
+  .rail-sort { min-width: 2.5rem; min-height: 2.5rem; }
+}
+.rail-order-failure { margin: 0; padding: var(--space-1) var(--space-4) var(--space-2); color: var(--color-danger); font-size: var(--text-xs); }
+/* Moving a row (listReorder.ts): its picture follows the pointer, a line shows where it goes, and it stays pale where it is. */
+[data-reorder-grip] { -webkit-touch-callout: none; user-select: none; }
+.workspace-row[data-reordering], .project-group[data-reordering] { opacity: 0.4; }
+.workspace-list > .reorder-picture { position: fixed; z-index: var(--z-popover); margin: 0; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); background: var(--color-popover); box-shadow: var(--shadow-popover); pointer-events: none; }
+.workspace-list > .reorder-line { position: fixed; z-index: var(--z-popover); height: 2px; margin-top: -1px; border-radius: 1px; background: var(--color-accent-strong); pointer-events: none; }
+:root[data-reordering] * { cursor: grabbing !important; user-select: none; }
 .rail-more { justify-content: flex-start; min-height: 2rem; margin: 0 var(--space-3); padding: 0 var(--space-1); font-size: var(--text-xs); }
 .conversation-row { grid-template-columns: auto minmax(0, 1fr); }
 .conversation-row > .icon { color: var(--color-muted); font-size: 1rem; }
@@ -1813,10 +1855,6 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .conversation-row-badges { display: flex; flex-wrap: wrap; grid-column: 2; gap: 0.25rem 0.375rem; }
 .workspace-rail:has(.conversation-controls[open], .conversation-search [role="group"]) { overflow-y: auto; }
 .workspace-rail:has(.conversation-controls[open], .conversation-search [role="group"]) > .workspace-list { min-height: 4rem; }
-.rail-new-conversation { border-color: var(--color-border-interactive); color: var(--color-accent-soft); background: var(--color-accent-tint); display: flex; flex: 1 1 auto; align-items: center; justify-content: center; gap: 0.3125rem; min-width: 0; min-height: 2.25rem; padding: var(--space-1); font-size: var(--text-xs); white-space: nowrap; }
-.rail-new-conversation:hover:not(:disabled) { background: var(--color-surface-selected); border-color: var(--color-accent-border); }
-.rail-new-conversation svg { width: 0.875rem; height: 0.875rem; }
-@media (max-width: 720px) { .rail-new-conversation { min-height: 2.75rem; font-size: var(--text-sm); } }
 /* The key beside a Stop, for a page used with a keyboard and wide enough that the header's controls keep their room. */
 .stop-key { display: none; margin-left: 0.375rem; padding: 0.0625rem 0.3rem; border: 1px solid currentColor; border-radius: 0.25rem; font-size: var(--text-2xs); font-weight: 500; line-height: 1.3; opacity: 0.75; }
 @media (hover: hover) and (pointer: fine) and (min-width: 721px) { .stop-key { display: inline-block; } }
@@ -1868,6 +1906,10 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .messages article.provider-activity p { margin: 0; color: var(--color-muted-strong); font-size: var(--text-xs); overflow-wrap: anywhere; }
 /* A run paused for its provider (ProviderWaitNotice): the activity pill in warning colours, its dot steady while it waits. */
 .messages article.provider-activity.provider-wait { border-color: var(--color-warning-soft-border); background: var(--color-warning-soft-bg); }
+/* The working box with its figure (workingFigure.ts): 13 by 3 characters without ligatures, whatever frame they show. The figure moves, so the headline needs no dot. */
+.messages article.provider-activity.working { border-radius: var(--radius-surface); padding-block: var(--space-1); }
+.messages article.provider-activity.working .message-header strong::before { content: none; }
+.messages .working-figure { contain: strict; flex: none; box-sizing: content-box; width: 13ch; height: 3.45em; margin: 0; padding: 0; border: 0; overflow: hidden; background: none; color: var(--color-accent-soft); font-size: 0.6875rem; line-height: 1.15; white-space: pre; font-variant-ligatures: none; user-select: none; }
 .messages article.provider-activity.provider-wait .message-header strong { color: var(--color-warning); }
 .messages article.provider-activity.provider-wait:not(.resuming) .message-header strong::before { background: var(--color-warning); animation: none; }
 .messages article.compaction-bubble { margin-block: var(--space-4); padding: var(--space-3) var(--space-4); border-color: var(--color-info-border); background: var(--color-info-bg); font-size: var(--text-sm); }
@@ -2018,6 +2060,14 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .tool-group > details[open] > summary::before { transform: rotate(90deg); }
 .tool-group > details[open] > summary { border-bottom: 1px solid var(--color-tool-border); }
 .tool-group.tool-group-composing { border-style: dashed; }
+/* A call being written (LiveToolCallGroup.tsx): one line that keeps its height, whose size stays in view. */
+.tool-call-line { display: flex; min-width: 0; white-space: pre; }
+.tool-call-line > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tool-call-size { flex: none; font-variant-numeric: tabular-nums; }
+.written-chunk, .written-gap { display: block; }
+.written-gap { color: var(--color-muted-strong); font-style: italic; }
+/* As high as "Inspect tool call", which comes here with the recorded row. */
+.tool-bubble .written-count { margin-block: 0; padding-block: 0.4375rem; color: var(--color-muted-strong); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .tool-group.tool-group-error { border-color: var(--color-tool-error-border); }
 .tool-group.tool-group-error > details > summary { color: var(--color-tool-error-text); }
 .tool-group-children { display: grid; gap: var(--space-2); padding: var(--space-2); }
@@ -2028,9 +2078,6 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .tool-bubble summary code { color: var(--color-tool-code); font-size: 0.95em; }
 .tool-bubble details[open] > :not(summary) { margin-inline: var(--space-3); }
 .tool-bubble details[open] > :last-child { margin-bottom: var(--space-3); }
-.messages .tool-group-children article.tool-call-started { padding: var(--space-2) var(--space-3); }
-.tool-call-started p { margin: 0; overflow-wrap: anywhere; color: var(--color-tool-text); font-size: var(--text-xs); }
-.tool-call-started p code { color: var(--color-tool-code); }
 .tool-bubble .tool-phase-note { margin: var(--space-2) 0 0; color: var(--color-muted-strong); font-size: var(--text-xs); }
 .tool-bubble .tool-progress { display: grid; gap: 0.25rem; margin: 0 var(--space-3) var(--space-2); }
 .tool-progress progress { width: 100%; height: 0.375rem; accent-color: var(--color-tool-code); }
@@ -2258,6 +2305,26 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .assistant-message-table-scroll th, .language-pack-table th { color: var(--color-heading); background: var(--color-surface); font-size: 0.92em; font-weight: 600; }
 .assistant-message-table-scroll tbody tr:nth-child(even), .language-pack-table tbody tr:nth-child(even) { background: rgba(var(--rgb-overlay), 0.018); }
 
+/* Text being written (arrivingText.ts): its newest letters go from invisible to solid through these highlights, which change only
+   the colour. A highlight cannot see the colour of the text under it, so the ink says it again, with the rules' own selectors
+   from above; every other place of such text sets its --arriving-ink beside its color. */
+[data-arriving] { --arriving-ink: var(--color-text-item); }
+[data-arriving].plain-message-body { --arriving-ink: var(--color-muted-strong); }
+.tool-bubble pre [data-arriving] { --arriving-ink: var(--color-tool-output); }
+[data-arriving] :is(strong, h1, h2, h3, h4, h5, h6) { --arriving-ink: var(--color-text); }
+[data-arriving] blockquote { --arriving-ink: var(--color-text-soft); }
+[data-arriving] a { --arriving-ink: var(--color-accent-soft); }
+[data-arriving] code { --arriving-ink: var(--color-code-inline); }
+[data-arriving] th { --arriving-ink: var(--color-heading); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-0) { color: transparent; }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-1) { color: color-mix(in srgb, var(--arriving-ink) 12.5%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-2) { color: color-mix(in srgb, var(--arriving-ink) 25%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-3) { color: color-mix(in srgb, var(--arriving-ink) 37.5%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-4) { color: color-mix(in srgb, var(--arriving-ink) 50%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-5) { color: color-mix(in srgb, var(--arriving-ink) 62.5%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-6) { color: color-mix(in srgb, var(--arriving-ink) 75%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-7) { color: color-mix(in srgb, var(--arriving-ink) 87.5%, transparent); }
+
 /* Composer: one card holding the draft, its files, the queue and the actions. Its parts are placed with
    order so the visual stack (draft, files, queue, actions, status) does not depend on optional rows. */
 .message-form {
@@ -2315,7 +2382,8 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .composer-skill-button .count-badge { min-width: 1.125rem; height: 1rem; padding: 0 0.25rem; }
 .skill-picker { overflow-y: auto; overscroll-behavior: contain; position: absolute; left: 0; bottom: calc(100% + var(--space-1)); z-index: var(--z-popover); display: flex; flex-direction: column; width: min(26rem, calc(100vw - 2rem)); max-height: min(26rem, 60dvh); padding: var(--space-2); border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); text-align: left; }
 .skill-picker.composer-display-options { width: max-content; }
-.composer-display-options > .composer-view-toggles { display: grid; gap: var(--space-2); padding: var(--space-1) var(--space-2); }
+.composer-display-options > .composer-view-toggles { display: grid; }
+:is(.skill-picker, .conversation-settings)[tabindex="-1"]:focus { outline: none; }
 .skill-picker-head { display: grid; gap: var(--space-2); }
 .skill-picker-head input { width: 100%; margin: 0; }
 .skill-picker-origins { display: inline-flex; gap: 0; justify-self: start; border: 1px solid var(--color-border); border-radius: var(--radius-control); overflow: hidden; }
@@ -2347,7 +2415,14 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .staged-attachments span, .message-attachments span { min-width: 0; overflow-wrap: anywhere; }
 .staged-attachments strong, .message-attachments strong { font-weight: 550; }
 .staged-attachments small, .message-attachments small { display: block; margin-top: 0.15rem; color: var(--color-muted); font-size: var(--text-2xs); }
-.message-attachments a { flex: none; font-size: var(--text-xs); font-weight: 550; }
+/* What to do with a shown file: attach it to the next message, download it. What can be dragged into the message box says so. */
+.message-file-actions, .viewed-media-actions { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: var(--space-1) var(--space-3); }
+.message-attachments .message-file-actions { flex: none; max-width: 50%; text-align: right; font-size: var(--text-xs); font-weight: 550; }
+.viewed-media-actions { justify-content: flex-start; margin: var(--space-1) 0 0; font-size: var(--text-xs); font-weight: 550; }
+.attach-clip { display: block; margin: 0 0 var(--space-2); }
+.attach-problem.attach-problem { order: 1; flex-basis: 100%; color: var(--color-error-text); }
+.message-attachments strong[draggable] { cursor: grab; }
+@media (pointer: coarse) { :is(.message-file-actions, .viewed-media-actions) > *, .attach-clip { min-height: 2.5rem; align-content: center; } }
 .attachment-item-main { display: grid; min-width: 0; flex: 1; gap: var(--space-2); }
 .attachment-image, .attachment-video { display: block; width: auto; max-width: min(32rem, 100%); max-height: 24rem; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-inset); object-fit: contain; }
 /* The button around either (mediaThumbnail.ts), limited like them: its width is otherwise what the media would take without that limit. */
@@ -2400,6 +2475,10 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form > .composer-actions { order: 9; grid-column: 4; display: flex; align-items: center; gap: 0.375rem; margin-block: 0.375rem; margin-left: 0; }
 .message-form .reasoning-expand-toggle, .subagent-transcript-footer .reasoning-expand-toggle { display: inline-flex; align-items: center; gap: 0.375rem; margin: 0 var(--space-2) 0 0; color: var(--color-muted); font-size: var(--text-2xs); font-weight: 500; white-space: nowrap; cursor: pointer; }
 .reasoning-expand-toggle input { margin: 0; }
+/* In the popup each option is a row as wide as it: the whole row is the checkbox's label. */
+.composer-display-options .reasoning-expand-toggle { min-height: 2.25rem; margin: 0; padding: 0 var(--space-3) 0 var(--space-2); border-radius: var(--radius-control); }
+.composer-display-options .reasoning-expand-toggle:hover { color: var(--color-text); background: var(--color-surface-raised); }
+@media (pointer: coarse) { .composer-display-options .reasoning-expand-toggle { min-height: 2.75rem; } }
 .composer-view-toggles { display: contents; }
 /* A narrow composer on a wide screen (small window, open inspector): the toggles take their own line above
    the actions, so neither runs over Attach nor pushes Send out. The phone layout stacks on its own. */
@@ -2589,8 +2668,11 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .coding-row-branch code { color: var(--color-muted-strong); font-size: 0.65rem; }
 .coding-row-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 0.25rem 0.375rem; margin-top: 0.125rem; }
 .project-new-conversation { justify-content: flex-start; min-height: var(--control-height-sm); margin: 0.125rem 0 0 0.375rem; padding: 0 var(--space-2); border-color: transparent; color: var(--color-accent-soft); background: transparent; box-shadow: none; font-size: var(--text-xs); }
-/* The heading's text is not centred in its padding: this centres the filter on that text. */
-.rail-filter { align-items: center; gap: 0.375rem; min-width: 0; margin: 0 var(--space-3) 0 0; padding-top: var(--space-2); color: var(--color-muted-strong); font-size: var(--text-2xs); }
+.project-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); padding-right: 0.375rem; }
+.project-actions:empty { display: none; }
+/* Below the projects: the others, and which of their conversations are listed. */
+.rail-section-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; min-height: 2rem; padding-right: var(--space-4); }
+.rail-filter { align-items: center; gap: 0.375rem; min-width: 0; margin: 0 0 0 auto; color: var(--color-muted-strong); font-size: var(--text-2xs); }
 .rail-filter input { margin: 0; }
 .project-finished-hidden { justify-content: flex-start; min-height: var(--control-height-sm); margin: 0.125rem 0 0 0.375rem; padding: 0 var(--space-2); border-color: transparent; color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-xs); text-decoration: underline dotted; text-underline-offset: 0.2em; }
 .project-finished-hidden:hover:not(:disabled) { border-color: var(--color-border); color: var(--color-text); background: var(--color-surface-hover); }
@@ -2680,7 +2762,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 /* Media over the page (MediaViewer.tsx): the window but for a margin, on phones all of it. */
 .media-viewer { width: calc(100vw - 2rem); max-width: none; height: calc(100dvh - 2rem); max-height: none; }
 .media-viewer > .app-dialog-body { display: flex; padding: 0; overflow: hidden; }
-.media-viewer > .app-dialog-footer > * { min-height: var(--control-height); padding: 0 var(--space-3); flex: 0 1 auto; }
+.media-viewer > .app-dialog-footer > * { min-height: var(--control-height); padding: 0 var(--space-3); flex: 0 1 auto; font-size: var(--text-xs); }
 .media-viewer button[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text); }
 .media-viewer-stage { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--color-inset); }
 .media-viewer-stage > * { margin: auto; }
@@ -2698,6 +2780,25 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .app-dialog-body { min-height: 0; padding: var(--space-4) var(--space-5); overflow-y: auto; flex: 1 1 auto; overscroll-behavior: contain; font-size: var(--text-sm); line-height: 1.55; }
 .app-dialog-body > p { margin: 0 0 var(--space-3); color: var(--color-text-soft); }
 .app-dialog-footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3) var(--space-5); flex: none; border-top: 1px solid var(--color-divider); background: var(--color-surface); }
+/* The popup of the header's MCP button (McpSwitches.tsx), under the header; on a phone a sheet along the bottom. */
+.mcp-switches { position: absolute; top: calc(100% + var(--space-1)); right: var(--space-4); z-index: var(--z-popover); display: grid; gap: var(--space-2); width: min(24rem, calc(100% - 2 * var(--space-4))); max-height: min(30rem, 70dvh); padding: var(--space-3); overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); animation: popover-in 160ms var(--ease); transform-origin: top right; }
+.mcp-switches:focus { outline: none; }
+.mcp-switches > :is(p, ul) { margin: 0; line-height: 1.45; }
+.mcp-switches > ul { display: grid; padding: 0; list-style: none; }
+.mcp-switches li { display: flex; align-items: center; gap: var(--space-2); border-radius: var(--radius-control); }
+.mcp-switches li:hover { background: var(--color-surface-raised); }
+.mcp-switches li > .mcp-server-switch { display: flex; flex: 1 1 0; gap: var(--space-3); min-width: 0; min-height: 2.75rem; margin: 0; padding: var(--space-1) var(--space-2); cursor: pointer; }
+.mcp-switches li > .mcp-server-switch:has(:disabled) { cursor: default; }
+.mcp-switches li > .mcp-server-switch > input { flex: none; }
+.mcp-switches li > .mcp-server-switch > span { display: grid; min-width: 0; }
+.mcp-switches li strong { color: var(--color-text); font-size: var(--text-sm); font-weight: 550; overflow-wrap: anywhere; }
+.mcp-switches li small { color: var(--color-muted-strong); font-size: var(--text-2xs); font-weight: 400; }
+.mcp-switches li small[data-attention] { color: var(--color-attention); }
+.mcp-switches li > .link-button { flex: none; margin-right: var(--space-2); }
+.mcp-switches > .secondary-button { justify-self: start; }
+@media (max-width: 720px) {
+  .mcp-switches { position: fixed; top: auto; right: 0; bottom: 0; left: 0; z-index: 41; width: auto; max-height: 70dvh; padding: var(--space-3) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom)); border-radius: var(--radius-surface) var(--radius-surface) 0 0; }
+}
 .mcp-dialog-note { margin: 0 0 var(--space-3); border: 1px solid var(--color-warning-border); border-radius: var(--radius-control); }
 .mcp-dialog-total { min-width: 0; margin: 0 auto 0 0; color: var(--color-muted-strong); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .mcp-dialog-total strong { color: var(--color-text); }
@@ -3088,6 +3189,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .subagent-counts > [data-state="done"] { color: var(--color-success); }
 .subagent-failed { gap: 0; min-height: 1.5rem; padding: 0 var(--space-2); border-color: var(--color-danger-border); border-radius: var(--radius-pill); color: var(--color-error-text); background: var(--color-danger-bg); box-shadow: none; font-size: var(--text-2xs); }
 .subagent-failed > span { min-width: 0; max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subagent-stop-all { flex: none; min-height: 1.5rem; padding: 0 var(--space-2); font-size: var(--text-2xs); }
 .subagent-entries { display: grid; gap: 0.125rem; max-height: clamp(4.5rem, 14dvh, 12rem); overflow-y: auto; overscroll-behavior: contain; padding: 0.125rem; border: 1px solid var(--color-border); border-radius: var(--radius-surface); background: var(--color-surface); }
 /* Positioned so its visually hidden text stays inside the scrolling strip instead of widening the page. */
 .subagent-entry { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto 7.5rem 5.5rem; justify-content: stretch; min-height: 1.75rem; gap: var(--space-3); padding: 0.125rem 0.625rem; border-color: transparent; color: var(--color-text-item); text-align: left; background: transparent; box-shadow: none; font-size: var(--text-sm); font-weight: 500; }
@@ -3110,6 +3212,13 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .subagent-status:is(.cancelled, .idle, .retired) { color: var(--color-muted-strong); }
 .subagent-entry.finished .subagent-status::before { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
 .subagent-list-note { margin: 0; padding-inline: var(--space-1); color: var(--color-muted); font-size: var(--text-2xs); }
+/* Beside a wide conversation list or an open panel what a member does counts more than its speed. */
+@media (min-width: 721px) {
+  @container chat-content (max-width: 33rem) {
+    .subagent-entry { grid-template-columns: minmax(0, 1fr) auto auto; }
+    .subagent-rate { display: none; }
+  }
+}
 /* The team tree: a member's own members are indented under it (data-level, 1 at the top); a listed parent is shown by
    the indentation and named for screen readers, an orphan's unlisted parent is named visibly. */
 .subagent-list-header { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); }
@@ -3232,8 +3341,46 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .message-form .attach-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 
+/* Chat's list has the width that the person gave it (RailDivider.tsx sets --rail-chosen), between its narrowest and what the
+   conversation and an open panel leave: --rail-room is their part. A narrower window or a panel takes from it, not from them. */
+.rail-divider, .rail-divider-measure { display: none; }
+@media (min-width: 721px) {
+  .workspace-frame[data-view="chat"] {
+    --rail-least: 13rem;
+    --rail-usual: clamp(15rem, 19vw, 18.5rem);
+    --rail-room: 24rem;
+    --rail-most: max(var(--rail-least), min(36rem, 100% - var(--rail-room)));
+    --rail-width: clamp(var(--rail-least), var(--rail-chosen, var(--rail-usual)), var(--rail-most));
+    position: relative;
+  }
+  .workspace-frame[data-view="chat"]:has(> .jobs-inspector) { --rail-room: 26.75rem; }
+  .workspace-frame[data-view="chat"]:has(> .jobs-inspector.open) { --rail-room: calc(20rem + clamp(19rem, 28vw, 26rem)); }
+  .workspace-frame[data-view="chat"]:has(> .coding-inspector.open) { --rail-room: calc(22rem + clamp(22rem, 34vw, 40rem)); }
+  /* Shut: only the handle is left of it. It keeps a width, so that it opens again as it was, scrolled to the same row. */
+  .workspace-frame[data-view="chat"][data-rail="shut"] { --rail-width: 0.875rem; }
+  [data-rail="shut"] > .workspace-rail { visibility: hidden; width: var(--rail-least); }
+  .rail-divider-measure { display: block; position: absolute; left: 0; width: var(--rail-most); min-width: var(--rail-least); height: 0; visibility: hidden; }
+  /* Beside the list's scrollbar, not over it. */
+  .rail-divider { display: flex; align-items: center; justify-content: center; position: absolute; inset-block: 0; left: -2px; z-index: calc(var(--z-header) + 1); width: 0.5625rem; grid-column: 2; color: var(--color-muted-strong); cursor: col-resize; touch-action: none; }
+  .workspace-frame:has(> .workspace-notices) > .rail-divider { grid-row: 2; }
+  .rail-divider::before { content: ""; position: absolute; inset-block: 0; left: 0; width: 3px; background: var(--color-accent-strong); opacity: 0; transition: opacity var(--duration) var(--ease); }
+  .rail-divider::after { content: ""; position: absolute; top: calc(50% - 1rem); left: 0; width: 3px; height: 2rem; border-radius: 2px; background: var(--color-border-strong); }
+  :is(.rail-divider:hover, .rail-divider:focus-visible, :root[data-rail-dragging] .rail-divider)::before { opacity: 1; }
+  .rail-divider:focus-visible { outline: none; }
+  :root[data-rail-dragging] * { cursor: col-resize !important; user-select: none; }
+  [data-rail="shut"] > .rail-divider { grid-column: 1 / 2; left: 0; width: 100%; border-right: 1px solid var(--color-border); background: var(--color-surface); cursor: pointer; }
+  [data-rail="shut"] > .rail-divider::after { display: none; }
+  [data-rail="shut"] > .rail-divider:is(:hover, :focus-visible) { color: var(--color-text); background: var(--color-surface-hover); }
+  .rail-divider > .icon { flex: none; width: 0.875rem; height: 0.875rem; }
+  .rail-divider-waiting { position: absolute; top: calc(50% - 1.5rem); left: calc(50% - 0.25rem); width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--color-warning); }
+}
+@media (min-width: 721px) and (pointer: coarse) {
+  .rail-divider { width: 1.25rem; }
+  .workspace-frame[data-view="chat"][data-rail="shut"] { --rail-width: 1.25rem; }
+}
 @media (max-width: 1100px) and (min-width: 721px) {
   .workspace-frame { --rail-width: clamp(13rem, 24vw, 16rem); }
+  .workspace-frame[data-view="chat"] { --rail-usual: clamp(13rem, 24vw, 16rem); }
   .cron-provider-controls { grid-template-columns: minmax(0, 1fr); }
   .provider-form-grid, .provider-detail-grid, .language-pack-facts, .provider-roles-list { grid-template-columns: minmax(0, 1fr); }
 }
@@ -3254,6 +3401,8 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .skill-library-list > li { grid-template-columns: minmax(0, 1fr); }
   .skill-library-list > li > .workspace-toolbar { grid-column: 1; grid-row: auto; justify-content: flex-start; margin-top: var(--space-2); }
   .skill-library-pages { justify-content: space-between; }
+  .workspace-frame[data-view="chat"]:is(:has(> .jobs-inspector), :has(> .coding-inspector.open)) { --rail-room: 22rem; }
+  .workspace-frame[data-view="chat"]:has(> .jobs-inspector:not(.coding-inspector.open)) > .rail-divider { grid-row: 1 / 2; }
   /* An open coding inspector takes the conversation's place; its back control returns. */
   [data-view="chat"]:has(> .coding-inspector.open) { grid-template-columns: var(--rail-width) minmax(0, 1fr); }
   [data-view="chat"]:has(> .coding-inspector.open) > .workspace-content { display: none; }
@@ -3416,6 +3565,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .subagent-list-header { flex-wrap: nowrap; }
   .subagent-failed { flex: none; min-height: 1.75rem; margin-left: auto; }
   .subagent-failed > span { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+  .subagent-stop-all { min-height: 1.75rem; }
   .subagent-list { margin-bottom: var(--space-2); }
   .subagent-entries { display: flex; max-height: none; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x proximity; scrollbar-width: thin; }
   .subagent-entry { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto auto; flex: 0 0 auto; width: 14rem; min-height: 3rem; gap: 0.125rem var(--space-2); padding: 0.375rem 0.625rem; scroll-snap-align: start; }
@@ -3926,7 +4076,6 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   [data-view="chat"] .workspace-content { overflow-y: auto; }
   [data-view="chat"] .message-form > .queue-status { max-height: 3.5rem; overflow-y: auto; }
   /* Leave room for conversation rows and the answer on a landscape tablet. */
-  [data-view="chat"] .workspace-rail:has(.conversation-start) > .workspace-header { min-height: 0; padding-block: var(--space-1); flex-wrap: nowrap; }
   [data-view="chat"] .message-form:not([data-composing]) textarea { field-sizing: fixed; min-height: 2rem; max-height: 2rem; overflow-y: auto; }
   [data-view="chat"] .message-form:has(.context-toggle) .queue-status:not(:has(.cache-status, .provider-metrics-status)) { padding-block: 0.125rem; }
 }
