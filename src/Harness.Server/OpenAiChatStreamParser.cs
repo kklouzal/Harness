@@ -38,7 +38,8 @@ internal static class OpenAiChatStreamParser
         Func<ProviderToolCallStart, CancellationToken, ValueTask>? onToolCallStarted = null,
         Func<HarnessProviderProgress, CancellationToken, ValueTask>? onProviderProgress = null,
         OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard,
-        Func<double>? onFirstOutput = null)
+        Func<double>? onFirstOutput = null,
+        Func<HarnessToolCallDelta, CancellationToken, ValueTask>? onToolCallDelta = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStreamBytes);
         // Content and reasoning accumulate in the markup normalizer, so the live
@@ -76,7 +77,7 @@ internal static class OpenAiChatStreamParser
                 {
                     if (!state.SawDone && lineBytes.Count != 0
                         && AcceptLine(CollectionsMarshal.AsSpan(lineBytes), frame, state, providerLabel, cancellationToken))
-                        await DispatchFrame(frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
+                        await DispatchFrame(frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput, onToolCallDelta);
                     break;
                 }
 
@@ -117,7 +118,7 @@ internal static class OpenAiChatStreamParser
                     }
                     offset += length + 1;
                     if (frameComplete)
-                        await DispatchFrame(frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
+                        await DispatchFrame(frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput, onToolCallDelta);
                 }
             }
 
@@ -260,7 +261,8 @@ internal static class OpenAiChatStreamParser
         OpenAiChatTelemetryDialect telemetryDialect,
         CancellationToken cancellationToken,
         string providerLabel,
-        Func<double>? onFirstOutput)
+        Func<double>? onFirstOutput,
+        Func<HarnessToolCallDelta, CancellationToken, ValueTask>? onToolCallDelta)
     {
         state.HasFrameData = false;
         try
@@ -273,7 +275,7 @@ internal static class OpenAiChatStreamParser
             // The document reads the frame in place, so the frame is reset only after it is disposed.
             await ParseChunk(frame.WrittenMemory, state, text, calls, onContentDelta,
                 onReasoningDelta, onToolCallStarted, onProviderProgress,
-                telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
+                telemetryDialect, cancellationToken, providerLabel, onFirstOutput, onToolCallDelta);
         }
         finally { frame.ResetWrittenCount(); }
     }
@@ -290,7 +292,8 @@ internal static class OpenAiChatStreamParser
         OpenAiChatTelemetryDialect telemetryDialect,
         CancellationToken cancellationToken,
         string providerLabel,
-        Func<double>? onFirstOutput)
+        Func<double>? onFirstOutput,
+        Func<HarnessToolCallDelta, CancellationToken, ValueTask>? onToolCallDelta)
     {
         JsonDocument document;
         try
@@ -412,8 +415,9 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, "returned an invalid streaming tool_calls delta.");
                 foreach (var item in toolCalls.EnumerateArray())
                 {
-                    var started = ParseToolCallDelta(item, calls, providerLabel, out var hasOutput);
+                    var started = ParseToolCallDelta(item, calls, providerLabel, out var hasOutput, out var piece);
                     if (hasOutput) ObserveFirstOutput(state, onFirstOutput);
+                    if (onToolCallDelta is not null) await onToolCallDelta(piece, cancellationToken);
                     if (started is not null && onToolCallStarted is not null)
                         await onToolCallStarted(started, cancellationToken);
                 }
@@ -844,9 +848,11 @@ internal static class OpenAiChatStreamParser
         JsonElement item,
         List<ToolCallBuilder> calls,
         string providerLabel,
-        out bool hasOutput)
+        out bool hasOutput,
+        out HarnessToolCallDelta piece)
     {
         hasOutput = false;
+        var written = "";
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("index", out var indexValue)
             || indexValue.ValueKind != JsonValueKind.Number || !indexValue.TryGetInt32(out var index) || index < 0)
             throw Protocol(providerLabel, "returned a missing or invalid tool-call index.");
@@ -889,8 +895,10 @@ internal static class OpenAiChatStreamParser
                 else call.Arguments.Append(fragment);
                 call.ArgumentBytes += fragmentBytes;
                 hasOutput |= fragment.Length != 0;
+                written = fragment;
             }
         }
+        piece = new(index, call.Id, call.Name, written);
 
         if (call.StartPublished || call.Id is null || call.Type != "function" || call.Name is null)
             return null;

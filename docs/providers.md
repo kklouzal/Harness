@@ -101,6 +101,16 @@ A provider's **Timeout (seconds)**, 1–86,400 (24 hours), limits silence, not t
 
 A server that sends keep-alives for ever is waited for until someone chooses **Stop**, which ends the request at once. A connection whose server vanished without closing it does not wait for the timeout: after 60 s without traffic Harness probes it (TCP keepalive) every 15 s, and four unanswered probes end it, so a run notices after about two minutes. A proxy between Harness and the server has limits of its own (nginx's `proxy_read_timeout` is 60 s unless set); a server that is silent for longer needs that limit raised as well.
 
+### Streamed tool calls
+
+Chat shows a tool call while the model writes it: the tool's name with the first piece, then its arguments as they come. Nothing runs before the call is complete and valid, and the transcript records only the complete call. Harness sends no extra request field for this; `"stream": true` is all a server gets.
+
+What a server has to send are OpenAI's `delta.tool_calls` pieces: `index` in each, `id` and `function.name` as soon as they are known, then `function.arguments` in pieces that together are the JSON text. Several calls may take turns, by their `index`.
+
+- A server that holds a call back until it is complete shows it only then. If it also sends nothing meanwhile, the request timeout runs. It should send an SSE comment or an empty delta (`{"choices":[{"index":0,"delta":{}}]}`) every 15 seconds or so; otherwise the timeout has to be longer than its longest call takes to write.
+- Claude Code reports the pieces of a call, so its calls are shown the same way.
+- Codex (its app-server protocol, 0.180.0) hands a call over when it is complete and reports nothing while the model writes it. Set its timeout longer than a large file takes to write.
+
 ### Tool advertisements
 
 Every tool Harness defines stays within 640 tokens of tool advertisement: its name, description and parameter schema as the model receives them. That list is rendered once, at the start of the prompt, so it sits in the cached prefix. A tool that needs more is doing several jobs and is split, as the Playwright tools were. Tests enforce the budget as 2,560 serialized bytes per tool: 640 tokens at 4 bytes each, which stays under 640 tokens at the densest ratio measured with TensorFold's tokenizer (4.05 bytes per token). MCP tools are not Harness's to rewrite and are outside this budget. Descriptions are measured, not guessed.

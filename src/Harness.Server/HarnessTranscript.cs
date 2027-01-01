@@ -82,6 +82,12 @@ internal sealed record HarnessToolCallStart(
     string CallId,
     string Name);
 
+/// <summary>
+/// A piece of a tool call the provider is still writing. Index names the call within the provider turn; ID and name may come
+/// later than the first piece. Text continues the arguments. Dropped: the call broke off and will not come.
+/// </summary>
+internal sealed record HarnessToolCallDelta(int Index, string? CallId, string? Name, string Text, bool Dropped = false);
+
 internal static class HarnessProviderLimits
 {
     internal const int MaxToolCallIdLength = 200;
@@ -400,7 +406,10 @@ internal sealed record HarnessTurnRequest(
     Action<Task>? StatisticsWrite = null,
     // ContinuationId is the thread of the conversation this one was branched from: the turn goes into a new thread that has
     // that one's turns up to this one (NativeThreads).
-    string? ContinuationForkTurnId = null);
+    string? ContinuationForkTurnId = null,
+    // The pieces of tool calls as they are written, for display only. No call is taken from them, and they do not decide
+    // whether a failed attempt may be repeated; ToolCallStartedCallback does.
+    Func<HarnessToolCallDelta, ValueTask>? ToolCallDeltaCallback = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,

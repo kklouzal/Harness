@@ -1763,6 +1763,14 @@ internal sealed class RunWorker(
                             activityTracker?.ProviderProgress(claim.Id);
                             return ValueTask.CompletedTask;
                         },
+                        ToolCallDeltaCallback: piece =>
+                        {
+                            // The accepted call gets an ID of its own when this one is taken (WithOwnCallId); then the ID names another call.
+                            deltaBroadcaster?.PublishToolCallDelta(claim.OwnerUserId, claim.ConversationId, claim.Id,
+                                piece.CallId is { } id && seenProviderCallIds.Contains(id) ? piece with { CallId = null } : piece);
+                            activityTracker?.ProviderProgress(claim.Id);
+                            return ValueTask.CompletedTask;
+                        },
                         ProviderProgressCallback: progress =>
                         {
                             ProviderTelemetryContract.ValidateProgress(progress);
@@ -2760,7 +2768,7 @@ internal sealed class RunWorker(
                         var assistant = output.LastOrDefault(item => !item.Reasoning
                             && !string.IsNullOrWhiteSpace(item.Content));
                         if (assistant is not null) completedAssistantContent = assistant.Content;
-                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
+                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true, callsGoOn: true);
                         deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                         if (assistant is not null) voiceOutboxWakeSignal?.RunCommitted();
                         return true;
@@ -2841,7 +2849,7 @@ internal sealed class RunWorker(
                     // fresh transient provider segment so later assistant items cannot be
                     // appended to the already-rendered pre-tool message.
                     deltaBroadcaster?.ResetProviderTurn(
-                        claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
+                        claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true, callsGoOn: true);
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     if (precedingOutput.Any(item => !item.Reasoning)) voiceOutboxWakeSignal?.RunCommitted();
@@ -2979,6 +2987,13 @@ internal sealed class RunWorker(
                                 ProviderResultContract.ValidateToolCallStart(call);
                                 deltaBroadcaster?.PublishToolCallStarted(
                                     claim.OwnerUserId, claim.ConversationId, claim.Id, call);
+                                activityTracker?.ProviderProgress(claim.Id);
+                                return ValueTask.CompletedTask;
+                            },
+                            ToolCallDeltaCallback: piece =>
+                            {
+                                deltaBroadcaster?.PublishToolCallDelta(
+                                    claim.OwnerUserId, claim.ConversationId, claim.Id, piece);
                                 activityTracker?.ProviderProgress(claim.Id);
                                 return ValueTask.CompletedTask;
                             },

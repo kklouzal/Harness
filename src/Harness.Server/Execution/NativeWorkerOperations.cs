@@ -335,15 +335,18 @@ internal sealed class NativeTurnSession : IAsyncDisposable
     private readonly List<Task> _steeringOutcomes = [];
     private readonly bool _steps;
     private readonly bool _kept;
+    private readonly bool _arguments;
     private HarnessTurnUsage? _pendingUsage;
     private long _sequence;
     private int _dead;
 
-    internal NativeTurnSession(Stream output, CancellationToken aborted, TimeSpan? heartbeat = null, bool steps = false, bool kept = false)
+    internal NativeTurnSession(Stream output, CancellationToken aborted, TimeSpan? heartbeat = null, bool steps = false, bool kept = false,
+        bool arguments = false)
     {
         _output = output;
         _steps = steps;
         _kept = kept;
+        _arguments = arguments;
         _abort = aborted;
         _cancel = CancellationTokenSource.CreateLinkedTokenSource(aborted);
         _heartbeatInterval = heartbeat ?? NativeBridgeLimits.Heartbeat;
@@ -522,7 +525,10 @@ internal sealed class NativeTurnSession : IAsyncDisposable
             RequestLane: start.RequestLane,
             ContinuationScope: start.ContinuationScope,
             SamplingSeed: start.SamplingSeed,
-            ContinuationForkTurnId: start.ContinuationForkTurnId);
+            ContinuationForkTurnId: start.ContinuationForkTurnId,
+            ToolCallDeltaCallback: _arguments ? piece => EventAsync(next => new(next, NativeFrameTypes.ToolArguments, Target: piece.Index,
+                Call: piece is { CallId: { } id, Name: { } name } ? new(id, name, "") : null,
+                Text: piece.Text.Length == 0 ? null : piece.Text, Flag: piece.Dropped ? true : null)) : null);
     }
 
     private async Task<HarnessToolResult> OnToolAsync(HarnessToolInvocation invocation, CancellationToken token)
