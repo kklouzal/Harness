@@ -26,9 +26,9 @@ internal static class EmbeddingIndexProfile
     private static byte[] Hash(ProviderConfig provider, bool includeTimeout)
     {
         string[] fields = [provider.Id.ToString("D"), provider.Type,
-            provider.BaseUrl?.OriginalString ?? "", provider.Model,
+            provider.BaseUrl?.OriginalString ?? "", provider.For(ProviderPurpose.Embedding).Model,
             provider.EmbeddingDimensions?.ToString(CultureInfo.InvariantCulture) ?? "",
-            // Use for cannot change a vector (ProviderUsage), so choosing it rebuilds nothing.
+            // Use for, and the models of the other purposes, cannot change a vector (ProviderUsage): choosing them rebuilds nothing.
             ProviderUsage.WithoutRouting(provider.ConfigurationJson),
             .. includeTimeout ? [((int)provider.RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture)] : Array.Empty<string>(),
             PolicyVersion,

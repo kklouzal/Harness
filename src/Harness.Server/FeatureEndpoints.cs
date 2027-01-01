@@ -171,7 +171,8 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_music_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_sound_effect_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_reranking_provider_id, FALSE),
-                   COALESCE(p.id = d.default_feedback_curation_provider_id, FALSE)
+                   COALESCE(p.id = d.default_feedback_curation_provider_id, FALSE),
+                   p.embedding_space_changed_at, p.embedding_previous_dimensions
             FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id IS NULL
             WHERE p.owner_user_id IS NULL ORDER BY p.display_order, p.id;
             """;
@@ -261,7 +262,7 @@ internal static class FeatureEndpoints
         return (IsAdministrator(identity) ? null : AdministratorRequired(), null);
     }
 
-    private static async Task<IResult> CreateProviderAsync(ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderCredentialStore credentials, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> CreateProviderAsync(ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderCredentialStore credentials, IProviderRegistryReader registry, ProviderPurposeCheck purposes, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         if (!providerPlugins.TryGet(request.Type, out var descriptor))
             return Invalid("Provider type is not installed.");
@@ -299,12 +300,21 @@ internal static class FeatureEndpoints
         if (credential is not null) await ProviderCredentialStore.WriteAsync(scope.Connection, scope.Transaction, id, credential, cancellationToken);
         await scope.CommitAsync(cancellationToken);
         credentials.Invalidate(id);
+        var dimensions = await FindDimensionsAfterSaveAsync(registry, purposes, currentIdentity.User.Id, id, cancellationToken);
         return Results.Created($"/api/providers/{id}", new ProviderResponse(id, owner, input.Name, input.Type,
             input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder,
-            input.EmbeddingDimensions, ProviderConfiguration.Parse(input.ConfigurationJson),
+            dimensions, ProviderConfiguration.Parse(input.ConfigurationJson),
             false, false, false, false, false, false, false, false, false,
             credential?.Ciphertext is { } stored ? credentials.Summarize(id, credential.Kind, stored) : ProviderCredentialSummary.None,
             ProviderUsage.ApiValue(descriptor, input.ConfigurationJson)));
+    }
+
+    // The saved provider's embedding dimensions, asked of its server (docs/providers.md#embedding-dimensions).
+    private static async Task<int?> FindDimensionsAfterSaveAsync(IProviderRegistryReader registry, ProviderPurposeCheck purposes, Guid caller, Guid providerId,
+        CancellationToken cancellationToken)
+    {
+        return await registry.GetAsync(caller, providerId, cancellationToken) is { } saved
+            ? await purposes.FindDimensionsAfterSaveAsync(saved, cancellationToken) : null;
     }
 
     // An edited, disabled or removed provider that is down is probed at once (docs/providers.md#provider-outages): its
@@ -317,7 +327,7 @@ internal static class FeatureEndpoints
         return result;
     }
 
-    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, ProviderCredentialStore credentials, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, MemoryIndexWakeSignal indexWakeSignal, CancellationToken cancellationToken)
+    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderCredentialStore credentials, IProviderRegistryReader registry, ProviderPurposeCheck purposes, MemoryStore memoryStore, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, CancellationToken cancellationToken)
     {
         var connectionString = configuration.GetConnectionString("Postgres")!;
         var (refusal, owner) = await AuthorizeProviderManagementAsync(providerId, connectionString, currentIdentity, cancellationToken);
@@ -340,11 +350,11 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
-                   p.retiring_at IS NOT NULL, p.credential_kind, p.base_url, p.configuration->>'useFor',
+                   p.retiring_at IS NOT NULL, p.credential_kind, p.base_url, (p.configuration->'useFor')::text,
                    COALESCE(p.id = d.default_music_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_sound_effect_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_reranking_provider_id, FALSE),
-                   COALESCE(p.id = d.default_feedback_curation_provider_id, FALSE), p.model
+                   COALESCE(p.id = d.default_feedback_curation_provider_id, FALSE), p.model, p.configuration::text, p.embedding_dimensions
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id IS NOT DISTINCT FROM p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id IS NOT DISTINCT FROM @owner;
@@ -366,6 +376,9 @@ internal static class FeatureEndpoints
         string credentialKind;
         Uri? currentBaseUrl;
         ProviderUseFor currentUseFor;
+        string currentEmbeddingModel;
+        string currentConfiguration;
+        int? currentDimensions;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
@@ -401,6 +414,9 @@ internal static class FeatureEndpoints
                     code = "feedback_destination_changed",
                     error = "The feedback role or destination changed. Review the current settings before saving again."
                 });
+            currentConfiguration = reader.GetString(19);
+            currentEmbeddingModel = ProviderUsage.OwnModel(currentConfiguration, ProviderPurpose.Embedding) ?? reader.GetString(18);
+            currentDimensions = reader.IsDBNull(20) ? null : reader.GetInt32(20);
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
@@ -442,33 +458,22 @@ internal static class FeatureEndpoints
                 input.BaseUrl is null ? null : new Uri(input.BaseUrl));
         }
         catch (ProviderCredentialRequestException refused) { return refused.ToResult(); }
-        var embeddingDimensionsAvailable = true;
-        if (isDefaultEmbedding)
+        // What the embedding model answered stays known while the same model at the same address answers. Otherwise it is
+        // asked after the save, or stays unknown until the server can be asked.
+        var sameEmbeddings = currentBaseUrl?.AbsoluteUri == input.BaseUrl
+            && currentEmbeddingModel == (ProviderUsage.OwnModel(input.ConfigurationJson, ProviderPurpose.Embedding) ?? input.Model);
+        var dimensions = input.EmbeddingDimensions ?? (sameEmbeddings ? currentDimensions : null);
+        input = input with
         {
-            try
-            {
-                var candidate = new ProviderConfig(
-                    providerId, owner, input.Name, input.Type,
-                    input.BaseUrl is null ? null : new Uri(input.BaseUrl), input.Model,
-                    TimeSpan.FromSeconds(input.RequestTimeoutSeconds), input.Enabled,
-                    input.DisplayOrder, input.EmbeddingDimensions, input.ConfigurationJson);
-                _ = ProviderResultContract.ValidateEmbeddingDimensions(
-                    providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(input.Type)
-                        .GetDimensions(candidate));
-            }
-            catch (Exception exception) when (exception is
-                       InvalidOperationException or ArgumentOutOfRangeException)
-            {
-                embeddingDimensionsAvailable = false;
-            }
-        }
+            EmbeddingDimensions = dimensions,
+            ConfigurationJson = ProviderConfiguration.WithStoredDimensions(input.ConfigurationJson, currentConfiguration, dimensions)
+        };
         // Use for included: a provider stays a default only for what its new setting still serves.
         var useFor = input.UseFor;
         if ((isDefaultChat && !descriptor.Supports(ProviderPurpose.Chat, useFor))
             || (isDefaultCompaction && !descriptor.Supports(ProviderPurpose.Compaction, useFor))
             || (isDefaultMemoryCurator && !descriptor.Supports(ProviderPurpose.MemoryCurator, useFor))
-            || (isDefaultEmbedding && (!descriptor.Supports(ProviderPurpose.Embedding, useFor)
-                || !embeddingDimensionsAvailable))
+            || (isDefaultEmbedding && !descriptor.Supports(ProviderPurpose.Embedding, useFor))
             || (isDefaultSpeechToText && !descriptor.Supports(ProviderPurpose.SpeechToText, useFor))
             || (isDefaultTextToSpeech && !descriptor.Supports(ProviderPurpose.TextToSpeech, useFor))
             || (isDefaultImageGeneration && !descriptor.Supports(ProviderPurpose.ImageGeneration, useFor))
@@ -499,21 +504,27 @@ internal static class FeatureEndpoints
         const string updateSql = """
             UPDATE providers SET name=@name, type=@type, base_url=@base_url, model=@model,
                 request_timeout_seconds=@timeout, enabled=@enabled, display_order=@display_order,
-                embedding_dimensions=@embedding_dimensions, configuration=@configuration::jsonb
+                embedding_dimensions=@embedding_dimensions, configuration=@configuration::jsonb,
+                embedding_space_changed_at=CASE WHEN @same_embeddings THEN embedding_space_changed_at END,
+                embedding_previous_dimensions=CASE WHEN @same_embeddings THEN embedding_previous_dimensions END
             WHERE id=@id AND owner_user_id IS NOT DISTINCT FROM @owner;
             """;
         await using var command = ProviderCommand(updateSql, scope, providerId, input);
+        command.Parameters.AddWithValue("same_embeddings", sameEmbeddings);
         await command.ExecuteNonQueryAsync(cancellationToken);
         if (credential is not null) await ProviderCredentialStore.WriteAsync(connection, transaction, providerId, credential, cancellationToken);
         await scope.CommitAsync(cancellationToken);
         // The base URL is the credential's origin, so any update can change where it applies.
         credentials.Invalidate(providerId);
+        if (!sameEmbeddings || dimensions is null || dimensions != currentDimensions)
+            await FindDimensionsAfterSaveAsync(registry, purposes, currentIdentity.User.Id, providerId, cancellationToken);
         if (isDefaultEmbedding)
         {
             memoryMaintenance.RequestScheduleScan();
             memoryWakeSignal.Signal();
-            // A changed embedding profile starts a backfill sweep (MemoryStore.EnqueueBackfillAsync).
-            indexWakeSignal.Signal();
+            // A changed embedding profile starts a backfill sweep (MemoryStore.EnqueueBackfillAsync), once its
+            // dimensions are known: the guard asks for the ones that are not.
+            memoryStore.RequestEmbeddingSpaceVerification();
         }
         return Results.NoContent();
     }
@@ -588,7 +599,7 @@ internal static class FeatureEndpoints
     {
         await using var scope = await ProviderWriteScope.OpenAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         await using (var state = new NpgsqlCommand(
-            "SELECT enabled, type, configuration->>'useFor' FROM providers WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner) AND retiring_at IS NULL FOR SHARE",
+            "SELECT enabled, type, (configuration->'useFor')::text FROM providers WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner) AND retiring_at IS NULL FOR SHARE",
             scope.Connection, scope.Transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
@@ -624,12 +635,25 @@ internal static class FeatureEndpoints
     private static Task<IResult> SetDefaultSkillLearningProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SkillLearning, c, p, a, t);
     private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, a, t);
     private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, a, t);
-    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, MemoryMaintenanceCoordinator m, MemoryWikiWakeSignal w, MemoryIndexWakeSignal index, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, t, () =>
+    private static async Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a,
+        IProviderRegistryReader registry, ProviderPurposeCheck purposes, CurrentIdentity identity, MemoryMaintenanceCoordinator m, MemoryWikiWakeSignal w, MemoryIndexWakeSignal index, CancellationToken t)
     {
-        m.RequestScheduleScan();
-        w.Signal();
-        index.Signal();
-    });
+        // Its server is asked first: memory search needs the dimensions, and one that says it makes no embeddings is
+        // refused now instead of failing later. One that merely does not answer now may hold the role once it is known.
+        if (await registry.GetAsync(identity.User.Id, providerId, t) is { Enabled: true, OwnerUserId: null } provider
+            && p.TryGet(provider.Type, out var descriptor) && descriptor.Supports(ProviderPurpose.Embedding, provider.UseFor))
+        {
+            var answer = await purposes.CheckEmbeddingsAsync(provider, t);
+            if (answer.Status == ProviderPurposeResult.Refused || answer.Dimensions is null)
+                return Results.Conflict(new { error = $"This provider was not made the default for embeddings. {answer.Detail}" });
+        }
+        return await SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, t, () =>
+        {
+            m.RequestScheduleScan();
+            w.Signal();
+            index.Signal();
+        });
+    }
     private static Task<IResult> SetDefaultSpeechToTextProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SpeechToText, c, p, a, t);
     private static Task<IResult> SetDefaultTextToSpeechProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.TextToSpeech, c, p, a, t);
     private static Task<IResult> SetDefaultImageGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.ImageGeneration, c, p, a, t);
@@ -676,6 +700,10 @@ internal static class FeatureEndpoints
                     code = "feedback_destination_changed",
                     error = "The feedback provider changed. Review the saved destination and select it again."
                 });
+            if (!providerPlugins.TryGet(provider.Type, out var descriptor)
+                || !descriptor.Supports(purpose, provider.UseFor))
+                return Results.Conflict(new { error = PurposeNotServed });
+            // Changed since its server was asked.
             if (purpose == ProviderPurpose.Embedding)
             {
                 try
@@ -687,12 +715,9 @@ internal static class FeatureEndpoints
                 catch (Exception exception) when (exception is
                            InvalidOperationException or ArgumentOutOfRangeException)
                 {
-                    return Results.Conflict(new { error = "An embedding default must expose exact embedding dimensions." });
+                    return Results.Conflict(new { error = "The number of embedding dimensions is not known yet. Try again." });
                 }
             }
-            if (!providerPlugins.TryGet(provider.Type, out var descriptor)
-                || !descriptor.Supports(purpose, provider.UseFor))
-                return Results.Conflict(new { error = PurposeNotServed });
         }
         await using var command = new NpgsqlCommand(
             $"UPDATE provider_defaults SET {column}=@id, unavailable_default_roles=array_remove(unavailable_default_roles, @role) WHERE owner_user_id IS NULL",
@@ -761,6 +786,7 @@ internal static class FeatureEndpoints
         IProviderRegistryReader store,
         ProviderAdapterCatalog providerAdapters,
         INativeProviderMetadata nativeStatuses,
+        ProviderPurposeCheck purposeCheck,
         CurrentIdentity currentIdentity,
         HttpContext httpContext,
         CancellationToken cancellationToken)
@@ -780,7 +806,7 @@ internal static class FeatureEndpoints
                 .ResolveCapability<IProviderHealthCapability>(provider.Type)
                 .GetHealthAsync(provider, cancellationToken));
             ProviderMetadata? metadata = null;
-            // A reranker (Use for Reranking) takes no prompts, so it has no prompt metadata to read.
+            // A provider for reranking alone takes no prompts, so it has no prompt metadata to read.
             if (provider.UseFor != ProviderUseFor.Reranking
                 && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                     provider.Type, out var promptMetrics))
@@ -798,13 +824,18 @@ internal static class FeatureEndpoints
             // the prober checks now, so runs paused for it resume and the outage list agrees with this answer.
             if (health.State == ProviderHealthState.Reachable)
                 httpContext.RequestServices.GetService<ProviderOutageTracker>()?.ProviderChanged(providerId);
+            // Whether it really does what it is used for besides conversations, for whoever can change that. A health route
+            // and a model list do not say.
+            var purposes = health.State == ProviderHealthState.Reachable && IsAdministrator(currentIdentity)
+                ? await purposeCheck.CheckAsync(provider, cancellationToken) : [];
             return Results.Ok(new
             {
                 providerId,
                 status = health.Status,
                 // Why it is not reachable, for Settings (ProviderHealthStatus.Detail); null otherwise.
                 detail = health.Detail,
-                metadata
+                metadata,
+                purposes
             });
         }
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(
@@ -1089,7 +1120,7 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "Conversation has queued or running work." });
         }
         string providerModel;
-        await using (var provider = new NpgsqlCommand("SELECT enabled, model, type, configuration->>'useFor' FROM providers WHERE id=@provider AND (owner_user_id IS NULL OR owner_user_id=@owner) FOR SHARE", connection, transaction))
+        await using (var provider = new NpgsqlCommand("SELECT enabled, model, type, (configuration->'useFor')::text FROM providers WHERE id=@provider AND (owner_user_id IS NULL OR owner_user_id=@owner) FOR SHARE", connection, transaction))
         {
             provider.Parameters.AddWithValue("provider", providerId);
             provider.Parameters.AddWithValue("owner", currentIdentity.User.Id);
@@ -1301,7 +1332,8 @@ internal static class FeatureEndpoints
             r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19),
             credentials.Summarize(r.GetGuid(0), r.GetString(20), r.IsDBNull(21) ? null : r.GetFieldValue<byte[]>(21)),
             ProviderUsage.ApiValue(descriptor, r.GetString(10)), r.GetBoolean(22), r.GetBoolean(23), r.GetBoolean(24), r.GetBoolean(25),
-            FeedbackCurationProvider.LeavesNetwork(r.IsDBNull(4) ? null : r.GetString(4)));
+            FeedbackCurationProvider.LeavesNetwork(r.IsDBNull(4) ? null : r.GetString(4)),
+            r.IsDBNull(26) ? null : r.GetDateTime(26), r.IsDBNull(27) ? null : r.GetInt32(27));
     }
 
     private static async Task<IResult> ListAgentsAsync(
@@ -3694,11 +3726,14 @@ internal static class FeatureEndpoints
         bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
         bool Retiring, ProviderCredentialSummary Credential,
         // The Use for setting (ProviderUsage), or null for a type without it; also in Configuration.
-        string? UseFor = null, bool IsDefaultMusicGeneration = false, bool IsDefaultSoundEffectGeneration = false,
+        IReadOnlyList<string>? UseFor = null, bool IsDefaultMusicGeneration = false, bool IsDefaultSoundEffectGeneration = false,
         bool IsDefaultReranking = false, bool IsDefaultFeedbackCuration = false,
         // Feedback curation sends feedback text and screenshots to the provider: true when its address is outside the
         // local network (FeedbackCurationProvider.LeavesNetwork), so Settings warns before it is chosen.
-        bool LeavesNetwork = false);
+        bool LeavesNetwork = false,
+        // Another model answered embeddings under unchanged settings (EmbeddingSpaceGuard.RecordAsync): when Harness noticed,
+        // and the dimensions before. Both null otherwise.
+        DateTime? EmbeddingSpaceChangedAt = null, int? EmbeddingPreviousDimensions = null);
     private sealed record SharedProvidersResponse(IReadOnlyList<ProviderResponse> Providers, IReadOnlyList<string> UnavailableDefaultRoles);
     // What a consumer sees: no endpoint, no raw configuration of a shared service, no credential. Configuration appears
     // only on the caller's own native rows, where it is limited to the plugin's supported fields.
@@ -3711,7 +3746,7 @@ internal static class FeatureEndpoints
         bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
         bool IsPersonalDefaultChat,
         // The Use for setting even for a shared row, whose configuration is not shown, so pickers can honour it.
-        string? UseFor = null);
+        IReadOnlyList<string>? UseFor = null);
     private sealed record ProviderModelsResponse(
         Guid ProviderId,
         string ProviderType,

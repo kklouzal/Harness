@@ -9,8 +9,8 @@ internal enum EmbeddingSpaceVerdict { Same, Changed, Inconclusive }
 // unchanged URL. Vectors from different models are incomparable even at equal
 // width, so mixing them silently corrupts recall. The guard re-embeds a few
 // retained index inputs and compares the result with their stored vectors. A
-// confirmed different space adopts the served width and advances the provider's
-// embedding_space_generation. That changes the index fingerprint, so the existing
+// confirmed different space adopts the served width, advances the provider's
+// embedding_space_generation and notes the change for Settings. That changes the index fingerprint, so the existing
 // backfill and Wiki consolidation paths rebuild every derived vector, and search
 // only ever compares vectors from one space.
 //
@@ -100,6 +100,12 @@ internal sealed class EmbeddingSpaceGuard
         _lastRun = _clock.GetUtcNow();
         _nextDue = _lastRun + VerificationInterval;
         var adopted = 0;
+        if (!await FindDefaultDimensionsAsync(cancellationToken))
+        {
+            // Nothing is indexed until they are known, so the server is asked again soon.
+            _nextDue = _lastRun + MinimumRequestedInterval;
+            return adopted;
+        }
         foreach (var (owner, provider, fingerprint) in ownerUserId is null
                      ? await NextOwnerPageAsync(cancellationToken)
                      : await ReadDefaultProviderAsync(ownerUserId.Value, cancellationToken))
@@ -133,6 +139,46 @@ internal sealed class EmbeddingSpaceGuard
             }
         }
         return adopted;
+    }
+
+    /// <summary>
+    /// The default's dimensions are unknown after its address or embedding model was changed while its server could not be
+    /// asked (<see cref="ProviderPurposeCheck"/>). False while they still are.
+    /// </summary>
+    private async Task<bool> FindDefaultDimensionsAsync(CancellationToken cancellationToken)
+    {
+        ProviderConfig provider;
+        await using (var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken))
+        await using (var command = new NpgsqlCommand("""
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model, p.request_timeout_seconds,
+                   p.enabled, p.display_order, p.embedding_dimensions, p.configuration::text, p.embedding_space_generation
+            FROM provider_defaults d
+            JOIN providers p ON p.id=d.default_embedding_provider_id AND p.owner_user_id IS NULL
+            WHERE d.owner_user_id IS NULL AND p.enabled AND p.embedding_dimensions IS NULL;
+            """, connection))
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            if (!await reader.ReadAsync(cancellationToken)) return true;
+            provider = ProviderConfig.Read(reader);
+        }
+        if (!_providerAdapters.TryResolveCapability<IProviderEmbeddingCapability>(provider.Type, out var embedding)) return true;
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            limit.CancelAfter(ProviderPurposeCheck.Limit);
+            var dimensions = await ProviderPurposeCheck.MeasureDimensionsAsync(embedding!, provider, limit.Token);
+            await RecordAsync(_connectionString, provider, dimensions, anotherModel: false, cancellationToken);
+            return true;
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested
+            && exception is ProviderUnavailableException or ProviderProtocolException or OperationCanceledException)
+        {
+            if (_logger.IsEnabled(LogLevel.Information))
+                _logger.LogInformation(
+                    "The dimensions of embedding provider {ProviderId} are still unknown ({ExceptionType}); its server is asked again.",
+                    provider.Id, exception.GetType().Name);
+            return false;
+        }
     }
 
     private enum VerificationOutcome { Undecided, Same, Adopted }
@@ -179,7 +225,7 @@ internal sealed class EmbeddingSpaceGuard
                     provider.Id, evidence);
             return VerificationOutcome.Undecided;
         }
-        var generation = await AdoptAsync(provider, fingerprint, observed, cancellationToken);
+        var generation = await RecordAsync(_connectionString, provider, observed, anotherModel: true, cancellationToken);
         // Another pass adopted it first: the fingerprint this verified is retired either way.
         if (generation is null) return VerificationOutcome.Same;
         if (_logger.IsEnabled(LogLevel.Warning))
@@ -243,7 +289,7 @@ internal sealed class EmbeddingSpaceGuard
             if (!fingerprint.AsSpan().SequenceEqual(EmbeddingIndexProfile.Fingerprint(provider)))
                 throw new InvalidOperationException(
                     $"Embedding index fingerprint formulas disagree for provider {provider.Id:D}.");
-            providers.Add((ownerUserId, provider, fingerprint));
+            providers.Add((ownerUserId, provider.For(ProviderPurpose.Embedding), fingerprint));
         }
         return providers;
     }
@@ -308,34 +354,41 @@ internal sealed class EmbeddingSpaceGuard
         return similarities;
     }
 
-    // The one transition of the shared generation. It takes the instance registry lock every shared-provider edit
-    // takes, and applies only while the record still has the verified fingerprint and remains the default. A vector
-    // commit holds the row in share mode and rechecks the fingerprint (EmbeddingIndexProfile.LockCurrentAsync), so a
-    // commit overlapping this one either precedes it, and is rebuilt, or is rejected as stale.
-    private async Task<int?> AdoptAsync(
-        ProviderConfig provider, byte[] fingerprint, int dimensions, CancellationToken cancellationToken)
+    /// <summary>
+    /// The one write of dimensions a server was found to answer with, and the one transition of the shared generation:
+    /// <paramref name="anotherModel"/> says that another model than before answers under unchanged settings, which starts a
+    /// new space and is noted for Settings. Returns the generation, or null when the provider changed since it was read.
+    /// </summary>
+    // It takes the instance registry lock every shared-provider edit takes, and applies only while the record still has the
+    // measured provider's fingerprint. A vector commit holds the row in share mode and rechecks the fingerprint
+    // (EmbeddingIndexProfile.LockCurrentAsync), so a commit overlapping this one either precedes it, and is rebuilt, or is
+    // rejected as stale. The configuration's own copy of the dimensions is part of the fingerprint in the rows that have
+    // one (ProviderConfiguration.EmbeddingDimensionsKey), so it follows the column.
+    internal static async Task<int?> RecordAsync(string connectionString, ProviderConfig provider, int dimensions, bool anotherModel,
+        CancellationToken cancellationToken)
     {
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using (var registryLock = new NpgsqlCommand(
             "SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", connection, transaction))
             await registryLock.ExecuteScalarAsync(cancellationToken);
         await using var update = new NpgsqlCommand("""
             UPDATE providers p
-            SET embedding_space_generation=p.embedding_space_generation+1,
+            SET embedding_space_generation=p.embedding_space_generation + CASE WHEN @another_model THEN 1 ELSE 0 END,
+                embedding_space_changed_at=CASE WHEN @another_model THEN clock_timestamp() END,
+                embedding_previous_dimensions=CASE WHEN @another_model THEN p.embedding_dimensions END,
                 embedding_dimensions=@dimensions,
                 configuration=CASE WHEN p.configuration ? 'embeddingDimensions'
                     THEN p.configuration || jsonb_build_object('embeddingDimensions', @dimensions)
                     ELSE p.configuration END
-            FROM provider_defaults d
-            WHERE p.id=@provider AND p.owner_user_id IS NULL AND p.enabled
-              AND d.owner_user_id IS NULL AND d.default_embedding_provider_id=p.id
+            WHERE p.id=@provider AND p.owner_user_id IS NULL
               AND harness_embedding_profile_fingerprint(p)=@fingerprint
             RETURNING p.embedding_space_generation;
             """, connection, transaction);
         update.Parameters.AddWithValue("provider", provider.Id);
         update.Parameters.AddWithValue("dimensions", dimensions);
-        update.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
+        update.Parameters.AddWithValue("another_model", anotherModel);
+        update.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, EmbeddingIndexProfile.Fingerprint(provider));
         var generation = await update.ExecuteScalarAsync(cancellationToken) as int?;
         await transaction.CommitAsync(cancellationToken);
         return generation;

@@ -27,7 +27,7 @@ internal sealed record ConversationWakeCandidate(
     IReadOnlyList<ConversationWakeRecord> Wakes,
     Guid ExecutionScopeId,
     // The active run's snapshot, otherwise the conversation's provider now, as ProviderType.
-    ProviderUseFor ProviderUseFor = ProviderUseFor.Both,
+    ProviderUseFor ProviderUseFor = ProviderUsage.Unset,
     Guid? VoiceOriginRunId = null);
 
 internal sealed record ConversationWakeQueuedRun(
@@ -491,7 +491,7 @@ internal sealed class ConversationWakeStore(
             WITH active AS (
                 SELECT run.id, run.owner_user_id, run.conversation_id,
                        run.status, run.provider_type, run.execution_scope_id,
-                       run.channel_origin_event_id, run.provider_configuration->>'useFor' AS provider_use_for,
+                       run.channel_origin_event_id, (run.provider_configuration->'useFor')::text AS provider_use_for,
                        harness_esphome_run_origin(run.id,run.owner_user_id) AS voice_origin_run_id,
                        message.user_message_bytes
                 FROM runs run
@@ -547,7 +547,7 @@ internal sealed class ConversationWakeStore(
                    wake.kind, CASE WHEN octet_length(wake.content)<=@shown THEN wake.content ELSE '' END, wake.wake_at,
                    timer_source.run_id, active.user_message_bytes,
                    wake.channel_origin_event_id, wake.execution_scope_id,
-                   CASE WHEN active.id IS NULL THEN provider.configuration->>'useFor' ELSE active.provider_use_for END,
+                   CASE WHEN active.id IS NULL THEN (provider.configuration->'useFor')::text ELSE active.provider_use_for END,
                    candidate.voice_origin_run_id, octet_length(wake.content)::bigint, wake.part_ends
             FROM candidate
             INNER JOIN conversation_wakes wake
@@ -593,7 +593,7 @@ internal sealed class ConversationWakeStore(
         Guid conversationId = default;
         Guid executionScopeId = default;
         string? providerType = null;
-        var providerUseFor = ProviderUseFor.Both;
+        var providerUseFor = ProviderUsage.Unset;
         Guid? activeRunId = null;
         string? activeStatus = null;
         long? activeUserMessageBytes = null;
@@ -803,7 +803,7 @@ internal sealed class ConversationWakeStore(
         if (!await SubagentStore.AdmitActivationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken))
             return null;
         await using (var conversation = new NpgsqlCommand("""
-            SELECT provider.type, provider.configuration->>'useFor'
+            SELECT provider.type, (provider.configuration->'useFor')::text
             FROM conversations conversation
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id

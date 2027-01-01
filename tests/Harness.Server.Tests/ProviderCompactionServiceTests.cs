@@ -1098,7 +1098,7 @@ public sealed class ProviderCompactionServiceTests
         var embeddings = new OpenAiEmbeddingTransport(factory);
         return new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings, new LlamaCppRerankTransport(factory)),
-            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings)]);
+            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings, new LlamaCppRerankTransport(factory))]);
     }
 
     private static CompactionSettings Settings(TimeSpan? timeout = null) => new(

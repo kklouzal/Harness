@@ -219,9 +219,9 @@ internal sealed partial class MemoryStore
                 return true;
             }
             embeddingProvider = provider.Provider;
-            if (_outages?.Get(provider.ProviderId) is { } outage)
+            if (EmbeddingPause(provider.ProviderId) is { } paused)
             {
-                await DeferPassageJobAsync(job, outage.NextAttemptAt, work.Token);
+                await DeferPassageJobAsync(job, paused, work.Token);
                 return true;
             }
             var pending = await ReadUnembeddedPassagesAsync(job, page.Revision, provider.Fingerprint, work.Token);
@@ -250,13 +250,9 @@ internal sealed partial class MemoryStore
         {
             if (exception is EmbeddingDimensionMismatchException)
                 Volatile.Write(ref _embeddingSpaceVerificationRequested, 1);
-            var outageFailure = embeddingProvider is not null && _outages is not null
-                && ProviderOutageSchedule.Participates(embeddingProvider.Type) && !cancellationToken.IsCancellationRequested
-                ? EmbeddingOutage(exception) : null;
-            if (outageFailure is not null)
+            if (await PauseEmbeddingAsync(embeddingProvider, job.OwnerUserId, exception, cancellationToken) is { } paused)
             {
-                var outage = await _outages!.ReportAsync(embeddingProvider!, job.OwnerUserId, outageFailure, cancellationToken);
-                await DeferPassageJobAsync(job, outage.NextAttemptAt, cancellationToken);
+                await DeferPassageJobAsync(job, paused, cancellationToken);
                 return true;
             }
             // Bounded backoff, never abandoned: one job per page, and a fixed provider resumes it.

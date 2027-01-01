@@ -62,7 +62,7 @@ public sealed class PrivateFunctionThinkingTests
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var catalog = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(context, probe, chat, embeddings, new LlamaCppRerankTransport(factory)),
-            new VllmProviderAdapter(context, probe, chat, embeddings)]);
+            new VllmProviderAdapter(context, probe, chat, embeddings, new LlamaCppRerankTransport(factory))]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Fixture", type,
             new Uri("http://provider.invalid/"), "fixture-model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: type == ProviderTypes.Vllm ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
         var options = new HarnessTextCompletionOptions(thinking, Function: SkillLearningContract.DiscoveryFunction,

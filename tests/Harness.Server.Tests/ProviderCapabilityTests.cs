@@ -46,66 +46,51 @@ public sealed class ProviderCapabilityTests
     }
 
     [Fact]
-    public void UseForNarrowsAProvidersPurposesToItsFamily_OnlyOnTypesServingBoth()
+    public void AProviderServesWhatItsUseForIncludes_InAnyCombination_OnTypesServingAllThree()
     {
-        ProviderPurpose[] conversation = [ProviderPurpose.Chat, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
-            ProviderPurpose.SkillLearning];
-        foreach (var descriptor in new[] { LlamaCppProviderAdapter.PluginDescriptor, VllmProviderAdapter.PluginDescriptor })
+        ProviderPluginDescriptor[] offering = [LlamaCppProviderAdapter.PluginDescriptor, VllmProviderAdapter.PluginDescriptor,
+            TensorFoldProviderAdapter.PluginDescriptor];
+        const ProviderUseFor all = ProviderUseFor.Conversations | ProviderUseFor.Embeddings | ProviderUseFor.Reranking;
+        foreach (var descriptor in offering)
         {
             Assert.True(descriptor.OffersUseFor);
-            Assert.Single(descriptor.ConfigurationFields, field => field.Projection == ProviderConfigurationProjection.UseFor);
-            foreach (var purpose in conversation)
-            {
-                Assert.True(descriptor.Supports(purpose, ProviderUseFor.Conversations));
-                Assert.True(descriptor.Supports(purpose, ProviderUseFor.Both));
-                Assert.False(descriptor.Supports(purpose, ProviderUseFor.Embeddings));
-            }
-            Assert.True(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Embeddings));
-            Assert.True(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Both));
-            Assert.False(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Conversations));
-            Assert.False(descriptor.Supports(ProviderPurpose.SpeechToText, ProviderUseFor.Both));
-            // No family but Reranking includes reranking, and Reranking includes nothing else.
-            foreach (var useFor in new[] { ProviderUseFor.Conversations, ProviderUseFor.Embeddings, ProviderUseFor.Both })
-                Assert.False(descriptor.Supports(ProviderPurpose.Reranking, useFor));
-            Assert.All(Enum.GetValues<ProviderPurpose>().Where(purpose => purpose != ProviderPurpose.Reranking),
-                purpose => Assert.False(descriptor.Supports(purpose, ProviderUseFor.Reranking)));
-            // The type's own purposes are unchanged.
-            Assert.Contains("embedding", descriptor.SupportedPurposes);
-            Assert.Contains("chat", descriptor.SupportedPurposes);
+            for (var useFor = (ProviderUseFor)1; useFor <= all; useFor++)
+                foreach (var purpose in Enum.GetValues<ProviderPurpose>())
+                    Assert.Equal((purpose, useFor, purpose switch
+                    {
+                        ProviderPurpose.Chat or ProviderPurpose.Compaction or ProviderPurpose.MemoryCurator or ProviderPurpose.SkillLearning
+                            or ProviderPurpose.FeedbackCuration => useFor.HasFlag(ProviderUseFor.Conversations),
+                        ProviderPurpose.Embedding => useFor.HasFlag(ProviderUseFor.Embeddings),
+                        ProviderPurpose.Reranking => useFor.HasFlag(ProviderUseFor.Reranking),
+                        _ => false
+                    }), (purpose, useFor, descriptor.Supports(purpose, useFor)));
         }
-        foreach (var descriptor in new[] { TensorFoldProviderAdapter.PluginDescriptor, CodexProviderAdapter.PluginDescriptor,
+        foreach (var descriptor in new[] { CodexProviderAdapter.PluginDescriptor,
                      OpenAiSpeechToTextProviderAdapter.PluginDescriptor, Automatic1111ProviderAdapter.PluginDescriptor })
         {
             Assert.False(descriptor.OffersUseFor);
-            Assert.DoesNotContain(descriptor.ConfigurationFields, field => field.Projection == ProviderConfigurationProjection.UseFor);
+            ProviderConfiguration.ValidateDescriptor(descriptor);
         }
-        Assert.Equal(["conversations", "embeddings", "both"], ProviderUsage.Field.Options!.Select(option => option.Value));
-        Assert.Equal(["Conversations", "Embeddings", "Both"], ProviderUsage.Field.Options!.Select(option => option.Label));
-        // Reranking is a choice exactly where the type reranks.
-        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Reranking, ProviderUseFor.Reranking));
-        Assert.False(VllmProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Reranking, ProviderUseFor.Reranking));
-        Assert.Same(ProviderUsage.RerankingField, ProviderUsage.FieldFor(LlamaCppProviderAdapter.PluginDescriptor));
-        Assert.Same(ProviderUsage.Field, ProviderUsage.FieldFor(VllmProviderAdapter.PluginDescriptor));
-        Assert.Equal(["conversations", "embeddings", "both", "reranking"], ProviderUsage.RerankingField.Options!.Select(option => option.Value));
 
-        // The descriptor contract: the setting exactly where both families are served, and well-formed choices.
+        // The descriptor contract: Use for with exactly its choices, and the two models, exactly where all three are served.
         var llama = LlamaCppProviderAdapter.PluginDescriptor;
-        Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(llama with
-        {
-            ConfigurationFields = [.. llama.ConfigurationFields.Where(field => field.Projection != ProviderConfigurationProjection.UseFor)]
-        }));
-        Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(TensorFoldProviderAdapter.PluginDescriptor with
-        {
-            ConfigurationFields = [.. TensorFoldProviderAdapter.PluginDescriptor.ConfigurationFields, ProviderUsage.Field]
-        }));
+        foreach (var removed in new[] { ProviderConfigurationProjection.UseFor, ProviderConfigurationProjection.EmbeddingModel, ProviderConfigurationProjection.RerankingModel })
+            Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(llama with
+            {
+                ConfigurationFields = [.. llama.ConfigurationFields.Where(field => field.Projection != removed)]
+            }));
+        var speech = OpenAiSpeechToTextProviderAdapter.PluginDescriptor;
+        foreach (var added in new[] { ProviderUsage.Field, ProviderUsage.EmbeddingModelField, ProviderUsage.RerankingModelField })
+            Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(speech with
+            {
+                ConfigurationFields = [.. speech.ConfigurationFields, added]
+            }));
         foreach (var broken in new[]
         {
             ProviderUsage.Field with { Options = null },
-            ProviderUsage.Field with { Options = [new("conversations", "Conversations"), new("both", "Both")] },
+            ProviderUsage.Field with { Options = [new("conversations", "Conversations"), new("embeddings", "Embeddings")] },
             ProviderUsage.Field with { Key = "usage" },
             ProviderUsage.Field with { Type = ProviderConfigurationFieldType.String, Options = null },
-            // A reranking type must offer Reranking.
-            ProviderUsage.Field,
         })
             Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(llama with
             {
@@ -116,14 +101,7 @@ public sealed class ProviderCapabilityTests
             ConfigurationFields = [.. llama.ConfigurationFields, new("flavour", "Flavour", ProviderConfigurationFieldType.String,
                 Options: [new("a", "A")])]
         }));
-        ProviderConfiguration.ValidateDescriptor(llama);
-        // A type that does not rerank must not offer Reranking.
-        var vllm = VllmProviderAdapter.PluginDescriptor;
-        Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(vllm with
-        {
-            ConfigurationFields = [.. vllm.ConfigurationFields.Select(field => field.Projection == ProviderConfigurationProjection.UseFor ? ProviderUsage.RerankingField : field)]
-        }));
-        ProviderConfiguration.ValidateDescriptor(vllm);
+        foreach (var descriptor in offering) ProviderConfiguration.ValidateDescriptor(descriptor);
     }
 
     [Fact]
@@ -504,22 +482,6 @@ public sealed class ProviderCapabilityTests
             Assert.Throws<InvalidOperationException>(() =>
                 new ProviderPluginDescriptorCatalog([
                     new DescriptorOnlyPlugin(blankHelpText)
-                ])).Message, StringComparison.Ordinal);
-
-        var unsupportedEmbeddingProjection = invalidProjection with
-        {
-            Type = "unsupported-embedding-projection",
-            DisplayName = "Unsupported embedding projection",
-            ConfigurationFields =
-            [
-                new("dimensions", "Dimensions", ProviderConfigurationFieldType.Integer,
-                    Projection: ProviderConfigurationProjection.EmbeddingDimensions)
-            ]
-        };
-        Assert.Contains("without Embeddings",
-            Assert.Throws<InvalidOperationException>(() =>
-                new ProviderPluginDescriptorCatalog([
-                    new DescriptorOnlyPlugin(unsupportedEmbeddingProjection)
                 ])).Message, StringComparison.Ordinal);
 
         var unknownCapability = descriptor with

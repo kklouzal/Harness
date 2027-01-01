@@ -3466,7 +3466,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 72;
+    internal const int SchemaVersion = 75;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3939,6 +3939,9 @@ internal sealed class DatabaseInitializer(
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 75: providers used for several purposes (ProviderUsage.SchemaSql), before the import gives a row without the setting one.
+        await using (var providerPurposes = new NpgsqlCommand(ProviderUsage.SchemaSql, connection, transaction))
+            await providerPurposes.ExecuteNonQueryAsync(cancellationToken);
         await ProviderRegistryStore.ImportInstanceConfigurationAsync(connection, transaction, configuration, cancellationToken);
         await using (var version = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS harness_schema_version (

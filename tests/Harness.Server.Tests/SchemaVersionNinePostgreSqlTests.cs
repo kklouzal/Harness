@@ -58,7 +58,7 @@ public sealed class SchemaVersionNinePostgreSqlTests
             SELECT type='llama.cpp' AND name='Qwen3 reranker' AND base_url='http://rerank.test:18082/' AND model='qwen3-reranker'
                 AND request_timeout_seconds=30 AND enabled AND display_order=91 AND embedding_dimensions IS NULL
                 AND credential_kind='none' AND owner_user_id IS NULL
-                AND configuration='{"baseUrl":"http://rerank.test:18082/","useFor":"reranking"}'::jsonb
+                AND configuration='{"baseUrl":"http://rerank.test:18082/","useFor":["reranking"]}'::jsonb
             FROM providers WHERE id=@reranker
             """, ("reranker", reranker)));
         Assert.Equal(reranker, await ScalarAsync<Guid>(cs, "SELECT default_reranking_provider_id FROM provider_defaults WHERE owner_user_id IS NULL"));
@@ -109,9 +109,9 @@ public sealed class SchemaVersionNinePostgreSqlTests
         await ExecuteAsync(cs, """
             INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
             VALUES (@reranker, NULL, 'Reranker', 'llama.cpp', 'http://shared.test/', 'shared-model', 30, TRUE, 0,
-                    '{"baseUrl":"http://shared.test/","useFor":"reranking"}'),
+                    '{"baseUrl":"http://shared.test/","useFor":["reranking"]}'),
                    (@embedder, NULL, 'Embedder', 'llama.cpp', 'http://shared.test/', 'shared-model', 30, TRUE, 1,
-                    '{"baseUrl":"http://shared.test/","useFor":"embeddings"}');
+                    '{"baseUrl":"http://shared.test/","useFor":["embeddings"]}');
             UPDATE provider_registry_imports SET compaction_imported=FALSE;
             """, ("reranker", reranker), ("embedder", embedder));
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -132,11 +132,11 @@ public sealed class SchemaVersionNinePostgreSqlTests
         Assert.NotEqual(reranker, compaction);
         Assert.NotEqual(embedder, compaction);
         Assert.True(await ScalarAsync<bool>(cs, """
-            SELECT name='Compaction llama.cpp' AND type='llama.cpp' AND configuration->>'useFor'='conversations'
+            SELECT name='Compaction llama.cpp' AND type='llama.cpp' AND configuration->'useFor'='["conversations"]'
             FROM providers WHERE id=@id
             """, ("id", compaction)));
         Assert.Equal(2L, await ScalarAsync<long>(cs,
-            "SELECT count(*) FROM providers WHERE id IN (@reranker, @embedder) AND configuration->>'useFor' IN ('reranking','embeddings')",
+            """SELECT count(*) FROM providers WHERE id IN (@reranker, @embedder) AND configuration->'useFor' IN ('["reranking"]','["embeddings"]')""",
             ("reranker", reranker), ("embedder", embedder)));
     }
 }

@@ -317,7 +317,7 @@ internal static class CodingEndpoints
         if (providerId is not { } id) return null;
         await using var ownerDb = await service.Store.ScopeAsync(ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(
-            "SELECT type, configuration->>'useFor' FROM providers WHERE id = @id AND (owner_user_id IS NULL OR owner_user_id = @owner)",
+            "SELECT type, (configuration->'useFor')::text FROM providers WHERE id = @id AND (owner_user_id IS NULL OR owner_user_id = @owner)",
             ownerDb.Connection);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", ownerUserId);

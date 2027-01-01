@@ -244,7 +244,8 @@ public sealed class TensorFoldProviderAdapterTests
 
     internal static TensorFoldProviderAdapter CreateAdapter(
         IHttpClientFactory factory, ThinkingControlDiscovery? discovery = null) =>
-        new(TensorFoldContextServiceTests.CreateService(factory, discovery), new(factory), new(factory, discovery));
+        new(TensorFoldContextServiceTests.CreateService(factory, discovery), new(factory), new(factory, discovery),
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
 
     [Theory]
     [InlineData(-1, null, true)]
@@ -368,21 +369,22 @@ public sealed class TensorFoldProviderAdapterTests
         foreach (var purpose in new[]
         {
             ProviderPurpose.Chat, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
-            ProviderPurpose.SkillLearning
+            ProviderPurpose.SkillLearning, ProviderPurpose.Embedding, ProviderPurpose.Reranking
         })
             Assert.True(adapter.Descriptor.TypeSupports(purpose));
         foreach (var purpose in new[]
         {
-            ProviderPurpose.Embedding, ProviderPurpose.SpeechToText,
-            ProviderPurpose.TextToSpeech, ProviderPurpose.ImageGeneration
+            ProviderPurpose.SpeechToText, ProviderPurpose.TextToSpeech, ProviderPurpose.ImageGeneration
         })
             Assert.False(adapter.Descriptor.TypeSupports(purpose));
         Assert.True(adapter.TurnExecutor.SupportsImageToolResults);
         Assert.True(adapter.TurnExecutor.SupportsVideoToolResults);
-        Assert.False(catalog.TryResolveCapability<IProviderEmbeddingCapability>(ProviderTypes.TensorFold, out _));
+        Assert.True(catalog.TryResolveCapability<IProviderEmbeddingCapability>(ProviderTypes.TensorFold, out _));
+        Assert.True(catalog.TryResolveCapability<IProviderRerankingCapability>(ProviderTypes.TensorFold, out _));
         Assert.False(catalog.TryResolveCapability<IProviderNativeContinuationCapability>(ProviderTypes.TensorFold, out _));
         Assert.True(catalog.TryResolveCapability<IProviderFunctionSubmissionCapability>(ProviderTypes.TensorFold, out _));
-        Assert.Equal(new[] { "baseUrl", "thinkingKeyword", "thinkingOnValue", "thinkingOffValue", "thinkingTopLevel", "mediaLimitBytes", "requestsAtOnce" },
+        Assert.Equal(new[] { "baseUrl", "useFor", "embeddingModel", "rerankingModel", "thinkingKeyword", "thinkingOnValue", "thinkingOffValue", "thinkingTopLevel", "mediaLimitBytes",
+                "embeddingQueryFormat", "embeddingDocumentFormat", "requestsAtOnce" },
             adapter.Descriptor.ConfigurationFields.Select(field => field.Key));
     }
 }

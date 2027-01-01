@@ -136,10 +136,10 @@ public sealed partial class CronJobStorePostgreSqlTests
         var providerId = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(token);
-        async Task SetUseForAsync(string useFor)
+        async Task SetUseForAsync(params string[] useFor)
         {
             await using var command = new NpgsqlCommand(
-                "UPDATE providers SET configuration = configuration || jsonb_build_object('useFor', @use_for) WHERE id=@id", connection);
+                "UPDATE providers SET configuration = configuration || jsonb_build_object('useFor', to_jsonb(@use_for)) WHERE id=@id", connection);
             command.Parameters.AddWithValue("id", providerId);
             command.Parameters.AddWithValue("use_for", useFor);
             await command.ExecuteNonQueryAsync(token);
@@ -151,7 +151,7 @@ public sealed partial class CronJobStorePostgreSqlTests
                     display_order, embedding_dimensions, configuration)
                 VALUES (@id, NULL, @name, 'llama.cpp', 'https://cron-use-for.invalid/', 'model', 30, TRUE,
                     (SELECT count(*)::integer FROM providers WHERE owner_user_id IS NULL), 8,
-                    '{"baseUrl": "https://cron-use-for.invalid/", "embeddingDimensions": 8, "useFor": "both"}'::jsonb)
+                    '{"baseUrl": "https://cron-use-for.invalid/", "embeddingDimensions": 8, "useFor": ["conversations", "embeddings"]}'::jsonb)
                 """, connection))
             {
                 insert.Parameters.AddWithValue("id", providerId);
@@ -171,14 +171,13 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.DoesNotContain(owner.Id, (await store.ReadScheduleAsync(now, TimeSpan.FromSeconds(5), token)).DueOwners);
             Assert.Null((await store.ProcessOneAsync(owner.Id, now, token)).QueuedRunId);
             Assert.Equal(0L, await AccountRowBarrier.RunsAsync(connectionString, owner.Id, token));
-            // Reranking is exclusive, so it holds the job too.
-            await SetUseForAsync("reranking");
+            await SetUseForAsync("embeddings", "reranking");
             Assert.DoesNotContain(owner.Id, (await store.ReadScheduleAsync(now, TimeSpan.FromSeconds(5), token)).DueOwners);
             Assert.Null((await store.ProcessOneAsync(owner.Id, now, token)).QueuedRunId);
             Assert.Equal(0L, await AccountRowBarrier.RunsAsync(connectionString, owner.Id, token));
 
             // Back to a setting with conversations, the held occurrence is queued.
-            await SetUseForAsync("conversations");
+            await SetUseForAsync("conversations", "reranking");
             Assert.Contains(owner.Id, (await store.ReadScheduleAsync(now, TimeSpan.FromSeconds(5), token)).DueOwners);
             Assert.NotNull((await store.ProcessOneAsync(owner.Id, now, token)).QueuedRunId);
         }

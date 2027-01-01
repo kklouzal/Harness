@@ -147,7 +147,7 @@ public sealed class CodexProviderAdapterTests
             embeddingTransport, new LlamaCppRerankTransport(httpFactory));
         var vllm = new VllmProviderAdapter(
             contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory),
-            embeddingTransport);
+            embeddingTransport, new LlamaCppRerankTransport(httpFactory));
         var codex = NativeAdapters.Codex(new TestOwnerRuntimes());
         var catalog = new ProviderAdapterCatalog([llamaCpp, vllm, codex]);
 

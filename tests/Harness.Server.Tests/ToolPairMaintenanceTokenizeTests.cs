@@ -95,7 +95,7 @@ public sealed class ToolPairMaintenanceTokenizeTests(ITestOutputHelper output)
         using var handler = new CountingHandler { InnerHandler = new SocketsHttpHandler() };
         var factory = new SharedHandlerFactory(handler);
         var discovery = new ThinkingControlDiscovery(factory);
-        var adapter = new TensorFoldProviderAdapter(new(new(factory, discovery), discovery), new(factory), new(factory, discovery));
+        var adapter = new TensorFoldProviderAdapter(new(new(factory, discovery), discovery), new(factory), new(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(Guid.NewGuid(), null, "TensorFold", ProviderTypes.TensorFold,
             new Uri(url.TrimEnd('/') + "/v1/"), model, TimeSpan.FromSeconds(120), true, 0);
         var summaries = await WithVoiceConversationAsync(adapter, provider, async (maintain, _) =>

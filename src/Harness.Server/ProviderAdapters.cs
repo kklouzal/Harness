@@ -97,9 +97,11 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
-    OpenAiEmbeddingTransport? embeddingTransport = null,
+    OpenAiEmbeddingTransport embeddingTransport,
+    LlamaCppRerankTransport rerankTransport,
     ProviderCallRecorder? callRecorder = null) : IProviderPlugin,
     IProviderChatCapability,
+    IProviderEmbeddingCapability, IProviderRerankingCapability,
     IProviderHealthCapability, IProviderPromptMetricsCapability,
     IProviderTextCompletionCapability,
     IProviderStructuredOutputCapability,
@@ -118,7 +120,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ProviderCapabilities.RequiredToolChoice |
         ProviderCapabilities.ReasoningEffortSelection |
         ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
-        ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
+        ProviderCapabilities.Embeddings | ProviderCapabilities.Reranking |
+        ProviderCapabilities.ModelCatalog |
         ProviderCapabilities.Health | ProviderCapabilities.PromptCaching |
         ProviderCapabilities.StructuredOutput | ProviderCapabilities.FunctionSubmission;
 
@@ -137,14 +140,9 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             HelpText: BaseUrlHelp,
             MaximumLength: ProviderConfig.MaxBaseUrlLength,
             Projection: ProviderConfigurationProjection.BaseUrl),
-        new(
-            "embeddingDimensions", "Embedding dimensions",
-            ProviderConfigurationFieldType.Integer,
-            HelpText: "Optional exact vector dimensions when this provider is used for embeddings.",
-            Minimum: 1,
-            Maximum: HarnessProviderLimits.MaxEmbeddingDimensions,
-            Projection: ProviderConfigurationProjection.EmbeddingDimensions),
         ProviderUsage.Field,
+        ProviderUsage.EmbeddingModelField,
+        ProviderUsage.RerankingModelField,
         new("thinkingKeyword", "Thinking control override", ProviderConfigurationFieldType.String,
             HelpText: "Optional provider-wide override, e.g. enable_thinking or thinking. Leave blank to use the capabilities the provider advertises (vLLM advertises no thinking control; llama.cpp advertises effort levels when its chat template has them). Applies to every model selected through this provider.", MaximumLength: 64),
         new("thinkingOnValue", "Thinking on value (JSON)", ProviderConfigurationFieldType.String,
@@ -155,7 +153,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             HelpText: "Otherwise sent in chat_template_kwargs. Top-level overrides are limited to recognized reasoning fields."),
         new(MediaLimits.OverrideField, "Media size limit (bytes)", ProviderConfigurationFieldType.Integer,
             HelpText: "Optional: the most this server accepts per image, video or audio file. Leave blank for the default of 25 MiB. At most 119 MiB, the most one request can carry. Changing it starts a new continuation.",
-            Minimum: 1, Maximum: (int)MediaLimits.ModelCeilingBytes)
+            Minimum: 1, Maximum: (int)MediaLimits.ModelCeilingBytes),
+        .. EmbeddingTaskFormats.Fields
     ];
 
     private readonly ProviderMetadataCache _metadata = new();
@@ -241,8 +240,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         string input,
         int expectedDimensions,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => (embeddingTransport ?? throw new UnsupportedProviderCapabilityException(ProviderType, "Embeddings")).EmbedAsync(
-            provider, input, expectedDimensions, cancellationToken),
+        () => embeddingTransport.EmbedAsync(provider, input, expectedDimensions, cancellationToken),
         $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
 
     public async Task<IReadOnlyList<float[]>> EmbedBatchAsync(
@@ -250,26 +248,29 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         IReadOnlyList<string> inputs,
         int expectedDimensions,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => (embeddingTransport ?? throw new UnsupportedProviderCapabilityException(ProviderType, "Embeddings")).EmbedBatchAsync(
-            provider, inputs, expectedDimensions, cancellationToken),
+        () => embeddingTransport.EmbedBatchAsync(provider, inputs, expectedDimensions, cancellationToken),
         $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
 
     public int GetDimensions(ProviderConfig provider) =>
         provider.EmbeddingDimensions
         ?? throw new InvalidOperationException(
-            $"Provider '{provider.Name}' does not configure embedding dimensions.");
+            $"The embedding dimensions of provider '{provider.Name}' are not known yet.");
 
     public async Task<IReadOnlyList<float[]>> EmbedChunksAsync(ProviderConfig provider, string input,
         int expectedDimensions, CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => (embeddingTransport ?? throw new UnsupportedProviderCapabilityException(ProviderType, "Embeddings"))
-            .EmbedChunksAsync(provider, input, expectedDimensions, cancellationToken),
+        () => embeddingTransport.EmbedChunksAsync(provider, input, expectedDimensions, cancellationToken),
         $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
 
     public async Task<IReadOnlyList<IReadOnlyList<float[]>>> EmbedBatchChunksAsync(ProviderConfig provider,
         IReadOnlyList<string> inputs, int expectedDimensions, CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => (embeddingTransport ?? throw new UnsupportedProviderCapabilityException(ProviderType, "Embeddings"))
-            .EmbedBatchChunksAsync(provider, inputs, expectedDimensions, cancellationToken),
+        () => embeddingTransport.EmbedBatchChunksAsync(provider, inputs, expectedDimensions, cancellationToken),
         $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
+
+    public Task<IReadOnlyList<double>> RerankAsync(ProviderConfig provider, string query, IReadOnlyList<string> documents,
+        CancellationToken cancellationToken) =>
+        OpenAiCompatibleFailureBoundary.InvokeAsync(
+            () => rerankTransport.RerankAsync(provider, query, documents, cancellationToken),
+            "Reranking provider is unavailable.", cancellationToken);
 
     public virtual async Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
@@ -477,10 +478,6 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     };
 }
 
-/// <summary>
-/// llama.cpp's server: chat and embeddings, and reranking for a server started with <c>--reranking</c>
-/// (docs/providers.md#reranking), which a provider selects with Use for Reranking and which then serves nothing else.
-/// </summary>
 internal sealed class LlamaCppProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
@@ -489,24 +486,17 @@ internal sealed class LlamaCppProviderAdapter(
     LlamaCppRerankTransport rerankTransport,
     LlamaCppRequestSlotResolver? requestSlotResolver = null,
     ProviderCallRecorder? callRecorder = null) : OpenAiCompatibleProviderAdapter(
-        contextService, statusProbe, chatTransport, embeddingTransport, callRecorder), IProviderEmbeddingCapability,
-    IProviderRerankingCapability
+        contextService, statusProbe, chatTransport, embeddingTransport, rerankTransport, callRecorder)
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.LlamaCpp,
         "llama.cpp",
-        OpenAiCompatibleProviderAdapter.Capabilities | ProviderCapabilities.Reranking,
+        OpenAiCompatibleProviderAdapter.Capabilities,
         [.. OpenAiCompatibleProviderAdapter.ConfigurationFields.Select(field =>
-                field.Projection == ProviderConfigurationProjection.UseFor ? ProviderUsage.RerankingField : field),
-            .. EmbeddingTaskFormats.Fields, ProviderRequestsAtOnce.LlamaCppField]);
+                field.Projection == ProviderConfigurationProjection.UseFor ? ProviderUsage.LlamaCppField : field),
+            ProviderRequestsAtOnce.LlamaCppField]);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
-
-    public Task<IReadOnlyList<double>> RerankAsync(ProviderConfig provider, string query, IReadOnlyList<string> documents,
-        CancellationToken cancellationToken) =>
-        OpenAiCompatibleFailureBoundary.InvokeAsync(
-            () => rerankTransport.RerankAsync(provider, query, documents, cancellationToken),
-            "Reranking provider is unavailable.", cancellationToken);
     protected override bool IsVllm => false;
     protected override bool SupportsImages => true;
     protected override bool SupportsVideos => true;
@@ -540,14 +530,15 @@ internal sealed class VllmProviderAdapter(
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
     OpenAiEmbeddingTransport embeddingTransport,
+    LlamaCppRerankTransport rerankTransport,
     ProviderCallRecorder? callRecorder = null) : OpenAiCompatibleProviderAdapter(
-        contextService, statusProbe, chatTransport, embeddingTransport, callRecorder), IProviderEmbeddingCapability
+        contextService, statusProbe, chatTransport, embeddingTransport, rerankTransport, callRecorder)
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.Vllm,
         "vLLM",
         OpenAiCompatibleProviderAdapter.Capabilities,
-        [.. OpenAiCompatibleProviderAdapter.ConfigurationFields, .. EmbeddingTaskFormats.Fields,
+        [.. OpenAiCompatibleProviderAdapter.ConfigurationFields,
             new("vllmRenderer", "vLLM prompt preparation", ProviderConfigurationFieldType.String,
                 HelpText: "Optional verified serving contract for every selected model: hf requires an HF renderer/parser that adds no output-format or forced-choice prompt inputs. kimi_k3 records native preparation; forced/schema exact counts remain unavailable. Leave blank when unverified.", MaximumLength: 32),
             ProviderRequestsAtOnce.VllmField]);

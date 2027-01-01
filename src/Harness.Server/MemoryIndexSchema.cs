@@ -43,8 +43,8 @@ internal static class MemoryIndexSchema
         CREATE OR REPLACE FUNCTION harness_embedding_attempt_fingerprint(p providers)
         RETURNS bytea LANGUAGE SQL IMMUTABLE AS $attempt$
             SELECT sha256(convert_to(string_agg(octet_length(convert_to(field,'UTF8'))::text || ':' || field,'' ORDER BY ordinal),'UTF8'))
-            FROM unnest(ARRAY[p.id::text,p.type,coalesce(p.base_url,''),p.model,
-                coalesce(p.embedding_dimensions::text,''),(p.configuration - 'useFor' - 'requestsAtOnce')::text,p.request_timeout_seconds::text,'{{EmbeddingIndexProfile.PolicyVersion}}']
+            FROM unnest(ARRAY[p.id::text,p.type,coalesce(p.base_url,''),{{ProviderUsage.ModelSql("p", ProviderPurpose.Embedding)}},
+                coalesce(p.embedding_dimensions::text,''),({{ProviderUsage.WithoutRoutingSql("p")}})::text,p.request_timeout_seconds::text,'{{EmbeddingIndexProfile.PolicyVersion}}']
                 || CASE WHEN p.embedding_space_generation > 0
                     THEN ARRAY[p.embedding_space_generation::text] ELSE ARRAY[]::text[] END)
                 WITH ORDINALITY AS fields(field,ordinal);
@@ -52,8 +52,8 @@ internal static class MemoryIndexSchema
         CREATE OR REPLACE FUNCTION harness_embedding_profile_fingerprint(p providers)
         RETURNS bytea LANGUAGE SQL IMMUTABLE AS $profile$
             SELECT sha256(convert_to(string_agg(octet_length(convert_to(field,'UTF8'))::text || ':' || field,'' ORDER BY ordinal),'UTF8'))
-            FROM unnest(ARRAY[p.id::text,p.type,coalesce(p.base_url,''),p.model,
-                coalesce(p.embedding_dimensions::text,''),(p.configuration - 'useFor' - 'requestsAtOnce')::text,'{{EmbeddingIndexProfile.PolicyVersion}}']
+            FROM unnest(ARRAY[p.id::text,p.type,coalesce(p.base_url,''),{{ProviderUsage.ModelSql("p", ProviderPurpose.Embedding)}},
+                coalesce(p.embedding_dimensions::text,''),({{ProviderUsage.WithoutRoutingSql("p")}})::text,'{{EmbeddingIndexProfile.PolicyVersion}}']
                 || CASE WHEN p.embedding_space_generation > 0
                     THEN ARRAY[p.embedding_space_generation::text] ELSE ARRAY[]::text[] END)
                 WITH ORDINALITY AS fields(field,ordinal);

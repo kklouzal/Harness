@@ -281,7 +281,7 @@ public sealed class ProviderCallLedgerPostgreSqlTests
             new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata()),
             new ProviderStatusProbe(factory),
             new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
-            new OpenAiEmbeddingTransport(factory),
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory),
             new ProviderCallRecorder(configuration, NullLogger<ProviderCallRecorder>.Instance));
         var provider = Provider(providerId);
         HarnessTurnRequest Request() => new([HarnessMessage.User("hello")], provider.Model, MaxCompletionTokens: 64,
