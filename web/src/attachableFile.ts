@@ -61,9 +61,9 @@ export function AttachToMessage({ file, name, attaching, className }: {
     setState(problem === null ? 'done' : { problem })
   }
   return createElement(Fragment, null,
-    createElement('button', { 'aria-disabled': state === 'busy' || undefined, 'aria-label': name && state === 'ready' ? `Attach ${name} to your message` : undefined,
+    createElement('button', { 'aria-disabled': state === 'busy' || undefined, 'aria-label': state === 'busy' || state === 'done' ? undefined : `Attach ${name ? `${name} ` : ''}to your message`,
       className, onClick: () => void run(), title: 'Attach it to your message. You can also drag it there.', type: 'button' },
-    state === 'busy' ? 'Attaching…' : state === 'done' ? done : name ? 'Attach' : 'Attach to message'),
+    state === 'busy' ? 'Attaching…' : state === 'done' ? done : 'Attach'),
     createElement('span', { className: 'visually-hidden', role: 'status' }, state === 'done' ? 'Attached to your message' : ''),
     typeof state === 'object' && createElement('small', { className: 'attach-problem', role: 'alert' }, state.problem))
 }

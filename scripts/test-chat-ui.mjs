@@ -162,7 +162,7 @@ try {
       await page.getByRole('button', { name: 'Viewed image' }).last().waitFor()
       await drag(page.getByRole('button', { name: 'Generated image' }).last(), box)
       await page.waitForFunction(() => document.querySelectorAll('.staged-attachments li').length === 4)
-      await page.locator('.viewed-media-actions').last().getByRole('button', { name: 'Attach to message' }).press('Enter')
+      await page.locator('.viewed-media-actions').last().getByRole('button', { name: 'Attach to your message' }).press('Enter')
       await page.locator('.viewed-media-actions').last().getByRole('button', { name: 'Attached' }).waitFor()
       await page.locator('.attach-clip').last().click()
       await page.waitForFunction(() => document.querySelectorAll('.staged-attachments li').length === 6)
@@ -173,10 +173,10 @@ try {
       answer = { status: 413, json: { error: 'A turn may stage at most 6 files.' } }
       await files.getByRole('button', { name: 'kettle.png', exact: true }).click()
       const viewer = page.getByRole('dialog', { name: 'kettle.png' })
-      await viewer.getByRole('button', { name: 'Attach to message' }).click()
+      await viewer.getByRole('button', { name: 'Attach to your message' }).click()
       await viewer.getByRole('alert').getByText('A turn may stage at most 6 files.').waitFor()
       answer = null
-      await viewer.getByRole('button', { name: 'Attach to message' }).click()
+      await viewer.getByRole('button', { name: 'Attach to your message' }).click()
       await viewer.getByRole('button', { name: 'Attached' }).waitFor()
       await page.keyboard.press('Escape')
       await viewer.waitFor({ state: 'detached' })
