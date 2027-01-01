@@ -1115,7 +1115,8 @@ internal sealed class ConversationWakeStore(
               AND wake.conversation_id=@conversation_id
               AND wake.delivered_at IS NULL AND wake.wake_at <= @now
               AND NOT EXISTS (SELECT 1 FROM team_waits terminal_wait WHERE terminal_wait.run_id=@run_id)
-              AND wake.steering_run_id IS NULL
+              -- What a stopped run had reserved for a follow-up and not taken is this run's.
+              AND (wake.steering_run_id IS NULL OR (stopped.held AND wake.steering_run_id<>@run_id))
               AND wake.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
               AND (stopped.file OR {{UnsuppressedWakeSql}})
               AND (NOT @passive_only OR wake.offered_run_id=@run_id OR stopped.held OR NOT {{AutonomousWakeSql}})

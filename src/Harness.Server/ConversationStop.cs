@@ -56,7 +56,7 @@ internal static class ConversationStop
             WHEN (OLD.autonomous_epoch IS DISTINCT FROM NEW.autonomous_epoch AND OLD.stopped_at IS NOT DISTINCT FROM NEW.stopped_at)
             EXECUTE FUNCTION harness_end_team_with_scope();
 
-        -- A run that is already over when it is written (the notice of a scheduled job's result) is no turn of the agent.
+        -- The notice of a scheduled job's result (CronDelivery: queued and succeeded in one transaction) is no turn of the agent.
         CREATE OR REPLACE FUNCTION harness_resume_after_stop() RETURNS trigger LANGUAGE plpgsql AS $body$
         BEGIN
             UPDATE execution_scopes SET stopped_at=NULL, resumed_run_id=NEW.id WHERE id=NEW.execution_scope_id AND stopped_at IS NOT NULL;
@@ -64,7 +64,8 @@ internal static class ConversationStop
         END $body$;
         DROP TRIGGER IF EXISTS harness_resume_after_stop_trigger ON runs;
         CREATE TRIGGER harness_resume_after_stop_trigger AFTER INSERT ON runs FOR EACH ROW
-            WHEN (NEW.status IN ('queued','running')) EXECUTE FUNCTION harness_resume_after_stop();
+            WHEN (NEW.status IN ('queued','running') AND (NEW.request_id LIKE '{CronDelivery.NoticeRequestPrefix}%') IS NOT TRUE)
+            EXECUTE FUNCTION harness_resume_after_stop();
 
         {SubagentSchema.ActivationAuthoritySql(voiceDevices: true, stops: true)}
 

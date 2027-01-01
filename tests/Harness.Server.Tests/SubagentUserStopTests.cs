@@ -76,10 +76,12 @@ public sealed partial class SubagentStoreTests
             // The main agent's own reports wait, the wait it ended with included, and a scheduled job's result notice is no turn.
             await f.Complete(lead, "Lead checked.");
             Assert.Equal(1L, await f.WakeCount(lead.Id));
+            var notice = ("notice", (object)CronDelivery.NoticeRequestId(Guid.NewGuid()));
             await f.Execute("""
-                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at)
-                    VALUES(gen_random_uuid(),@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
-                """);
+                INSERT INTO runs(id,owner_user_id,conversation_id,request_id,status,execution_scope_id)
+                    SELECT gen_random_uuid(),@owner,@conversation,@notice,'queued',id FROM execution_scopes WHERE conversation_id=@conversation;
+                UPDATE runs SET status='succeeded',started_at=clock_timestamp(),completed_at=clock_timestamp() WHERE request_id=@notice;
+                """, notice);
             Assert.Null(await NextWakeTurn(f));
 
             // Someone writes to it: that turn takes the report once, and later ones reach it as before the Stop.
@@ -105,6 +107,9 @@ public sealed partial class SubagentStoreTests
             await AddParentUserMessage(f);
             var (before, during) = (await f.Create("Before part"), await f.Create("During part"));
             await f.Complete(before, "Ready before the Stop.");
+            // The stopped run had it reserved for a follow-up that it never took.
+            var wake = (Guid)(await f.Scalar("SELECT id FROM conversation_wakes WHERE source_id=@child", ("child", before.Id)))!;
+            Assert.NotNull(await Wakes(f).ReserveSteeringAsync(f.Parent.OwnerUserId, wake, f.Parent.Id, f.Token));
             await f.Finish(during, "succeeded", "Ready during the Stop.");
             await f.Store.SettleAsync(f.Parent.OwnerUserId, during.Id, f.Token);
             var reporting = Task.CompletedTask;
