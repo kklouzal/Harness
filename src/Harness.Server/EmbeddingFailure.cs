@@ -10,20 +10,24 @@ internal sealed class EmbeddingProviderFailure : ProviderUnavailableException
     internal string ErrorCode { get; }
     internal int? ContextLimit { get; }
     internal long? RequestedTokens { get; }
+    // The server named its limit as OpenAI does (error.code), as ProviderOne. It has no route that tokenizes for its
+    // embedding model, so a too long input is split as text; a llama.cpp server's refusal leads to its own tokenizer.
+    internal bool SplitAsText { get; }
     // A request-size rejection never succeeds by repetition, whatever its status.
     internal bool Transient => ErrorCode != "context_exceeded"
         && (Status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests || (int)Status >= 500);
 
-    private EmbeddingProviderFailure(HttpStatusCode status, string code, int? limit, long? tokens)
+    private EmbeddingProviderFailure(HttpStatusCode status, string code, int? limit, long? tokens, bool splitAsText)
         : base($"Embedding provider rejected the request (HTTP {(int)status}; {code})"
             + (limit is int maximum && tokens is long count ? $"; input tokens {count}, context limit {maximum}." : "."))
-        => (Status, ErrorCode, ContextLimit, RequestedTokens) = (status, code, limit, tokens);
+        => (Status, ErrorCode, ContextLimit, RequestedTokens, SplitAsText) = (status, code, limit, tokens, splitAsText);
 
     internal static EmbeddingProviderFailure FromBody(HttpStatusCode status, byte[] body)
     {
         var code = $"http_{(int)status}";
         int? limit = null;
         long? tokens = null;
+        var splitAsText = false;
         try
         {
             using var json = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false });
@@ -40,6 +44,23 @@ internal sealed class EmbeddingProviderFailure : ProviderUnavailableException
                         RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(20));
                     if (match.Success && long.TryParse(match.Groups[1].Value, out var requested)
                         && int.TryParse(match.Groups[2].Value, out var maximum) && requested >= maximum
+                        && maximum is > 0 and <= HarnessProviderLimits.MaxEmbeddingInputTokens && requested <= ProviderTelemetryContract.MaxJsonSafeInteger)
+                        (tokens, limit) = (requested, maximum);
+                }
+            }
+            else if (json.RootElement.ValueKind == JsonValueKind.Object
+                && json.RootElement.TryGetProperty("error", out var named) && named.ValueKind == JsonValueKind.Object
+                && named.TryGetProperty("code", out var namedCode) && namedCode.ValueKind == JsonValueKind.String
+                && namedCode.GetString() == "context_length_exceeded")
+            {
+                (code, splitAsText) = ("context_exceeded", true);
+                if (named.TryGetProperty("message", out var namedMessage) && namedMessage.ValueKind == JsonValueKind.String
+                    && namedMessage.GetString() is { Length: <= 1000 } namedText)
+                {
+                    var match = Regex.Match(namedText, @"maximum context length is ([0-9]+) tokens for this model; input(?:\[[0-9]+\])? has ([0-9]+)\z",
+                        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(20));
+                    if (match.Success && int.TryParse(match.Groups[1].Value, out var maximum)
+                        && long.TryParse(match.Groups[2].Value, out var requested) && requested > maximum
                         && maximum is > 0 and <= HarnessProviderLimits.MaxEmbeddingInputTokens && requested <= ProviderTelemetryContract.MaxJsonSafeInteger)
                         (tokens, limit) = (requested, maximum);
                 }
@@ -65,7 +86,7 @@ internal sealed class EmbeddingProviderFailure : ProviderUnavailableException
             }
         }
         catch (Exception exception) when (exception is JsonException or RegexMatchTimeoutException or InvalidOperationException) { }
-        return new(status, code, limit, tokens);
+        return new(status, code, limit, tokens, splitAsText);
     }
 }
 

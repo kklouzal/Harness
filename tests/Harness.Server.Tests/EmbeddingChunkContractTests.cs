@@ -44,6 +44,113 @@ public sealed class EmbeddingChunkContractTests
         }
     }
 
+    // ProviderOne's refusal (tests/test_companion_serving.py there): OpenAI's code in error.code, its own type beside it.
+    [Fact]
+    public void ARefusalWithOpenAisCodeIsSplitAsText()
+    {
+        var refused = EmbeddingProviderFailure.FromBody(HttpStatusCode.BadRequest, Encoding.UTF8.GetBytes(TooLong("input[1] has 9145")));
+        Assert.Equal(("context_exceeded", true, (int?)8_192, (long?)9_145),
+            (refused.ErrorCode, refused.SplitAsText, refused.ContextLimit, refused.RequestedTokens));
+        Assert.False(refused.Transient);
+        // Without a count, or with one that contradicts itself, it is still that refusal; nothing of the message survives.
+        foreach (var problem in new[] { "input takes more", "input has 12 private words", "input has 8192", "input has 99999999999999999999" })
+        {
+            var unnumbered = EmbeddingProviderFailure.FromBody(HttpStatusCode.BadRequest, Encoding.UTF8.GetBytes(TooLong(problem)));
+            Assert.Equal(("context_exceeded", true, null, null),
+                (unnumbered.ErrorCode, unnumbered.SplitAsText, unnumbered.ContextLimit, unnumbered.RequestedTokens));
+            Assert.DoesNotContain("private", unnumbered.Message);
+        }
+        var native = EmbeddingProviderFailure.FromBody(HttpStatusCode.BadRequest, Encoding.UTF8.GetBytes(
+            """{"error":{"code":400,"type":"exceed_context_size_error","message":"request (9 tokens) exceeds the available context size (8 tokens)"}}"""));
+        Assert.Equal(("context_exceeded", false), (native.ErrorCode, native.SplitAsText));
+        var other = EmbeddingProviderFailure.FromBody(HttpStatusCode.BadRequest, Encoding.UTF8.GetBytes(
+            """{"error":{"code":"model_not_found","type":"invalid_request_error","message":"maximum context length is 8 tokens for this model; input has 9"}}"""));
+        Assert.Equal(("http_400", false, null), (other.ErrorCode, other.SplitAsText, other.ContextLimit));
+    }
+
+    [Fact]
+    public void TextPartsAreTheWholeTextCutAtLinesOrWords()
+    {
+        var lines = string.Concat(Enumerable.Range(0, 400).Select(line => $"line {line} of the text\n"));
+        var words = lines.Replace('\n', ' ');
+        var solid = string.Concat(Enumerable.Repeat("\U0001F408", 501)); // Surrogate pairs only.
+        foreach (var text in new[] { lines, words, solid, "ab", new string(' ', 9_000) + "end" })
+            foreach (var count in new[] { 1, 2, 3, 7, 32 })
+            {
+                var parts = OpenAiEmbeddingTransport.TextParts(text, count);
+                Assert.InRange(parts.Count, 1, count);
+                Assert.Equal(text.Trim(), string.Concat(parts).Trim());
+                Assert.All(parts, part => Assert.False(string.IsNullOrWhiteSpace(part) || char.IsLowSurrogate(part[0]) || char.IsHighSurrogate(part[^1])));
+            }
+        Assert.All(OpenAiEmbeddingTransport.TextParts(lines, 7), part => Assert.EndsWith("\n", part));
+        Assert.All(OpenAiEmbeddingTransport.TextParts(words, 7), part => Assert.EndsWith(" ", part));
+        Assert.All(OpenAiEmbeddingTransport.TextParts(lines, 7), part => Assert.InRange(part.Length, lines.Length / 7 * 3 / 4, lines.Length / 7 * 5 / 4));
+    }
+
+    // A server that counts words as tokens and holds 8 of them; dense text has a token per letter.
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.TensorFold)]
+    public async Task ATextThatIsTooLongForProviderOneIsSplitUntilEveryPartFits(string type)
+    {
+        var requests = new List<string[]>();
+        var transport = new OpenAiEmbeddingTransport(new Factory(async (request, token) =>
+        {
+            Assert.Equal("/prefix/v1/embeddings", request.RequestUri!.AbsolutePath); // Never /props or /tokenize.
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var input = body.RootElement.GetProperty("input");
+            var single = input.ValueKind == JsonValueKind.String;
+            var texts = single ? [input.GetString()!] : input.EnumerateArray().Select(item => item.GetString()!).ToArray();
+            requests.Add(texts);
+            for (var index = 0; index < texts.Length; index++)
+                if (Tokens(texts[index]) is > 8 and var count)
+                    return new(HttpStatusCode.BadRequest) { Content = new StringContent(TooLong($"input{(single ? "" : $"[{index}]")} has {count}", 8), Encoding.UTF8, "application/json") };
+            return Json($"{{\"data\":[{string.Join(',', texts.Select((text, index) => $"{{\"index\":{index},\"embedding\":[{Tokens(text)},1]}}"))}]}}");
+        }));
+        var provider = Provider() with { Type = type };
+
+        // 20 tokens: three parts would do, four leave room.
+        var even = string.Join(' ', Enumerable.Repeat("word", 20));
+        var vectors = await transport.EmbedChunksAsync(provider, even, 2, TestContext.Current.CancellationToken);
+        Assert.Equal([1, 4], requests.Select(texts => texts.Length));
+        Assert.Equal(even, string.Concat(requests[1]));
+        Assert.Equal(requests[1].Select(text => (float)Tokens(text)), vectors.Select(vector => vector[0]));
+
+        // The end holds most of the tokens, so the parts are halved until they fit; the vectors are of one split only.
+        requests.Clear();
+        var uneven = string.Join(' ', Enumerable.Repeat("wordwordword", 8)) + " " + string.Join(' ', Enumerable.Repeat("a", 40));
+        vectors = await transport.EmbedChunksAsync(provider, uneven, 2, TestContext.Current.CancellationToken);
+        Assert.Equal([1, 8, 16], requests.Select(texts => texts.Length));
+        Assert.Equal(uneven, string.Concat(requests[^1]));
+        Assert.Equal(16, vectors.Count);
+
+        // In a batch the texts that fit stay whole.
+        requests.Clear();
+        var batch = await transport.EmbedBatchChunksAsync(provider, ["short", even, "also short"], 2, TestContext.Current.CancellationToken);
+        Assert.Equal([1, 4, 1], batch.Select(chunks => chunks.Count));
+
+        // Thirty-two parts are the most: a text beyond them fails as too long, and for good.
+        requests.Clear();
+        var refused = await Assert.ThrowsAsync<EmbeddingProviderFailure>(() => transport.EmbedChunksAsync(provider,
+            string.Join(' ', Enumerable.Repeat("word", 600)), 2, TestContext.Current.CancellationToken));
+        Assert.Equal([1, 32], requests.Select(texts => texts.Length));
+        Assert.Equal(("permanent", "context_exceeded", false), (MemoryIndexFailurePolicy.Classify(refused).Kind,
+            MemoryIndexFailurePolicy.Classify(refused).Code, MemoryIndexFailurePolicy.Classify(refused).Retryable));
+
+        static int Tokens(string text) => text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+    }
+
+    private static string TooLong(string problem, int context = 8_192) => JsonSerializer.Serialize(new
+    {
+        error = new
+        {
+            message = $"This server's maximum context length is {context} tokens for this model; {problem}",
+            type = "invalid_request_error",
+            param = "input",
+            code = "context_length_exceeded"
+        }
+    });
+
     [Fact]
     public void FailurePolicyBoundsTransientFailuresAndQuarantinesPermanentOnes()
     {

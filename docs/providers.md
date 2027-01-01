@@ -261,8 +261,9 @@ separate provider type (`tensorfold`), with its own server contract. It can be s
 independently for chat, skill learning, compaction, and memory curation, and for
 [embeddings and reranking](#one-provider-for-several-purposes) where the server has them: `POST /v1/embeddings` and
 `POST /v1/rerank` with the requests and answers of llama.cpp. A server without such a route, or without the model, is named
-as such in the provider's live status. An embedding input longer than the model takes is refused, as with vLLM; only the
-llama.cpp adapter splits it. Speech and image generation use their own providers.
+as such in the provider's live status. An embedding input longer than the model takes is refused with the code
+`context_length_exceeded`; Harness then [splits the text](memory.md#message-and-attachment-indexing), also when the server is registered as llama.cpp. With
+vLLM it stays refused. Speech and image generation use their own providers.
 
 The server is called **ProviderOne** since 2026-12-31. This provider type serves both: a server names itself
 `tensorfold` or `providerone` in `/health`, in the `object` of its statistics (`….stats`) and in the block of each reply, and
