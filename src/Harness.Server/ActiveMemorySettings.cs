@@ -93,6 +93,38 @@ internal static class ActiveMemoryThresholdStore
     }
 
     /// <summary>
+    /// Thresholds that were stored before <see cref="ActiveMemoryProfile.ModelName"/> knew a spelling move to the usual key, after
+    /// what is there. Older rows than the usual key's stay behind, and nothing follows a pinned override. Every start of the
+    /// migration runs it; it finds nothing when it has nothing to do.
+    /// </summary>
+    internal static async Task UseUsualNamesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        var stored = new List<string>();
+        await using (var keys = new NpgsqlCommand(
+            "SELECT profile_key FROM active_memory_thresholds GROUP BY profile_key ORDER BY max(created_at),profile_key", connection, transaction))
+        await using (var reader = await keys.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) stored.Add(reader.GetString(0));
+        foreach (var key in stored)
+        {
+            var usual = ActiveMemoryProfile.UsualKey(key);
+            if (usual == key) continue;
+            await using var rename = new NpgsqlCommand("""
+                UPDATE active_memory_thresholds t SET profile_key=@usual, version=t.version+COALESCE((
+                    SELECT max(version) FROM active_memory_thresholds c
+                    WHERE c.owner_user_id=t.owner_user_id AND c.agent_id=t.agent_id AND c.profile_key=@usual),0)
+                WHERE t.profile_key=@stored AND NOT EXISTS (
+                    SELECT 1 FROM (SELECT pinned,created_at FROM active_memory_thresholds c
+                        WHERE c.owner_user_id=t.owner_user_id AND c.agent_id=t.agent_id AND c.profile_key=@usual
+                        ORDER BY version DESC LIMIT 1) current
+                    WHERE current.pinned OR current.created_at>=t.created_at);
+                """, connection, transaction);
+            rename.Parameters.AddWithValue("usual", usual);
+            rename.Parameters.AddWithValue("stored", key);
+            await rename.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    /// <summary>
     /// Locks the agent row for the caller's transaction, before it reads the history it appends to: the reads that follow
     /// (each statement its own snapshot) then see every earlier append, so the next version number and a concurrent pinned
     /// override are never missed. False when the agent does not exist.

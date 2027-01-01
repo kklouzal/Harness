@@ -3950,6 +3950,7 @@ internal sealed class DatabaseInitializer(
         await using (var providerPurposes = new NpgsqlCommand(ProviderUsage.SchemaSql, connection, transaction))
             await providerPurposes.ExecuteNonQueryAsync(cancellationToken);
         await ProviderRegistryStore.ImportInstanceConfigurationAsync(connection, transaction, configuration, cancellationToken);
+        await ActiveMemoryThresholdStore.UseUsualNamesAsync(connection, transaction, cancellationToken);
         await using (var version = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS harness_schema_version (
                 singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
