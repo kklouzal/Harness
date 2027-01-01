@@ -377,7 +377,7 @@ internal sealed partial class MemoryWikiStore
         var (words, literal) = ActiveMemoryText.SearchWords(query);
         // Every passage that either list found: several of them may be of one page.
         var found = await Recall.SearchAsync(owner, agent, words, embedding, new(Transcripts: false, ExcludeConversation: null,
-            ExplicitRemembers: false, WholePageFallback: true, literal, RecallWords.Parse(query).NamesQuery), int.MaxValue, token);
+            ExplicitRemembers: false, WholePageFallback: true, literal, RecallWords.Parse(query)), int.MaxValue, token);
         var ids = found.Candidates.Select(candidate => candidate.SourceId).Distinct().ToArray();
         if (ids.Length == 0) return [];
         const string sql = $"""

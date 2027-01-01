@@ -152,7 +152,7 @@ public sealed class MemorySearchLiveTests(ITestOutputHelper output)
             var (searchWords, literal) = ActiveMemoryText.SearchWords(question.Text);
             var embedding = await store.EmbedQueryAsync(owner, question.Text, token);
             var saved = (await wiki.Recall.SearchAsync(owner, agent, searchWords, embedding, new(Transcripts: false, ExcludeConversation: null,
-                ExplicitRemembers: true, WholePageFallback: true, literal, words.NamesQuery), MemoryRecallSearch.ListSize, token)).Candidates;
+                ExplicitRemembers: true, WholePageFallback: true, literal, words), MemoryRecallSearch.ListSize, token)).Candidates;
             var texts = new HashSet<string>(StringComparer.Ordinal);
             var first = MemoryRecallSearch.ToolResults(saved, MemoryTools.MaxLimit, words, texts);
             var known = first.Select(page => page.Id).ToHashSet();
