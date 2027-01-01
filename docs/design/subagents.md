@@ -55,7 +55,7 @@ its conversation, so a trigger can always tell a member conversation (`team_memb
    plan revision 4). The worker sleeps until the next retirement or reminder is due (`ReconcileAsync` returns the delay).
 6. **Background jobs** (schema 15). A member's job notifies the member: at its next boundary while it runs, and as a wake
    (an activation under the usual slot and admission rules) while it is idle, like a message. The notice stands while the
-   activation that started the job does (`harness_activation_live`), so a Stop of the root revokes it. Schema 14 moved a
+   activation that started the job does (`harness_activation_live`), so a rewind of the root revokes it, and a Stop of the root does not. Schema 14 moved a
    notice to the parent once the member's run had ended; schema 15's migration moved those still pending back.
 
 ## Waits
@@ -71,8 +71,9 @@ inserted, by any path, so a timeout never wakes an agent a second time.
 
 A delivery's **authority run** is a parent-side run: the parent's sending run for a message to a child, the parent run
 that authorized the member's current activation for a message to the parent. `UnsuppressedWakeSql` accepts an
-`agent_message` wake only while that run's execution scope is still in the run's epoch, so a Stop revokes undelivered
-messages in both directions. Message text is framed `[Harness agent message] From: …` and appended at the end of the
+`agent_message` wake only while the run is not older than its scope's team epoch, so whatever ends the subagents' work
+revokes undelivered messages in both directions. A person's Stop keeps the team epoch
+([After a Stop](../execution.md#after-a-stop)): the messages stand, and those to the stopped agent are held. Message text is framed `[Harness agent message] From: …` and appended at the end of the
 context (never the system prompt or tool list), so provider prefix caches keep hitting. A send reads its recipients
 `FOR SHARE`, so it serializes with a retirement of the same member.
 
@@ -96,7 +97,7 @@ depth class (`SubagentTools.MemberSystemPrompt`).
 | Each agent's board read position (digests and `team board` reads advance it) | `team_board_reads` |
 | Depth class fixed at creation (below the depth limit then: it keeps `subagent`) | `team_members.delegates`; `HarnessToolCatalog.DelegatingChildTools`; `SubagentTools.MemberSystemPrompt` |
 | Implicit wait: a member's run that ends while its own children are out (or their reports undelivered) reports nothing and waits for all of them | trigger `runs_member_waits_for_children`; `team_waits.on_children`, nullable `tool_execution_id` |
-| An activation stands while every run above it does (a failed, cancelled or stopped ancestor, the root's Stop included, ends the subtree) | `harness_activation_live(run)`: claim, execution authority, reconcile, agent-message and report wakes |
+| An activation stands while every run above it does (a failed or cancelled ancestor ends the subtree; since schema 73 one that a person stopped does not) | `harness_activation_live(run)`: claim, execution authority, reconcile, agent-message and report wakes |
 | Team turn and token use | `harness_team_turn_start(team)` (latest root run not started by Harness itself: a wake batch or a scheduled job's result notice), `harness_team_turn_tokens(team)` |
 | Limits | `subagent_settings.max_depth`, `active_members_per_team`, `messages_per_turn`, `messages_per_activation`, `team_token_budget` |
 
@@ -232,12 +233,12 @@ member's sync is refused while its parent merges from it (a squash left in confl
 unmerged work at 1/2, 3/4 and 11/12 of the retirement setting after their last activity (30, 45 and 55 minutes of 60);
 every member of the same parent whose next mark falls within 1/12 of the setting of a due one shares one reminder, a missed
 mark is not sent after a newer one, and `project_branches.reminded_at` holds the mark sent. The reminder is a `team_notices`
-row plus a `team_notice` wake under the newest parent run that authorized one of their activations (a Stop revokes it): it
+row plus a `team_notice` wake under the newest parent run that authorized one of their activations (a rewind revokes it): it
 wakes an idle parent, reaches a running one at its next boundary, and is held while the parent waits in `team wait`
 (whatever ends the wait delivers it). Shared members, merged members, members with a pending message or wait, and members
 being merged are never reminded. While the parent is in Plan mode (its own, or a coding conversation's above it) no reminder is
 sent, because `git_sync` is refused there and the wake could do nothing; the latest mark passed is sent once it is in Build mode
-again, and the branch is parked at retirement as always. Cost: at most three reminders per member's idle hour, only when work would otherwise be parked.
+again, and the branch is parked at retirement as always. A parent that a person stopped gets none either until it works again. Cost: at most three reminders per member's idle hour, only when work would otherwise be parked.
 
 **Retirement.** `subagent retire` refuses an isolated member with unmerged work unless `discard_unmerged: true`
 (`discarded_at`). When a member retires (requested, or at the setting) its branch becomes `parked` when work is unmerged and

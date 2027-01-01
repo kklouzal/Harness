@@ -72,6 +72,8 @@ internal static class ConversationBranchCopy
                 "esphome_voice_active_memory_summarize", "request_answer_to_question_id", "request_resume_run_id", "autonomous_epoch",
                 // Only a running turn waits for its provider.
                 "provider_wait_since", "provider_wait_resume_at", "provider_wait_state", "provider_wait_notice",
+                // The subagents stay with the original.
+                "team_goes_on",
                 // What a rewind hid is not copied at all.
                 "transcript_hidden_by", "visible_through_sequence"
             ]),

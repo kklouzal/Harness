@@ -10,7 +10,7 @@ public static class SkillSourceTriggerSchemaRollback
 {
     private const string Reference = "jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id))";
 
-    internal const string Sql = ListOrderSchemaRollback.Sql + $"""
+    internal const string Sql = ConversationStopSchemaRollback.Sql + $"""
         DO $restore71$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 72 THEN RETURN; END IF;
             CREATE OR REPLACE FUNCTION invalidate_skill_learning_source() RETURNS trigger LANGUAGE plpgsql AS $$

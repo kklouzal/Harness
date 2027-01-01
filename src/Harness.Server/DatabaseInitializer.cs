@@ -3936,6 +3936,10 @@ internal sealed class DatabaseInitializer(
         // Schema 71: the checkpoints of a branched project conversation (ConversationBranchSchema.CheckpointsSql), after the coding tables.
         await using (var branchedCheckpoints = new NpgsqlCommand(ConversationBranchSchema.CheckpointsSql, connection, transaction))
             await branchedCheckpoints.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 73: a person's Stop ends one conversation's work and leaves its subagents (ConversationStop.SchemaSql), after the
+        // team functions of earlier steps, which it replaces.
+        await using (var conversationStop = new NpgsqlCommand(ConversationStop.SchemaSql, connection, transaction))
+            await conversationStop.ExecuteNonQueryAsync(cancellationToken);
         // Schema 76: a person's own order of the chats, the projects and a project's conversations (ListOrder.SchemaSql).
         await using (var listOrder = new NpgsqlCommand(ListOrder.SchemaSql, connection, transaction))
             await listOrder.ExecuteNonQueryAsync(cancellationToken);

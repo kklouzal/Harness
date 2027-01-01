@@ -314,9 +314,9 @@ public sealed partial class SubagentStoreTests
         });
     }
 
-    // After a Stop of the main conversation the result wakes nobody, so the member does not wait for it for ever.
+    // Once the main conversation's work was revoked (a rewind, say) the result wakes nobody, so the member does not wait for it for ever.
     [PostgreSqlFact]
-    public async Task AStopOfTheMainConversationEndsTheWaitForAMovedCommand()
+    public async Task RevokingTheMainConversationsWorkEndsTheWaitForAMovedCommand()
     {
         await WithStore(async f =>
         {

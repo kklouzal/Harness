@@ -97,7 +97,7 @@ conversations come in at the top, and **Sort by latest activity** beside the
 heading goes back. Drag the line beside the list to make it wider or narrower;
 far to the left it shuts, and the handle that stays opens it again. The search box finds a conversation by its title, its agent
 or the words of a message. Press **Esc** to stop the response you see, as
-**Stop** does. With the keyboard in no field, start typing or paste: the text
+**Stop** does. Subagents go on; **Stop all** in their list stops them too. With the keyboard in no field, start typing or paste: the text
 goes into the message box. Chat keeps the open conversation across view changes and
 same-tab reloads.
 

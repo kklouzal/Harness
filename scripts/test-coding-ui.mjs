@@ -676,6 +676,13 @@ async function route(state, request) {
       if (request.postDataJSON().name === 'think') return json({ command: 'think', outcome: 'reply', disposition: 'command_thinking_selected', tone: 'success',
         message: 'Thinking set to high.', turn: null,
         conversation: { ...Object.values(state.agentConversations).flat().find(item => item.id === id), reasoningEffort: 'high' } })
+      // /stop: a conversation's agent by itself; "all" also ends every subagent that works.
+      if (request.postDataJSON().name === 'stop') {
+        const live = item => ['running', 'waiting', 'queued'].includes(item.status), team = Object.values(state.subagents).flatMap(list => list.items)
+        for (const item of request.postDataJSON().arguments === 'all' ? state.subagents[id]?.items.filter(live) ?? [] : team.filter(item => item.conversationId === id && live(item)))
+          Object.assign(item, { status: 'cancelled', completedAt: stamp(58), retiresAt: stamp(118), error: 'Stopped by the user.', waitingFor: null })
+        return json({ command: 'stop', outcome: 'reply', disposition: 'command_stop', tone: 'success', message: 'Stopped.', turn: null, conversation: null })
+      }
       if (request.postDataJSON().name === 'goal') return json({ command: 'goal', outcome: 'reply', disposition: 'command_goal', tone: 'success',
         message: 'The goal changed.', turn: null, conversation: null })
       return json({ command: 'btw', outcome: 'reply', disposition: 'side_answer', tone: 'info', conversation: null, turn: null,
@@ -3622,7 +3629,7 @@ try {
     await check('subagents: Stop subagent cancels only the shown child’s run, reports a failure, and goes when the run ends', async () => {
       const banner = page.getByRole('region', { name: 'Subagent view' })
       const stop = banner.getByRole('button', { name: 'Stop subagent', exact: true })
-      assert.match(await stop.getAttribute('title'), /Stops only this subagent’s current run/)
+      assert.match(await stop.getAttribute('title'), /Stops only this subagent\./)
       state.cancelFailure = 'The run could not be cancelled right now.'
       await stop.click()
       await banner.getByRole('alert').filter({ hasText: 'The run could not be cancelled right now.' }).waitFor()
@@ -3761,6 +3768,66 @@ try {
       await shot('subagents-desktop-transcript-links')
     })
     await check('subagents: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  // A Stop reaches the agent on the screen: Main's leaves the subagents at work, which the page says, and Stop all ends them.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot, overflow } = await open({ navigation: chat, setup: s => { addSubagents(s, plain, agentA); s.cancelEnds = true } })
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    const list = page.locator('.subagent-list'), stopAll = list.getByRole('button', { name: 'Stop all', exact: true })
+    const commands = () => state.bodies.filter(item => item.path.endsWith('/commands')).map(item => [item.path.split('/')[3], item.body.name, item.body.arguments])
+    await check('stop: Stop main names what it stops, cancels only that run, and the page says who still works', async () => {
+      const stop = page.locator('.run-button')
+      assert.equal(await stop.textContent(), 'Stop mainEsc')
+      assert.match(await stop.getAttribute('title'), /only the main agent.*Its subagents go on working/)
+      await shot('stop-main-offered')
+      await stop.click()
+      await page.waitForFunction(() => !document.querySelector('.run-button'))
+      assert.deepEqual(state.cancelledRuns, [uuid(631)])
+      state.subagents[plain].mainStopped = true
+      await emitState(plain, agentA)
+      await page.getByText('Stopped. 2 subagents are still working; Stop all, below, stops them too.').waitFor()
+      assert.equal(await entry(page, 'Main').locator('.subagent-status').textContent(), 'Cancelled')
+      assert.equal(await entry(page, 'Parser audit').locator('.subagent-status').textContent(), 'Running')
+      assert.deepEqual(commands(), [])
+      await shot('stop-main-stopped')
+    })
+    await check('stop: a subagent that has no place yet is stopped as well, by itself', async () => {
+      await entry(page, 'Docs sweep').click()
+      const banner = page.getByRole('region', { name: 'Subagent view' })
+      await subagentEvents(page, childConversations.queued)
+      await emitState(childConversations.queued, agentA)
+      await banner.getByRole('button', { name: 'Stop subagent', exact: true }).click()
+      for (const until = Date.now() + 10_000; commands().length < 1 && Date.now() < until;) await page.waitForTimeout(50)
+      assert.deepEqual(commands(), [[childConversations.queued, 'stop', null]])
+      await emitState(plain, agentA)
+      await banner.getByRole('button', { name: 'Stop subagent', exact: true }).waitFor({ state: 'detached' })
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await page.getByText('Stopped. 1 subagent is still working; Stop all, below, stops it too.').waitFor()
+    })
+    await check('stop: Stop all stays in the closed list, on a phone too, and stops everybody who works', async () => {
+      await list.getByRole('button', { name: /^Subagents/ }).click()
+      await stopAll.waitFor()
+      await shot('stop-all-closed-list')
+      await page.setViewportSize({ width: 390, height: 844 })
+      await stopAll.waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot('stop-all-phone-closed')
+      await list.getByRole('button', { name: /^Subagents/ }).click()
+      await stopAll.waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot('stop-all-phone')
+      await stopAll.click()
+      for (const until = Date.now() + 10_000; commands().length < 2 && Date.now() < until;) await page.waitForTimeout(50)
+      assert.deepEqual(commands().at(-1), [plain, 'stop', 'all'])
+      await emitState(plain, agentA)
+      await stopAll.waitFor({ state: 'detached' })
+      assert.equal(await page.getByText(/still working; Stop all/).count(), 0)
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await shot('stop-all-done')
+    })
+    await check('stop: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
   // Closed, the subagent list is one line that still says how the team stands; the choice is kept in this browser.

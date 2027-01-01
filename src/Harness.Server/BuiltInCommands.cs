@@ -11,6 +11,7 @@ internal sealed class BuiltInCommands(
     AssistantDeltaBroadcaster broadcaster,
     ChannelTypingWakeSignal typingWakeSignal,
     ChannelActivityWakeSignal activityWakeSignal,
+    SubagentWakeSignal subagentWakeSignal,
     IChannelConversationControl conversationControl,
     ManualConversationCompactionService manualCompaction,
     TimeProvider timeProvider) : ICommandModule
@@ -31,8 +32,9 @@ internal sealed class BuiltInCommands(
             Availability: NotSubagentChild, HelpSummary: "start a fresh conversation",
             Authorization: CommandAuthorization.Handler),
         new("stop", "Stop the active Harness response", CommandKind.Control, StopAsync,
+            new("scope", "all also stops the subagents still working", "[all]"),
             Aliases: [new("cancel", "Cancel the active Harness response")],
-            HelpSummary: "stop the active response"),
+            HelpSummary: "stop the active response; all also stops its subagents"),
         new("model", "Show or select the Harness model", CommandKind.Control, ModelAsync,
             new("model", "Exact provider model ID; omit to show models", "[exact-model-id]"),
             Availability: NotSubagentChild, HelpSummary: "show or select the model"),
@@ -197,13 +199,25 @@ internal sealed class BuiltInCommands(
         };
     }
 
+    // One conversation's work, or with "all" that of its subagents too (ConversationStop).
     private async Task<CommandResult> StopAsync(CommandInvocation invocation, CancellationToken cancellationToken)
     {
+        var all = string.Equals(invocation.Arguments, "all", StringComparison.OrdinalIgnoreCase);
+        if (!all && invocation.Arguments is not null)
+            return CommandResult.Failed("command_arguments_rejected",
+                "Nothing was stopped. Use /stop for this conversation, or /stop all for its subagents too.");
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, invocation.Authority.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
+        var planned = invocation.RequiredRoute;
+        // A main agent's own Stop touches nothing of its team and waits for no lock of it.
+        if (all || planned.IsSubagentChild)
+            await SubagentStore.LockTeamOfAsync(connection, transaction, planned.OwnerUserId, planned.ConversationId, cancellationToken);
         var route = await invocation.Authority.ReadAsync(connection, transaction, true, cancellationToken);
         if (route is null) return CommandResult.Denied();
+        if (route.ConversationId != planned.ConversationId)
+            return CommandResult.Failed("command_conversation_changed",
+                "Nothing was stopped: another conversation became active here at the same moment. Send the command again.");
 
         Guid? runId = null;
         await using (var active = new NpgsqlCommand("""
@@ -219,34 +233,49 @@ internal sealed class BuiltInCommands(
             if (await reader.ReadAsync(cancellationToken))
                 runId = reader.GetGuid(0);
         }
-        if (runId is null)
-        {
-            // An idle conversation can still have timers or detached jobs. Stop
-            // their authority without deleting results or stopping the processes.
-            await using var revoke = new NpgsqlCommand("""
-                UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch + 1
-                WHERE owner_user_id=@owner AND conversation_id=@conversation AND kind='ordinary';
-                """, connection, transaction);
-            revoke.Parameters.AddWithValue("owner", route.OwnerUserId);
-            revoke.Parameters.AddWithValue("conversation", route.ConversationId);
-            await revoke.ExecuteNonQueryAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
-            broadcaster.NotifyDurableStateChanged(route.OwnerUserId, route.ConversationId); // An active goal is paused now.
-            return CommandResult.Completed("command_no_active_run",
-                "No Harness response is currently active. Pending autonomous follow-ups were stopped.");
-        }
-
-        var mutation = await RunCancellationPersistence.CancelInTransactionAsync(
-            connection, transaction, route.OwnerUserId, runId.Value, cancellationToken, suppressAutonomousWakes: true)
-            ?? throw new InvalidOperationException("The locked active run could not be cancelled.");
+        RunCancellationMutation? mutation = null;
+        if (runId is { } run)
+            mutation = await ConversationStop.StopRunAsync(connection, transaction, route.OwnerUserId, run, cancellationToken)
+                ?? throw new InvalidOperationException("The locked active run could not be cancelled.");
+        // An idle conversation can still have timers or detached jobs. Stop
+        // their authority without deleting results or stopping the processes.
+        else await ConversationStop.StopIdleAsync(connection, transaction, route.OwnerUserId, route.ConversationId,
+            planned.IsSubagentChild, cancellationToken);
+        var below = all
+            ? await ConversationStop.StopBelowAsync(connection, transaction, route.OwnerUserId, route.ConversationId, cancellationToken)
+            : ([], []);
+        var working = all ? 0
+            : (await SubagentStore.WorkingBelowAsync(connection, transaction, route.OwnerUserId, route.ConversationId, cancellationToken)).Count;
+        var lists = all || planned.IsSubagentChild
+            ? await SubagentStore.ListedInAsync(connection, transaction, route.OwnerUserId, [route.ConversationId, .. below.Conversations], cancellationToken)
+            : [];
         await transaction.CommitAsync(cancellationToken);
-        if (mutation.StartedAt is not null) cancellationCoordinator.Cancel(runId.Value);
-        broadcaster.NotifyDurableStateChanged(route.OwnerUserId, route.ConversationId);
-        broadcaster.Complete(route.OwnerUserId, route.ConversationId, runId.Value);
-        typingWakeSignal.Signal();
-        activityWakeSignal.Signal();
-        return CommandResult.Completed("command_run_cancelled", "Stopped the active Harness response.");
+        if (mutation?.StartedAt is not null) cancellationCoordinator.Cancel(mutation.RunId);
+        foreach (var stopped in below.Runs) cancellationCoordinator.Cancel(stopped);
+        // An active goal is paused now, also without a run. The lists of the parents and the team show the stopped subagents.
+        foreach (var conversation in lists.Union(below.Conversations).Append(route.ConversationId))
+            broadcaster.NotifyDurableStateChanged(route.OwnerUserId, conversation);
+        if (lists.Count > 0) subagentWakeSignal.Signal();
+        if (mutation is not null)
+        {
+            broadcaster.Complete(route.OwnerUserId, route.ConversationId, mutation.RunId);
+            typingWakeSignal.Signal();
+            activityWakeSignal.Signal();
+        }
+        return CommandResult.Completed(mutation is null && below.Conversations.Count == 0 ? "command_no_active_run" : "command_run_cancelled",
+            (mutation, below.Conversations.Count) switch
+            {
+                ({ }, 0) => "Stopped the active Harness response.",
+                ({ }, var count) => $"Stopped the active Harness response and {Subagents(count)}.",
+                (null, 0) => "No Harness response is currently active. Pending autonomous follow-ups were stopped.",
+                (null, var count) => $"Stopped {Subagents(count)}."
+            } + StillWorking(working));
     }
+
+    private static string Subagents(int count) => count == 1 ? "1 subagent" : $"{count} subagents";
+
+    private static string StillWorking(int count) => count == 0 ? ""
+        : $" {Subagents(count)} {(count == 1 ? "is" : "are")} still working; /stop all stops {(count == 1 ? "it" : "them")} too.";
 
     private async Task<CommandResult> NewAsync(CommandInvocation invocation, CancellationToken cancellationToken)
     {

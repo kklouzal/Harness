@@ -70,7 +70,7 @@ internal static partial class ProjectFromConversation
             : reader.GetBoolean(6) ? "A channel is connected to this conversation. Start a new conversation in the channel (/new) or remove the channel binding first."
             // A satellite only ever talks to an ordinary private chat (EsphomeVoiceStore).
             : reader.GetBoolean(7) ? "A voice satellite talks to this conversation. Choose another conversation for it under Devices → Voice first."
-            : reader.GetBoolean(8) ? "This conversation is still working: it has an active or queued turn, a running background command or an unsettled subagent. Stop them or wait, then try again."
+            : reader.GetBoolean(8) ? "This conversation is still working: it has an active or queued turn, a running background command or an unsettled subagent. Stop them (/stop all) or wait, then try again."
             : null;
         return (new(conversationId, reader.GetGuid(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetGuid(2)), refusal);
     }

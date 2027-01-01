@@ -382,12 +382,12 @@ public sealed partial class SubagentStoreTests
     }
 
     [PostgreSqlFact]
-    public async Task StoppingTheRootEndsTheWholeTeamThroughAnIdleMiddle()
+    public async Task RevokingTheRootsWorkEndsTheWholeTeamThroughAnIdleMiddle()
     {
         await WithSettings("max_depth=2", async f =>
         {
             var (lead, leaf) = await TwoLevels(f);
-            // A Stop of the root advances its scope's epoch; the lead between them is idle, waiting for the leaf.
+            // A rewind of the root, say, advances its scope's epoch; the lead between them is idle, waiting for the leaf.
             await f.Execute("UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch+1 WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run)");
             Assert.False((bool)(await f.Scalar("SELECT harness_activation_live(@r)", ("r", leaf.Id)))!);
             await f.Store.ReconcileAsync(f.Token);

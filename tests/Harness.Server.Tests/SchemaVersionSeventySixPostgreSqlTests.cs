@@ -3,17 +3,17 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-72 catalog from schema 76, which only added the places of a person's own list order.
+// Restores the schema-73 catalog from schema 76, which only added the places of a person's own list order.
 public static class ListOrderSchemaRollback
 {
     internal const string Sql = """
-        DO $restore72$ BEGIN
+        DO $restore73$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 76 THEN RETURN; END IF;
             ALTER TABLE conversations DROP COLUMN list_position;
             ALTER TABLE projects DROP COLUMN list_position;
             ALTER TABLE project_branches DROP COLUMN list_position;
-            UPDATE harness_schema_version SET version=72;
-        END $restore72$;
+            UPDATE harness_schema_version SET version=73;
+        END $restore73$;
 
         """;
 }
@@ -32,7 +32,7 @@ public sealed class SchemaVersionSeventySixPostgreSqlTests
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var freshCatalog = await CatalogAsync(cs);
         await ExecuteAsync(cs, ListOrderSchemaRollback.Sql);
-        Assert.Equal(72, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal(73, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.NotEqual(freshCatalog, await CatalogAsync(cs));
         var agent = Guid.NewGuid();
         await ExecuteAsync(cs, """
