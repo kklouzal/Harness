@@ -199,7 +199,7 @@ internal sealed class EmbeddingSpaceGuard
                 using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 operation.CancelAfter(provider.RequestTimeout);
                 // Stored vectors embed documents, so the fresh ones use the same document format.
-                var vectors = await capability!.EmbedChunksAsync(provider, EmbeddingTaskFormats.Document(provider, null, content), configured, operation.Token);
+                var vectors = await capability!.EmbedChunksAsync(provider, content, EmbeddingTaskFormats.DocumentFormat(provider, null), configured, operation.Token);
                 if (vectors.Count < 1) throw new ProviderProtocolException("Embedding chunk count was invalid.");
                 // A fresh split covers only part of the stored whole-input vector.
                 if (sourceId != Guid.Empty && vectors.Count == 1) fresh.Add((sourceId, vectors[0]));

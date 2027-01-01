@@ -159,7 +159,7 @@ public sealed class ProviderCredentialTests
                 .ReadAsync(tensorFold, CancellationToken.None)),
             ("status", () => new ProviderStatusProbe(factory).GetStatusAsync(vllm, CancellationToken.None)),
             ("embeddings", () => new OpenAiEmbeddingTransport(factory).EmbedAsync(llama, "text", 8, CancellationToken.None)),
-            ("embedding chunks", () => new OpenAiEmbeddingTransport(factory).EmbedChunksAsync(llama, "text", 8, CancellationToken.None)),
+            ("embedding chunks", () => new OpenAiEmbeddingTransport(factory).EmbedChunksAsync(llama, "text", text => text, 8, CancellationToken.None)),
             ("speech to text", () => new OpenAiSpeechTransport(factory).TranscribeAsync(stt,
                 new ProviderSpeechToTextRequest(new MemoryStream([1, 2, 3]), "audio/wav"), CancellationToken.None)),
             ("text to speech", () => new OpenAiSpeechTransport(factory).SynthesizeAsync(tts,

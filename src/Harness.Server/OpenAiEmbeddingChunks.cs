@@ -14,9 +14,10 @@ internal sealed partial class OpenAiEmbeddingTransport
         internal long RefreshedAt;
     }
 
-    internal async Task<IReadOnlyList<float[]>> EmbedChunksAsync(ProviderConfig provider, string input,
-        int dimensions, CancellationToken cancellationToken)
+    internal async Task<IReadOnlyList<float[]>> EmbedChunksAsync(ProviderConfig provider, string text,
+        Func<string, string> format, int dimensions, CancellationToken cancellationToken)
     {
+        var input = format(text);
         ArgumentException.ThrowIfNullOrWhiteSpace(input);
         ProviderResultContract.ValidateEmbeddingDimensions(dimensions);
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -27,7 +28,7 @@ internal sealed partial class OpenAiEmbeddingTransport
         {
             try { return [await EmbedAsync(provider, input, dimensions, operation.Token)]; }
             catch (EmbeddingProviderFailure failure) when (failure.SplitAsText)
-            { return await EmbedTextPartsAsync(provider, input, dimensions, failure, operation.Token); }
+            { return await EmbedTextPartsAsync(provider, text, format, dimensions, failure, operation.Token); }
             catch (EmbeddingProviderFailure failure) when (provider.Type == ProviderTypes.LlamaCpp
                 && failure.ErrorCode == "context_exceeded")
             { nativeLimit = failure.ContextLimit; forceMetadata = true; }
@@ -36,10 +37,11 @@ internal sealed partial class OpenAiEmbeddingTransport
     }
 
     internal async Task<IReadOnlyList<IReadOnlyList<float[]>>> EmbedBatchChunksAsync(ProviderConfig provider,
-        IReadOnlyList<string> inputs, int dimensions, CancellationToken cancellationToken)
+        IReadOnlyList<string> texts, Func<string, string> format, int dimensions, CancellationToken cancellationToken)
     {
-        if (inputs.Count is < 1 or > 32 || inputs.Any(string.IsNullOrWhiteSpace))
-            throw new ArgumentException("Embedding batches require 1 to 32 nonblank inputs.", nameof(inputs));
+        var inputs = texts.Select(format).ToArray();
+        if (inputs.Length is < 1 or > 32 || inputs.Any(string.IsNullOrWhiteSpace))
+            throw new ArgumentException("Embedding batches require 1 to 32 nonblank inputs.", nameof(texts));
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         operation.CancelAfter(provider.RequestTimeout);
         try
@@ -49,27 +51,28 @@ internal sealed partial class OpenAiEmbeddingTransport
         }
         catch (EmbeddingProviderFailure failure) when (failure.SplitAsText)
         {
-            // Each input once more by itself: the ones that fit stay whole, the others say how long they are.
-            var result = new List<IReadOnlyList<float[]>>(inputs.Count);
-            foreach (var input in inputs)
-                result.Add(await EmbedChunksAsync(provider, input, dimensions, operation.Token));
+            // Each text once more by itself: the ones that fit stay whole, the others say how long they are.
+            var result = new List<IReadOnlyList<float[]>>(texts.Count);
+            foreach (var text in texts)
+                result.Add(await EmbedChunksAsync(provider, text, format, dimensions, operation.Token));
             return result;
         }
         catch (EmbeddingProviderFailure failure) when (provider.Type == ProviderTypes.LlamaCpp
             && failure.ErrorCode == "context_exceeded")
         {
             await ResolveContextAsync(provider, failure.ContextLimit, operation.Token, force: true);
-            var result = new List<IReadOnlyList<float[]>>(inputs.Count);
+            var result = new List<IReadOnlyList<float[]>>(inputs.Length);
             foreach (var input in inputs)
                 result.Add(await EmbedTokenChunksAsync(provider, input, dimensions, null, operation.Token));
             return result;
         }
     }
 
-    // Equal lengths are not equal numbers of tokens: one part more than the count asks for leaves room, and while a part is
-    // still refused the whole text is split into twice as many. No incomplete vectors escape.
-    private async Task<IReadOnlyList<float[]>> EmbedTextPartsAsync(ProviderConfig provider, string input, int dimensions,
-        EmbeddingProviderFailure refusal, CancellationToken token)
+    // The plain text is split and every part gets the format, as a text of its own would. Equal lengths are not equal numbers
+    // of tokens: one part more than the count asks for leaves room, for the repeated format too, and while a part is still
+    // refused the whole text is split into twice as many. No incomplete vectors escape.
+    private async Task<IReadOnlyList<float[]>> EmbedTextPartsAsync(ProviderConfig provider, string text,
+        Func<string, string> format, int dimensions, EmbeddingProviderFailure refusal, CancellationToken token)
     {
         var count = refusal is { RequestedTokens: long tokens, ContextLimit: int limit }
             ? (int)Math.Min(tokens / limit + 2, HarnessProviderLimits.MaxEmbeddingChunks) : 2;
@@ -78,7 +81,7 @@ internal sealed partial class OpenAiEmbeddingTransport
             try
             {
                 var result = new List<float[]>(count);
-                foreach (var batch in TextParts(input, count).Chunk(BatchSize(dimensions)))
+                foreach (var batch in TextParts(text, count).Select(format).Chunk(BatchSize(dimensions)))
                     result.AddRange(await SendAsync(provider, batch, dimensions, batch.Length, token));
                 return result;
             }
