@@ -124,8 +124,8 @@ The agent keeps what you asked for and have not got yet, and the rules you set, 
 | Written by the agent (`ledger` tool) | Added by Harness |
 |---|---|
 | `parts`: `id` and `title`, one short line for each | Which of your messages a part comes from |
-| `state`: `open`, `blocked` (waits for you or for something else), `rule` (holds until you change it; never done), `done`, `dropped` | For a lead: which subagents have a part, and whether their work is merged |
-| A lead also: `goal` (the whole task and when it is done), `done_when`, `after` (parts it needs first), `note` | For a lead: which open parts are ready, and which wait for others |
+| `state`: `open`, `blocked` (waits for you or for something else), `rule` (holds until you change it; never done), `done`, `dropped`; `note`: what it waits for, or what is left of it | For a lead: which subagents have a part, and whether their work is merged |
+| A lead also: `goal` (the whole task and when it is done), `done_when`, `after` (parts it needs first); a blocked part needs its `note` | For a lead: which open parts are ready, and which wait for others |
 
 A call names only what changes; without arguments it reads the whole ledger. A closed part that gets a new title is open again; in a chat also one that is written again as it was. An impossible change is refused with its reason and changes nothing. So is an untrue one: a lead's part cannot become `done` while its subagent works on it or its branch is not merged (a parked branch of a retired subagent does not hold it up, because only the user can delete that one). `subagent create` and `send` name the part they are for with `part`; a new subagent whose title is that of an open part nobody has gets it without. When every part of a lead is closed, a new goal with new parts starts a new ledger; the rules go along.
 
