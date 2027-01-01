@@ -2,8 +2,9 @@ using System.Text;
 using Npgsql;
 
 // Search in message text for the owner's own conversations (the rail's search box and the "Go to" palette). This is the
-// account searching what it wrote and was told in the web app: it is not a model memory lookup, reads no memory index
-// and is offered to no agent, so the multi-user memory rule (docs/memory.md) does not apply to it.
+// account searching what it wrote and was told in the web app: it is not a model memory lookup and is offered to no agent, so
+// the multi-user memory rule (docs/memory.md) does not apply to it. This search goes by words alone and reads no memory index;
+// "Find related messages", which a person asks for after it, does (ConversationRelatedMessages).
 //
 // Index: GIN over to_tsvector('simple', left(content, 100000)) (messages_content_search_idx, schema version 21). The kind of index was
 // chosen on 150,000 synthetic messages (average 1,554 characters, 253 MB of table) in the local test PostgreSQL, as the
@@ -99,9 +100,17 @@ internal static class ConversationMessageSearch
         """;
 
     // A conversation that the rails list.
-    private static string ListedSql(string conversation) => $"""
+    internal static string ListedSql(string conversation) => $"""
         (NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id={conversation})
             AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id={conversation}))
+        """;
+
+    // A message that may be found. A branch's copy only when its original is not found: deleted, rewound, or in a conversation
+    // the rails do not list.
+    internal static string FindableSql(string message) => $"""
+        {ShownSql(message)}
+          AND ({message}.copied_from_id IS NULL OR NOT EXISTS (SELECT 1 FROM messages original
+              WHERE original.id={message}.copied_from_id AND {ShownSql("original")} AND {ListedSql("original.conversation_id")}))
         """;
 
     // The newest matching messages first, their snippets only for the rows returned. Each hit names its run (null for
@@ -115,10 +124,7 @@ internal static class ConversationMessageSearch
             FROM harness_find_messages(ARRAY[@search], ARRAY(SELECT own.id FROM conversations own
                 WHERE own.owner_user_id=@owner AND {ListedSql("own.id")}), {MessageWordSearch.MaximumMessages}) hit
             INNER JOIN messages m ON m.id=hit.message_id AND m.owner_user_id=@owner
-            WHERE {ShownSql("m")}
-              -- A branch's copy only when its original is not found: deleted, rewound, or in a conversation the rails do not list.
-              AND (m.copied_from_id IS NULL OR NOT EXISTS (SELECT 1 FROM messages original
-                  WHERE original.id=m.copied_from_id AND {ShownSql("original")} AND {ListedSql("original.conversation_id")}))
+            WHERE {FindableSql("m")}
             ORDER BY hit.created_at DESC, hit.message_id
             LIMIT @limit)
         -- A match only in what reached the agent later in the turn names that message (DeliveredMessages).

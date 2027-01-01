@@ -167,7 +167,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Start or find a conversation</h4>
             <p>The list on the left holds everything in one place. <strong>Projects</strong> holds your coding conversations, each under its project. <strong>Chats</strong> holds the chats with all your agents, the latest first, with the agent’s name under the title. Select a conversation to open it. <strong>Show older</strong> lists earlier chats.</p>
             <p><strong>New</strong> beside <strong>Chats</strong> asks which agent to talk with. The one you used last is already chosen, so <kbd>Enter</kbd> starts the chat. Your first message becomes the title unless you type one. On a phone, <strong>New chat</strong> above the messages does the same. Use <strong>Manage selected</strong> to rename or delete the open conversation.</p>
-            <p>The search box looks through titles, agent names and messages. A message result briefly highlights the matching message. <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
+            <p>The search box looks through titles, agent names and messages for all your words, in any order. If that is not enough, choose <strong>Find related messages</strong> under the results: it also finds messages with only some of the words or a similar meaning. A message result briefly highlights the matching message. <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
             <p>A conversation moves to the top when a turn starts, even from another tab, device or channel, unless you gave the list your own order. A badge marks conversations linked to Cloak. Messages you type here stay out of that channel.</p>
             <h4>Arrange the list</h4>
             <ul>
@@ -295,6 +295,8 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Check what the agent recalls</h4>
             <p><strong>Active memory</strong> looks up relevant facts before each reply. <strong>Try a message</strong> previews the results without saving a message. <strong>Calibrate now</strong> requests the weekly threshold adjustment when the compaction model is idle. Only one request can wait at a time. Choose <strong>Withdraw request</strong> to cancel it before it starts.</p>
             <p>Agents update the <strong>Memory Wiki</strong> when asked to remember something. <strong>Dreaming</strong> also reviews finished conversations at midnight in the server’s time zone. It reads full batches nightly and the remainder after eight quiet hours.</p>
+            <h4>Find a Wiki page</h4>
+            <p>Type some words in <strong>Search pages</strong> and press <kbd>Enter</kbd>. You get the pages that contain all of them, in any order. Under <strong>Related pages</strong> you also get up to eight pages on a similar subject.</p>
             <h4>Correct or forget a memory</h4>
             <ol>
               <li>Open <strong>Memory status</strong> in the Wiki list, or choose <strong>Open Memory status</strong> in the agent’s Active memory section. It shows the time zone, what Dreaming will read next, memory requests, Wiki consolidation, recent changes and the conversation search index.</li>
@@ -322,7 +324,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Ask the agent to make a skill from work it just completed or from a procedure you describe. It drafts the skill in the background and publishes it as active when skill use is Active.</p>
             <p>Dreaming also looks for methods in tool use, role-play, writing, research and planning. Harness checks suggestions against the work’s records before adding a skill. Facts and preferences belong in memory.</p>
             <h4>Manage saved skills</h4>
-            <p>Search by title or summary and filter by status. Retiring a skill stops its use. Use <strong>Restore</strong> for your own manually retired skills and for learned skills retired as unused or duplicates. Deleting a skill removes it and can stop active runs using it.</p>
+            <p>Search by words in the title or summary, in any order, and filter by status. Retiring a skill stops its use. Use <strong>Restore</strong> for your own manually retired skills and for learned skills retired as unused or duplicates. Deleting a skill removes it and can stop active runs using it.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-cron">

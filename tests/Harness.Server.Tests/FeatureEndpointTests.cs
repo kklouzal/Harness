@@ -957,6 +957,12 @@ public sealed class FeatureEndpointTests
             Assert.Equal([percent.Id], (await Search("100%")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
             Assert.Equal([percent.Id], (await Search("e_n")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
             Assert.DoesNotContain((await Search("%")).EnumerateArray(), item => item.GetProperty("id").GetGuid() != percent.Id);
+            Assert.Empty((await Search("\\")).EnumerateArray());
+            // Several words: every one, in any order, in the title or the agent's name; at most eight are looked at.
+            Assert.Equal([trip.Id], (await Search("lisbon TRIP")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
+            Assert.Equal([percent.Id], (await Search("e_n planner 0%")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
+            Assert.Empty((await Search("trip porto")).EnumerateArray());
+            Assert.Equal([trip.Id], (await Search("t r i p l s b o nowhere")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
             using var empty = await client.GetAsync("/api/conversations/search?q=%20");
             Assert.Equal(HttpStatusCode.BadRequest, empty.StatusCode);
             using var tooMany = await client.GetAsync("/api/conversations/search?q=a&limit=51");
