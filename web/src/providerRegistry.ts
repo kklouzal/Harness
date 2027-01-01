@@ -407,7 +407,7 @@ export const providerDefaultRoles: readonly ProviderDefaultRoleDefinition[] = [
   { role: 'embedding', purpose: 'embedding', flag: 'isDefaultEmbedding', label: 'Embeddings (memory search)', badge: 'Embedding default', clearable: false,
     unset: 'Off: memory search has no vectors.' },
   { role: 'reranking', purpose: 'reranking', flag: 'isDefaultReranking', label: 'Reranking (active memory, memory search)', badge: 'Reranking default', clearable: true,
-    unset: 'Off: active memory and memory search go by embeddings alone.' },
+    unset: 'Off: active memory and memory search do without relevance scores.' },
   { role: 'speech-to-text', purpose: 'speechToText', flag: 'isDefaultSpeechToText', label: 'Speech to text', badge: 'Speech-to-text default', clearable: true,
     unset: 'Off: no transcription.' },
   { role: 'text-to-speech', purpose: 'textToSpeech', flag: 'isDefaultTextToSpeech', label: 'Text to speech', badge: 'Text-to-speech default', clearable: true,
