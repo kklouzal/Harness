@@ -258,12 +258,10 @@ internal static class TaskLedgerMessages
     /// <param name="older">The newest number of those before the first of <paramref name="messages"/>; 0: none.</param>
     internal static string? List(IReadOnlyList<Listed> messages, int older, int maximum)
     {
-        // The line that names the older ones takes less than this.
-        const int OlderCharacters = 100;
-        var room = maximum - TaskLedgerTexts.SummaryHeader.Length - 1;
+        var room = maximum - TaskLedgerTexts.SummaryHeader.Length;
         // The longest text that lets all fit, by halving.
         int Size(int from, int length) => messages.Skip(from).Sum(message => 1 + message.Heading.Length + Math.Min(length, message.Text.Length))
-            + (from > 0 || older > 0 ? OlderCharacters : 0);
+            + (older == 0 ? 0 : 1 + TaskLedgerTexts.SummaryOlder(older).Length);
         var (low, high) = (MinimumListedCharacters, MaximumListedCharacters);
         while (low < high)
         {

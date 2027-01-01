@@ -1298,7 +1298,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.True(await reader.ReadAsync());
                 Assert.Equal(legacyCompactionId, reader.GetGuid(0));
                 Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(1));
-                Assert.StartsWith($"{ExactCompactionPlugin.Summary}\n\n{TaskLedgerTexts.SummaryHeader}\nm", reader.GetString(2), StringComparison.Ordinal);
+                // So small a context has room only for the line that names the user's messages.
+                Assert.Equal($"{ExactCompactionPlugin.Summary}\n\n{TaskLedgerTexts.SummaryOlder(2)}", reader.GetString(2));
             }
             finally
             {
