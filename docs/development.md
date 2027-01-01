@@ -361,7 +361,7 @@ HARNESS_TEST_TENSORFOLD_KEY_FILE=/path/to/key \
   scripts/task-ledger-bench /path/to/records master E2,E5-A
 ```
 
-To compare two servers, merge the bench into a worktree of each and give each run its own name. On a server whose ordinary chats have no ledger the same chats show what becomes of the requests without one.
+To compare two servers, merge the bench into a worktree of each and give each run its own name. What becomes of the requests without a ledger, the same chats show with `HARNESS_TEST_LEDGER_BENCH_LEDGER=off`.
 
 ### Memory Wiki checks
 

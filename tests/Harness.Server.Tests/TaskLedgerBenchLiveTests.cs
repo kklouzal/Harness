@@ -7,7 +7,8 @@ namespace Harness.Server.Tests;
 /// Opt-in by HARNESS_TEST_LEDGER_BENCH, the directory of the records; the provider is chosen like that of the other live
 /// scenarios (<see cref="LiveProvider"/>). HARNESS_TEST_LEDGER_BENCH_CHATS names experiments or chats, separated by commas;
 /// _ARM the name this server goes by in the records; _SET tuning (default), held-out or all; _REPEAT how often;
-/// _CONTEXT long puts a long document before every chat; _FILL makes the long documents that many times longer.
+/// _CONTEXT long puts a long document before every chat; _FILL makes the long documents that many times longer; _LEDGER off
+/// switches the ledger off for whole chats, which is how a server without one for ordinary chats answers.
 /// A chat whose record is finished is not driven again, so a run that was cut short goes on where it stopped.
 /// </summary>
 public sealed class TaskLedgerBenchLiveTests(ITestOutputHelper output)
@@ -20,7 +21,7 @@ public sealed class TaskLedgerBenchLiveTests(ITestOutputHelper output)
             Assert.Skip("Set HARNESS_TEST_LEDGER_BENCH to a directory for the records to drive the task ledger's bench.");
             return;
         }
-        var live = LiveProvider.Require();
+        LiveProvider.Require(); // Without a provider nothing is driven.
         var token = TestContext.Current.CancellationToken;
         var chosen = (Setting("_CHATS") ?? throw new InvalidOperationException("HARNESS_TEST_LEDGER_BENCH_CHATS names no chats.")).Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var set = Setting("_SET") ?? "tuning";
@@ -41,7 +42,8 @@ public sealed class TaskLedgerBenchLiveTests(ITestOutputHelper output)
         {
             if (LiveTraffic.Stopped) return;
             if (Directory.Exists(chat.Directory)) Directory.Delete(chat.Directory, recursive: true);
-            var bench = new TaskLedgerBench(live, chat.Directory, int.Parse(Setting("_FILL") ?? "1"), longContext);
+            // A provider of its own: it keeps the id it got in this chat's database, and another chat starts at the same time.
+            var bench = new TaskLedgerBench(LiveProvider.Require(), chat.Directory, int.Parse(Setting("_FILL") ?? "1"), longContext, Setting("_LEDGER") == "off");
             try { await bench.RunAsync(chat.Chat, chat.Source, stop); }
             catch (Exception failure) when (!stop.IsCancellationRequested)
             {
