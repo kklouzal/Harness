@@ -155,7 +155,7 @@ Design rules:
   what was accepted under an earlier number still starts and goes on.
 - **Windows from before the upgrade** count as Automatic, which is what their prompt says.
 
-### The lead's task ledger (schema 59)
+### The task ledger (schema 59; every conversation of one person since schema 78)
 
 A long task outlasts the history a model can keep. The lead therefore keeps the task's parts in a [ledger](../coding.md#the-task-ledger)
 (`TaskLedger.cs`, `TaskLedgerStore.cs`). It replaces the goal ledger, in which a second model read the conversation and wrote goals:
@@ -164,18 +164,23 @@ that cost a model call per turn, could misread the work, and did not know the su
 - **One writer.** The lead writes what only it can judge. Who works on a part, what is not merged and what is ready is derived from
   the team at each reading (`TaskLedger.StateOf`), never stored: an assignment is a handle with the ledger revision that made it, and
   a subagent works on the part given to it last.
+- **One ledger, two forms.** An ordinary chat has the same store and the same tool with fewer fields (`TaskLedgerStore.FormOf`). `HarnessToolCatalog.All`
+  holds the chat's form, and a lead's catalogue has its own in that place.
+- **No request is lost to a limit.** Open parts have no maximum. A part links the user's messages by the id of the first original
+  (`copied_from_id`), so the link holds in a branch of a branch, and a summary ends with the user's messages (`TaskLedgerMessages.ListAsync`).
 - **Hard to keep wrong.** `done` is refused while the part's subagent works or its branch is unmerged. A new subagent finds its part by
   title, and a receipt says when the ledger does not follow it.
 - **Follows the transcript.** A revision's key is the tool execution that made it, so rewinds and redos need no code of their own
-  (`TranscriptVisibility`). Whole revisions, not deltas: at most 40 parts.
-- **Cost.** One tool definition and a few sentences in the cached prefix. The ledger is in the status frame, once per turn and per
-  compaction; a report batch and the tool's result carry one line.
+  (`TranscriptVisibility`). Whole revisions, not deltas: closed parts beyond 40 are only counted.
+- **Cost.** One tool definition and a few sentences in the cached prefix. A lead's ledger is in the status frame, once per turn and per
+  compaction; a chat's status has the names, and the texts when no copy is near ([context](../context.md#the-task-ledger-in-the-status)). A report batch and the tool's result carry one line.
 - **Sent on by an event.** `TaskLedgerStore.ContinueAsync` runs in the transaction that completes the turn and records a
   `conversation_wakes` row of kind `ledger`, whose source is that run. The scheduler, Stop (the epoch) and batching then treat it as any
   other event; `UnsuppressedWakeSql` drops it once a later run exists.
 - **Bounded.** The number in a row is counted from delivered events since the ledger first had as many closed parts as now, so
   reopening and closing a part is no progress.
-- **Switched off per run.** `harness_run_tool_exclusions` adds `ledger` to a run's switched-off tools while the setting is off, so
+- **Switched off per run.** `harness_run_tool_exclusions` adds `ledger` to a run's switched-off tools while the setting is off, and for scheduled jobs, home voice devices and
+  channels for several people outside projects (a voice device's runs take the device's own list, to which the claim adds it), so
   the prompt, the catalogue and the store agree for the whole run.
 
 ## Isolated worktree members
