@@ -3781,8 +3781,9 @@ try {
     const list = page.locator('.subagent-list'), stopAll = list.getByRole('button', { name: 'Stop all', exact: true })
     const commands = () => state.bodies.filter(item => item.path.endsWith('/commands')).map(item => [item.path.split('/')[3], item.body.name, item.body.arguments])
     await check('stop: Stop main names what it stops, cancels only that run, and the page says who still works', async () => {
+      // The run is in the history already, which has no subagents: until the snapshot with them is shown, the button says Stop.
       const stop = page.locator('.run-button')
-      assert.equal(await stop.textContent(), 'Stop mainEsc')
+      await stop.and(page.getByText('Stop mainEsc', { exact: true })).waitFor()
       assert.match(await stop.getAttribute('title'), /only the main agent.*Its subagents go on working/)
       await shot('stop-main-offered')
       await stop.click()
