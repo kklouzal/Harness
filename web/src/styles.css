@@ -2258,6 +2258,25 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .assistant-message-table-scroll th, .language-pack-table th { color: var(--color-heading); background: var(--color-surface); font-size: 0.92em; font-weight: 600; }
 .assistant-message-table-scroll tbody tr:nth-child(even), .language-pack-table tbody tr:nth-child(even) { background: rgba(var(--rgb-overlay), 0.018); }
 
+/* Text being written (arrivingText.ts): its newest letters go from invisible to solid through these highlights, which change only
+   the colour. A highlight cannot see the colour of the text under it, so the ink says it again, with the rules' own selectors
+   from above; every other place of such text sets its --arriving-ink beside its color. */
+[data-arriving] { --arriving-ink: var(--color-text-item); }
+[data-arriving].plain-message-body { --arriving-ink: var(--color-muted-strong); }
+[data-arriving] :is(strong, h1, h2, h3, h4, h5, h6) { --arriving-ink: var(--color-text); }
+[data-arriving] blockquote { --arriving-ink: var(--color-text-soft); }
+[data-arriving] a { --arriving-ink: var(--color-accent-soft); }
+[data-arriving] code { --arriving-ink: var(--color-code-inline); }
+[data-arriving] th { --arriving-ink: var(--color-heading); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-0) { color: transparent; }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-1) { color: color-mix(in srgb, var(--arriving-ink) 12.5%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-2) { color: color-mix(in srgb, var(--arriving-ink) 25%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-3) { color: color-mix(in srgb, var(--arriving-ink) 37.5%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-4) { color: color-mix(in srgb, var(--arriving-ink) 50%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-5) { color: color-mix(in srgb, var(--arriving-ink) 62.5%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-6) { color: color-mix(in srgb, var(--arriving-ink) 75%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-7) { color: color-mix(in srgb, var(--arriving-ink) 87.5%, transparent); }
+
 /* Composer: one card holding the draft, its files, the queue and the actions. Its parts are placed with
    order so the visual stack (draft, files, queue, actions, status) does not depend on optional rows. */
 .message-form {

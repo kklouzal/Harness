@@ -140,6 +140,13 @@ const scenarios = {
       say('whole answer shown after ms', performance.now() - start)
     })
   },
+  async 'stream 200 tokens a second for 10 s, phone cpu'(browser, fixture, say) {
+    const text = answer(3, 8_000)
+    await busy(browser, fixture, say, async (page) => {
+      await fixture.stream(chatId(0), text, { size: 4, interval: 5 })
+      await page.waitForFunction((end) => document.querySelector('.partial-assistant')?.textContent.includes(end), text.slice(-12).split('\n').at(-1).replace(/[|`*]/g, '').trim().slice(-6))
+    })
+  },
   async 'team of 32 subagents at work for 10 s, phone cpu'(browser, fixture, say) {
     await busy(browser, fixture, say, async (page) => {
       const team = fixture.team(chatId(0), 32)

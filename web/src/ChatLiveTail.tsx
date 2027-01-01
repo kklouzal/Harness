@@ -3,6 +3,7 @@ import type { ConversationCompaction, MaintenanceFailure, Run } from './appTypes
 import type { LiveToolCallStart } from './appState.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MessageBody, StreamingAssistantBody } from './messageBody.ts'
+import { ArrivingPlainText } from './arrivingText.ts'
 import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInitial } from './AppPrimitives.tsx'
 import { McpUnhostedElicitations } from './McpElicitations.tsx'
 import { DeviceUnhostedConfirmations } from './DeviceConfirmations.tsx'
@@ -132,7 +133,7 @@ const PartialReasoning = memo(function PartialReasoning({ content, expand }: { c
     <article className="reasoning-bubble partial-reasoning" aria-label="Reasoning in progress">
       <details open={expand ? true : undefined}>
         <summary>Reasoning <span>thinking…</span></summary>
-        <MessageBody content={content} kind="plain" />
+        <ArrivingPlainText as="p" className="plain-message-body" text={content} />
       </details>
     </article>
   )
