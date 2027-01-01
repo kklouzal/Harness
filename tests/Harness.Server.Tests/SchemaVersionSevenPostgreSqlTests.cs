@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionSevenPostgreSqlTests
 {
     // Everything schema 7 added, taken away again: the rollback down-SQL.
-    internal const string RestoreSchemaSixSql = SchemaVersionEightPostgreSqlTests.RestoreSchemaSevenSql + """
+    internal static readonly string RestoreSchemaSixSql = SchemaVersionEightPostgreSqlTests.RestoreSchemaSevenSql + """
         UPDATE harness_schema_version SET version = 6;
         DROP TRIGGER IF EXISTS runs_end_provider_wait ON runs;
         DROP FUNCTION IF EXISTS harness_runs_end_provider_wait();
