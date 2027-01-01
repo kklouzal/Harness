@@ -377,13 +377,14 @@ public sealed partial class SubagentStoreTests
     public Task ThePartsNoLongerListedAreCountedByWhatBecameOfThem() => WithWorktrees(async (f, rig) =>
     {
         static string Closed(char name, string state) => JsonSerializer.Serialize(new { parts = Enumerable.Range(0, 20).Select(index => new { id = $"{name}{index}", title = "A part", state }) });
+        await Ledger(f, TwoParts);
         foreach (var call in new[] { Closed('a', "done"), Closed('b', "dropped"), Closed('c', "done"), Closed('d', "done") })
         {
             await f.NextParentRun();
             await Ledger(f, call);
         }
         var view = (await LedgerView(f))!;
-        Assert.Equal((40, 40, 20), (view.Parts.Count, view.Earlier, view.EarlierDone));
+        Assert.Equal((42, 40, 20), (view.Parts.Count, view.Earlier, view.EarlierDone));
         Assert.Equal(40, view.Parts.Count(part => part.State == "done"));
     });
 
