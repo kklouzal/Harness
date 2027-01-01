@@ -84,7 +84,8 @@ internal sealed class BenchAgent(BenchChat chat, JsonNode source, BenchBehaviour
         if (asked.Length + gone.Length == 0) return [];
         if (offers(TaskLedgerTool.Name))
         {
-            object[] parts = [.. asked.Select(request => (object)new { id = request.Key, title = request.Note, state = request.Due is null ? "open" : "blocked" }),
+            object[] parts = [.. asked.Select(request => request.Due is null ? (object)new { id = request.Key, title = request.Note, state = "open" }
+                    : new { id = request.Key, title = request.Note, state = "blocked", note = "Waits for what the title says." }),
                 .. gone.Select(request => (object)new { id = request.Key, state = "dropped" })];
             // A coding conversation's ledger begins with a goal.
             return [new(TaskLedgerTool.Name, step == 0 && chat.Project is not null ? new { goal = "What was asked for", parts } : new { parts })];

@@ -261,10 +261,18 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
     private static async Task SendAsync(HttpClient client, Guid conversation, string? say, string? goal, CancellationToken token)
     {
         var requestId = Guid.NewGuid().ToString("N");
-        using var sent = goal is null
-            ? await client.PostAsJsonAsync($"/api/conversations/{conversation}/turns", new { content = say, requestId }, token)
-            : await client.PostAsJsonAsync($"/api/conversations/{conversation}/commands", new { name = "goal", arguments = goal, requestId }, token);
-        Assert.True(sent.IsSuccessStatusCode, $"The message was not accepted: {(int)sent.StatusCode} {await sent.Content.ReadAsStringAsync(token)}");
+        for (var until = DateTime.UtcNow + StepTime; ; await Task.Delay(200, token))
+        {
+            using var sent = goal is null
+                ? await client.PostAsJsonAsync($"/api/conversations/{conversation}/turns", new { content = say, requestId }, token)
+                : await client.PostAsJsonAsync($"/api/conversations/{conversation}/commands", new { name = "goal", arguments = goal, requestId }, token);
+            if (sent.IsSuccessStatusCode) return;
+            var refused = await sent.Content.ReadAsStringAsync(token);
+            // A turn that the conversation starts by itself goes first; the browser keeps the message and sends it again, too.
+            Assert.True(sent.StatusCode == HttpStatusCode.Conflict && DateTime.UtcNow < until
+                && (refused.Contains("conversation_wake_pending", StringComparison.Ordinal) || refused.Contains("conversation_busy", StringComparison.Ordinal)),
+                $"The message was not accepted: {(int)sent.StatusCode} {refused}");
+        }
     }
 
     // The person writes or presses Stop while the agent works; what really happened is recorded, because the turn can be over by then.
