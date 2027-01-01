@@ -34,12 +34,12 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 var binding = await Json(created);
                 Assert.False(binding.GetProperty("allowMemoryLookups").GetBoolean());
                 var id = binding.GetProperty("id").GetGuid();
-                Assert.Equal(MultiUserMemoryLookups.RetrievalTools, await ExclusionsAsync(id));
+                Assert.Equal(MultiUserMemoryLookups.RetrievalTools.Append(TaskLedgerTool.Name), await ExclusionsAsync(id));
 
                 body["allowMemoryLookups"] = true;
                 binding = await fixture.SaveAsync(binding, body);
                 Assert.True(binding.GetProperty("allowMemoryLookups").GetBoolean());
-                Assert.Empty(await ExclusionsAsync(id));
+                Assert.Equal([TaskLedgerTool.Name], await ExclusionsAsync(id));
                 // Omitted keeps it.
                 body.Remove("allowMemoryLookups");
                 binding = await fixture.SaveAsync(binding, body);
@@ -92,7 +92,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 body["multiUser"] = true;
                 binding = await fixture.SaveAsync(binding, body);
                 Assert.False(binding.GetProperty("allowMemoryLookups").GetBoolean());
-                Assert.Equal(MultiUserMemoryLookups.RetrievalTools, await ExclusionsAsync(id));
+                Assert.Equal(MultiUserMemoryLookups.RetrievalTools.Append(TaskLedgerTool.Name), await ExclusionsAsync(id));
 
                 // A new binding that is not multi-user cannot ask for it.
                 var plain = fixture.Binding("lookups-plain");

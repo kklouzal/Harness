@@ -188,7 +188,7 @@ public sealed class MemoryRecallToolPostgreSqlTests
             """, ("owner", scene.Owner), ("agent", scene.Agent), ("conversation", channel));
         Task<string[]> Refused(Guid conversation) => scene.ScalarAsync<string[]>("SELECT harness_run_tool_exclusions(@owner, @conversation)",
             ("owner", scene.Owner), ("conversation", conversation));
-        Assert.Equal(MultiUserMemoryLookups.RetrievalTools, await Refused(channel));
+        Assert.Equal(MultiUserMemoryLookups.RetrievalTools.Append(TaskLedgerTool.Name), await Refused(channel));
         Assert.Empty(await Refused(scene.Conversation));
 
         // The agent's heartbeat: no memory reads its beats (AgentHeartbeat.ConversationSql).

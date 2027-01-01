@@ -126,7 +126,7 @@ public sealed class CodexProviderAdapterTests
              AttachFileTool.Name, TextToSpeechTool.Name, ImageGenerateTool.Name, ImageEditTool.Name, ImageUpscaleTool.Name, VideoGenerateTool.Name, MediaViewTool.Name, SkillLookupTool.Name, SkillSaveTool.Name,
              MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.ListName, MemoryTools.EditName,
              CronTools.ListName, CronTools.EditName, YieldUntilTool.Name, AskUserTool.Name,
-             SubagentTools.SubagentName],
+             SubagentTools.SubagentName, TaskLedgerTool.Name],
             tools.Select(tool => tool.Name));
         Assert.All(tools, tool =>
         {

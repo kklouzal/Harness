@@ -768,7 +768,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
                     conversationWakeStore: new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wakeSignal));
                 var request = CodexMessageTranslator.Translate(sent!, resumedThread: false).UserText;
-                Assert.StartsWith("Second user\n\n[Harness event delivered between provider calls]\n", request, StringComparison.Ordinal);
+                Assert.StartsWith("Second user\n\n[Harness event delivered between provider calls]\n", Said(request), StringComparison.Ordinal);
                 Assert.Contains("[Harness execution runtime started]", request, StringComparison.Ordinal);
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }

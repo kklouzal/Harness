@@ -37,7 +37,8 @@ public sealed partial class RunWorkerContextToolsTests
                 turns++;
                 var carrier = Assert.Single(request.Messages, message => message.Content?.Contains("ROOT_RULE", StringComparison.Ordinal) == true);
                 Assert.Equal(HarnessMessageKind.User, carrier.Kind);
-                Assert.StartsWith("[Harness project instructions]\n", carrier.Content, StringComparison.Ordinal);
+                // An agent without a status also gets its task ledger before the user's message.
+                Assert.Contains("[Harness project instructions]\n", carrier.Content, StringComparison.Ordinal);
                 Assert.EndsWith("\n\nACTIVE_SOURCE_MARKER " + new string('a', 30_000), carrier.Content, StringComparison.Ordinal);
                 if (turns == 1)
                 {
@@ -51,7 +52,9 @@ public sealed partial class RunWorkerContextToolsTests
                 {
                     // The adopted compaction is a new window: one fresh baseline at the
                     // retained input, and the retained read still carries its nested file.
-                    Assert.DoesNotContain(request.Messages, message => message.Content?.Contains("OLD_SOURCE_MARKER", StringComparison.Ordinal) == true);
+                    // The summary ends with the user's messages from it; the message itself is gone.
+                    Assert.DoesNotContain(request.Messages, message => message.Content?.Contains("OLD_SOURCE_MARKER", StringComparison.Ordinal) == true
+                        && !message.Content.Contains(TaskLedgerTexts.SummaryHeader, StringComparison.Ordinal));
                     Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
                     var retained = Assert.Single(request.Messages, message => message.Content?.Contains("NESTED_RULE", StringComparison.Ordinal) == true);
                     Assert.Equal((HarnessMessageKind.ToolResult, "read-before"), (retained.Kind, retained.ToolCallId));
@@ -120,7 +123,9 @@ public sealed partial class RunWorkerContextToolsTests
                     Assert.True((await request.OrderedToolCallback!(new(compact, []), ct)).ContextCheckpointRequested);
                     return Done(native: true) with { AssistantContent = "", ContextCheckpoint = true };
                 }
-                Assert.DoesNotContain(request.Messages, message => message.Content?.Contains("OLD_SOURCE_MARKER", StringComparison.Ordinal) == true);
+                // The summary ends with the user's messages from it; the message itself is gone.
+                Assert.DoesNotContain(request.Messages, message => message.Content?.Contains("OLD_SOURCE_MARKER", StringComparison.Ordinal) == true
+                    && !message.Content.Contains(TaskLedgerTexts.SummaryHeader, StringComparison.Ordinal));
                 return Done(native);
             });
 

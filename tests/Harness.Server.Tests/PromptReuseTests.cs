@@ -147,6 +147,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         /// <summary>The last request had this text: the case does what its name says.</summary>
         internal void LastRequestHas(string text) => Assert.Contains(text, lastPrompt, StringComparison.Ordinal);
 
+        internal string LastRequest => lastPrompt;
+
         /// <summary>Harness starts (again): everything it holds in memory is new.</summary>
         [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(factory), nameof(adapter), nameof(steering), nameof(admission), nameof(queue), nameof(status), nameof(bounds))]
         internal void StartHarness()
@@ -771,6 +773,20 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await chat.StopAsync(chat.RunAsync);
                 await chat.SayAsync("Go on.");
                 await chat.SayAsync("Thanks.");
+            }),
+            ["the task ledger is changed, and the chat goes on to its next item"] = new(async chat =>
+            {
+                static Answer Ledger(string json) => new(null, (TaskLedgerTool.Name, json));
+                chat.Answers(Ledger("""{"parts":[{"id":"hotel","title":"Book the hotel in Porto"},{"id":"visa","title":"Ask for the visa"}]}"""), new("I do both later."));
+                await chat.RunAsync();
+                chat.LastRequestHas(TaskLedgerTexts.ChatPrompt);
+                chat.Answers(Ledger("""{"parts":[{"id":"hotel","state":"done"},{"id":"no-nuts","title":"No nuts in any recipe","state":"rule"}]}"""), new("The hotel is booked."));
+                await chat.SayAsync("Book it now.");
+                await chat.WakeRunAsync();
+                chat.LastRequestHas("You finished something on the ledger, and these items can go on: visa.");
+                await chat.SayAsync("Thanks.");
+                chat.LastRequestHas("Task ledger: open: visa; rules: no-nuts. If the next message asks");
+                await chat.SayAsync("Bye.");
             }),
             ["a question and its answer"] = new(async chat =>
             {

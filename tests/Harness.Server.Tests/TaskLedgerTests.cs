@@ -82,10 +82,6 @@ public sealed class TaskLedgerTests
         Assert.StartsWith("parser cannot come after itself.", Refusal(ledger, """{"parts":[{"id":"parser","after":["parser"]}]}"""));
         Assert.StartsWith("These parts wait for each other: parser after report after parser.", Refusal(ledger, """{"parts":[{"id":"parser","after":["report"]}]}"""));
         Assert.StartsWith("store is blocked: say in its note", Refusal(ledger, """{"parts":[{"id":"store","state":"blocked"}]}"""));
-        Assert.StartsWith("A ledger has at most 40 parts, and this makes 41", Refusal(ledger, JsonSerializer.Serialize(new
-        {
-            parts = Enumerable.Range(0, 38).Select(index => new { id = $"extra-{index}", title = "More" })
-        })));
 
         // Done is refused while the part's own subagent works or its branch is not merged.
         ledger = ledger.Assign("parser", null, ["parser-1"], 2)!.Value.Ledger;
@@ -218,6 +214,119 @@ public sealed class TaskLedgerTests
         Assert.StartsWith("Task ledger. Goal: ggg", shown);
         Assert.Contains($"\nLedger: 0 of 40 parts done. Ready to start: {ledger.Parts[0].Id}. Waiting for others: {ledger.Parts[1].Id}, ", shown, StringComparison.Ordinal);
         Assert.EndsWith($"{ledger.Parts[^1].Id}.\n(Shortened: ledger without arguments shows everything.)", shown);
+    }
+
+    [Fact]
+    public void ALedgerFromBeforeReadsAndIsWrittenAsItWas()
+    {
+        const string stored = """{"goal":"Ship it.","parts":[{"id":"parser","title":"Parser","doneWhen":null,"after":[],"state":"done","note":null,"agents":[{"handle":"a-1","revision":2}]},{"id":"store","title":"Store","doneWhen":"it saves","after":["parser"],"state":"open","note":null,"agents":[]}]}""";
+        var ledger = TaskLedger.Parse(stored);
+        Assert.Equal(stored, ledger.Serialize());
+        Assert.Equal(1, ledger.ClosedParts);
+        ledger = Apply(ledger, """{"parts":[{"id":"store","state":"done"}]}""");
+        // What was closed before the order was kept is the oldest.
+        Assert.Equal(["parser", "store"], ledger.ClosedList.Select(part => part.Id));
+    }
+
+    private static readonly TaskLedger.Origin Chat = new(Chat: true);
+
+    private static TaskLedger InChat(TaskLedger? ledger, string json, Guid? message = null)
+    {
+        var arguments = Parse(json);
+        return TaskLedger.Parse(TaskLedger.Apply(ledger, null, arguments.Parts, Nobody, Chat with { Message = message }).Serialize());
+    }
+
+    private static string Items(int first, int count, string? state = null) => JsonSerializer.Serialize(new
+    {
+        parts = Enumerable.Range(first, count).Select(index => new { id = $"wish-{index:D3}", title = $"Wish {index} for the garden", state })
+    });
+
+    [Fact]
+    public void AnOpenRequestIsNeverRefusedOrPushedOut()
+    {
+        var ledger = InChat(InChat(null, Items(0, 30)), Items(30, 30));
+        Assert.Equal(60, ledger.NotClosed);
+        // The newest forty of what is closed stay in the list; the others stay counted, so that progress does not go back.
+        for (var index = 100; index < 160; index++)
+        {
+            ledger = InChat(ledger, Items(index, 1, "done"));
+            Assert.Equal(index - 99, ledger.ClosedParts);
+        }
+        Assert.Equal((60, 100, 20), (ledger.NotClosed, ledger.Parts.Count, ledger.Earlier));
+        Assert.Equal("wish-120", ledger.ClosedList.First().Id);
+        // All are visible: in full where they fit, else by name, else counted.
+        var whole = ledger.DescribeChat(TaskLedgerStatus.NoNumbers);
+        for (var index = 0; index < 60; index++) Assert.Contains($"\n- wish-{index:D3}: Wish {index} for the garden\n", whole, StringComparison.Ordinal);
+        Assert.Contains("\nDone, newest last:\n- wish-120: Wish 120 for the garden\n", whole, StringComparison.Ordinal);
+        Assert.EndsWith("\nClosed before these: 20.", whole);
+        var shortened = ledger.Items(TaskLedgerStatus.NoNumbers, 1_800)!;
+        Assert.InRange(shortened.Length, 700, 1_800);
+        Assert.StartsWith("Open, oldest first:\n- wish-000: Wish 0 for the garden\n", shortened);
+        Assert.Contains("\n- only by name here: wish-", shortened, StringComparison.Ordinal);
+        Assert.Contains(", wish-059", shortened, StringComparison.Ordinal);
+        for (var index = 200; index < 400; index++) ledger = InChat(ledger, Items(index, 1));
+        Assert.Matches(" and [0-9]+ more\\.$", ledger.ChatSummary());
+        Assert.InRange(ledger.ChatSummary().Length, 1_000, 1_200);
+        Assert.InRange(ledger.Describe(Nobody).Length, 1, TaskLedger.MaximumDescribedCharacters);
+    }
+
+    [Fact]
+    public void ARuleIsNoWorkAndIsNeverDone()
+    {
+        var ledger = Apply(Three(), """{"parts":[{"id":"style","title":"British spelling","state":"rule"},{"id":"report","after":["style"]}]}""");
+        Assert.Equal("parser:ready store:ready report:ready style:rule", States(ledger));
+        Assert.StartsWith("style is a rule, so it is never done: leave it, or drop it", Refusal(ledger, """{"parts":[{"id":"style","state":"done"}]}"""));
+        Assert.DoesNotContain(ledger.Actionable(Nobody), part => part.StartsWith("style", StringComparison.Ordinal));
+        Assert.StartsWith("style is a rule of the user, not work", Assert.Throws<InvalidOperationException>(() => ledger.Assign("style", null, ["a-1"], 2)).Message);
+        Assert.Equal("Ledger: 0 of 3 parts done. Ready to start: parser, store, report. Rules: style.", ledger.Summary(Nobody));
+        Assert.Contains("\nRules of the user, for the whole task:\n- style: British spelling", ledger.Describe(Nobody), StringComparison.Ordinal);
+        // Setting or dropping one is no progress.
+        Assert.Equal(0, ledger.ClosedParts);
+        Assert.Equal(0, Apply(ledger, """{"parts":[{"id":"style","state":"dropped"}]}""").ClosedParts);
+        // A new task starts anew, and the rules hold on.
+        ledger = Apply(ledger, """{"parts":[{"id":"parser","state":"done"},{"id":"store","state":"done"},{"id":"report","state":"done"}]}""");
+        Assert.Equal("style:rule page:ready", States(Apply(ledger, """{"goal":"Add a web page.","parts":[{"id":"page","title":"The page"}]}""")));
+    }
+
+    [Fact]
+    public void AChatNeedsNoGoalAndMayWriteAClosedItemAgain()
+    {
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        var ledger = InChat(null, """{"parts":[{"id":"hotel","title":"Book the hotel"},{"id":"refund","title":"Ask for the refund","state":"blocked"}]}""", first);
+        Assert.Equal("Ledger: open: hotel. Blocked: refund.", ledger.ChatSummary());
+        ledger = InChat(ledger, """{"parts":[{"id":"hotel","state":"done"},{"id":"refund","state":"dropped"}]}""", second);
+        Assert.Equal("Ledger: nothing is open.", ledger.ChatSummary());
+        Assert.Equal([first], ledger.Parts[0].Messages);
+        ledger = InChat(ledger, """{"parts":[{"id":"hotel","title":"Book the hotel"}]}""", second);
+        Assert.Equal((TaskLedger.Open, 2), (ledger.Parts[0].State, ledger.Parts[0].Messages!.Count));
+        // The first message and the newest ones stay linked.
+        for (var index = 0; index < 20; index++) ledger = InChat(ledger, JsonSerializer.Serialize(new { parts = new[] { new { id = "hotel", title = $"Book hotel {index}" } } }), Guid.NewGuid());
+        Assert.Equal((TaskLedger.MaximumMessages, first), (ledger.Parts[0].Messages!.Count, ledger.Parts[0].Messages![0]));
+        Assert.Equal("m31 is the number of a message: give the item a short name. Nothing was changed.",
+            Assert.Throws<InvalidOperationException>(() => InChat(ledger, """{"parts":[{"id":"m31","title":"The visa"}]}""")).Message);
+    }
+
+    [Theory]
+    [InlineData("m31", 31)]
+    [InlineData(" M7 ", 7)]
+    [InlineData("31", null)]
+    [InlineData("m", null)]
+    [InlineData("m123456789", null)]
+    [InlineData("message-3", null)]
+    public void AMessageIsNamedByItsNumber(string text, int? number)
+    {
+        Assert.Equal(number, TaskLedgerTool.MessageNumber(text));
+        // Naming none or a wrong one is no error.
+        Assert.Equal(number, Parse(JsonSerializer.Serialize(new { parts = new[] { new { id = "visa", title = "The visa", message = text } } })).Parts[0].Message);
+    }
+
+    [Fact]
+    public void LongerTextsThanAskedForAreTaken()
+    {
+        var text = new string('x', TaskLedger.MaximumAcceptedCharacters);
+        Assert.Equal(text, Parse(JsonSerializer.Serialize(new { parts = new[] { new { id = "visa", title = text, note = text } } })).Parts[0].Note);
+        Assert.False(TaskLedgerTool.TryParseArguments(JsonSerializer.Serialize(new { parts = new[] { new { id = "visa", title = text + "x" } } }), out _, out var error));
+        Assert.Equal("The title of visa must be at most 300 characters.", error);
     }
 
     [Theory]

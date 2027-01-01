@@ -90,9 +90,9 @@ public sealed partial class SubagentStoreTests
             Assert.Equal("report", sent.RootElement.GetProperty("part").GetString());
         var view = (await LedgerView(f))!;
         Assert.Equal(("Fix the importer.", 0L, 3), (view.Goal, view.Continuations, view.MaximumContinuations));
-        Assert.Equal(["parser:done", "report:working"], view.Parts.Select(part => $"{part.Id}:{part.State}"));
-        Assert.Equal([parser.Handle!], view.Parts[1].Agents);
-        Assert.Equal(["parser"], view.Parts[1].After);
+        Assert.Equal(["report:working", "parser:done"], view.Parts.Select(part => $"{part.Id}:{part.State}"));
+        Assert.Equal([parser.Handle!], view.Parts[0].Agents);
+        Assert.Equal(["parser"], view.Parts[0].After);
     });
 
     [PostgreSqlFact]
@@ -335,9 +335,28 @@ public sealed partial class SubagentStoreTests
             Assert.Contains("\nTask ledger", lines, StringComparison.Ordinal);
             Assert.Contains("\nBoard: 1 more new posts ", lines, StringComparison.Ordinal);
             Assert.Contains("\nTeam: waiting for your reply: ", lines, StringComparison.Ordinal);
-            var status = RuntimeContextStatusService.WithTeam(new RuntimeContextStatusService().Create(1_000_000, 2_000_000,
-                new("128.25 vCPU", "1023.99 GiB", "4194304 pids", new(Guid.NewGuid(), DateTimeOffset.UtcNow)), HarnessToolCatalog.All), lines);
+            var empty = new RuntimeContextStatusService().Create(1_000_000, 2_000_000,
+                new("128.25 vCPU", "1023.99 GiB", "4194304 pids", new(Guid.NewGuid(), DateTimeOffset.UtcNow)), HarnessToolCatalog.All);
+            var status = RuntimeContextStatusService.WithTeam(empty, lines);
             Assert.True(status.Length <= RuntimeStatusFrames.MaximumContentLength, $"The status has {status.Length} characters, {lines.Length} of them the team's.");
+
+            // With the longest main goal before it, a goal that it replaced, and the last lines.
+            HarnessMessage[] context = [HarnessMessage.User("Go on.")];
+            var own = TaskLedgerStatus.Of(true, ledger, goal: (new string('m', ConversationGoals.MaximumCharacters), "active", null),
+                replaced: new string('r', ConversationGoals.MaximumCharacters), cutShort: true, listed: true);
+            var goal = own.LeadGoal(context)!;
+            lines = (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, true, true, f.Token, shown: own.Shown, reserved: own.Reserved(goal)))!.Lines;
+            Assert.Contains("\nTask ledger", lines, StringComparison.Ordinal);
+            Assert.Contains("\nTeam: waiting for your reply: ", lines, StringComparison.Ordinal);
+            status = RuntimeContextStatusService.WithTeam(RuntimeContextStatusService.WithTeam(empty, goal), lines);
+            if (own.Lines(context, RuntimeStatusFrames.MaximumContentLength - status.Length - 1) is { } last)
+                status = RuntimeContextStatusService.WithTeam(status, last.Lines);
+            Assert.True(status.Length <= RuntimeStatusFrames.MaximumContentLength, $"The status with a main goal has {status.Length} characters.");
+
+            // The sentence that asks for what is new has its room beside the largest team.
+            own = TaskLedgerStatus.Of(true, ledger);
+            lines = (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, true, true, f.Token, shown: own.Shown, reserved: own.Reserved(null)))!.Lines;
+            Assert.Equal(TaskLedgerTexts.LeadNudge, own.Lines(context, RuntimeStatusFrames.MaximumContentLength - empty.Length - lines.Length - 2)?.Lines);
         }
     });
 
@@ -366,7 +385,7 @@ public sealed partial class SubagentStoreTests
         Assert.Equal((1L, 2), ((await LedgerView(f))!.Revision, (await LedgerView(f))!.Parts.Count));
         await f.NextParentRun();
         await Ledger(f, """{"parts":[{"id":"parser","state":"dropped"}]}""");
-        Assert.Equal((3L, "dropped", "ready"), ((await LedgerView(f))!.Revision, (await LedgerView(f))!.Parts[0].State, (await LedgerView(f))!.Parts[1].State));
+        Assert.Equal((3L, "ready", "dropped"), ((await LedgerView(f))!.Revision, (await LedgerView(f))!.Parts[0].State, (await LedgerView(f))!.Parts[1].State));
     });
 
     [PostgreSqlFact]
@@ -418,7 +437,7 @@ public sealed partial class SubagentStoreTests
         var tools = ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(false, false, coding: true), ChannelToolSwitches.Set([TaskLedgerTool.Name]));
         Assert.DoesNotContain(tools, tool => tool.Name == TaskLedgerTool.Name);
         Assert.Same(SubagentTools.CodingSubagentDefinition, tools.Single(tool => tool.Name == SubagentTools.SubagentName));
-        Assert.DoesNotContain(HarnessToolCatalog.ForConversation(false, false), tool => tool.Name == TaskLedgerTool.Name);
+        Assert.Same(TaskLedgerTool.ChatToolDefinition, HarnessToolCatalog.ForConversation(false, false).Single(tool => tool.Name == TaskLedgerTool.Name));
         Assert.DoesNotContain(HarnessToolCatalog.ForConversation(true, false, coding: true, delegates: true, ownWorktree: true), tool => tool.Name == TaskLedgerTool.Name);
     });
 }

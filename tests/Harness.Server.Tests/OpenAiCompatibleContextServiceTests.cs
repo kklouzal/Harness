@@ -373,7 +373,7 @@ public sealed class OpenAiCompatibleContextServiceTests
             CronTools.ListName,
             CronTools.EditName,
             YieldUntilTool.Name,
-            AskUserTool.Name, SubagentTools.SubagentName
+            AskUserTool.Name, SubagentTools.SubagentName, TaskLedgerTool.Name
         }, tools.Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
         Assert.Equal(
             HarnessToolCatalog.All.Select(definition => definition.InputSchema.GetRawText()),

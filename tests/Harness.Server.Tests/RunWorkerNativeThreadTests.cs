@@ -6,6 +6,13 @@ namespace Harness.Server.Tests;
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
+    // Without the task ledger's lines, which an agent without a status gets before each message of the user.
+    private static string? Said(string? text)
+    {
+        const string end = "[/Harness task ledger]\n\n";
+        return text?.StartsWith(TaskLedgerStore.NoticeHeader, StringComparison.Ordinal) == true ? text[(text.IndexOf(end, StringComparison.Ordinal) + end.Length)..] : text;
+    }
+
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class RunWorkerNativeThreadCases
     {
@@ -98,7 +105,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Null(requests[0].ContinuationId);
                 Assert.Equal(goesOn ? "thread" : null, requests[1].ContinuationId);
                 var sent = requests[1].Messages.Where(message => message.Kind != HarnessMessageKind.Instruction).ToArray();
-                if (goesOn) Assert.Equal("Continue after failed tool correction.", Assert.Single(sent).Content);
+                if (goesOn) Assert.Equal("Continue after failed tool correction.", Said(Assert.Single(sent).Content));
                 else
                 {
                     Assert.Contains(sent, message => message.Kind == HarnessMessageKind.ToolResult && message.ToolCallId == "call-1");
@@ -158,7 +165,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     await RunAsync();
                 }
 
-                string?[] Sent(int request) => [.. requests[request].Messages.Where(message => message.Kind == HarnessMessageKind.User).Select(message => message.Content)];
+                string?[] Sent(int request) => [.. requests[request].Messages.Where(message => message.Kind == HarnessMessageKind.User).Select(message => Said(message.Content))];
                 // A reply that the thread did not write needs a new thread; user messages do not.
                 Assert.Equal(between == "another-reply" ? null : "thread-1", requests[1].ContinuationId);
                 if (between == "another-reply")

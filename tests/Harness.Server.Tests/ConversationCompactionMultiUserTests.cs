@@ -23,7 +23,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     {
         // Next-turn estimates follow the binding now; maintenance for a run measures that run's
         // frozen prompt (docs/channels.md#multi-user-channels). The binding allows memory lookups, so the
-        // catalog stays the full one the measuring plugin expects; the prompt block is what is measured here.
+        // catalog lacks only the task ledger; the prompt block is what is measured here.
         [PostgreSqlFact]
         public async Task MultiUserBlockFollowsTheBindingForEstimatesAndTheRunSnapshotForMaintenance()
         {
@@ -36,7 +36,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 var token = TestContext.Current.CancellationToken;
                 var registry = new ProviderRegistryStore(configuration);
                 var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, token));
-                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 100_000, limitedContextMaximum: 100_000);
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 100_000, limitedContextMaximum: 100_000) { WithoutLedger = true };
                 var counted = new List<bool>();
                 plugin.BeforePromptCount = messages => counted.Add(messages.Any(message =>
                     message.Content?.Contains(MultiUserChannel.BlockOpen, StringComparison.Ordinal) == true));

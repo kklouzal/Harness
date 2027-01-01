@@ -66,7 +66,7 @@ public sealed partial class SubagentStoreTests
                 """, ("window", SkillContextSession.WindowKey(null, provider, expectedEffort)),
                 ("status", status), ("target_run", runId));
             var catalog = childConversation ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All;
-            var expectedTools = pinnedRun ? catalog : catalog.Where(tool => !MultiUserMemoryLookups.IsRetrieval(tool.Name)).ToArray();
+            var expectedTools = pinnedRun ? catalog : catalog.Where(tool => !MultiUserMemoryLookups.IsRetrieval(tool.Name) && tool.Name != TaskLedgerTool.Name).ToArray();
             var plugin = new ToolPairScopedMetricsPlugin(provider.Type, expectedTools, expectedEffort);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 1000, 16);

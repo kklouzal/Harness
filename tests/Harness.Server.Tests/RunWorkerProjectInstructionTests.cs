@@ -438,11 +438,11 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // Changed instructions keep the native thread: only the new input carries the update.
                 Assert.Equal("thread-native-1", requests[1].ContinuationId);
                 var input = Assert.Single(requests[1].Messages);
-                Assert.StartsWith(InstructionsUpdate, input.Content, StringComparison.Ordinal);
+                Assert.StartsWith(InstructionsUpdate, Said(input.Content), StringComparison.Ordinal);
                 Assert.EndsWith("Native rule two.\n[/Harness project instructions]\n\nFollow up", input.Content, StringComparison.Ordinal);
                 // Another reasoning effort keeps the thread too, which has read them already.
                 Assert.Equal("thread-native-1", requests[2].ContinuationId);
-                Assert.Equal("Think longer", Assert.Single(requests[2].Messages).Content);
+                Assert.Equal("Think longer", Said(Assert.Single(requests[2].Messages).Content));
                 Assert.Equal(fingerprint, await FingerprintAsync());
             }
             finally
