@@ -107,7 +107,8 @@ internal static class TaskLedgerTexts
     internal const string SummaryCutShort = "its turn was cut short";
     internal const string SummaryLater = "sent while you worked";
     internal const string SummaryQuoteFirst = "a reply; the quoted message stands first";
-    internal static string SummaryCommand(string command) => $"the command {command}, whose text is left out here.";
+    internal const string SummaryAfterOthers = "after earlier messages of the channel, which read gives too";
+    internal static string SummaryCommand(string command) => $"the command {command}; read gives its text and what the user added to it.";
     internal static string SummaryItems(IEnumerable<string> items) => $"on the ledger: {string.Join(", ", items)}";
 
     // ---- Results of the tool ----
@@ -120,6 +121,11 @@ internal static class TaskLedgerTexts
 
     internal static string Replaced(IEnumerable<(string Id, string Title)> lines) =>
         $" Replaced: {string.Join("; ", lines.Select(line => $"{line.Id} was \"{line.Title}\""))}. If that was another request, add it again under an id of its own.";
+
+    internal const string NoGoalYet = " The ledger has no goal yet: give it when these parts are one task.";
+
+    /// <summary>After a part of the user's words that is not the last.</summary>
+    internal static string ReadGoesOn(string read, int part, int parts) => $"\n\n… (part {part} of {parts}; read \"{read}/{part + 1}\" goes on)";
 
     internal static string NoSuchMessage(IEnumerable<string> ids) =>
         $" No message of the user has the number given for {string.Join(", ", ids)}, so it is linked to none.";

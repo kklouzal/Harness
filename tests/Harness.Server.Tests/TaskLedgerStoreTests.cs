@@ -62,6 +62,14 @@ public sealed partial class SubagentStoreTests
         Assert.Equal($"{CodingLead.TurnRule()} {CodingLead.StartLedgerRule}", await LeadStatus(f));
         Assert.Null(await LedgerView(f));
         Assert.StartsWith("No ledger yet", await Ledger(f, "{}"));
+        await using (var connection = await f.Open())
+        await using (var transaction = await connection.BeginTransactionAsync(f.Token))
+        {
+            // Without a goal the parts are noted all the same. Undone, for the case goes on from no ledger.
+            Assert.True(TaskLedgerTool.TryParseArguments("""{"parts":[{"id":"docs","title":"Docs"}]}""", out var beside, out _));
+            var noted = await TaskLedgerStore.ApplyAsync(connection, transaction, f.Parent, await f.Tool(f.Parent, TaskLedgerTool.Name), beside!, TaskLedgerStore.Form.Lead, f.Token);
+            Assert.Contains("Ready to start: docs." + TaskLedgerTexts.NoGoalYet, noted, StringComparison.Ordinal);
+        }
         Assert.Equal("Ledger: 0 of 2 parts done. Ready to start: parser. Waiting for others: report.", await Ledger(f, TwoParts));
         Assert.Equal($"{CodingLead.TurnRule()}\nTask ledger, 0 of 2 parts done. Goal: Fix the importer.\n- parser [ready] Parser fix\n- report [waits for parser] Report",
             await LeadStatus(f));

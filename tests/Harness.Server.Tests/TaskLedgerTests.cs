@@ -70,10 +70,20 @@ public sealed class TaskLedgerTests
         Assert.InRange((finished with { Goal = new string('g', TaskLedger.MaximumGoalCharacters) }).Describe(Nobody).Length, 1, 260);
     }
 
+    // What a user asks for beside the task, or before there is one, must not fail for want of a goal.
+    [Fact]
+    public void ALedgerCanStartWithoutAGoalAndGetOneLater()
+    {
+        var ledger = Apply(null, """{"parts":[{"id":"docs","title":"Rewrite the docs","state":"blocked","note":"later, when they say so"}]}""");
+        Assert.Equal(("", "docs:blocked"), (ledger.Goal, States(ledger)));
+        Assert.StartsWith("Task ledger, 0 of 1 parts done.\n- docs [blocked] Rewrite the docs", ledger.Describe(Nobody), StringComparison.Ordinal);
+        ledger = Apply(ledger, """{"goal":"Ship it.","parts":[{"id":"parser","title":"Parser"}]}""");
+        Assert.Equal(("Ship it.", "docs:blocked parser:ready"), (ledger.Goal, States(ledger)));
+    }
+
     [Fact]
     public void AnImpossibleOrUntrueChangeIsRefusedWithItsReason()
     {
-        Assert.StartsWith("There is no ledger yet", Refusal(null, """{"parts":[{"id":"parser","title":"Parser"}]}"""));
         Assert.StartsWith("A ledger needs parts", Refusal(null, """{"goal":"Ship it."}"""));
         var ledger = Three();
         Assert.StartsWith("There is no part \"pages\"; a new one needs a title. The parts are parser, store, report.",

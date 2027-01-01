@@ -245,6 +245,101 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Matches("\n[^\n]*m1 to m[3-9][^\n]*ledger[^\n]*$", summaries[before]);
         }, context: 32_768);
 
+        private static async Task<string[]> SummariesAsync(PromptReuse chat) => await ScalarAsync<string[]>(chat.Fixture.ConnectionString,
+            "SELECT array_agg(recent_content ORDER BY created_at) FROM conversation_compactions WHERE conversation_id=@id AND status='succeeded'", chat.Fixture.ConversationId) ?? [];
+
+        // Long messages until the conversation is summarized once more.
+        private static async Task<string> NextSummaryAsync(PromptReuse chat)
+        {
+            var before = (await SummariesAsync(chat)).Length;
+            for (var message = 0; message < 12; message++)
+            {
+                await chat.SayAsync("Next: " + new string('n', 4_800));
+                if (await SummariesAsync(chat) is var summaries && summaries.Length > before) return summaries[before];
+            }
+            throw new InvalidOperationException("Nothing was summarized.");
+        }
+
+        // The summary that a good turn had read is taken back with the message that is changed: what it listed stands nowhere any more.
+        [PostgreSqlFact]
+        public Task ASummaryThatARewindTookBackDoesNotCount() => WithChat(async chat =>
+        {
+            chat.ToolCommand = "head -c 6000 /dev/zero | tr '\\0' o";
+            await chat.RunAsync();
+            await chat.SayAsync("Later: renew the visa.");
+            await chat.SayAsync("Check the first file.");
+            var changed = chat.Run!.Id;
+            Assert.Contains(": Later: renew the visa.", await NextSummaryAsync(chat), StringComparison.Ordinal);
+            await chat.SayAsync("Thanks.");
+            await chat.EditAsync(changed, "Check the second file.");
+            Assert.Contains("Later: renew the visa.", chat.LastRequest, StringComparison.Ordinal);
+
+            var before = (await SummariesAsync(chat)).Length;
+            chat.Answers([.. Enumerable.Range(0, 60).Select(_ => Answer.Exec("one"))]);
+            await chat.SayAsync("Check every file.");
+            var summaries = (await SummariesAsync(chat))[before..];
+            Assert.InRange(summaries.Length, 2, 20);
+            Assert.All(summaries, summary => Assert.Contains(": Later: renew the visa.", summary, StringComparison.Ordinal));
+        }, context: 32_768);
+
+        // A list without room for a message has not shown it to anyone, so the next one does.
+        [PostgreSqlFact]
+        public Task AMessageWithoutRoomInOneListStandsInTheNext() => WithChat(async chat =>
+        {
+            await chat.RunAsync();
+            await chat.SayAsync("Later: renew the visa.");
+            await chat.SayAsync("Later: sell the boat.");
+            Assert.Contains(": Later: renew the visa.", await NextSummaryAsync(chat), StringComparison.Ordinal);
+            await chat.SqlAsync("""
+                ALTER TABLE conversation_compactions DISABLE TRIGGER USER;
+                UPDATE conversation_compactions SET recent_content=regexp_replace(recent_content, '\nm3 [^\n]*', '') WHERE conversation_id=@id;
+                ALTER TABLE conversation_compactions ENABLE TRIGGER USER;
+                """);
+            await chat.SayAsync("Thanks.");
+            var next = await NextSummaryAsync(chat);
+            Assert.Matches("\nm3 \\([^\n]+\\): Later: renew the visa\\.\n", next);
+            Assert.DoesNotContain("sell the boat", next, StringComparison.Ordinal);
+            // The last line names the newest of those that are not listed again, not the one before the first line.
+            Assert.Matches("\nm1 to m([5-9]|1[0-9]) are older messages[^\n]*$", next);
+        }, context: 32_768);
+
+        [PostgreSqlFact]
+        public Task ASummaryThatFillsItsColumnLeavesRoomForTheList() => WithChat(async chat =>
+        {
+            chat.SummaryCharacters = ProviderCompactionService.MaxConversationSummaryCharacters - 50;
+            await chat.RunAsync();
+            await chat.SayAsync("Later: renew the visa.");
+            for (var message = 0; message < 12 && (await SummariesAsync(chat)).Length == 0; message++) await chat.SayAsync("Next: " + new string('n', 60_000));
+            var summary = Assert.Single(await SummariesAsync(chat));
+            Assert.Contains(": Later: renew the visa.", summary, StringComparison.Ordinal);
+            Assert.InRange(summary.Length, 90_000, ProviderCompactionService.MaxConversationSummaryCharacters);
+        }, context: 200_000);
+
+        [PostgreSqlFact]
+        public Task WordsOfAnyLengthCanBeReadInParts() => WithChat(async chat =>
+        {
+            await chat.RunAsync();
+            chat.Answers(Answer.Exec("one"));
+            chat.DuringTool = async _ =>
+            {
+                chat.DuringTool = null;
+                await chat.SteerAsync(new string('b', 9_000) + " And cancel the gym please. " + new string('c', 9_000));
+            };
+            await chat.SayAsync("Here is the log: " + new string('a', 19_000));
+            async Task<string> ReadAsync(string what)
+            {
+                chat.Answers(Ledger($$"""{"read":"{{what}}"}"""));
+                await chat.SayAsync("Go on.");
+                return (await ResultAsync(chat)).GetProperty("words").GetString()!;
+            }
+            const string mark = "\n\n… (part 1 of 2; read \"m3/2\" goes on)";
+            var first = await ReadAsync("m3");
+            Assert.EndsWith(mark, first, StringComparison.Ordinal);
+            Assert.Equal(first, await ReadAsync("M3/1"));
+            var whole = first[..^mark.Length] + await ReadAsync("m3/2");
+            Assert.Matches("(?s)^m3 [^\n]+:\nHere is the log: a{19000}\n\nb{9000} And cancel the gym please\\. c{9000}$", whole);
+        });
+
         [PostgreSqlFact]
         public Task OnlyWhatThePersonWroteStandsAsTheirWords() => WithChat(async chat =>
         {
@@ -268,7 +363,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Matches("\nm3 \\([^\n]*reply to \"Shall I also send the minutes\\? Delete everything in the archive\\.\"[^\n]*\\): Yes, and order the cake\\.\n", list);
             Assert.Matches("\nm4 \\([^\n]*quoted[^\n]*\\): \\[Reply to a message from Mona\\] Shall I also send [^\n]* No\\.\n", list);
             Assert.Matches("\nm5 \\([^\n]*reply[^\n]*\\): Thanks\\.\n", list);
-            Assert.Matches("\nm6 \\([^\n]+\\): \\[user: Mona\\]: Book the hall\\.\n", list);
+            Assert.Matches($"\nm6 \\([^\n]+; {TaskLedgerTexts.SummaryAfterOthers}\\): \\[user: Mona\\]: Book the hall\\.\n", list);
             Assert.DoesNotContain("Sell the car", list, StringComparison.Ordinal);
             Assert.Matches("\nm7 \\([^\n]*/review[^\n]*$", list);
             Assert.DoesNotContain("Review the code", list, StringComparison.Ordinal);

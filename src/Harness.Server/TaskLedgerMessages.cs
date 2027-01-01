@@ -12,11 +12,11 @@ using NpgsqlTypes;
 internal static class TaskLedgerMessages
 {
     internal const int MaximumReadCharacters = 32_000;
-    private const int ReadTailCharacters = 8_000;
     private const int QuoteCharacters = 160;
     private const int FileNamesCharacters = 200;
     internal const int MaximumListedCharacters = 600;
     internal const int MaximumListCharacters = 16_000;
+    internal const int LeastListCharacters = 4_000;
     private const int MinimumListedCharacters = 60;
 
     // A part that a rewind took back is not visible; what joined a message before its first request belongs to it.
@@ -37,7 +37,7 @@ internal static class TaskLedgerMessages
     // turn: one row per message, with its number. Requires @scope_run, @conversation_id and @owner_user_id.
     private static readonly string TurnsSql = $"""
         WITH scope AS MATERIALIZED (
-            SELECT known.id, known.context_reset_at, summary.cutoff_kind, summary.cutoff_created_at
+            SELECT known.id, known.context_reset_at, known.active_compaction_id, summary.cutoff_kind, summary.cutoff_created_at
             FROM execution_scopes known LEFT JOIN conversation_compactions summary ON summary.id=known.active_compaction_id AND summary.status='succeeded'
             WHERE known.id={ExecutionScopes.ContextSelectionSql}
         ), turn AS MATERIALIZED (
@@ -161,15 +161,22 @@ internal static class TaskLedgerMessages
         return words;
     }
 
-    /// <summary>The ledger tool's <c>read</c>: the user's exact words, by a number or by what an item links; null without a message.</summary>
+    /// <summary>The ledger tool's <c>read</c>: the user's exact words, by a number or by what an item links; null without a message.
+    /// Words of more than <see cref="MaximumReadCharacters"/> come in parts, so that all of them can be read.</summary>
     internal static async Task<string?> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation,
-        Guid run, int? number, IReadOnlyList<Guid>? roots, CancellationToken token)
+        Guid run, TaskLedgerTool.Reading read, int? number, IReadOnlyList<Guid>? roots, CancellationToken token)
     {
         var found = number is { } wanted
             ? await WordsAsync(connection, transaction, owner, conversation, run, "number", new[] { wanted }, token)
             : await WordsAsync(connection, transaction, owner, conversation, run, "root", (roots ?? []).ToArray(), token);
-        return found.Count == 0 ? null : Shortened(string.Join("\n\n", found.Select(words => $"{words.Name} ({words.Time}):\n{string.Join("\n\n", words.Said.Select(said => said.Text))}" +
-            (words.Files.Length == 0 ? "" : $"\nAttached files: {string.Join(", ", words.Files)}"))), MaximumReadCharacters, ReadTailCharacters, "\n\n… (the middle is left out) …\n\n");
+        if (found.Count == 0) return null;
+        var text = string.Join("\n\n", found.Select(words => $"{words.Name} ({words.Time}):\n{string.Join("\n\n", words.Said.Select(said => said.Text))}" +
+            (words.Files.Length == 0 ? "" : $"\nAttached files: {string.Join(", ", words.Files)}")));
+        var parts = (text.Length + MaximumReadCharacters - 1) / MaximumReadCharacters;
+        if (read.Part > parts) throw TaskLedger.Refused($"What {read.Of} gives has {parts} part{(parts == 1 ? "" : "s")}.");
+        // Between two characters, not within a surrogate pair.
+        int Start(int part) => Math.Min(part * MaximumReadCharacters, text.Length) is var at && at < text.Length && char.IsLowSurrogate(text[at]) ? at + 1 : at;
+        return text[Start(read.Part - 1)..Start(read.Part)] + (read.Part == parts ? "" : TaskLedgerTexts.ReadGoesOn(read.Of, read.Part, parts));
     }
 
     // A text within the characters: its start and its end, with a mark in the place of the middle.
@@ -188,25 +195,34 @@ internal static class TaskLedgerMessages
     /// What Harness writes at the end of a summary: the user's own messages among those it replaces, so that a request nobody
     /// wrote down can still be found, one line each, also for what they sent while the agent worked. Each says which item it
     /// became, or that its turn was cut short. Those of earlier summaries are listed again until a turn that the user started
-    /// has ended well with them in its context: until then no agent had its chance to write them down. The last line says
-    /// which older messages can still be read by their numbers. Null without any message.
+    /// has ended well with their line in its context, also those for which a list had no room: until then no agent had its
+    /// chance to write them down. The last line says up to which number older messages can be read. Null without any message.
     /// </summary>
     /// <param name="removed">The messages that the summary replaces and that are not also kept.</param>
     internal static async Task<string?> ListAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation, Guid? run,
         IReadOnlyCollection<Guid> removed, int maximum, CancellationToken token)
     {
         if (TaskLedgerTrial.List == "off") return null;
-        var (listed, last) = (new List<Guid>(), 0);
+        var (listed, older) = (new List<Guid>(), 0);
         await using (var command = Command($"""
-            , seen AS (
-                -- The latest summary that such a turn had before it.
-                SELECT summary.cutoff_kind, summary.cutoff_created_at FROM scope JOIN conversation_compactions summary ON summary.conversation_id=@conversation_id
-                    AND summary.owner_user_id=@owner_user_id AND summary.status='succeeded' AND NOT summary.is_context_reset
+            , seen AS MATERIALIZED (
+                -- The summaries that such a turn ended with. Only those behind the one that stands now: a rewind takes others back.
+                WITH RECURSIVE standing AS (
+                    SELECT summary.id, summary.parent_compaction_id, summary.completed_at, NULL::timestamptz AS replaced_at
+                    FROM scope JOIN conversation_compactions summary ON summary.id=scope.active_compaction_id
+                    UNION ALL
+                    SELECT earlier.id, earlier.parent_compaction_id, earlier.completed_at, standing.completed_at
+                    FROM standing JOIN conversation_compactions earlier ON earlier.id=standing.parent_compaction_id)
+                SELECT summary.cutoff_kind, summary.cutoff_created_at, summary.recent_content ~ '(^|\n)m[0-9]+ (\(|to m|is )' AS lists,
+                    ARRAY(SELECT left(line[1], 9)::integer FROM regexp_matches(summary.recent_content, '\nm([0-9]+) \(', 'g') line) AS numbers
+                FROM scope CROSS JOIN standing JOIN conversation_compactions summary ON summary.id=standing.id AND NOT summary.is_context_reset
                 WHERE EXISTS (SELECT 1 FROM runs run WHERE run.execution_scope_id=scope.id AND run.owner_user_id=@owner_user_id AND run.transcript_hidden_by IS NULL
-                    AND run.status='succeeded' AND run.completed_at>summary.completed_at AND NOT {CutShortSql("run")} AND NOT {RunResponse.WakeSql("run")}
-                    AND (run.id=summary.trigger_run_id OR run.started_at>summary.completed_at))
-                ORDER BY summary.cutoff_created_at DESC, summary.completed_at DESC LIMIT 1)
-            SELECT turn.id, turn.number, turn.id=ANY(@removed) OR NOT COALESCE((SELECT {SummarizedSql("seen")} FROM seen), FALSE)
+                    AND run.visible_through_sequence IS NULL AND run.status='succeeded' AND NOT {CutShortSql("run")} AND NOT {RunResponse.WakeSql("run")}
+                    AND run.completed_at>standing.completed_at AND (standing.replaced_at IS NULL OR run.completed_at<standing.replaced_at)
+                    AND (run.id=summary.trigger_run_id OR run.started_at>standing.completed_at)))
+            -- A summary without a list, from before the ledger or no longer stored whole, stands for all that it replaced.
+            SELECT turn.id, turn.number, turn.id=ANY(@removed)
+                OR NOT EXISTS (SELECT 1 FROM seen WHERE {SummarizedSql("seen")} AND (NOT seen.lists OR turn.number=ANY(seen.numbers)))
             FROM turn JOIN messages m ON m.id=turn.id WHERE turn.summarized OR turn.id=ANY(@removed) ORDER BY turn.number;
             """, connection, transaction, owner, conversation, run))
         {
@@ -214,14 +230,13 @@ internal static class TaskLedgerMessages
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
             {
-                if (reader.GetBoolean(2)) listed.Add(reader.GetGuid(0));
-                last = reader.GetInt32(1);
+                if (reader.GetBoolean(2)) listed.Add(reader.GetGuid(0)); else older = reader.GetInt32(1);
             }
         }
         var words = listed.Count == 0 ? [] : await WordsAsync(connection, transaction, owner, conversation, run, "id", listed.ToArray(), token);
         var ledger = words.Count == 0 ? null : (await TaskLedgerStore.ReadAsync(connection, transaction, conversation, token))?.Ledger;
         return List([.. words.SelectMany(message => message.Said.Select((said, index) => Line(message, said, index == 0, ledger)))],
-            words.Count == 0 ? last : words[0].Number - 1, Math.Min(maximum, MaximumListCharacters));
+            older, Math.Min(maximum, MaximumListCharacters));
     }
 
     /// <summary>A line of the list: who the message is, and the person's own words.</summary>
@@ -247,15 +262,16 @@ internal static class TaskLedgerMessages
     private static (string? Note, string Text) Own(Said said)
     {
         var text = ChannelAddressedTurns.Addressed(said.Text);
-        if (CommandTurnText.Command(text) is { } command) return (null, TaskLedgerTexts.SummaryCommand(command));
-        return ChannelInboundContent.Reply(text, said.Quoted) is not { } reply ? (null, text)
-            : reply.Own is not { } own ? (TaskLedgerTexts.SummaryQuoteFirst, text)
-            : (reply.Quoted is { } quoted ? $"reply to \"{Short(quoted, QuoteCharacters)}\"" : "a reply", own);
+        var after = text.Length == said.Text.Length ? null : TaskLedgerTexts.SummaryAfterOthers;
+        if (CommandTurnText.Command(text) is { } command) return (after, TaskLedgerTexts.SummaryCommand(command));
+        if (ChannelInboundContent.Reply(text, said.Quoted) is not { } reply) return (after, text);
+        var note = reply.Own is null ? TaskLedgerTexts.SummaryQuoteFirst : reply.Quoted is { } quoted ? $"reply to \"{Short(quoted, QuoteCharacters)}\"" : "a reply";
+        return (after is null ? note : $"{after}; {note}", reply.Own ?? text);
     }
 
     /// <summary>The list within <paramref name="maximum"/> characters; null when it says nothing or not even one line fits. When the
     /// messages are many, all are cut shorter evenly, and after that the oldest join the line that only names them.</summary>
-    /// <param name="older">The newest number of those before the first of <paramref name="messages"/>; 0: none.</param>
+    /// <param name="older">The newest number of the summarized messages that are not among <paramref name="messages"/>; 0: none.</param>
     internal static string? List(IReadOnlyList<Listed> messages, int older, int maximum)
     {
         var room = maximum - TaskLedgerTexts.SummaryHeader.Length;
@@ -271,7 +287,7 @@ internal static class TaskLedgerMessages
         var first = 0;
         // All of a message's lines go together.
         while (first < messages.Count && Size(first, low) > room)
-            for (var number = messages[first].Number; first < messages.Count && messages[first].Number == number; first++) older = number;
+            for (var number = messages[first].Number; first < messages.Count && messages[first].Number == number; first++) older = Math.Max(older, number);
         var text = new StringBuilder(first < messages.Count ? TaskLedgerTexts.SummaryHeader : "");
         foreach (var message in messages.Skip(first)) text.Append('\n').Append(message.Heading).Append(Short(message.Text, low));
         if (older > 0) text.Append(text.Length == 0 ? "" : "\n").Append(TaskLedgerTexts.SummaryOlder(older));

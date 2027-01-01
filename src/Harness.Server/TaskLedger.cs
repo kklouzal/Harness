@@ -119,8 +119,6 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
         IReadOnlyList<SubagentStore.RosterMember> team, Origin? origin = null)
     {
         origin ??= new();
-        if (current is null && goal is null && !origin.Chat && !origin.MainGoal)
-            throw Refused("There is no ledger yet: give goal (the whole task and when it is done) with its parts.");
         var fresh = current is null || goal is not null && goal != current.Goal && current.Parts.All(part => part.Settled)
             && changes.Any(change => current.Parts.All(part => part.Id != change.Id));
         var parts = current is null ? [] : fresh ? [.. current.Parts.Where(part => part.State == Rule).Select(part => part with { After = [] })]
@@ -553,7 +551,7 @@ internal static partial class TaskLedgerTool
                         additionalProperties = false
                     }
                 },
-                read = new { type = "string", maxLength = TaskLedger.MaximumIdCharacters, description = "The id of a part, or a number from that list." }
+                read = new { type = "string", maxLength = MaximumReadCharacters, description = "The id of a part, or a number from that list." }
             },
             additionalProperties = false
         }), RequiresStrictArguments: false);
@@ -587,14 +585,21 @@ internal static partial class TaskLedgerTool
                         additionalProperties = false
                     }
                 },
-                read = new { type = "string", maxLength = TaskLedger.MaximumIdCharacters, description = "The id of an item, or a number from that list." }
+                read = new { type = "string", maxLength = MaximumReadCharacters, description = "The id of an item, or a number from that list." }
             },
             additionalProperties = false
         }), RequiresStrictArguments: false);
 
     /// <summary>Goal and changes, or what to read; all absent: read the whole ledger.</summary>
-    /// <param name="Read">The id of a part, the number of a message or "goal".</param>
-    internal sealed record Arguments(string? Goal, IReadOnlyList<TaskLedger.Change> Parts, string? Read = null);
+    internal sealed record Arguments(string? Goal, IReadOnlyList<TaskLedger.Change> Parts, Reading? Read = null);
+
+    /// <summary>What to read: the id of a part, the number of a message or "goal", and which part of a long text ("m31/2").</summary>
+    internal sealed record Reading(string Of, int Part = 1);
+
+    [GeneratedRegex("^(.+)/([1-9][0-9]{0,2})$")]
+    private static partial Regex PartPattern();
+
+    private const int MaximumReadCharacters = TaskLedger.MaximumIdCharacters + 4;
 
     [GeneratedRegex("^m?([0-9]{1,7})$")]
     private static partial Regex NumberPattern();
@@ -622,7 +627,7 @@ internal static partial class TaskLedgerTool
             if (Unknown(root, ["goal", "parts", "read"]) is { } unknown)
                 return Fail($"ledger has no \"{unknown}\"; use {(chat ? "parts" : "goal and parts")}. To read the user's exact words for {(chat ? "an item" : "a part")}, use read.", out error);
             if (!TryText(root, "goal", TaskLedger.MaximumGoalCharacters, "goal", out var goal, out error)
-                || !TryText(root, "read", TaskLedger.MaximumIdCharacters, "read", out var read, out error)) return false;
+                || !TryText(root, "read", MaximumReadCharacters, "read", out var read, out error)) return false;
             var changes = new List<TaskLedger.Change>();
             if (root.TryGetProperty("parts", out var parts) && parts.ValueKind != JsonValueKind.Null)
             {
@@ -636,7 +641,9 @@ internal static partial class TaskLedgerTool
                     changes.Add(change!);
                 }
             }
-            arguments = new(string.IsNullOrEmpty(goal) ? null : goal, changes, string.IsNullOrEmpty(read) ? null : read.ToLowerInvariant());
+            arguments = new(string.IsNullOrEmpty(goal) ? null : goal, changes, string.IsNullOrEmpty(read) ? null
+                : PartPattern().Match(read = read.ToLowerInvariant()) is { Success: true } match
+                    ? new(match.Groups[1].Value, int.Parse(match.Groups[2].ValueSpan, System.Globalization.CultureInfo.InvariantCulture)) : new(read));
             error = null;
             return true;
         }

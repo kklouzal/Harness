@@ -175,6 +175,7 @@ internal static class TaskLedgerStore
                     (now, was) => (was.Id, Was: was.Title, Now: now.Title!)).Where(line => !string.Equals(line.Was, line.Now, StringComparison.OrdinalIgnoreCase))
                     .Select(line => (line.Id, line.Was)).ToArray() is { Length: > 0 } replaced)
                 note += TaskLedgerTexts.Replaced(replaced);
+            if (!chat && main is null && ledger.Goal.Length == 0 && ledger.Parts.Any(part => part.State == TaskLedger.Open)) note += TaskLedgerTexts.NoGoalYet;
         }
         var words = arguments.Read is { } read ? await WordsAsync(connection, transaction, claim, ledger, main, read, token) : null;
         if (changes)
@@ -197,17 +198,17 @@ internal static class TaskLedgerStore
 
     // The user's exact words for a part, for a message's number, or for the goal.
     private static async Task<string> WordsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim, TaskLedger? ledger,
-        (string Goal, string Status, string? Reason, string? Replaced)? main, string read, CancellationToken token)
+        (string Goal, string Status, string? Reason, string? Replaced)? main, TaskLedgerTool.Reading read, CancellationToken token)
     {
-        if (ledger?.Parts.FirstOrDefault(part => part.Id == read) is { } part)
+        if (ledger?.Parts.FirstOrDefault(part => part.Id == read.Of) is { } part)
             return part.Messages is { } messages && await TaskLedgerMessages.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId,
-                claim.Id, null, messages, token) is { } linked ? linked : TaskLedgerTexts.NoMessage;
-        if (read == "goal" && main is { } goal)
+                claim.Id, read, null, messages, token) is { } linked ? linked : TaskLedgerTexts.NoMessage;
+        if (read.Of == "goal" && main is { } goal)
             return goal.Goal + (goal.Replaced is null ? "" : $"\n\nThe goal before this one:\n{goal.Replaced}");
-        if (TaskLedgerTool.MessageNumber(read) is { } number)
-            return await TaskLedgerMessages.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, number, null, token)
-                ?? throw TaskLedger.Refused($"There is no message {read} of the user here.");
-        throw TaskLedger.Refused($"There is no item \"{read}\" to read." +
+        if (TaskLedgerTool.MessageNumber(read.Of) is { } number)
+            return await TaskLedgerMessages.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, read, number, null, token)
+                ?? throw TaskLedger.Refused($"There is no message {read.Of} of the user here.");
+        throw TaskLedger.Refused($"There is no item \"{read.Of}\" to read." +
             (ledger is not { Parts.Count: > 0 } ? " The ledger is empty." : $" The items are {TaskLedger.Names(ledger.Parts.Select(item => item.Id))}."));
     }
 

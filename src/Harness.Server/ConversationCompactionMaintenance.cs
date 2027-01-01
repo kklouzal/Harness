@@ -439,12 +439,13 @@ internal sealed class ConversationCompactionMaintenance(
                 // A turn that is cut in two keeps its message, which the compaction that removes it lists.
                 var kept = groups.Skip(preparedPrefix.GroupCount).SelectMany(group => group.Messages).Select(message => message.Id).ToHashSet();
                 await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-                // A tenth of a small window, at about four characters a token.
+                // A tenth of a small window, at about four characters a token. A summary that fills its column gives way to a short list.
+                const int column = ProviderCompactionService.MaxConversationSummaryCharacters - 2;
                 if (await TaskLedgerMessages.ListAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversationId, triggerRunId,
                         [.. sourceMessages.Where(message => message.Role == "user" && !kept.Contains(message.Id)).Select(message => message.Id)],
-                        Math.Min(ProviderCompactionService.MaxConversationSummaryCharacters - recentResult.Content.Length - 2,
+                        Math.Min(Math.Max(column - recentResult.Content.Length, TaskLedgerMessages.LeastListCharacters),
                             hasExactMetrics ? (int)Math.Min(contextMaximum * 4L / 10, int.MaxValue) : contextMaximum / 10), cancellationToken) is { } list)
-                    recentResult = recentResult with { Content = $"{recentResult.Content}\n\n{list}" };
+                    recentResult = recentResult with { Content = $"{TextBounds.Truncate(recentResult.Content, column - list.Length)}\n\n{list}" };
             }
 
             // A committed compaction retains lookup receipts, not procedural bodies,
