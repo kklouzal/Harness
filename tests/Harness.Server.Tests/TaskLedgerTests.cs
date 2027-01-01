@@ -389,7 +389,10 @@ public sealed class TaskLedgerTests
     // A refusal names the fields of the form that the agent has.
     [Theory]
     [InlineData("""{"items":[]}""", "ledger has no \"items\"; use parts. To read the user's exact words for an item, use read.", "use goal and parts.")]
-    [InlineData("""{"parts":[{"id":"visa","status":"done"}]}""", "A part has no \"status\"; use id, title, state and message.", "done_when")]    public void ARefusalNamesTheFieldsOfItsForm(string json, string inChat, string asLead)
+    [InlineData("""{"parts":[{"id":"visa","status":"done"}]}""", "A part has no \"status\"; use id, title, state and message.", "done_when")]
+    [InlineData("""{"parts":[{"id":"visa","state":"waiting"}]}""", "The state of visa must be open, done, blocked, dropped or rule. What waits for the user, a later time or an event is blocked.",
+        "The state of visa must be open, done, blocked or dropped; Harness works out the others.")]
+    public void ARefusalNamesTheFieldsOfItsForm(string json, string inChat, string asLead)
     {
         string? Error(HarnessToolDefinition form) => RunWorker.AdmitToolCall(new("call-1", TaskLedgerTool.Name, json), "test", [form]).Error;
         Assert.Contains(inChat, Error(TaskLedgerTool.ChatToolDefinition), StringComparison.Ordinal);

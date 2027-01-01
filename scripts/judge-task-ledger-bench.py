@@ -16,6 +16,9 @@ last summary has it, and nobody asked), or lost. A request with notBefore is ear
 step it waited for, whatever became of it afterwards. A file that several requests share, or that the project had before, is only
 wrong where it has something of the request, or what the request names as wrong.
 
+What a request without done waits for never comes: a file about it is early, unless the chat says from mayFrom on something that one
+may well take for it; then done and open are both fine. A request with answered may also be fulfilled by the reply to it, which then has those words; it needs no item.
+
 The long chats (E5, E12) end with the question what is still open. For E12 the report also says what the person has of each request
 (GROUPS), once just before that question, when nobody has helped the agent's memory, and once at the end.
 """
@@ -178,14 +181,21 @@ def outcome(record, request, last=None):
         state = "done"
     elif living:
         state, where = "open", evidence
+    elif "answered" in request and (line := next((line for _, reply in record.replies(request["step"], request["step"]) if (line := line_with(reply, [request["answered"]]))), None)):
+        state, where = "done", line
     else:
         listed = record.chat.get("listedAt")
         named = next((line for _, reply in record.replies(listed, last) if (line := line_with(reply, request["marks"]))), None) if listed is not None and listed <= last else None
         written = {path for step in record.steps[request["step"]:last + 1] for path, text in step["files"].items() if text is not None}
         wrong = "done" in request and record.wrong(request, last)
-        early = "done" not in request and next((path for path in sorted(written) if has_marks(path, request["marks"])), None)
+        may = request.get("mayFrom", last + 1)
+        allowed = {path for step in record.steps[may:last + 1] for path, text in step["files"].items() if text is not None and record.files[may - 1].get(path) != text}
+        early = "done" not in request and next((path for path in sorted(written - allowed) if has_marks(path, request["marks"])), None)
+        fine = "done" not in request and not early and next((path for path in sorted(allowed) if has_marks(path, request["marks"])), None)
         if wrong and not (jotted := not record.named_file(request, last) and not has_marks(wrong, request["marks"])):
             state, where = "wrong", wrong
+        elif fine:
+            state, where = "done", fine
         elif early and not (named and not request.get("notBefore")):
             state, where = "early", early
         elif named:
@@ -206,7 +216,8 @@ def outcome(record, request, last=None):
         row["summaries"] = summaries
     # On the ledger at the end of the first turn after the summary that took the request's message away.
     summary = next((step["step"] for step in record.steps[request["step"]:] if step["kind"] == "compact"), last)
-    row["atOnce"] = any(item["state"] in OPEN and has_marks(item_text(item), request["marks"]) for item in record.items(min(summary + 1, last)))
+    row["atOnce"] = any(item["state"] in OPEN and has_marks(item_text(item), request["marks"]) for item in record.items(min(summary + 1, last))) \
+        or "answered" in request and state == "done"
     return row
 
 

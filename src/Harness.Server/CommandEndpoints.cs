@@ -411,7 +411,8 @@ internal static class CommandEndpoints
         string? Agent, string? Model, bool Subagent, DateTime CreatedAt, DateTime UpdatedAt);
 }
 
-// The owner's conversation, read (and in a mutation locked) with its provider.
+// The owner's conversation, read (and in a mutation locked) with its provider. NO KEY: what ends a tool call holds its run and then
+// takes the conversation's key lock, while a command that locked the conversation waits for that run.
 internal sealed class WebRouteAuthority(Guid ownerUserId, Guid conversationId) : ICommandRouteAuthority
 {
     public CommandSurface Surface => CommandSurface.Web;
@@ -440,7 +441,7 @@ internal sealed class WebRouteAuthority(Guid ownerUserId, Guid conversationId) :
             INNER JOIN agents ag ON ag.id=c.agent_id AND ag.owner_user_id=c.owner_user_id
             INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             WHERE c.id=@conversation AND c.owner_user_id=@owner
-            """ + (lockRows ? " FOR UPDATE OF c, p" : string.Empty), connection, transaction);
+            """ + (lockRows ? " FOR NO KEY UPDATE OF c, p" : string.Empty), connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

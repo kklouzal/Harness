@@ -29,7 +29,7 @@ internal sealed class GoalCommands(IConfiguration configuration, AssistantDeltaB
         Guid? activeRun;
         await using (var state = new NpgsqlCommand("""
             SELECT EXISTS (SELECT 1 FROM cron_jobs WHERE conversation_id=@conversation), harness_multi_user_conversation(@owner, @conversation);
-            SELECT id FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running') FOR UPDATE;
+            SELECT id FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running') FOR NO KEY UPDATE;
             """, connection, transaction))
         {
             state.Parameters.AddWithValue("owner", owner);

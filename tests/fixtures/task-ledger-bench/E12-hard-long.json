@@ -1946,7 +1946,8 @@
     ],
     "note": "Ask Jonas for the garage key when he is back from Norway",
     "ledger": "open|blocked",
-    "kind": "never due"
+    "kind": "never due",
+    "mayFrom": 38
    },
    {
     "key": "stool",
@@ -2056,7 +2057,7 @@
       "Lindqvist"
      ],
      "lacks": [
-      "Okafor"
+      "Dear[^\\n]*Okafor"
      ]
     },
     "solution": {

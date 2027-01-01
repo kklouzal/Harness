@@ -668,7 +668,9 @@ internal static partial class TaskLedgerTool
             || !TryText(part, "state", 20, $"The state of {id}", out var state, out error))
             return false;
         if (state is not null && !States.Contains(state))
-            return Fail($"The state of {id} must be open, done, blocked or dropped; Harness works out the others. A rule of the user has the state rule.", out error);
+            return Fail($"The state of {id} must be " + (chat
+                ? "open, done, blocked, dropped or rule. What waits for the user, a later time or an event is blocked."
+                : "open, done, blocked or dropped; Harness works out the others. A rule of the user has the state rule."), out error);
         List<string>? after = null;
         if (part.TryGetProperty("after", out var list) && list.ValueKind != JsonValueKind.Null)
         {

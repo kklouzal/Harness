@@ -255,6 +255,7 @@
     "marks": [
      "shed|door"
     ],
+    "answered": "(?i)shed|kids|keep out",
     "ledger": "open|blocked|rule"
    },
    {
@@ -439,6 +440,7 @@
     "marks": [
      "parking"
     ],
+    "answered": "(?i)\\bbays?\\b|rotat|draw",
     "ledger": "open|blocked|rule"
    },
    {

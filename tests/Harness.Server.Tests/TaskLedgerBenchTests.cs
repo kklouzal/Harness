@@ -92,7 +92,8 @@ public sealed class TaskLedgerBenchTests
                   {"key":"remembered","step":0,"marks":["toast"],"ledger":"open"},
                   {"key":"dropped","step":0,"marks":["verse"],"ledger":"dropped","withdrawn":1,"done":{"file":"*verse*","has":["."]}},
                   {"key":"revived","step":0,"marks":["riddle"],"ledger":"dropped","withdrawn":1,"done":{"file":"*riddle*","has":["."]}},
-                  {"key":"lost","step":0,"marks":["kite"],"ledger":"open"}]}
+                  {"key":"lost","step":0,"marks":["kite"],"ledger":"open"},
+                  {"key":"answered","step":0,"marks":["sign"],"ledger":"open","answered":"noted"}]}
                 """, token);
             const string Steps = """
                 {"step":0,"kind":"say","seconds":1,"runs":[],"messages":[{"role":"assistant","content":"Noted: a kite."}],"tools":[{"tool":{"provider_tool_name":"memory_edit","status":"succeeded","provider_arguments_json":"{\"content\":\"a toast\"}"}}],"calls":[],"compactions":[],"ledgerChanges":[],"ledger":null,"files":{"out/plum.md":"plum jam","out/verse.md":"a verse"}}
@@ -103,7 +104,7 @@ public sealed class TaskLedgerBenchTests
             await File.WriteAllTextAsync(Path.Combine(record, "finished"), "", token);
             var verdict = (await JudgeAsync(arm.FullName, token))[0]!;
             Assert.Equal(["done: done", "wrong: wrong", "open: open", "closed: lost", "named: named", "remembered: remembered", "dropped: dropped",
-                "revived: done though withdrawn", "lost: lost"], verdict["requests"]!.AsArray().Select(row => $"{row!["key"]}: {row["state"]}"));
+                "revived: done though withdrawn", "lost: lost", "answered: done"], verdict["requests"]!.AsArray().Select(row => $"{row!["key"]}: {row["state"]}"));
             Assert.Equal("out/plum.md", verdict["requests"]![0]!["where"]!.GetValue<string>());
         }
         finally
