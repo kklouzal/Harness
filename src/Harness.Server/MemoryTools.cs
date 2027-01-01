@@ -797,20 +797,9 @@ internal sealed partial class MemoryStore
         }
     }
 
-    /// <summary>The agent's messages nearest to the query, best first, at most <paramref name="limit"/>.</summary>
-    internal async Task<IReadOnlyList<MemorySearchResult>> SearchAsync(
-        Guid ownerUserId,
-        Guid agentId,
-        string query,
-        int limit,
-        CancellationToken cancellationToken,
-        QueryEmbedding? embedding = null,
-        MessagesInContext? inContext = null) =>
-        Diverse(await CandidatesAsync(ownerUserId, agentId, query, limit, cancellationToken, embedding, inContext), limit, inContext);
-
     /// <summary>
-    /// What <see cref="SearchAsync"/> chooses from, in the same order: every message it reads for <paramref name="limit"/>
-    /// results (<see cref="ReadFor"/>), also repeated texts and more than two of one conversation.
+    /// The agent's messages nearest to the query, best first: every one read for <paramref name="limit"/> results
+    /// (<see cref="ReadFor"/>), also repeated texts and more than two of one conversation, which <see cref="Diverse"/> leaves out.
     /// </summary>
     internal async Task<List<MemorySearchResult>> CandidatesAsync(
         Guid ownerUserId,
@@ -818,11 +807,9 @@ internal sealed partial class MemoryStore
         string query,
         int limit,
         CancellationToken cancellationToken,
-        QueryEmbedding? embedding = null,
+        QueryEmbedding embedding,
         MessagesInContext? inContext = null)
     {
-        embedding ??= await EmbedQueryAsync(ownerUserId, query, cancellationToken);
-
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(SearchSql, ownerDb.Connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
