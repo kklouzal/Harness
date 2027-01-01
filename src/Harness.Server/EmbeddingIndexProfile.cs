@@ -8,6 +8,9 @@ internal static class EmbeddingIndexProfile
 {
     // v2: documents and queries carry EmbeddingTaskFormats' default task prefixes unless the configuration sets its own.
     internal const string PolicyVersion = "exact-native-token-windows-v1;task-formats-v1";
+    // What Harness can index without another vector for what it indexed before. A new version tries the texts that were given
+    // up once more, and remakes nothing. v2: a text too long for ProviderOne's embedding model is split.
+    internal const string AttemptVersion = "attempts-v2";
     // Registry snapshots retain PostgreSQL's canonical configuration::text.
     // Length prefixes make field boundaries unambiguous even with control text.
     // No configuration or credentials are duplicated in durable fingerprint rows.
@@ -16,22 +19,23 @@ internal static class EmbeddingIndexProfile
     //
     // Fingerprint is the embedding-space identity of stored vectors: only what can
     // change a vector. The request timeout cannot, so changing it keeps every vector.
-    // AttemptFingerprint (the space identity's former formula, which includes the
-    // timeout) keys index attempts and their failures instead, so a changed timeout
-    // still retries quarantined work without rebuilding any vector.
-    internal static byte[] Fingerprint(ProviderConfig provider) => Hash(provider, includeTimeout: false);
+    // AttemptFingerprint, which adds the timeout and AttemptVersion, keys index attempts
+    // and their failures instead, so a change of either retries quarantined work without
+    // rebuilding any vector.
+    internal static byte[] Fingerprint(ProviderConfig provider) => Hash(provider, attempt: false);
 
-    internal static byte[] AttemptFingerprint(ProviderConfig provider) => Hash(provider, includeTimeout: true);
+    internal static byte[] AttemptFingerprint(ProviderConfig provider) => Hash(provider, attempt: true);
 
-    private static byte[] Hash(ProviderConfig provider, bool includeTimeout)
+    private static byte[] Hash(ProviderConfig provider, bool attempt)
     {
         string[] fields = [provider.Id.ToString("D"), provider.Type,
             provider.BaseUrl?.OriginalString ?? "", provider.For(ProviderPurpose.Embedding).Model,
             provider.EmbeddingDimensions?.ToString(CultureInfo.InvariantCulture) ?? "",
             // Use for, and the models of the other purposes, cannot change a vector (ProviderUsage): choosing them rebuilds nothing.
             ProviderUsage.WithoutRouting(provider.ConfigurationJson),
-            .. includeTimeout ? [((int)provider.RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture)] : Array.Empty<string>(),
+            .. attempt ? [((int)provider.RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture)] : Array.Empty<string>(),
             PolicyVersion,
+            .. attempt ? [AttemptVersion] : Array.Empty<string>(),
             .. provider.EmbeddingSpaceGeneration > 0
                 ? [provider.EmbeddingSpaceGeneration.ToString(CultureInfo.InvariantCulture)] : Array.Empty<string>()];
         var value = string.Concat(fields.Select(field => Encoding.UTF8.GetByteCount(field)

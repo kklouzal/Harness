@@ -26,6 +26,8 @@ internal sealed partial class OpenAiEmbeddingTransport
         if (provider.Type != ProviderTypes.LlamaCpp || !HasCurrentProfile(provider))
         {
             try { return [await EmbedAsync(provider, input, dimensions, operation.Token)]; }
+            catch (EmbeddingProviderFailure failure) when (failure.SplitAsText)
+            { return await EmbedTextPartsAsync(provider, input, dimensions, failure, operation.Token); }
             catch (EmbeddingProviderFailure failure) when (provider.Type == ProviderTypes.LlamaCpp
                 && failure.ErrorCode == "context_exceeded")
             { nativeLimit = failure.ContextLimit; forceMetadata = true; }
@@ -45,6 +47,14 @@ internal sealed partial class OpenAiEmbeddingTransport
             return (await EmbedBatchAsync(provider, inputs, dimensions, operation.Token))
                 .Select(vector => (IReadOnlyList<float[]>)new[] { vector }).ToArray();
         }
+        catch (EmbeddingProviderFailure failure) when (failure.SplitAsText)
+        {
+            // Each input once more by itself: the ones that fit stay whole, the others say how long they are.
+            var result = new List<IReadOnlyList<float[]>>(inputs.Count);
+            foreach (var input in inputs)
+                result.Add(await EmbedChunksAsync(provider, input, dimensions, operation.Token));
+            return result;
+        }
         catch (EmbeddingProviderFailure failure) when (provider.Type == ProviderTypes.LlamaCpp
             && failure.ErrorCode == "context_exceeded")
         {
@@ -55,6 +65,59 @@ internal sealed partial class OpenAiEmbeddingTransport
             return result;
         }
     }
+
+    // Equal lengths are not equal numbers of tokens: one part more than the count asks for leaves room, and while a part is
+    // still refused the whole text is split into twice as many. No incomplete vectors escape.
+    private async Task<IReadOnlyList<float[]>> EmbedTextPartsAsync(ProviderConfig provider, string input, int dimensions,
+        EmbeddingProviderFailure refusal, CancellationToken token)
+    {
+        var count = refusal is { RequestedTokens: long tokens, ContextLimit: int limit }
+            ? (int)Math.Min(tokens / limit + 2, HarnessProviderLimits.MaxEmbeddingChunks) : 2;
+        while (true)
+        {
+            try
+            {
+                var result = new List<float[]>(count);
+                foreach (var batch in TextParts(input, count).Chunk(BatchSize(dimensions)))
+                    result.AddRange(await SendAsync(provider, batch, dimensions, batch.Length, token));
+                return result;
+            }
+            catch (EmbeddingProviderFailure failure) when (failure.SplitAsText)
+            {
+                // The refusal of the whole text says how long it is; that of a part does not.
+                if (count == HarnessProviderLimits.MaxEmbeddingChunks) throw refusal;
+                count = Math.Min(count * 2, HarnessProviderLimits.MaxEmbeddingChunks);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The whole text in at most <paramref name="count"/> contiguous parts of similar length. A part ends after a line, or
+    /// else a word, that ends in its last eighth, and never inside a surrogate pair. Parts of white space alone are left out.
+    /// </summary>
+    internal static IReadOnlyList<string> TextParts(string text, int count)
+    {
+        var parts = new List<string>(count);
+        for (var (start, left) = (0, count); start < text.Length; left--)
+        {
+            var end = text.Length;
+            if (left > 1 && (text.Length - start) / left is > 0 and var size)
+            {
+                end = start + size;
+                var near = text.AsSpan(end - size / 8, size / 8);
+                var last = near.LastIndexOf('\n');
+                if (last < 0) last = near.LastIndexOfAny(' ', '\t');
+                if (last >= 0) end -= near.Length - last - 1;
+                else if (char.IsLowSurrogate(text[end]) && char.IsHighSurrogate(text[end - 1])) end++;
+            }
+            if (text[start..end] is var part && !string.IsNullOrWhiteSpace(part)) parts.Add(part);
+            start = end;
+        }
+        return parts;
+    }
+
+    // As many vectors as one bounded response holds.
+    private static int BatchSize(int dimensions) => Math.Clamp((MemoryTools.MaxProviderResponseBytes - 8192) / (dimensions * 24), 1, 32);
 
     private bool HasCurrentProfile(ProviderConfig provider)
     {
@@ -151,7 +214,7 @@ internal sealed partial class OpenAiEmbeddingTransport
             try
             {
                 var result = new List<float[]>(windows.Count);
-                var batchSize = Math.Clamp((MemoryTools.MaxProviderResponseBytes - 8192) / (dimensions * 24), 1, 32);
+                var batchSize = BatchSize(dimensions);
                 var batch = new List<int[]>();
                 var batchTokens = 0;
                 foreach (var window in windows)
