@@ -12,13 +12,14 @@ namespace Harness.Server.Tests;
 /// The embedding and reranking server of the opt-in recall measurements (ActiveMemoryCalibrationLiveTests,
 /// MemorySearchLiveTests), chosen by environment: <c>HARNESS_TEST_ACTIVE_MEMORY_EMBEDDING_URL</c>, <c>_RERANKER_URL</c>, and
 /// optionally <c>_EMBEDDING_MODEL</c>, <c>_RERANKER_MODEL</c> and <c>_KEY</c>, a bearer key read from the environment only.
-/// The server may be somebody else's: at most two requests at a time, of at most 32 texts, and none after the third
-/// refusal in a row. With a file, every answer is kept there, so that a repeated run asks for nothing twice.
+/// The server may be somebody else's: at most two requests at a time, of at most 32 texts to embed or 64 to rerank, and none
+/// after the third refusal in a row. With a file, every answer is kept there, so that a repeated run asks for nothing twice.
 /// </summary>
 internal sealed class LiveRecallServer(string embeddingUrl, string rerankerUrl, string? answers = null) : HttpMessageHandler, IHttpClientFactory
 {
     internal const string Variables = "HARNESS_TEST_ACTIVE_MEMORY_EMBEDDING_URL and HARNESS_TEST_ACTIVE_MEMORY_RERANKER_URL";
     internal const int MaximumTexts = 32;
+    internal const int MaximumDocuments = 64;
     private const int MaximumRefusals = 3;
 
     private sealed record Answer(string Key, string? Vector, string? Body, double Milliseconds);
@@ -65,7 +66,7 @@ internal sealed class LiveRecallServer(string embeddingUrl, string rerankerUrl, 
         var model = root.GetProperty("model").GetString()!;
         if (!root.TryGetProperty("input", out var input))
         {
-            Assert.InRange(root.GetProperty("documents").GetArrayLength(), 1, MaximumTexts);
+            Assert.InRange(root.GetProperty("documents").GetArrayLength(), 1, MaximumDocuments);
             if (!_answers.TryGetValue(Key(body), out var reranked))
             {
                 var (scores, milliseconds) = await AskAsync(request.RequestUri!, body, token);

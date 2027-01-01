@@ -320,7 +320,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
         RecallWords words, ISet<string> seenContent)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MemoryTools.MaxLimit);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, ListSize);
         var results = new List<PageHit>(limit);
         var pages = new Dictionary<Guid, (int Index, string Header, bool Complete)>();
         foreach (var candidate in candidates)

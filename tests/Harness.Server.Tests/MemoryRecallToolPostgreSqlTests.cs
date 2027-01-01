@@ -13,16 +13,17 @@ public sealed class MemoryRecallToolPostgreSqlTests
         private readonly PrivatePostgresSchema _schema = new();
         private ProviderConfig _provider = null!;
         internal Services Services = null!;
+        internal Providers Providers = null!;
         internal Guid Owner, Agent, Conversation;
         internal string Cs => _schema.ConnectionString;
 
-        internal static async Task<Scene> CreateAsync()
+        internal static async Task<Scene> CreateAsync(bool reranker = false, ProviderOutageTracker? outages = null)
         {
             var scene = new Scene();
             await scene._schema.InitializeAsync();
             scene.Owner = await scene.OwnerAsync();
-            await ConfigureAsync(scene.Cs, reranker: false);
-            scene.Services = Create(scene.Cs);
+            scene.Providers = await ConfigureAsync(scene.Cs, reranker);
+            scene.Services = Create(scene.Cs, outages);
             scene._provider = (await scene.Services.Registry.GetDefaultEmbeddingAsync(scene.Owner, CancellationToken.None))!;
             scene.Agent = await scene.AgentAsync(scene.Owner);
             scene.Conversation = await scene.ConversationAsync("Now");
@@ -180,7 +181,8 @@ public sealed class MemoryRecallToolPostgreSqlTests
             WHERE page_id=(SELECT id FROM agent_memory_wiki_pages WHERE path='home/shed')
             """);
         strong = Snippets(await scene.SearchAsync(question));
-        foreach (var fuse in new[] { "F7", "F9", "F2" }) Assert.Contains(strong[..4], snippet => snippet.Contains(fuse, StringComparison.Ordinal));
+        // Anywhere among the six: pages that share one word with the question are equal, and their random ids order them.
+        foreach (var fuse in new[] { "F7", "F9", "F2" }) Assert.Contains(strong, snippet => snippet.Contains(fuse, StringComparison.Ordinal));
         var active = (await wiki.Recall.SearchAsync(scene.Owner, scene.Agent, ActiveMemoryText.ContentWords(question),
             await scene.Services.Store.EmbedQueryAsync(scene.Owner, question, CancellationToken.None),
             new(Transcripts: true, ExcludeConversation: scene.Conversation, ExplicitRemembers: false, WholePageFallback: false),
@@ -295,7 +297,7 @@ public sealed class MemoryRecallToolPostgreSqlTests
             Assert.Equal("Harness", Hit(result, "exit code").GetProperty("from").GetString());
             Assert.Equal("user", Hit(result, "glass").GetProperty("from").GetString());
             Assert.Equal("this conversation", Hit(result, "glass").GetProperty("conversation").GetString());
-            Assert.DoesNotContain("4711", result.GetRawText(), StringComparison.Ordinal);
+            Assert.DoesNotContain("native-4711", result.GetRawText(), StringComparison.Ordinal);
         }
     }
 
@@ -439,5 +441,227 @@ public sealed class MemoryRecallToolPostgreSqlTests
         Assert.Equal("forget", (await scene.SearchAsync("garage door code")).GetProperty("requested_changes")[0].GetProperty("action").GetString());
         // memory_list has no query: the newest ones.
         Assert.Equal(2, (await scene.Tool().WaitingAsync(null, [], CancellationToken.None))!.Count);
+    }
+
+    /// <summary>
+    /// Eight pages and eight messages about a pump, more than any list of four holds. The first page has two matching passages:
+    /// a wider search also finds the second one, which the list of four does not show.
+    /// </summary>
+    private static async Task<Scene> PumpsAsync(bool reranker, ProviderOutageTracker? outages = null)
+    {
+        var scene = await Scene.CreateAsync(reranker, outages);
+        var wiki = new MemoryWikiStore(scene.Cs);
+        await wiki.UpsertAsync(scene.Owner, scene.Agent, "home/notes", "Notes",
+            "## Watering\nThe garden pump: a pump for the garden.\n## Winter\nPump off.");
+        foreach (var (title, text) in new[] { ("Heating", "The garden pump heats."), ("Pond", "The garden pond pump."), ("Cellar", "A garden pump downstairs."),
+            ("Car", "The fuel pump was replaced."), ("Boat", "The bilge pump needs a check."), ("Pool", "The pool pump runs at night."), ("Well", "The well pump is deep.") })
+            await wiki.UpsertAsync(scene.Owner, scene.Agent, "home/" + title.ToLowerInvariant(), title, text);
+        await IndexPassagesAsync(scene.Services.Store);
+        foreach (var (title, text) in new[] { ("One", "The garden pump hums."), ("Two", "Is the garden pump on?"), ("Three", "Buy a pump filter for the garden."), ("Four", "That pump was cheap."),
+            ("Five", "A pump for the tent."), ("Six", "The bicycle pump is lost."), ("Seven", "Who took my pump?"), ("Eight", "The pump warranty ends in May.") })
+            await scene.MessageAsync(text, await scene.ConversationAsync(title));
+        return scene;
+    }
+
+    private const string PumpQuery = "garden pump";
+
+    private static Task<string> RawAsync(Scene scene, int limit = 4, CancellationToken token = default) =>
+        scene.Tool().SearchAsync(new(PumpQuery, limit), Guid.NewGuid(), null, token);
+
+    private static IReadOnlyList<double> ScoresOf(IReadOnlyList<string> documents, params string[] best) =>
+        [.. documents.Select(document => Array.FindIndex(best, word => document.Contains(word, StringComparison.Ordinal)) is >= 0 and var place ? 0.9 - place * 0.1 : 0.01)];
+
+    private static string[] Shown(string raw)
+    {
+        using var result = JsonDocument.Parse(raw);
+        return Snippets(result.RootElement);
+    }
+
+    [PostgreSqlFact]
+    public async Task WithARerankerTheBestOfAllThatWasFoundTakeThePlaces()
+    {
+        await using var scene = await PumpsAsync(reranker: false);
+        var today = Shown(await RawAsync(scene));
+        Assert.Equal(4, today.Length);
+        Assert.Equal(0, scene.Services.Reranker.Calls);
+        await scene.ExecuteAsync("UPDATE provider_defaults SET default_reranking_provider_id=@id WHERE owner_user_id IS NULL", ("id", scene.Providers.Reranker));
+
+        (string Query, IReadOnlyList<string> Documents) asked = ("", []);
+        void Score(params string[] best) => scene.Services.Reranker.Reply = (query, documents, _) =>
+        {
+            asked = (query, documents);
+            return Task.FromResult(ScoresOf(documents, best));
+        };
+        Score("deep", "warranty", "tent", "bilge");
+        Assert.Equal(["Page: Well\nThe well pump is deep.", "The pump warranty ends in May.", "A pump for the tent.", "Page: Boat\nThe bilge pump needs a check."],
+            Shown(await RawAsync(scene)));
+        // One request with the query and every hit of both sides, each once and as the model is shown it.
+        Assert.Equal(1, scene.Services.Reranker.Calls);
+        Assert.Equal(PumpQuery, asked.Query);
+        Assert.Equal(16, asked.Documents.Count);
+        Assert.Equal(16, asked.Documents.Distinct(StringComparer.Ordinal).Count());
+        Assert.All(today.Where(snippet => !snippet.StartsWith("Page: Notes", StringComparison.Ordinal)), snippet => Assert.Contains(snippet, asked.Documents));
+
+        // A side with hits keeps its third of the places whatever the scores, and a single place goes to the best of all.
+        Score("warranty", "tent", "bicycle", "Who took");
+        var shown = Shown(await RawAsync(scene));
+        Assert.Equal(["The pump warranty ends in May.", "A pump for the tent.", "The bicycle pump is lost."], shown[..3]);
+        Assert.StartsWith("Page: ", shown[3], StringComparison.Ordinal);
+        Assert.Equal(["The pump warranty ends in May."], Shown(await RawAsync(scene, 1)));
+    }
+
+    [PostgreSqlFact]
+    public async Task WithoutUsableScoresTheListIsTheOneOfASearchWithoutAReranker()
+    {
+        await using var tracker = new ProviderOutageTracker(new ProviderOutageTests.ScriptedProbe(), new ProviderOutageTests.RecordingOutageStore(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ProviderOutageTracker>.Instance);
+        await using var scene = await PumpsAsync(reranker: false, tracker);
+        var (four, six) = (await RawAsync(scene), await RawAsync(scene, MemoryTools.DefaultSearchLimit));
+        // The wider search would show more of the first page: the list must not come from it.
+        var saved = await new MemoryWikiStore(scene.Cs).Recall.SearchAsync(scene.Owner, scene.Agent, ["garden", "pump"],
+            await scene.Services.Store.EmbedQueryAsync(scene.Owner, PumpQuery, CancellationToken.None),
+            new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true), MemoryRecallSearch.ListSize, CancellationToken.None);
+        string Notes(int limit) => MemoryRecallSearch.ToolResults(saved.Candidates, limit, RecallWords.Parse(PumpQuery), new HashSet<string>(StringComparer.Ordinal))
+            .Single(page => page.Snippet.StartsWith("Page: Notes", StringComparison.Ordinal)).Snippet;
+        Assert.NotEqual(Notes(4), Notes(MemoryRecallSearch.ListSize));
+        Assert.Contains(Notes(4), Shown(four));
+
+        await scene.ExecuteAsync("UPDATE provider_defaults SET default_reranking_provider_id=@id WHERE owner_user_id IS NULL", ("id", scene.Providers.Reranker));
+        var reranker = scene.Services.Reranker;
+        async Task SameAsync(int calls)
+        {
+            reranker.Calls = 0;
+            Assert.Equal(four, await RawAsync(scene));
+            Assert.Equal(six, await RawAsync(scene, MemoryTools.DefaultSearchLimit));
+            Assert.Equal(calls, reranker.Calls);
+        }
+        reranker.Failure = new HttpRequestException("down");
+        await SameAsync(2);
+        reranker.Failure = null;
+        reranker.Reply = (_, documents, _) => Task.FromResult<IReadOnlyList<double>>([.. documents.Skip(1).Select(_ => 0.5)]);
+        await SameAsync(2);
+        reranker.Reply = (_, documents, _) => Task.FromResult<IReadOnlyList<double>>([.. documents.Select((_, index) => index == 0 ? double.NaN : 0.5)]);
+        await SameAsync(2);
+        reranker.Reply = async (_, documents, token) =>
+        {
+            await Task.Delay(TimeSpan.FromMinutes(5), token);
+            return ScoresOf(documents, "warranty");
+        };
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await SameAsync(2);
+        Assert.InRange(watch.Elapsed, 2 * MemoryRecallTool.RerankBudget, 2 * MemoryRecallTool.RerankBudget + TimeSpan.FromSeconds(10));
+
+        // Known to be down, or switched off: it is not asked at all.
+        reranker.Reply = (_, documents, _) => Task.FromResult(ScoresOf(documents, "warranty"));
+        Assert.NotEqual(four, await RawAsync(scene));
+        var provider = (await scene.Services.Registry.GetDefaultRerankingAsync(scene.Owner, CancellationToken.None))!;
+        await scene.ExecuteAsync("UPDATE providers SET enabled=FALSE WHERE id=@id", ("id", provider.Id));
+        await SameAsync(0);
+        await scene.ExecuteAsync("UPDATE providers SET enabled=TRUE WHERE id=@id", ("id", provider.Id));
+        await tracker.ReportAsync(provider, scene.Owner, new(ProviderTransientRetry.FailureKind.Connection, null, null), CancellationToken.None);
+        await SameAsync(0);
+    }
+
+    [PostgreSqlFact]
+    public async Task ForARerankerMoreMessagesAreReadThanTheListWithoutItsScoresComesFrom()
+    {
+        await using var scene = await Scene.CreateAsync(reranker: false);
+        // Has both words of the query, but 50 others are a little nearer to it: a search for six results reads 48 messages.
+        const string far = "Garden pump: seal leaked, called Ostler, ordered gasket, twice.";
+        await scene.MessageAsync(far, await scene.ConversationAsync("Far"));
+        for (var index = 0; index < 50; index++) await scene.MessageAsync($"Pump item{index}", await scene.ConversationAsync("Near"));
+        var today = await RawAsync(scene, 6);
+        Assert.DoesNotContain(far, Shown(today));
+
+        await scene.ExecuteAsync("UPDATE provider_defaults SET default_reranking_provider_id=@id WHERE owner_user_id IS NULL", ("id", scene.Providers.Reranker));
+        scene.Services.Reranker.Reply = (_, documents, _) => Task.FromResult(ScoresOf(documents, "gasket"));
+        Assert.Equal(far, Shown(await RawAsync(scene, 6))[0]);
+        scene.Services.Reranker.Failure = new HttpRequestException("down");
+        Assert.Equal(today, await RawAsync(scene, 6));
+
+        // The context holds the texts of all 48: without scores no message is left and the note says so, with them the far one is found.
+        var context = new MessagesInContext(Guid.NewGuid(), [.. Enumerable.Range(0, 50).Select(index =>
+            new HarnessDurableMessage(Guid.NewGuid(), null, null, "user", $"Pump item{index}", DateTime.UtcNow))], []);
+        var result = await scene.SearchAsync(PumpQuery, inContext: context);
+        Assert.Empty(Snippets(result));
+        Assert.Equal(MemoryRecallTool.InContextNote, result.GetProperty("note").GetString());
+        scene.Services.Reranker.Failure = null;
+        result = await scene.SearchAsync(PumpQuery, inContext: context);
+        Assert.Equal([far], Snippets(result));
+        Assert.False(result.TryGetProperty("note", out _));
+    }
+
+    [PostgreSqlFact]
+    public async Task TheRerankerIsOnlyAskedWhenItCanChangeTheListAndACancelledRunEndsItsRequest()
+    {
+        await using var scene = await PumpsAsync(reranker: true);
+        var reranker = scene.Services.Reranker;
+        // Without the query's vector everything goes by words, as it does without a reranker.
+        Assert.NotEmpty(Snippets(await scene.SearchAsync(PumpQuery, 4, embeddings: false)));
+        scene.Services.Embedding.Failure = null;
+        // Another agent has three hits for its six places.
+        var agent = await scene.AgentAsync(scene.Owner);
+        foreach (var text in new[] { "The garden pump of the neighbour squeaks loudly every single morning.", "The garden pump!", "Pump the tyres." })
+            await scene.MessageAsync(text, await scene.ConversationAsync("Other", agent));
+        Assert.Equal(3, Snippets(await scene.SearchAsync(PumpQuery, agent: agent)).Length);
+        Assert.Equal(0, reranker.Calls);
+
+        // Just saved and not indexed: it is in the list although nothing says how near it is, so it stays, stands first and is not sent.
+        const string saved = "The garden pump key hangs by the door.";
+        await scene.MessageAsync("A garden pump.", await scene.ConversationAsync("Other", agent));
+        await new MemoryWikiStore(scene.Cs).UpsertAsync(scene.Owner, agent, "shed", "Shed", "The garden pump and hose.");
+        await IndexPassagesAsync(scene.Services.Store);
+        await new MemoryEditQueue(scene.Cs).EnqueueAsync(scene.Owner, agent, MemoryEditAction.Remember, saved);
+        reranker.Failure = new HttpRequestException("down");
+        Assert.Contains(saved, Snippets(await scene.SearchAsync(PumpQuery, 4, agent: agent)));
+        (reranker.Failure, reranker.Calls) = (null, 0);
+        IReadOnlyList<string> asked = [];
+        reranker.Reply = (_, documents, _) =>
+        {
+            asked = documents;
+            return Task.FromResult(ScoresOf(documents, "tyres", "hose", "neighbour"));
+        };
+        Assert.Equal([saved, "Pump the tyres.", "Page: Shed\nThe garden pump and hose.", "The garden pump of the neighbour squeaks loudly every single morning."],
+            Snippets(await scene.SearchAsync(PumpQuery, 4, agent: agent)));
+        Assert.Equal((1, 5), (reranker.Calls, asked.Count));
+        Assert.DoesNotContain(saved, asked);
+
+        using var run = new CancellationTokenSource();
+        var ended = false;
+        reranker.Reply = async (_, documents, token) =>
+        {
+            await run.CancelAsync();
+            try { await Task.Delay(TimeSpan.FromMinutes(5), token); }
+            finally { ended = token.IsCancellationRequested; }
+            return ScoresOf(documents);
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => RawAsync(scene, 4, run.Token));
+        Assert.True(ended);
+    }
+
+    // PostgreSQL plans each read by its row count, so the two may join their rows in different ways.
+    [PostgreSqlFact]
+    public async Task OfAWiderReadTheNearestAreTheRowsOfASmallerOneInItsOrderAlsoWhereHitsAreEqual()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var conversation = await scene.ConversationAsync("Words");
+        string[] words = ["pump", "garden", "fuse", "lamp", "door"];
+        for (var index = 0; index < 200; index++)
+            await scene.MessageAsync($"{words[index % 5]} {words[index / 5 % 5]}", conversation, at: index % 4 == 0 ? "2026-05-05T12:30:00Z" : "2026-05-04T12:30:00Z");
+        var connection = new NpgsqlConnectionStringBuilder(scene.Cs) { Pooling = false };
+        connection.Options = $"{connection.Options} -c enable_nestloop=off -c enable_hashjoin=off".Trim();
+        var store = scene.Services.Store;
+        foreach (var query in new[] { PumpQuery, "lamp" })
+        {
+            var embedding = await store.EmbedQueryAsync(scene.Owner, query, CancellationToken.None);
+            async Task<List<MemoryStore.MemorySearchResult>> ReadAsync(MemoryStore from, int limit) =>
+                await from.CandidatesAsync(scene.Owner, scene.Agent, query, limit, CancellationToken.None, embedding);
+            foreach (var wide in new[] { await ReadAsync(store, MemoryRecallSearch.ListSize), await ReadAsync(Create(connection.ConnectionString).Store, MemoryRecallSearch.ListSize) })
+            {
+                Assert.Equal(160, wide.Count);
+                foreach (var limit in new[] { 1, 6, MemoryTools.MaxLimit })
+                    Assert.Equal((await ReadAsync(store, limit)).Select(hit => hit.Id), MemoryStore.Nearest(wide, limit).Select(hit => hit.Id));
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ public sealed class UnifiedMemorySearchTests
             Assert.Empty(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "! a _", 1, CancellationToken.None));
             Assert.Empty(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "nonexistent", 1, CancellationToken.None));
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "alpha", 0, CancellationToken.None));
-            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "alpha", MemoryTools.MaxLimit + 1, CancellationToken.None));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "alpha", MemoryRecallSearch.ListSize + 1, CancellationToken.None));
         });
 
     [PostgreSqlFact]

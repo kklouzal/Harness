@@ -771,7 +771,7 @@ try {
       const roles = page.getByRole('region', { name: 'Default providers' })
       const chosen = (label) => roles.getByLabel(label, { exact: true }).locator('option:checked').textContent()
       assert.equal(await chosen('Embeddings (memory search)'), 'Everything server · embed-large')
-      assert.equal(await chosen('Reranking (active memory)'), 'Everything server · score-small')
+      assert.equal(await chosen('Reranking (active memory, memory search)'), 'Everything server · score-small')
     })
     await check('saving an edit reports a purpose the server refuses, and another model behind the same name is explained', async () => {
       const card = railCard(page, 'Everything server')

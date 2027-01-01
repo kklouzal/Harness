@@ -1,10 +1,16 @@
 namespace Harness.Server.Tests;
 
-/// <summary>memory_search's saved-memory results (Wiki passages, unindexed pages and explicit remembers) without an embedding.</summary>
+/// <summary>Each side of memory_search by itself.</summary>
 internal static class MemoryRecallTestSupport
 {
     internal sealed record Recalled(Guid Id, string Content);
 
+    /// <summary>The messages by meaning.</summary>
+    internal static async Task<IReadOnlyList<MemoryStore.MemorySearchResult>> SearchAsync(this MemoryStore store, Guid owner, Guid agent, string query,
+        int limit, CancellationToken token) =>
+        MemoryStore.Diverse(await store.CandidatesAsync(owner, agent, query, limit, token, await store.EmbedQueryAsync(owner, query, token)), limit, null);
+
+    /// <summary>The saved memories (Wiki passages, unindexed pages and explicit remembers) without an embedding.</summary>
     internal static async Task<IReadOnlyList<Recalled>> RecallAsync(string connectionString, Guid owner, Guid agent, string query, int limit,
         CancellationToken token)
     {
