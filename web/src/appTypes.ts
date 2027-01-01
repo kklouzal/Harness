@@ -304,6 +304,9 @@ export type Conversation = {
   lastActivityAt?: string | null
   /** When it was created, from the same reads; absent for a conversation that predates creation times. */
   createdAt?: string | null
+  /** Its place among the chats while they have the person's own order (listOrder.ts); null in a list read otherwise, and absent
+   * in every other answer. */
+  position?: number | null
   /** A multi-user conversation bound to a Cloak channel, which has channel chatter (channelChatter.ts). */
   channelChatter?: boolean
   /** The scheduled job whose conversation it is, from a read by ID: Cron shows it, never Chat. */

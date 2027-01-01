@@ -6,12 +6,13 @@ import {
 } from './conversationDirectory.ts'
 import { conversationIdsPath, conversationPagePath } from './conversationPaths.ts'
 import { listedChats } from './chatSelection.ts'
+import { hasOwnOrder, listPlace } from './listOrder.ts'
 
-type Row = { id: string; title: string; projectId: string | null; parentConversationId?: string | null; cronJobId?: string | null; lastActivityAt?: string | null }
+type Row = { id: string; title: string; projectId: string | null; parentConversationId?: string | null; cronJobId?: string | null; lastActivityAt?: string | null; position?: number | null }
 const at = (minute: number) => new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString()
 const chat = (id: string, minute: number, extra: Partial<Row> = {}): Row => ({ id, title: id, projectId: null, lastActivityAt: at(minute), ...extra })
 
-/** A directory over a server that pages `rows` by activity, with a clock the test moves. */
+/** A directory over a server that pages `rows` by activity, or by `position` once one has it, with a clock the test moves. */
 function setup(rows: Row[], { needed = [] as string[], projects = {} as Record<string, { projectId: string; title: string }> } = {}) {
   const server = new Map(rows.map((row) => [row.id, row]))
   const reads: string[] = []
@@ -19,7 +20,7 @@ function setup(rows: Row[], { needed = [] as string[], projects = {} as Record<s
   let timers: Array<{ id: number; due: number; callback: () => void }> = []
   let nextTimer = 1
   let view!: ConversationDirectoryView<Row>
-  const calls = { deleted: [] as string[], projectsChanged: [] as Array<readonly string[] | null>, projectActivity: [] as string[] }
+  const calls = { deleted: [] as string[], projectsChanged: [] as Array<readonly string[] | null>, projectActivity: [] as string[], projectOrder: [] as string[] }
   const control = { fail: false, hold: null as Promise<void> | null, needed }
   const answer = async <T>(read: string, value: () => T, signal: AbortSignal): Promise<T> => {
     reads.push(read)
@@ -32,10 +33,13 @@ function setup(rows: Row[], { needed = [] as string[], projects = {} as Record<s
   }
   const directory = createConversationDirectory<Row>({
     readPage: (before, limit, signal) => answer(`page ${before ?? 'first'} ${limit}`, () => {
-      const chats = listedChats([...server.values()], null, null)
-      const start = before === null ? 0 : chats.findIndex(({ id }) => id === before) + 1
-      const conversations = chats.slice(start, start + limit)
-      return { conversations, nextCursor: start + limit < chats.length ? conversations.at(-1)!.id : null }
+      const own = hasOwnOrder([...server.values()])
+      const place = (row: Row) => listPlace(row, own) ?? Number.NEGATIVE_INFINITY
+      const chats = listedChats([...server.values()], null, null, own)
+      const [at, below] = before?.split(' ') ?? []
+      const rest = before === null ? chats : chats.filter((row) => place(row) < Number(at) || place(row) === Number(at) && row.id < below!)
+      const conversations = rest.slice(0, limit).map((row) => ({ ...row, position: row.position ?? null }))
+      return { conversations, nextCursor: limit < rest.length ? `${place(conversations.at(-1)!)} ${conversations.at(-1)!.id}` : null }
     }, signal),
     readIds: (ids, signal) => answer(`ids ${ids.join(',')}`, () => ids.flatMap((id) => server.get(id) ?? []), signal),
     needed: () => control.needed,
@@ -44,6 +48,7 @@ function setup(rows: Row[], { needed = [] as string[], projects = {} as Record<s
     deleted: (ids) => { calls.deleted.push(...ids) },
     projectsChanged: (ids) => { calls.projectsChanged.push(ids) },
     projectActivity: (projectId, when, started) => { calls.projectActivity.push(`${projectId} ${when} ${started}`) },
+    projectOrderChanged: (list, placed) => { calls.projectOrder.push(`${list} ${placed ? `${placed.id} ${placed.position}` : 'all'}`) },
     timers: {
       now: () => time,
       set: (callback, milliseconds) => { timers.push({ id: nextTimer, due: time + milliseconds, callback }); return nextTimer++ },
@@ -65,7 +70,7 @@ function setup(rows: Row[], { needed = [] as string[], projects = {} as Record<s
     await settle()
   }
   return { directory, server, reads, calls, control, settle, advance, view: () => view,
-    listed: (open: string | null = null) => listedChats(view.conversations, view.reachesBackTo, open).map(({ id }) => id) }
+    listed: (open: string | null = null) => listedChats(view.conversations, view.reachesBackTo, open, view.ownOrder).map(({ id }) => id) }
 }
 const many = (count: number, first = 0) => Array.from({ length: count }, (_, index) => chat(`chat-${first + index}`, 1_000 - first - index))
 
@@ -77,6 +82,11 @@ test('a conversations-changed event decodes to a change, and anything else to no
   assert.deepEqual(decodeConversationDirectoryChange('{"change":"resync"}'), { change: 'resync' })
   assert.deepEqual(decodeConversationDirectoryChange('{"conversationId":"c","change":"activity","at":"2026-11-11T12:00:00.5+00:00"}'),
     { change: 'activity', conversationId: 'c', at: '2026-11-11T12:00:00.5+00:00' })
+  assert.deepEqual(decodeConversationDirectoryChange('{"change":"moved","list":"chats","itemId":"c","position":1767225600000001}'),
+    { change: 'moved', list: 'chats', itemId: 'c', position: 1767225600000001 })
+  assert.deepEqual(decodeConversationDirectoryChange('{"change":"reordered","list":"p1"}'), { change: 'reordered', list: 'p1' })
+  for (const invalid of ['{"change":"moved","list":"chats","itemId":"c"}', '{"change":"moved","list":"chats","itemId":"c","position":1.5}', '{"change":"moved","itemId":"c","position":1}', '{"change":"reordered"}'])
+    assert.equal(decodeConversationDirectoryChange(invalid), null)
   for (const invalid of [null, 5, '', 'not json', '[]', '{}', '{"change":"renamed","agentId":"a","conversationId":"c"}',
     '{"change":"changed","agentId":"a"}', '{"change":"changed","agentId":"","conversationId":"c"}', `{"change":"resync","pad":"${'x'.repeat(600)}"}`,
     '{"change":"activity","conversationId":"c"}', '{"change":"activity","conversationId":"c","at":"soon"}', '{"change":"activity","at":"2026-11-11T12:00:00Z"}'])
@@ -277,4 +287,82 @@ test('a page that is closed reads nothing more', async () => {
   directory.stop()
   await advance(5_000)
   assert.deepEqual(reads, ['page first 50'])
+})
+
+/** The server writes the whole list out in its order, the highest place first, as the first move does. */
+const writeOut = (server: Map<string, Row>, order: readonly string[]) => order.forEach((id, index) => { server.get(id)!.position = 1_000_000 - index * 1_000 })
+
+test('the first move gives every chat of the list a place; the pages go on in that order', async () => {
+  const { directory, server, reads, settle, view, listed } = setup(many(120))
+  directory.start(); await settle()
+  const order = [...server.keys()].filter((id) => id !== 'chat-0')
+  order.splice(49, 0, 'chat-0')
+  writeOut(server, order)
+  directory.placeChats(new Map(order.map((id) => [id, server.get(id)!.position!])), 'chat-0')
+  // At once, without a read: the row lies below the last loaded one.
+  assert.equal(view().ownOrder, true)
+  assert.deepEqual(listed(), order.slice(0, 50))
+  await settle()
+  // Then where the next page begins is asked for again, by place.
+  assert.deepEqual(reads, ['page first 50', 'page first 100'])
+  await directory.loadOlder()
+  assert.deepEqual(listed(), order)
+  assert.equal(view().reachesBackTo, null)
+})
+
+test('a move that this page made costs no read, also below the last chat of the loaded pages', async () => {
+  const { directory, server, reads, calls, settle, view, listed } = setup(many(120))
+  const order = [...server.keys()]
+  writeOut(server, order)
+  directory.start(); await settle()
+  assert.equal(view().ownOrder, true)
+  directory.placeChats(new Map([['chat-3', 950_500]]), 'chat-3')
+  assert.deepEqual(listed(), [...order.slice(0, 3), ...order.slice(4, 50), 'chat-3'])
+  assert.deepEqual(reads, ['page first 50'])
+  assert.deepEqual(calls.projectsChanged, [])
+})
+
+test('a move elsewhere places the chat here; an order that began or ended elsewhere is read, and the projects are left alone', async () => {
+  const { directory, server, reads, calls, settle, advance, view, listed } = setup(many(3))
+  directory.start(); await settle()
+  // This page missed that the list has an order.
+  writeOut(server, ['chat-2', 'chat-0', 'chat-1'])
+  directory.announce({ change: 'moved', list: 'chats', itemId: 'chat-2', position: 1_000_000 }); await settle()
+  assert.deepEqual([listed(), reads.length], [['chat-2', 'chat-0', 'chat-1'], 2])
+  directory.announce({ change: 'moved', list: 'chats', itemId: 'chat-1', position: 999_500 })
+  assert.deepEqual([listed(), reads.length], [['chat-2', 'chat-1', 'chat-0'], 2])
+  // One that is not loaded here is read by its ID.
+  server.set('far', chat('far', 5, { position: 999_700 }))
+  directory.announce({ change: 'moved', list: 'chats', itemId: 'far', position: 999_700 }); await advance(200)
+  assert.deepEqual([listed(), reads.at(-1)], [['chat-2', 'far', 'chat-1', 'chat-0'], 'ids far'])
+  for (const row of server.values()) delete row.position
+  directory.announce({ change: 'reordered', list: 'chats' }); await settle()
+  assert.deepEqual([view().ownOrder, listed()], [false, ['chat-0', 'chat-1', 'chat-2', 'far']])
+  directory.announce({ change: 'moved', list: 'projects', itemId: 'p1', position: 7 })
+  directory.announce({ change: 'reordered', list: 'p1' })
+  assert.deepEqual(calls.projectOrder, ['projects p1 7', 'p1 all'])
+  assert.deepEqual(calls.projectsChanged, [])
+})
+
+test('a move while a read is out wins over the older place in its answer', async () => {
+  const { directory, server, control, settle, listed } = setup(many(3))
+  writeOut(server, ['chat-0', 'chat-1', 'chat-2'])
+  directory.start(); await settle()
+  let answer!: () => void
+  control.hold = new Promise((resolve) => { answer = resolve })
+  directory.announce({ change: 'resync' }); await settle()
+  directory.announce({ change: 'moved', list: 'chats', itemId: 'chat-2', position: 2_000_000 })
+  directory.placeChats(new Map([['chat-1', 3_000_000]]), 'chat-1')
+  answer(); await settle(); await settle()
+  assert.deepEqual(listed(), ['chat-1', 'chat-2', 'chat-0'])
+})
+
+test('an older page in another order than the shown one is not put below it', async () => {
+  const { directory, server, reads, settle, view, listed } = setup(many(120))
+  directory.start(); await settle()
+  const order = [...server.keys()].reverse()
+  writeOut(server, order)
+  await directory.loadOlder(); await settle()
+  assert.deepEqual([view().ownOrder, listed()], [true, order.slice(0, 100)])
+  assert.equal(reads.at(-1), 'page first 100')
 })

@@ -46,6 +46,8 @@ test('without a place the newest chat is asked for once the list names it, and n
     { id: 'coding', projectId: 'p', lastActivityAt: '2026-01-03T00:00:00Z' }, { id: 'child', projectId: null, parentConversationId: 'newest', lastActivityAt: '2026-01-04T00:00:00Z' },
   ]
   assert.deepEqual(await asked({ conversations }), [...lists, ...openingPaths('newest', {})])
+  // In the person's own order it is the first of the list, as Chat then opens it.
+  assert.deepEqual(await asked({ conversations: conversations.map((row, index) => ({ ...row, position: 10 - index })) }), [...lists, ...openingPaths('older', {})])
 })
 
 test('another account’s place in this tab is not looked at', async () => {

@@ -55,10 +55,11 @@ import {
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
 import { api, ApiError } from './appApi.ts'
-import { conversationSearchPath, decodeConversationSearch, orderConversationsByActivity } from './conversationCreation.ts'
+import { conversationSearchPath, decodeConversationSearch } from './conversationCreation.ts'
 import { healthPollDelay, liveHealth, readyHealth } from './shellStatus.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { conversationKind, listedChats, subagentNavigation } from './chatSelection.ts'
+import { inListOrder } from './listOrder.ts'
 import { conversationIdsPath, conversationPagePath } from './conversationPaths.ts'
 import { decodeAgents, decodeConversationPage } from './workspaceContracts.ts'
 import { earlyReads } from './earlyReads.ts'
@@ -333,6 +334,7 @@ export function App({ session }: { session: AccountSession }) {
     deleted: (conversationIds) => chatRef.current?.conversationsDeletedElsewhere(conversationIds),
     projectsChanged: (projectIds) => chatRef.current?.projectsChangedElsewhere(projectIds),
     projectActivity: (projectId, at, started) => chatRef.current?.projectActivity(projectId, at, started),
+    projectOrderChanged: (list, placed) => chatRef.current?.projectOrderChanged(list, placed),
   }))
   useEffect(() => {
     directory.start()
@@ -884,14 +886,14 @@ export function App({ session }: { session: AccountSession }) {
   const openAgentConversation = useCallback((_agentId: string, conversationId: string) => stableOpenConversation(conversationId), [stableOpenConversation])
 
   // Chat opens once the list and the agents are there: on the linked conversation, else on the one this tab showed last,
-  // else on the newest chat. The latter also stays under a link that leads elsewhere or nowhere.
+  // else on the first chat of the list. The latter also stays under a link that leads elsewhere or nowhere.
   useEffect(() => {
     if (directoryView.status !== 'ready' || loadingAgents || agentsLoadFailed || startupRef.current === null) return
     const startup = settleStartup()!
     const linked = startup.linked === null ? null : directory.find(startup.linked)
     const restored = startup.restored === null ? null : directory.find(startup.restored)
     const first = restored && ['chat', 'coding'].includes(conversationKind(restored)) ? restored
-      : listedChats(directoryView.conversations, directoryView.reachesBackTo, null)[0]
+      : listedChats(directoryView.conversations, directoryView.reachesBackTo, null, directoryView.ownOrder)[0]
     // A saved subagent opens in its parent, which is read first, in the view the tab was left in.
     const child = startup.linked === null && restored?.parentConversationId ? restored.id : null
     if (first && child === null && !(linked && !linked.cronJobId)) selectConversation(first)
@@ -1093,7 +1095,7 @@ export function App({ session }: { session: AccountSession }) {
       ...(selectedAgent && activeView !== 'memory-wiki' ? [{ id: 'action:memory-status', group: 'Actions' as const, label: 'Memory status', detail: selectedAgent.name,
         icon: workspaceViewIcons['memory-wiki'], keywords: 'dreaming upkeep maintenance pending requests',
         run: to('memory-wiki', () => stableOpenMemoryStatus(selectedAgent.id)) }] : []),
-      ...orderConversationsByActivity(conversations.filter((conversation) => ['chat', 'coding'].includes(conversationKind(conversation)))).map((conversation): PaletteDestination => ({
+      ...inListOrder(conversations.filter((conversation) => ['chat', 'coding'].includes(conversationKind(conversation))), false, (conversation) => conversation.id).map((conversation): PaletteDestination => ({
         id: `conversation:${conversation.id}`, group: 'Conversations', label: conversation.title, detail: agents.find((agent) => agent.id === conversation.agentId)?.name ?? '',
         keywords: conversation.projectId ? 'coding' : 'chat', ...(conversation.projectId ? { icon: 'code' as const } : {}),
         run: to('chat', () => stableOpenConversation(conversation.id)),
@@ -1267,6 +1269,7 @@ export function App({ session }: { session: AccountSession }) {
         administrator={administrator}
         openSetup={openSetup}
         attention={attention}
+        restoredConversationId={initialWorkspaceNavigationRef.current?.conversationId ?? null}
         providerPlugins={providerPlugins}
         providers={providers}
         providersLoaded={providersLoaded}

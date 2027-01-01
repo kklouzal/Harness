@@ -47,19 +47,6 @@ export function conversationActivityTime(conversation: { lastActivityAt?: string
   return Number.isFinite(time) ? time : null
 }
 
-/**
- * The rail's order: conversations by when they were last active (their newest turn, else their creation), newest
- * first, so one just created leads. Conversations without any time go last, and equal times are ordered by ID, the
- * highest first, as the server pages them.
- */
-export function orderConversationsByActivity<T extends { id: string; lastActivityAt?: string | null; createdAt?: string | null }>(conversations: readonly T[]): T[] {
-  const time = (conversation: T) => conversationActivityTime(conversation) ?? Number.NEGATIVE_INFINITY
-  return [...conversations].sort((left, right) => {
-    const newer = time(right), older = time(left)
-    return newer !== older ? newer > older ? 1 : -1 : right.id === left.id ? 0 : right.id > left.id ? 1 : -1
-  })
-}
-
 /** One hit of `GET /api/conversations/search`: a conversation of any of the caller's agents whose title, or whose agent's
  * name, matches. */
 export type ConversationSearchHit = { id: string; agentId: string; agentName: string; title: string; projectId: string | null; lastActivityAt: string | null; createdAt: string | null }

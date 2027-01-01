@@ -31,7 +31,11 @@ test('agents decode to exactly the response fields and reject malformed or dupli
 test('a page of conversations covers all agents, or only the requested one', () => {
   const other = { ...conversation, id: 'c2', agentId: 'a2' }
   assert.deepEqual(decodeConversationPage({ conversations: [conversation, other], nextCursor: 'cursor' }),
-    { conversations: [{ ...conversation, channelChatter: false, branchedFrom: null }, { ...other, channelChatter: false, branchedFrom: null }], nextCursor: 'cursor' })
+    { conversations: [{ ...conversation, channelChatter: false, branchedFrom: null, position: null }, { ...other, channelChatter: false, branchedFrom: null, position: null }], nextCursor: 'cursor' })
+  // A chat's place in the person's own order; an answer about one conversation says nothing of it.
+  assert.equal(decodeConversationPage({ conversations: [{ ...conversation, position: 1767225600000001 }], nextCursor: null }).conversations[0]!.position, 1767225600000001)
+  assert.throws(() => decodeConversationPage({ conversations: [{ ...conversation, position: 'first' }], nextCursor: null }), /Conversation list returned an invalid response/)
+  assert.equal('position' in decodeConversation(conversation), false)
   assert.equal(decodeConversationPage({ conversations: [conversation], nextCursor: null }, 'a1').conversations.length, 1)
   for (const invalid of [null, [conversation], { conversations: [conversation] }, { conversations: [conversation], nextCursor: '' }, { conversations: {}, nextCursor: null }])
     assert.throws(() => decodeConversationPage(invalid), /Conversation list returned an invalid response/)

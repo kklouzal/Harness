@@ -65,6 +65,10 @@ import {
 } from './conversationCreation.ts'
 import { awaitManualCompaction, manualCompactionNotice, manualCompactionPath } from './manualCompaction.ts'
 import { chatAfterDelete, listedChats } from './chatSelection.ts'
+import { CHATS_LIST, hasOwnOrder, PROJECTS_LIST, withMoves } from './listOrder.ts'
+import { useOpenProjects } from './projectFolds.ts'
+import { RailDivider } from './RailDivider.tsx'
+import { useListOrder } from './RailOrder.tsx'
 import { stampConversationActivity, type ConversationDirectoryView } from './conversationDirectory.ts'
 import type { ComposerSessionState, QueueEdit } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
@@ -114,6 +118,7 @@ import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { createLinkedReadCancellation } from './readCancellation.ts'
 import type { AttentionView } from './ConversationRail.tsx'
+import { attentionSummary } from './notifications.ts'
 import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
   RuntimeInspector,
@@ -211,7 +216,7 @@ import { liveOrKeptPartial } from './providerWait.ts'
 import { useEscapeStop } from './escapeStop.ts'
 import { useTypeToMessage } from './typeToMessage.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
-import { ChatSetupNotice, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
+import { ChatSetupNotice, CONVERSATION_RAIL_ID, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { NewConversationDialog } from './NewConversationDialog.tsx'
 import type { ChatSetupNeed, ChatSetupTarget } from './chatSetup.ts'
 import { channelConversationNote, useChannelConversations } from './channelConversations.ts'
@@ -272,6 +277,8 @@ export type ChatWorkspaceHandle = {
   projectsChangedElsewhere(projectIds: readonly string[] | null): void
   /** A turn started in a conversation of the project; `started` names it when that was just now. */
   projectActivity(projectId: string, at: string, started: string | null): void
+  /** The order of the projects, or of the conversations of the project with this ID, changed: one row's place, or (null) all. */
+  projectOrderChanged(list: string, placed: { id: string; position: number } | null): void
   /** A turn of the conversation ended, or its question still waits: its project's row is read again. */
   turnEnded(conversationId: string): void
   discardPendingAttachments(conversationId: string): void
@@ -348,6 +355,8 @@ type ChatWorkspaceProps = {
   administrator: boolean
   openSetup: (target: ChatSetupTarget) => void
   attention: AttentionView
+  /** The conversation that this tab showed last, before a reload. */
+  restoredConversationId: string | null
   agentMutations: RequestGuard
   ref?: Ref<ChatWorkspaceHandle>
 }
@@ -376,7 +385,7 @@ type ChatDialog =
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, directory: directoryView, selectedConversationId,
   loadingAgents, loadingConversations, openingConversation, providers, providersLoaded, providerPlugins, contextSettings, contextControlRevision, composerDrafts,
-  queuedTurnsByConversation, composerSession, editingQueuedTurn, agentsLoadFailed, setup, administrator, openSetup, attention, agentMutations, ref,
+  queuedTurnsByConversation, composerSession, editingQueuedTurn, agentsLoadFailed, setup, administrator, openSetup, attention, restoredConversationId, agentMutations, ref,
 }: ChatWorkspaceProps) {
   const {
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
@@ -385,8 +394,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     releaseAgentMutation, agentMutationsRef, selectView, openConversation, openProjectRules, openMemoryStatus,
   } = controls
   const { conversations } = directoryView
-  const shownChats = useMemo(() => listedChats(conversations, directoryView.reachesBackTo, selectedConversationId),
-    [conversations, directoryView.reachesBackTo, selectedConversationId])
+  const codingProjects = useCodingProjects(active)
+  const listOrder = useListOrder(directory, codingProjects)
+  const movedChats = listOrder.moves[CHATS_LIST]
+  const shownChats = useMemo(() => withMoves(listedChats(conversations, directoryView.reachesBackTo, selectedConversationId, directoryView.ownOrder),
+    movedChats, (conversation) => conversation.id), [conversations, directoryView.ownOrder, directoryView.reachesBackTo, movedChats, selectedConversationId])
   // Bindings are an Administrator's (the same role that gets openProjectRules); nobody else has channel conversations.
   const conversationListSignal = useMemo(() => shownChats.map((conversation) => conversation.id).sort().join(','), [shownChats])
   const channelConversations = useChannelConversations(active && openProjectRules !== null && directoryView.status !== 'loading', conversationListSignal, api)
@@ -808,7 +820,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     `${messages.length}:${toolExecutions.length}:${runs.length}:${activeRun?.id ?? ''}`, activeRun !== null)
   const inspection = selectedCoding && codingInspector.open && (codingInspector.tab === 'terminal' || codingInspector.tab === 'runtime')
     ? `${selectedConversationId}:${codingInspector.tab}` : null
-  const codingProjects = useCodingProjects(active)
   // Whether this installation can create branches is asked only by someone who has a project or starts one.
   const execution = useCodingExecution(active && (codingOpen || chatDialog?.kind === 'create-project'
     || codingProjects.projects?.status === 'loaded' && codingProjects.projects.value.length > 0), inspection)
@@ -3661,7 +3672,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   })
   const stableProjectActivity = useStableCallback((projectId: string, at: string, started: string | null) => {
     codingProjects.stampProject(projectId, at)
-    if (started) codingProjects.markWorking(projectId, started)
+    if (started) codingProjects.markWorking(projectId, started, at)
+  })
+  const stableProjectOrderChanged = useStableCallback((list: string, placed: { id: string; position: number } | null) => {
+    const rows = list === PROJECTS_LIST ? codingProjects.projects : codingProjects.conversations[list]
+    if (placed && rows?.status === 'loaded' && hasOwnOrder(rows.value)) codingProjects.placeRows(list, new Map([[placed.id, placed.position]]))
+    else stableProjectsChangedElsewhere(list === PROJECTS_LIST ? [] : [list])
   })
   const stableTurnEnded = useStableCallback((conversationId: string) => {
     // The selected conversation's row follows its live state (ProjectSection.tsx).
@@ -3697,7 +3713,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     focusComposerFor.current = null
     if (!active || selectedConversationId !== created) return
     const focused = document.activeElement
-    if (!focused || focused === document.body || focused.id === 'workspace' || focused.closest('.workspace-pane-switch, .conversation-start, .message-branch'))
+    if (!focused || focused === document.body || focused.id === 'workspace' || focused.closest('.workspace-pane-switch, .rail-new, .message-branch'))
       document.getElementById('message')?.focus()
   }, [active, contentRevision, selectedConversationId])
 
@@ -3713,6 +3729,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     listedCodingConversation: stableListedCodingConversation,
     projectsChangedElsewhere: stableProjectsChangedElsewhere,
     projectActivity: stableProjectActivity,
+    projectOrderChanged: stableProjectOrderChanged,
     turnEnded: stableTurnEnded,
     discardPendingAttachments: stableDiscardPendingAttachments,
     setContextEstimate: (value: null) => setContextEstimate(value),
@@ -3887,11 +3904,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       <ul>{codingNotice.details.map(path => <li key={path}><code>{path}</code></li>)}</ul></details>}
     <div className="coding-notice-actions"><button className="secondary-button" onClick={() => setCodingNotice(null)} type="button">Dismiss</button></div>
   </div> : null, [codingNotice])
-  const [expandedProjects, setExpandedProjects] = useState<ReadonlySet<string>>(() => new Set())
-  const projectSection = useMemo(() => ({ coding: codingProjects, execution, expanded: expandedProjects, newConversation: openNewCodingConversation,
+  const projectIds = useMemo(() => codingProjects.projects?.status === 'loaded' ? codingProjects.projects.value.map(project => project.id) : null, [codingProjects.projects])
+  const openProjects = useOpenProjects({ storage: viewPreferences, projectIds, conversationId: selectedConversationId, projectId: selectedCodingProjectId, restoredConversationId })
+  const projectSection = useMemo(() => ({ coding: codingProjects, execution, newConversation: openNewCodingConversation, open: openProjects,
     openConversation: openCodingConversation, openSettings: openProjectSettings, pressConversation: pressCodingConversation, revealProjectId: revealedProjectId, selected: codingRailSelected,
-    setExpanded: setExpandedProjects,
-  }), [codingProjects, codingRailSelected, execution, expandedProjects, openCodingConversation, openNewCodingConversation, openProjectSettings, pressCodingConversation, revealedProjectId])
+  }), [codingProjects, codingRailSelected, execution, openCodingConversation, openNewCodingConversation, openProjectSettings, openProjects, pressCodingConversation, revealedProjectId])
   const showOlderChats = useCallback(() => { void directory.loadOlder() }, [directory])
   const codingRuntime = useMemo(() => <RuntimeInspectorBody
     cancellingJobId={cancellingExecJobId}
@@ -4051,7 +4068,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         onClick={startNewConversation} type="button">New chat</button>}
       selectionEmpty={!selectedConversation && !loadingConversations && !loadingAgents && !openingConversation}
       view="chat"
-      rail={<ConversationRail
+      rail={<><ConversationRail
         administrator={administrator}
         agents={agents}
         agentsLoadFailed={agentsLoadFailed}
@@ -4069,12 +4086,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         openMemoryStatus={openMemoryStatus}
         openMessageHit={openMessageHit}
         openSetup={openSetup}
+        order={listOrder}
         pressConversation={pressConversation}
         projects={projectSection}
         selectedConversationId={selectedConversationId}
         setup={setup}
         showOlder={showOlderChats}
-      />}
+      />
+      <RailDivider railId={CONVERSATION_RAIL_ID} waiting={attentionSummary(attention.page).label} /></>}
     >
       <WorkspaceContent labelledBy="messages-title">
         <WorkspaceHeader
@@ -4537,6 +4556,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         return (result, summary) => {
           codingProjects.upsertProject(result.project)
           setRevealedProjectId(result.project.id)
+          openProjects.open(result.project.id)
           setCodingNotice(result.worktreeError ? { tone: 'warning', details: result.omittedFiles,
             text: `${summary} Its worktree is not ready: ${result.worktreeError} Harness retries before the next turn.` }
             : { tone: 'success', text: summary, details: result.omittedFiles })

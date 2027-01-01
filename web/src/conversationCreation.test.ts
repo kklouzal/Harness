@@ -33,7 +33,8 @@ test('an untitled conversation is titled by its first message', async () => {
 })
 
 test('the rail lists conversations by when they were last active, newest first, and undated ones last', async () => {
-  const { conversationActivityTime, orderConversationsByActivity } = await import('./conversationCreation.ts')
+  const { conversationActivityTime } = await import('./conversationCreation.ts')
+  const { inListOrder } = await import('./listOrder.ts')
   const list = [
     { id: 'a', title: 'Alpha', lastActivityAt: '2026-11-01T10:00:00Z', createdAt: '2026-10-01T10:00:00Z' },
     { id: 'b', title: 'Beta', lastActivityAt: '2026-11-09T10:00:00Z' },
@@ -48,7 +49,7 @@ test('the rail lists conversations by when they were last active, newest first, 
   ]
   // The new one leads and the undated ones are last. Equal times are ordered by ID, the highest first, as the server
   // pages them: otherwise a row could change places when the next page arrives.
-  assert.deepEqual(orderConversationsByActivity(list).map((item) => item.id), ['f', 'e', 'b', 'g', 'a', 'd', 'c'])
+  assert.deepEqual(inListOrder(list, false, (item) => item.id).map((item) => item.id), ['f', 'e', 'b', 'g', 'a', 'd', 'c'])
   assert.deepEqual(list.map((item) => item.id), ['a', 'b', 'c', 'd', 'e', 'f', 'g'])
   assert.equal(conversationActivityTime(list[0]), Date.parse('2026-11-01T10:00:00Z'))
   assert.equal(conversationActivityTime(list[6]), Date.parse('2026-11-05T10:00:00Z'))

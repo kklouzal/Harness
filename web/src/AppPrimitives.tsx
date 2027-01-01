@@ -329,11 +329,13 @@ function workspaceClassName(base: string, className?: string): string {
 }
 
 export function WorkspaceRail({
+  id,
   labelledBy,
   label,
   className,
   children,
 }: {
+  id?: string
   labelledBy?: string
   label?: string
   className?: string
@@ -347,6 +349,7 @@ export function WorkspaceRail({
         `${workspaceClasses.pane} ${workspaceClasses.rail}`,
         className,
       )}
+      id={id}
     >
       {children}
     </aside>

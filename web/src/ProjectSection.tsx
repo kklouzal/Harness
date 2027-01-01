@@ -1,17 +1,19 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Agent } from './appTypes.ts'
 import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
 import { aheadBehindLabel, branchStatusPresentation, codingReadOnly, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage } from './accountStorage.ts'
 import type { CodingExecution, CodingProjects } from './codingHooks.ts'
-import { orderConversationsByActivity } from './conversationCreation.ts'
 import { Icon } from './icons.tsx'
+import { hasOwnOrder, inListOrder, PROJECTS_LIST, withMoves } from './listOrder.ts'
+import type { OpenProjects } from './projectFolds.ts'
+import { NewButton, OrderFailure, reorderGrip, SortByActivity, type ListOrder } from './RailOrder.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { onMousePress } from './earlyReads.ts'
 import { catchDroppedFocus, focusableByScript, useFocusAfter } from './focusRestore.ts'
 
-/** The projects listed before "All projects": the ones used last. */
+/** The projects listed before "All projects": the ones used last, or the first ones of the person's own order. */
 const RECENT_PROJECTS = 5
 
 export type ProjectSectionProps = {
@@ -32,20 +34,24 @@ export type ProjectSectionProps = {
   pressConversation: (conversationId: string) => void
   openSettings: (project: CodingProject) => void
   newConversation: (project: CodingProject) => void
-  /** A project to expand once (a newly created one). */
+  newProject: () => void
+  /** A project that is listed however many others come first (a newly created one). */
   revealProjectId: string | null
-  /** The projects whose conversations are shown; kept while another view is open. */
-  expanded: ReadonlySet<string>
-  setExpanded: Dispatch<SetStateAction<ReadonlySet<string>>>
+  open: OpenProjects
+  order: ListOrder
 }
+
+const idOfProject = (project: CodingProject) => project.id
+const idOfConversation = (conversation: CodingConversationRow) => conversation.conversationId
 
 /**
  * The conversation list's Projects section: the projects used last, each expandable into its coding conversations with
- * branch, status, mode, working and needs-input state, ahead/behind and pull-request badges. Without a project there is
- * no section; the list's New project button starts one.
+ * branch, status, mode, working and needs-input state, ahead/behind and pull-request badges. The projects, and the
+ * conversations of each, go by latest activity or in the person's own order (listOrder.ts).
  */
 export function ProjectSection({
-  agents, coding, execution, selectedConversationId, selected, openConversation, pressConversation, openSettings, newConversation, revealProjectId, expanded, setExpanded,
+  agents, coding, execution, selectedConversationId, selected, openConversation, pressConversation, openSettings, newConversation, newProject, revealProjectId,
+  open: { expanded, toggle }, order,
 }: ProjectSectionProps) {
   const { projects, conversations, upstreams, storage, reloadProjects, reloadConversations, readUpstream, checkStorage } = coding
   // "Show finished": merged and abandoned conversations can be hidden; the choice is this account's, in this browser.
@@ -54,29 +60,24 @@ export function ProjectSection({
   const [showFinished, setShowFinished] = useState(() => readShowFinished(preferences))
   const chooseShowFinished = (shown: boolean) => { setShowFinished(shown); writeShowFinished(preferences, shown) }
   const selectedProjectId = selected?.snapshot.projectId ?? null
-  const items = useMemo(() => projects?.status === 'loaded' ? orderConversationsByActivity(projects.value) : [], [projects])
+  const ownOrder = projects?.status === 'loaded' && hasOwnOrder(projects.value)
+  const items = useMemo(() => projects?.status !== 'loaded' ? []
+    : withMoves(inListOrder(projects.value, hasOwnOrder(projects.value), idOfProject), order.moves[PROJECTS_LIST], idOfProject), [order.moves, projects])
   const [showAll, setShowAll] = useState(false)
   const focusAfterRead = useFocusAfter(projects?.status === 'loading')
   // The open conversation's project, and one just created, are listed however long ago the others were used.
-  const listedProjects = showAll ? items : items.filter((project, index) => index < RECENT_PROJECTS || project.id === selectedProjectId || project.id === revealProjectId)
-
-  // The selected conversation's project opens with it (restored sessions, notifications), and one just created once.
-  const reveal = useCallback((projectId: string | null) => {
-    if (projectId) setExpanded(current => current.has(projectId) ? current : new Set([...current, projectId]))
-  }, [setExpanded])
-  useLayoutEffect(() => reveal(selectedProjectId), [reveal, selectedProjectId])
-  useLayoutEffect(() => reveal(revealProjectId), [reveal, revealProjectId])
+  const listedProjects = useMemo(() => showAll ? items
+    : items.filter((project, index) => index < RECENT_PROJECTS || project.id === selectedProjectId || project.id === revealProjectId),
+  [items, revealProjectId, selectedProjectId, showAll])
   useEffect(() => {
-    for (const projectId of expanded) {
-      if (!conversations[projectId]) reloadConversations(projectId)
-      if (!upstreams[projectId]) readUpstream(projectId)
+    for (const { id, storageKind } of listedProjects) {
+      if (!expanded.has(id)) continue
+      if (!conversations[id]) reloadConversations(id)
+      if (!upstreams[id]) readUpstream(id)
       // A remote project's share state is read once when it is shown; refusals and polling keep it current.
-      // Only a listed project's kind is known: a local project never gets a storage entry, so an
-      // unlisted one (list loading or failed) would be read again on every re-run of this effect.
-      const listed = items.find(project => project.id === projectId)
-      if (!storage[projectId] && listed && listed.storageKind !== 'local') void checkStorage(projectId)
+      if (!storage[id] && storageKind !== 'local') void checkStorage(id)
     }
-  }, [checkStorage, conversations, expanded, items, readUpstream, reloadConversations, storage, upstreams])
+  }, [checkStorage, conversations, expanded, listedProjects, readUpstream, reloadConversations, storage, upstreams])
   // The project's rows follow the selected conversation's snapshot: its mode, checkpoints and
   // rewinds, and the default branch commit (a fast-forward of main changes every row's counts);
   // and its turns and questions, so the list's working and needs-input state is current when
@@ -93,22 +94,15 @@ export function ProjectSection({
     if (previous?.projectId === selectedProjectId && previous.key !== selectedKey) reloadConversations(selectedProjectId)
   }, [reloadConversations, selectedKey, selectedProjectId])
 
-  const toggle = (projectId: string) => setExpanded(current => {
-    const next = new Set(current)
-    if (!next.delete(projectId)) next.add(projectId)
-    return next
-  })
   const count = items.length
-  if (projects?.status !== 'failed' && count === 0) return null
   return (
     <section aria-labelledby="projects-title" className="rail-section">
       <div className="rail-section-heading">
         <h3 className="context-label" id="projects-title">Projects</h3>
-        {count > 0 && <label className="checkbox-label rail-filter" title="Also list merged and abandoned conversations">
-          <input checked={showFinished} onChange={event => chooseShowFinished(event.target.checked)} type="checkbox" />
-          <span>Show finished</span>
-        </label>}
+        <NewButton dialog icon="code" onClick={newProject} title="Code with an agent in a Git repository: a new one, your files or a clone" what="project" />
+        {ownOrder && <SortByActivity list={PROJECTS_LIST} name="projects" order={order} />}
       </div>
+      <OrderFailure list={PROJECTS_LIST} order={order} />
       {execution.unsupported && count > 0 && <p className="coding-notice compact" role="status">
         {codingReadOnly}
       </p>}
@@ -119,21 +113,25 @@ export function ProjectSection({
           reloadProjects()
         }} type="button">Retry</button>
       </div>}
-      <div aria-label="Projects" role="list">
-        {listedProjects.map(project => {
+      {projects?.status === 'loaded' && count === 0 && <p className="muted">No projects yet.</p>}
+      <div aria-label="Projects" data-reorder-list={PROJECTS_LIST} role="list">
+        {listedProjects.map((project, index) => {
           const open = expanded.has(project.id)
           const list = conversations[project.id]
           const upstream = upstreams[project.id]
-          const listed = list?.status === 'loaded' ? list.value : null
+          const ownConversationOrder = list?.status === 'loaded' && hasOwnOrder(list.value)
+          const listed = list?.status === 'loaded'
+            ? withMoves(inListOrder(list.value, ownConversationOrder, idOfConversation), order.moves[project.id], idOfConversation) : null
           const total = listed?.length ?? project.conversationCount
           const share = project.storageKind === 'local' ? null : storage[project.id] ?? null
           const offline = share?.state === 'offline'
           // The selected conversation is never hidden; the count badge keeps the total.
           const finishedHidden = showFinished ? 0 : (listed ?? []).filter(conversation =>
             conversation.conversationId !== selectedConversationId && isFinishedConversation(conversation.status, conversation.pullRequest)).length
-          return <section aria-labelledby={`project-${project.id}`} className="project-group" data-open={open || undefined} key={project.id} onClick={catchDroppedFocus} role="listitem">
+          return <section aria-labelledby={`project-${project.id}`} className="project-group" data-open={open || undefined}
+            data-reorder-extra={!showAll && index >= RECENT_PROJECTS ? '' : undefined} data-reorder-id={project.id} key={project.id} onClick={catchDroppedFocus} role="listitem">
             <div className="project-row">
-              <button aria-controls={open ? `project-${project.id}-conversations` : undefined} aria-expanded={open} className="project-toggle"
+              <button {...reorderGrip} aria-controls={open ? `project-${project.id}-conversations` : undefined} aria-expanded={open} className="project-toggle"
                 id={`project-${project.id}`} onClick={() => toggle(project.id)} type="button">
                 <Icon className="project-chevron" name="chevronRight" />
                 <span className="project-copy">
@@ -153,7 +151,7 @@ export function ProjectSection({
               <button aria-haspopup="dialog" aria-label={`Settings for ${project.name}`} className="icon-button project-settings-button"
                 onClick={() => openSettings(project)} title="Project settings" type="button"><Icon name="sliders" /></button>
             </div>
-            {open && <div className="project-conversations" id={`project-${project.id}-conversations`}>
+            {open && <div className="project-conversations" data-reorder-list={project.id} id={`project-${project.id}-conversations`}>
               {list?.status === 'loading' && <p className="muted" role="status">Loading conversations…</p>}
               {list?.status === 'failed' && <div className="rail-error" role="alert">
                 <p>{list.error}</p>
@@ -164,11 +162,15 @@ export function ProjectSection({
                 <button className="link-button" disabled={share.checking} onClick={() => void checkStorage(project.id, true)} type="button">
                   {share.checking ? 'Checking…' : 'Check now'}</button></p>}
               {listed?.length === 0 && <p className="muted project-empty">No conversations yet. Each one starts its own branch from {project.defaultBranch}.</p>}
-              {!execution.unsupported && !execution.checking && <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready' || offline}
-                onClick={() => newConversation(project)} title={offline ? 'A new conversation needs the project’s share, which is offline.' : undefined}
-                type="button">
-                <Icon name="plus" /><span>New conversation</span>
-              </button>}
+              <div className="project-actions">
+                {!execution.unsupported && !execution.checking && <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready' || offline}
+                  onClick={() => newConversation(project)} title={offline ? 'A new conversation needs the project’s share, which is offline.' : undefined}
+                  type="button">
+                  <Icon name="plus" /><span>New conversation</span>
+                </button>}
+                {ownConversationOrder && <SortByActivity list={project.id} name={`conversations of ${project.name}`} order={order} />}
+              </div>
+              <OrderFailure list={project.id} order={order} />
               {listed?.filter(conversation => showFinished || conversation.conversationId === selectedConversationId
                 || !isFinishedConversation(conversation.status, conversation.pullRequest)).map(conversation => <CodingConversationRow
                 agentName={agents.find(agent => agent.id === conversation.agentId)?.name ?? null}
@@ -186,8 +188,14 @@ export function ProjectSection({
           </section>
         })}
       </div>
-      {(showAll ? count > RECENT_PROJECTS : listedProjects.length < count) && <button aria-expanded={showAll} className="link-button rail-more"
-        onClick={() => setShowAll(!showAll)} type="button">{showAll ? 'Show recent projects only' : `All projects (${count})`}</button>}
+      {count > 0 && <div className="rail-section-footer">
+        {(showAll ? count > RECENT_PROJECTS : listedProjects.length < count) && <button aria-expanded={showAll} className="link-button rail-more"
+          onClick={() => setShowAll(!showAll)} type="button">{!showAll ? `All projects (${count})` : ownOrder ? 'Show fewer projects' : 'Show recent projects only'}</button>}
+        <label className="checkbox-label rail-filter" title="Also list merged and abandoned conversations">
+          <input checked={showFinished} onChange={event => chooseShowFinished(event.target.checked)} type="checkbox" />
+          <span>Show finished</span>
+        </label>
+      </div>}
     </section>
   )
 }
@@ -220,7 +228,7 @@ function CodingConversationRow({ conversation, agentName, base, selected, live, 
   const needsInput = live ? live.needsInput : conversation.needsInput
   const worktree = live ? { state: live.snapshot.worktreeState, error: live.snapshot.worktreeError } : conversation.worktree
   return (
-    <button aria-current={selected ? 'true' : undefined} className={`${workspaceClasses.row} coding-row`} onClick={open} onPointerDown={onMousePress(press)} type="button">
+    <button {...reorderGrip} aria-current={selected ? 'true' : undefined} className={`${workspaceClasses.row} coding-row`} data-reorder-id={conversation.conversationId} onClick={open} onPointerDown={onMousePress(press)} type="button">
       <strong>{conversation.title ?? 'Untitled conversation'}</strong>
       <small className="coding-row-branch"><code>{conversation.branchName}</code>{agentName && <span>· {agentName}</span>}</small>
       <span className="coding-row-badges">

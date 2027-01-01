@@ -2,13 +2,14 @@ import { listedChats, type ListedConversation } from './chatSelection.ts'
 import { conversationIdsPath, conversationPagePath, CONVERSATION_PAGE } from './conversationPaths.ts'
 import { beginConversationReads, earlyReads } from './earlyReads.ts'
 import { isRecord } from './jsonValues.ts'
+import { hasOwnOrder } from './listOrder.ts'
 import { viewFromRouteHash } from './viewRoute.ts'
 import { readWorkspaceNavigation, WORKSPACE_NAVIGATION_KEY, type WorkspaceNavigation } from './workspaceNavigation.ts'
 
 /**
  * Asks for what the application reads first as soon as the session is known, beside the workspace's own answer and while
  * the application's code may still be loading: the agents, the conversation list and, when Chat is what opens, the
- * conversation it opens with (App: the linked one, else the one this tab showed last, else the newest chat). The
+ * conversation it opens with (App: the linked one, else the one this tab showed last, else the first chat of the list). The
  * application takes each answer with its own read (earlyReads.ts); one that it does not ask for shows nothing.
  */
 export function beginStartupReads(userId: string, page: { location: Pick<Location, 'search' | 'hash'>; sessionStorage: Storage }): void {
@@ -21,9 +22,9 @@ export function beginStartupReads(userId: string, page: { location: Pick<Locatio
   if (!linked && (viewFromRouteHash(page.location.hash) ?? navigation?.view ?? 'chat') !== 'chat') return
   if (opened) beginConversationReads(opened)
   else list?.then((value) => {
-    const newest = isRecord(value) && Array.isArray(value.conversations)
-      ? listedChats(value.conversations as ListedConversation[], null, null)[0] : undefined
-    if (newest) beginConversationReads(newest.id)
+    const chats = isRecord(value) && Array.isArray(value.conversations) ? value.conversations as ListedConversation[] : []
+    const first = listedChats(chats, null, null, hasOwnOrder(chats))[0]
+    if (first) beginConversationReads(first.id)
   }).catch(() => undefined)
 }
 

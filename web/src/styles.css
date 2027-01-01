@@ -1797,14 +1797,37 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .tool-result-summary p { margin: 0 0 var(--space-1); }
 .tool-result-summary ul { margin: 0 0 var(--space-2); padding-left: 1.25rem; }
 .tool-result-summary li { overflow-wrap: anywhere; }
-/* The conversation list (ConversationRail.tsx): the two ways to start, then its sections in one scrolling list. */
-.conversation-start { display: flex; flex: none; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-2) var(--space-3) 0; }
+/* The conversation list (ConversationRail.tsx): the search box, then its sections in one scrolling list. */
 .rail-section { padding-bottom: var(--space-2); }
 .rail-section + .rail-section { border-top: 1px solid var(--color-divider); }
 .rail-section > .muted { margin: 0; padding: var(--space-2) var(--space-4); font-size: var(--text-sm); }
 .rail-section > .coding-notice { margin: 0 var(--space-3) var(--space-2); }
-.rail-section-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.rail-section-heading > .context-label { flex: none; padding-right: 0; }
+/* The section's name, New directly beside it, and at the far end the way back to the order by activity. */
+.rail-section-heading { display: flex; align-items: center; gap: var(--space-2); min-height: 2.25rem; padding: var(--space-1) var(--space-3) 0 var(--space-4); }
+.rail-section-heading > .context-label { flex: none; padding: 0; }
+.rail-new { display: inline-flex; flex: none; align-items: center; gap: 0.25rem; min-height: 1.625rem; padding: 0 var(--space-2); border-color: var(--color-border-interactive); color: var(--color-accent-soft); background: var(--color-accent-tint); font-size: var(--text-xs); white-space: nowrap; }
+.rail-new:hover:not(:disabled) { background: var(--color-surface-selected); border-color: var(--color-accent-border); }
+.rail-new svg { width: 0.875rem; height: 0.875rem; }
+.rail-sort { flex: none; min-width: 1.75rem; min-height: 1.625rem; margin-left: auto; padding: 0 0.375rem; border-color: transparent; color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-xs); }
+.rail-sort:hover:not(:disabled) { border-color: var(--color-border); color: var(--color-text); background: var(--color-surface-hover); }
+.rail-sort svg { width: 1rem; height: 1rem; }
+/* The question takes the whole end of the row, New's place included where it is narrow. */
+.confirm-action[data-armed]:has(> .rail-sort) { margin-left: auto; gap: var(--space-1); }
+.rail-section-heading:has(.confirm-action[data-armed]) > .rail-new { display: none; }
+:is(.rail-section-heading, .project-actions):has(.confirm-action[data-armed]) { flex-wrap: wrap; }
+.confirm-action[data-armed]:has(> .rail-sort) + .visually-hidden { position: static; width: 100%; height: auto; clip-path: none; color: var(--color-muted-strong); font-size: var(--text-xs); white-space: normal; }
+@media (max-width: 720px), (pointer: coarse) {
+  .rail-section-heading { min-height: 2.75rem; }
+  .rail-new { min-height: 2.5rem; padding-inline: var(--space-3); font-size: var(--text-sm); }
+  .rail-sort { min-width: 2.5rem; min-height: 2.5rem; }
+}
+.rail-order-failure { margin: 0; padding: var(--space-1) var(--space-4) var(--space-2); color: var(--color-danger); font-size: var(--text-xs); }
+/* Moving a row (listReorder.ts): its picture follows the pointer, a line shows where it goes, and it stays pale where it is. */
+[data-reorder-grip] { -webkit-touch-callout: none; user-select: none; }
+.workspace-row[data-reordering], .project-group[data-reordering] { opacity: 0.4; }
+.workspace-list > .reorder-picture { position: fixed; z-index: var(--z-popover); margin: 0; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); background: var(--color-popover); box-shadow: var(--shadow-popover); pointer-events: none; }
+.workspace-list > .reorder-line { position: fixed; z-index: var(--z-popover); height: 2px; margin-top: -1px; border-radius: 1px; background: var(--color-accent-strong); pointer-events: none; }
+:root[data-reordering] * { cursor: grabbing !important; user-select: none; }
 .rail-more { justify-content: flex-start; min-height: 2rem; margin: 0 var(--space-3); padding: 0 var(--space-1); font-size: var(--text-xs); }
 .conversation-row { grid-template-columns: auto minmax(0, 1fr); }
 .conversation-row > .icon { color: var(--color-muted); font-size: 1rem; }
@@ -1813,10 +1836,6 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .conversation-row-badges { display: flex; flex-wrap: wrap; grid-column: 2; gap: 0.25rem 0.375rem; }
 .workspace-rail:has(.conversation-controls[open], .conversation-search [role="group"]) { overflow-y: auto; }
 .workspace-rail:has(.conversation-controls[open], .conversation-search [role="group"]) > .workspace-list { min-height: 4rem; }
-.rail-new-conversation { border-color: var(--color-border-interactive); color: var(--color-accent-soft); background: var(--color-accent-tint); display: flex; flex: 1 1 auto; align-items: center; justify-content: center; gap: 0.3125rem; min-width: 0; min-height: 2.25rem; padding: var(--space-1); font-size: var(--text-xs); white-space: nowrap; }
-.rail-new-conversation:hover:not(:disabled) { background: var(--color-surface-selected); border-color: var(--color-accent-border); }
-.rail-new-conversation svg { width: 0.875rem; height: 0.875rem; }
-@media (max-width: 720px) { .rail-new-conversation { min-height: 2.75rem; font-size: var(--text-sm); } }
 /* The key beside a Stop, for a page used with a keyboard and wide enough that the header's controls keep their room. */
 .stop-key { display: none; margin-left: 0.375rem; padding: 0.0625rem 0.3rem; border: 1px solid currentColor; border-radius: 0.25rem; font-size: var(--text-2xs); font-weight: 500; line-height: 1.3; opacity: 0.75; }
 @media (hover: hover) and (pointer: fine) and (min-width: 721px) { .stop-key { display: inline-block; } }
@@ -2589,8 +2608,11 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .coding-row-branch code { color: var(--color-muted-strong); font-size: 0.65rem; }
 .coding-row-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 0.25rem 0.375rem; margin-top: 0.125rem; }
 .project-new-conversation { justify-content: flex-start; min-height: var(--control-height-sm); margin: 0.125rem 0 0 0.375rem; padding: 0 var(--space-2); border-color: transparent; color: var(--color-accent-soft); background: transparent; box-shadow: none; font-size: var(--text-xs); }
-/* The heading's text is not centred in its padding: this centres the filter on that text. */
-.rail-filter { align-items: center; gap: 0.375rem; min-width: 0; margin: 0 var(--space-3) 0 0; padding-top: var(--space-2); color: var(--color-muted-strong); font-size: var(--text-2xs); }
+.project-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); padding-right: 0.375rem; }
+.project-actions:empty { display: none; }
+/* Below the projects: the others, and which of their conversations are listed. */
+.rail-section-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; min-height: 2rem; padding-right: var(--space-4); }
+.rail-filter { align-items: center; gap: 0.375rem; min-width: 0; margin: 0 0 0 auto; color: var(--color-muted-strong); font-size: var(--text-2xs); }
 .rail-filter input { margin: 0; }
 .project-finished-hidden { justify-content: flex-start; min-height: var(--control-height-sm); margin: 0.125rem 0 0 0.375rem; padding: 0 var(--space-2); border-color: transparent; color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-xs); text-decoration: underline dotted; text-underline-offset: 0.2em; }
 .project-finished-hidden:hover:not(:disabled) { border-color: var(--color-border); color: var(--color-text); background: var(--color-surface-hover); }
@@ -3232,8 +3254,46 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .message-form .attach-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 
+/* Chat's list has the width that the person gave it (RailDivider.tsx sets --rail-chosen), between its narrowest and what the
+   conversation and an open panel leave: --rail-room is their part. A narrower window or a panel takes from it, not from them. */
+.rail-divider, .rail-divider-measure { display: none; }
+@media (min-width: 721px) {
+  .workspace-frame[data-view="chat"] {
+    --rail-least: 13rem;
+    --rail-usual: clamp(15rem, 19vw, 18.5rem);
+    --rail-room: 24rem;
+    --rail-most: max(var(--rail-least), min(36rem, 100% - var(--rail-room)));
+    --rail-width: clamp(var(--rail-least), var(--rail-chosen, var(--rail-usual)), var(--rail-most));
+    position: relative;
+  }
+  .workspace-frame[data-view="chat"]:has(> .jobs-inspector) { --rail-room: 26.75rem; }
+  .workspace-frame[data-view="chat"]:has(> .jobs-inspector.open) { --rail-room: calc(20rem + clamp(19rem, 28vw, 26rem)); }
+  .workspace-frame[data-view="chat"]:has(> .coding-inspector.open) { --rail-room: calc(22rem + clamp(22rem, 34vw, 40rem)); }
+  /* Shut: only the handle is left of it. It keeps a width, so that it opens again as it was, scrolled to the same row. */
+  .workspace-frame[data-view="chat"][data-rail="shut"] { --rail-width: 0.875rem; }
+  [data-rail="shut"] > .workspace-rail { visibility: hidden; width: var(--rail-least); }
+  .rail-divider-measure { display: block; position: absolute; left: 0; width: var(--rail-most); min-width: var(--rail-least); height: 0; visibility: hidden; }
+  /* Beside the list's scrollbar, not over it. */
+  .rail-divider { display: flex; align-items: center; justify-content: center; position: absolute; inset-block: 0; left: -2px; z-index: calc(var(--z-header) + 1); width: 0.5625rem; grid-column: 2; color: var(--color-muted-strong); cursor: col-resize; touch-action: none; }
+  .workspace-frame:has(> .workspace-notices) > .rail-divider { grid-row: 2; }
+  .rail-divider::before { content: ""; position: absolute; inset-block: 0; left: 0; width: 3px; background: var(--color-accent-strong); opacity: 0; transition: opacity var(--duration) var(--ease); }
+  .rail-divider::after { content: ""; position: absolute; top: calc(50% - 1rem); left: 0; width: 3px; height: 2rem; border-radius: 2px; background: var(--color-border-strong); }
+  :is(.rail-divider:hover, .rail-divider:focus-visible, :root[data-rail-dragging] .rail-divider)::before { opacity: 1; }
+  .rail-divider:focus-visible { outline: none; }
+  :root[data-rail-dragging] * { cursor: col-resize !important; user-select: none; }
+  [data-rail="shut"] > .rail-divider { grid-column: 1 / 2; left: 0; width: 100%; border-right: 1px solid var(--color-border); background: var(--color-surface); cursor: pointer; }
+  [data-rail="shut"] > .rail-divider::after { display: none; }
+  [data-rail="shut"] > .rail-divider:is(:hover, :focus-visible) { color: var(--color-text); background: var(--color-surface-hover); }
+  .rail-divider > .icon { flex: none; width: 0.875rem; height: 0.875rem; }
+  .rail-divider-waiting { position: absolute; top: calc(50% - 1.5rem); left: calc(50% - 0.25rem); width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--color-warning); }
+}
+@media (min-width: 721px) and (pointer: coarse) {
+  .rail-divider { width: 1.25rem; }
+  .workspace-frame[data-view="chat"][data-rail="shut"] { --rail-width: 1.25rem; }
+}
 @media (max-width: 1100px) and (min-width: 721px) {
   .workspace-frame { --rail-width: clamp(13rem, 24vw, 16rem); }
+  .workspace-frame[data-view="chat"] { --rail-usual: clamp(13rem, 24vw, 16rem); }
   .cron-provider-controls { grid-template-columns: minmax(0, 1fr); }
   .provider-form-grid, .provider-detail-grid, .language-pack-facts, .provider-roles-list { grid-template-columns: minmax(0, 1fr); }
 }
@@ -3254,6 +3314,8 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .skill-library-list > li { grid-template-columns: minmax(0, 1fr); }
   .skill-library-list > li > .workspace-toolbar { grid-column: 1; grid-row: auto; justify-content: flex-start; margin-top: var(--space-2); }
   .skill-library-pages { justify-content: space-between; }
+  .workspace-frame[data-view="chat"]:is(:has(> .jobs-inspector), :has(> .coding-inspector.open)) { --rail-room: 22rem; }
+  .workspace-frame[data-view="chat"]:has(> .jobs-inspector:not(.coding-inspector.open)) > .rail-divider { grid-row: 1; }
   /* An open coding inspector takes the conversation's place; its back control returns. */
   [data-view="chat"]:has(> .coding-inspector.open) { grid-template-columns: var(--rail-width) minmax(0, 1fr); }
   [data-view="chat"]:has(> .coding-inspector.open) > .workspace-content { display: none; }
@@ -3926,7 +3988,6 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   [data-view="chat"] .workspace-content { overflow-y: auto; }
   [data-view="chat"] .message-form > .queue-status { max-height: 3.5rem; overflow-y: auto; }
   /* Leave room for conversation rows and the answer on a landscape tablet. */
-  [data-view="chat"] .workspace-rail:has(.conversation-start) > .workspace-header { min-height: 0; padding-block: var(--space-1); flex-wrap: nowrap; }
   [data-view="chat"] .message-form:not([data-composing]) textarea { field-sizing: fixed; min-height: 2rem; max-height: 2rem; overflow-y: auto; }
   [data-view="chat"] .message-form:has(.context-toggle) .queue-status:not(:has(.cache-status, .provider-metrics-status)) { padding-block: 0.125rem; }
 }

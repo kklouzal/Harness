@@ -30,6 +30,10 @@ test('Chats lists the chats of the loaded pages, newest activity first', () => {
   assert.deepEqual(listedChats(held, Date.parse(at(5)), 'coding').map(({ id }) => id), ['newest', 'edge'])
   assert.equal(withinLoadedPages(held[6], Date.parse(at(5))), false)
   assert.equal(withinLoadedPages(held[6], Number.NEGATIVE_INFINITY), true, 'the pages have reached the chats without a time')
+  // In the person's own order the pages reach back to a place in it, whenever the chats were active.
+  const placed = held.map((row, index) => ({ ...row, position: index + 1 }))
+  assert.deepEqual(listedChats(placed, 2, null, true).map(({ id }) => id), ['undated', 'edge', 'newest'])
+  assert.deepEqual(listedChats(placed, 2, 'older', true).map(({ id }) => id), ['undated', 'edge', 'newest', 'older'])
 })
 
 test('a subagent opens inside its parent, and not without it', () => {
