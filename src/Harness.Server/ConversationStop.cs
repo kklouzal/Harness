@@ -45,6 +45,8 @@ internal static class ConversationStop
             ADD COLUMN IF NOT EXISTS stopped_at timestamptz,
             ADD COLUMN IF NOT EXISTS resumed_run_id uuid;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS team_goes_on boolean NOT NULL DEFAULT FALSE;
+        -- Few scopes are quiet: without this the query for due wakes reads every scope for each wake.
+        CREATE INDEX IF NOT EXISTS execution_scopes_stopped_idx ON execution_scopes (id) WHERE stopped_at IS NOT NULL;
 
         CREATE OR REPLACE FUNCTION harness_end_team_with_scope() RETURNS trigger LANGUAGE plpgsql AS $body$
         BEGIN
