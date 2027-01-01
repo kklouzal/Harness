@@ -3301,7 +3301,7 @@ internal sealed class RunWorker(
                     ? new ParsedToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), null, null, null, null, null, null, Mcp: mcp)
                     : new ParsedToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), null, null, null, null, null, null,
                         ArgumentError: mcpError)
-                : ParseKnownToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), providerLabel)
+                : ParseKnownToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), providerLabel, tool)
             : null;
         var error = arguments.Error
             ?? (parsed!.ArgumentError is { } parserError
@@ -3345,21 +3345,23 @@ internal sealed class RunWorker(
     // tool's own strict parser sees exactly what it always did (companion specification 17.1).
     private static ParsedToolCall ParseKnownToolCall(
         ToolCall call,
-        string providerLabel)
+        string providerLabel,
+        HarnessToolDefinition tool)
     {
         if (NodeTools.DeviceOnly.Contains(call.Name))
             return new(call, null, null, null, null, null, null, Node: NodeArguments.None);
-        if (!NodeTools.NodeCapable.Contains(call.Name)) return ParseHarnessToolCall(call, providerLabel);
+        if (!NodeTools.NodeCapable.Contains(call.Name)) return ParseHarnessToolCall(call, providerLabel, tool);
         if (!NodeTools.TrySplit(call.ArgumentsJson, call.Name is ExecTool.Name or ExecInteractiveTool.Name,
                 out var remaining, out var node, out var nodeError))
             return new(call, null, null, null, null, null, null, ArgumentError: nodeError);
-        var parsed = ParseHarnessToolCall(call with { ArgumentsJson = remaining }, providerLabel);
+        var parsed = ParseHarnessToolCall(call with { ArgumentsJson = remaining }, providerLabel, tool);
         return parsed with { Call = call, Node = node };
     }
 
     private static ParsedToolCall ParseHarnessToolCall(
         ToolCall call,
-        string providerLabel)
+        string providerLabel,
+        HarnessToolDefinition tool)
     {
         if (call.Name == ExecTool.Name)
         {
@@ -3633,7 +3635,7 @@ internal sealed class RunWorker(
         }
         if (call.Name == TaskLedgerTool.Name)
         {
-            return TaskLedgerTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+            return TaskLedgerTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error, chat: tool == TaskLedgerTool.ChatToolDefinition)
                 ? new ParsedToolCall(call, null, null, null, null, null, null, Ledger: arguments)
                 : Malformed(error);
         }
@@ -5936,34 +5938,20 @@ internal sealed class RunWorker(
             var useSystemRole = await runtimeContextStatusService!.IsSupportedAsync(
                 provider, providerRuntimeSystemMessage!, cancellationToken);
             if ((counted ?? bounds!.Estimate(messages)) is not { } promptTokens) return false;
-            var status = await runtimeContextStatusService.CreateAsync(
-                statusSink!.OwnerUserId, promptTokens, contextMaximum, cancellationToken,
+            var composed = await statusSink!.ComposeAsync(await runtimeContextStatusService.CreateAsync(
+                statusSink.OwnerUserId, promptTokens, contextMaximum, cancellationToken,
                 providerRuntimeSystemMessage!.RuntimeSystemMessageTools, statusSink.MultiUserChannel, estimated: counted is null,
-                promptDay: statusSink.DatesPrompt ? messages[0].ContextDay : null);
-            // A lead's main goal stands before its ledger, which comes with the team's lines and leaves it the room.
-            var mainGoal = statusSink.Ledger?.LeadGoal(messages);
-            if (mainGoal is not null) status = RuntimeContextStatusService.WithTeam(status, mainGoal);
-            var team = await statusSink.ReadTeamAsync(statusSink.Ledger?.Reserved(mainGoal) ?? 0, cancellationToken);
-            if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
-            if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
-            if (statusSink.McpLine is { } mcpChange) status = RuntimeContextStatusService.WithTeam(status, mcpChange);
-            if (statusSink.QuestionLine is { } openQuestions) status = RuntimeContextStatusService.WithTeam(status, openQuestions);
-            if (statusSink.BranchLine is { } branched) status = RuntimeContextStatusService.WithTeam(status, branched);
-            // Last, so nearest to the user's message, and in the room that is left: a status beyond its bound fails the turn.
-            var ledgerLines = statusSink.Ledger?.Lines(messages, RuntimeStatusFrames.MaximumContentLength - status.Length - 1);
-            if (ledgerLines is { } ofLedger) status = RuntimeContextStatusService.WithTeam(status, ofLedger.Lines);
+                promptDay: statusSink.DatesPrompt ? messages[0].ContextDay : null), messages, cancellationToken);
             if (!RuntimeStatusFrames.TryProject(
-                    messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
+                    messages, composed.Status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
             var projectedTokens = counted is null ? (int?)null : await CountPromptAsync(projected);
             if (projectedTokens is { } withStatus
                     ? (long)contextMaximum - withStatus - reservedHeadroom < 1
                     : !bounds!.HasRoom(projected, contextMaximum, reservedHeadroom)) return false;
             // Record before sending, so later rebuilds render exactly what was
             // admitted. Lost run authority sends no status; admission then rejects.
-            if (!await statusSink.TryRecordAsync(useSystemRole, status, cancellationToken)) return false;
-            // Its board digest is now part of the run's recorded input: those posts are read.
-            if (team is not null) await statusSink.RecordTeamAsync(team, cancellationToken);
-            if (ledgerLines?.Told is { } replaced) await statusSink.RecordReplacedGoalAsync(replaced, cancellationToken);
+            if (!await statusSink.TryRecordAsync(useSystemRole, composed.Status, cancellationToken)) return false;
+            await statusSink.RecordToldAsync(composed, cancellationToken);
             messages = projected;
             if (projectedTokens is { } tokens) promptTokenCount = tokens;
             return true;
@@ -8092,7 +8080,7 @@ internal sealed class RunWorker(
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim, bool datesPrompt = false) =>
             new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
                 connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token),
-                (reserved, token) => SubagentStore.TeamStatusAsync(connectionString, claim, MainAgent, Ledger, token, SubagentLimit, LedgerStatus?.Shown, reserved),
+                (goals, room, token) => SubagentStore.TeamStatusAsync(connectionString, claim, MainAgent, Ledger, token, SubagentLimit, LedgerStatus?.Shown, goals, room),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
                     ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange, datesPrompt, OpenQuestions,

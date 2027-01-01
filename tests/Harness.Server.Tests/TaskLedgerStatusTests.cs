@@ -145,7 +145,12 @@ public sealed class TaskLedgerStatusTests
             if (!lead) Assert.Contains("Task ledger: main goal (waits for the user); open: 01-ppp", lines, StringComparison.Ordinal);
             Assert.InRange(status.Native([])!.Value.Lines.Length, 1, 20_000);
         }
-        Assert.InRange(TaskLedgerStatus.Of(true, full, goal: (goal, "active", null)).LeadGoal(NewWindow)!.Length, 2_400, 2_700);
+        var forms = TaskLedgerStatus.Of(true, full, goal: (goal, "blocked", new string('r', 1_000))).LeadGoals(NewWindow);
+        Assert.Equal(3, forms.Count);
+        Assert.InRange(forms[0].Length, 2_700, 3_000);
+        Assert.InRange(forms[1].Length, 900, 1_100);
+        Assert.Equal("Main goal, set by the user with /goal (waits for the user): ledger with read \"goal\" gives it.", forms[2]);
+        Assert.Empty(TaskLedgerStatus.Of(false, full, goal: (goal, "active", null)).LeadGoals(NewWindow));
     }
 
     [Fact]
@@ -163,17 +168,25 @@ public sealed class TaskLedgerStatusTests
     [Fact]
     public void AListOfMessagesIsShortenedEvenlyAndThenByItsOldest()
     {
-        static (int, string, string, bool)[] Messages(int count, int characters) =>
-            [.. Enumerable.Range(1, count).Select(number => (number, $"m{number} (2026-12-30 14:05): ", new string('w', characters), false))];
-        Assert.Equal($"{TaskLedgerTexts.SummaryHeader}\nm1 (2026-12-30 14:05): www\nm2 (2026-12-30 14:05): www", TaskLedgerMessages.List(Messages(2, 3), 16_000));
-        Assert.Contains("\nm1 (2026-12-30 14:05): " + new string('w', 600) + "…", TaskLedgerMessages.List(Messages(1, 700), 16_000), StringComparison.Ordinal);
-        var even = TaskLedgerMessages.List(Messages(60, 700), 16_000)!;
+        static TaskLedgerMessages.Listed[] Messages(int count, int characters) => [.. Enumerable.Range(1, count).Select(number =>
+            new TaskLedgerMessages.Listed(number, $"m{number} (2026-12-30 14:05): ", new string('s', characters / 2) + new string('e', characters - characters / 2)))];
+        Assert.Equal($"{TaskLedgerTexts.SummaryHeader}\nm1 (2026-12-30 14:05): see\nm2 (2026-12-30 14:05): see", TaskLedgerMessages.List(Messages(2, 3), 0, 16_000));
+        // The start and the end of a long one, more of the end.
+        Assert.EndsWith("\nm1 (2026-12-30 14:05): " + new string('s', 197) + " … " + new string('e', 400), TaskLedgerMessages.List(Messages(1, 900), 0, 16_000));
+        var even = TaskLedgerMessages.List(Messages(60, 900), 0, 16_000)!;
         Assert.InRange(even.Length, 15_000, 16_000);
         Assert.Single(even.Split('\n')[1..].Select(line => line.Length - line.Split(' ')[0].Length).Distinct());
-        var many = TaskLedgerMessages.List(Messages(400, 700), 16_000)!;
+        var many = TaskLedgerMessages.List(Messages(400, 900), 0, 16_000)!;
         Assert.InRange(many.Length, 15_000, 16_000);
-        Assert.Matches("^m1 to m[0-9]+: read them with ledger\\.$", many.Split('\n')[1]);
-        Assert.Contains("\nm400 (2026-12-30 14:05): " + new string('w', 60) + "…", many, StringComparison.Ordinal);
-        Assert.Null(TaskLedgerMessages.List(Messages(3, 700), 100));
+        Assert.Matches("\nm400 \\(2026-12-30 14:05\\): s{17} … e{40}\nm1 to m[0-9]+ are older messages of the user: ledger with read and a number gives one\\.$", many);
+        // What no list names any more can still be read by its number; the same bound holds.
+        Assert.Equal("m1 to m7 are older messages of the user: ledger with read and a number gives one.", TaskLedgerMessages.List([], 7, 16_000));
+        Assert.EndsWith("\nm1 is an older message of the user: ledger with read and its number gives it.", TaskLedgerMessages.List(Messages(3, 3)[1..], 1, 16_000));
+        Assert.Equal("m1 to m3 are older messages of the user: ledger with read and a number gives one.", TaskLedgerMessages.List(Messages(3, 700), 0, 100));
+        Assert.Null(TaskLedgerMessages.List(Messages(3, 700), 0, 50));
+        Assert.Null(TaskLedgerMessages.List([], 0, 16_000));
+        // All lines of a message go together.
+        Assert.Equal("m1 to m2 are older messages of the user: ledger with read and a number gives one.",
+            TaskLedgerMessages.List([new(1, "m1: ", new('w', 60)), new(2, "m2: ", new('w', 60)), new(2, "m2, sent while you worked: ", "w")], 0, TaskLedgerTexts.SummaryHeader.Length + 130));
     }
 }

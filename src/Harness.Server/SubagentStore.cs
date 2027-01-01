@@ -1954,12 +1954,13 @@ internal sealed class SubagentStore(
     /// <see cref="MaximumDigestPosts"/>, then a count), and the team's token use when a budget is set. Appended to a frame
     /// that is recorded with the run's input and replayed unchanged, so provider prefix caches keep hitting and no call is
     /// added. A coding conversation's main agent (<paramref name="lead"/>, <see cref="CodingLead"/>) also gets its turn's rule,
-    /// its <see cref="TaskLedger"/> (<paramref name="ledger"/>) and its subagents by state, with or without a team, as <paramref name="shown"/> adds to it and in the room that <paramref name="reserved"/> characters for its main goal and last lines leave; also in a run its subagents' reports started, whose status is
+    /// its <see cref="TaskLedger"/> (<paramref name="ledger"/>, with what <paramref name="shown"/> adds) and its subagents by state, with or without a team, before them the user's main goal in one of the forms of <paramref name="goals"/>; also in a run its subagents' reports started, whose status is
     /// written anew after a compaction, when the team line in its input is out of date. A subagent gets its own handle and its siblings (<see cref="SiblingsAsync"/>). Null when there is nothing
-    /// to say. With no subagents wanted (<paramref name="number"/> 0, <see cref="SubagentNumber"/>) nobody leads, and those left over still show. Read-only: the caller advances the read position (<see cref="RecordDigestAsync"/>) once the frame is recorded.
+    /// to say. With no subagents wanted (<paramref name="number"/> 0, <see cref="SubagentNumber"/>) nobody leads, and those left over still show. All stays within <paramref name="room"/> characters, for a status beyond its bound fails the turn: the ledger shrinks first, then the goal, then the names in the other lines are counted. Read-only: the caller advances the read position (<see cref="RecordDigestAsync"/>) once the frame is recorded.
     /// </summary>
     internal static async Task<TeamStatus?> TeamStatusAsync(string connectionString, RunWorker.RunClaim claim, bool lead, bool ledger,
-        CancellationToken token, int number = SubagentNumber.Automatic, TaskLedger.Shown? shown = null, int reserved = 0)
+        CancellationToken token, int number = SubagentNumber.Automatic, TaskLedger.Shown? shown = null,
+        IReadOnlyList<string>? goals = null, int room = RuntimeStatusFrames.MaximumContentLength)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var lines = new List<string>();
@@ -1969,13 +1970,11 @@ internal sealed class SubagentStore(
         {
             members = await RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token);
             tasks = ledger ? (await TaskLedgerStore.ReadAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token))?.Ledger : null;
-            if (number != 0) lines.Add(CodingLead.TurnRule(number) + (ledger && tasks is null ? " " + CodingLead.StartLedgerRule : ""));
-            if (CodingLead.RosterLine(members) is { } roster) lines.Add(roster);
         }
-        if (claim.IsSubagent && await SiblingsAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token) is { Siblings.Count: > 0 } known)
-            lines.Add($"You are {known.Self}. Your siblings: {string.Join("; ", known.Siblings)}.");
+        var siblings = claim.IsSubagent && await SiblingsAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token) is { Siblings.Count: > 0 } known
+            ? $"You are {known.Self}. Your siblings: {string.Join("; ", known.Siblings)}." : null;
         Guid team;
-        string[] waiting;
+        string[] waiting = [];
         long used, budget;
         await using (var command = new NpgsqlCommand($"""
             WITH team AS (
@@ -2016,8 +2015,6 @@ internal sealed class SubagentStore(
                 fresh = reader.GetInt64(4);
             }
         }
-        // Those waiting are the caller's children, and every parent has subagent; a member also has team (its board tool).
-        if (waiting.Length > 0) lines.Add(WaitingLine(waiting));
         foreach (var post in posts)
             lines.Add($"Board #{post.Number} {post.Author}{(post.ReplyTo is { } replied ? $" (re #{replied})" : "")}: " +
                 OneLine(post.Body, MaximumDigestLineCharacters));
@@ -2026,23 +2023,33 @@ internal sealed class SubagentStore(
         if (budget > 0) lines.Add($"Team tokens this turn: {Compact(used)} of the {Compact(budget)} budget.");
         return Status(posts.Count == 0 ? null : posts[^1].Number);
 
-        // The ledger, after the rule, takes the room that the other lines leave.
         TeamStatus? Status(int? boardThrough)
         {
-            if (tasks is not null)
-                lines.Insert(number == 0 ? 0 : 1, tasks.Describe(members, Math.Min(TaskLedger.MaximumDescribedCharacters, MaximumLeadCharacters - reserved - lines.Sum(line => line.Length + 1)), shown));
-            return lines.Count == 0 ? null : new(string.Join('\n', lines), boardThrough);
+            var rule = lead && number != 0 ? CodingLead.TurnRule(number) + (ledger && tasks is null ? " " + CodingLead.StartLedgerRule : "") : null;
+            // Those waiting are the caller's children, and every parent has subagent; a member also has team (its board tool).
+            string?[] Others(int names) => [lead ? CodingLead.RosterLine(members, names) : null, siblings, waiting.Length == 0 ? null : WaitingLine(waiting, names), .. lines];
+            int Left(IEnumerable<string?> others) => room - others.Append(rule).Sum(line => line is null ? 0 : line.Length + 1);
+            var least = (goals is { Count: > 0 } ? goals[^1].Length + 1 : 0) + (tasks is null ? 0 : TaskLedger.ShortestDescription + 1);
+            var others = Others(MaximumNamesCharacters);
+            if (Left(others) < least) others = Others(ShortNamesCharacters);
+            var left = Left(others);
+            // A goal leaves the ledger what it needs, at most the room for the names of its parts.
+            var needed = tasks is null ? 0 : Math.Min(TaskLedger.NamedDescription, tasks.Describe(members, shown: shown).Length) + 1;
+            var goal = goals?.FirstOrDefault(form => left - form.Length - 1 >= needed) ?? goals?.LastOrDefault();
+            if (goal is not null) left -= goal.Length + 1;
+            string?[] all = [goal, rule, tasks?.Describe(members, Math.Min(TaskLedger.MaximumDescribedCharacters, left - 1), shown), .. others];
+            return all.All(line => line is null) ? null : new(string.Join('\n', all.Where(line => line is not null)), boardThrough);
         }
     }
 
-    // A lead's lines leave this much of the status frame's bound, which a status may not exceed, to the lines about the run.
-    private const int MaximumLeadCharacters = RuntimeStatusFrames.MaximumContentLength - 1_200;
+    // What the names of a status line may take, and what they may when the status is full. Those without room are counted.
+    private const int MaximumNamesCharacters = 1_100, ShortNamesCharacters = 200;
 
     private static string OneLine(string text, int maximum) =>
         TextBounds.Ellipsize(string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), maximum);
 
-    internal static string WaitingLine(IEnumerable<string> handles) =>
-        $"Team: waiting for your reply: {string.Join(", ", handles)} (answer with subagent send).";
+    internal static string WaitingLine(IEnumerable<string> handles, int maximum = int.MaxValue) =>
+        $"Team: waiting for your reply: {TaskLedger.Names(handles, maximum)} (answer with subagent send).";
 
     /// <summary>
     /// A live subagent of a conversation, or a retired one whose branch is parked with unmerged work: its state (as the team

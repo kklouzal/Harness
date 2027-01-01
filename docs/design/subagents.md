@@ -167,7 +167,7 @@ that cost a model call per turn, could misread the work, and did not know the su
 - **One ledger, two forms.** An ordinary chat has the same store and the same tool with fewer fields (`TaskLedgerStore.FormOf`). `HarnessToolCatalog.All`
   holds the chat's form, and a lead's catalogue has its own in that place.
 - **No request is lost to a limit.** Open parts have no maximum. A part links the user's messages by the id of the first original
-  (`copied_from_id`), so the link holds in a branch of a branch, and a summary ends with the user's messages (`TaskLedgerMessages.ListAsync`).
+  (`copied_from_id`), so the link holds in a branch of a branch, and a summary ends with the user's messages until a turn has read them (`TaskLedgerMessages.ListAsync`).
 - **Hard to keep wrong.** `done` is refused while the part's subagent works or its branch is unmerged. A new subagent finds its part by
   title, and a receipt says when the ledger does not follow it.
 - **Follows the transcript.** A revision's key is the tool execution that made it, so rewinds and redos need no code of their own

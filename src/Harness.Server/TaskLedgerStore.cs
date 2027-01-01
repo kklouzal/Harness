@@ -155,6 +155,7 @@ internal static class TaskLedgerStore
         var goal = chat ? null : arguments.Goal;
         var note = arguments.Goal is null ? "" : chat ? " " + TaskLedgerTexts.OnlyTheUsersGoal : main is null ? "" : " " + TaskLedgerTexts.MainGoalStays;
         var changes = goal is not null || arguments.Parts.Count > 0;
+        var before = ledger;
         // A lead's own team; a chat's subagents have no parts.
         var team = chat ? [] : await SubagentStore.RosterAsync(connection, transaction, claim.ConversationId, token);
         if (changes)
@@ -162,11 +163,18 @@ internal static class TaskLedgerStore
             var turns = await TaskLedgerMessages.FindAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
                 arguments.Parts.Select(part => part.Message).OfType<int>(), [], token);
             // A message that the agent still has word for word needs no number: then the one it answers counts.
-            var named = new Dictionary<string, Guid>(StringComparer.Ordinal);
-            foreach (var part in arguments.Parts)
-                if (turns.FirstOrDefault(turn => turn.Number == part.Message && turn.Summarized) is { } turn) named[part.Id] = turn.Root;
+            var named = new Dictionary<string, Guid?>(StringComparer.Ordinal);
+            foreach (var part in arguments.Parts.Where(part => part.Message is not null))
+                if (turns.FirstOrDefault(turn => turn.Number == part.Message) is not { } turn) named[part.Id] = null;
+                else if (turn.Summarized) named[part.Id] = turn.Root;
+            if (named.Where(part => part.Value is null).Select(part => part.Key).ToArray() is { Length: > 0 } wrong) note += TaskLedgerTexts.NoSuchMessage(wrong);
             ledger = TaskLedger.Apply(ledger, goal, arguments.Parts, team,
                 new(chat, main is not null, turns.FirstOrDefault(turn => turn.RunId == claim.Id)?.Root, named));
+            // The same short name for another request would take the first one's place unseen.
+            if (arguments.Parts.Where(part => part.Title is not null).Join(before?.Parts.Where(part => !part.Closed) ?? [], part => part.Id, part => part.Id,
+                    (now, was) => (was.Id, Was: was.Title, Now: now.Title!)).Where(line => !string.Equals(line.Was, line.Now, StringComparison.OrdinalIgnoreCase))
+                    .Select(line => (line.Id, line.Was)).ToArray() is { Length: > 0 } replaced)
+                note += TaskLedgerTexts.Replaced(replaced);
         }
         var words = arguments.Read is { } read ? await WordsAsync(connection, transaction, claim, ledger, main, read, token) : null;
         if (changes)
@@ -423,8 +431,9 @@ internal static class TaskLedgerStore
     /// <param name="Kind"><c>chat</c> or <c>lead</c>.</param>
     /// <param name="Goal">The lead's own goal, while the user's /goal does not take its place.</param>
     /// <param name="Earlier">Closed parts that are no longer listed.</param>
+    /// <param name="EarlierDone">How many of those were done; the others were dropped, or rules that no longer hold.</param>
     internal sealed record View(long Revision, string Kind, string? Goal, DateTime UpdatedAt, long Continuations, int MaximumContinuations, int Earlier,
-        IReadOnlyList<ViewPart> Parts);
+        int EarlierDone, IReadOnlyList<ViewPart> Parts);
 
     internal sealed record ViewPart(string Id, string Title, string? DoneWhen, IReadOnlyList<string> After, string? Note, string State,
         IReadOnlyList<string> Agents, IReadOnlyList<Guid> Messages);
@@ -455,7 +464,7 @@ internal static class TaskLedgerStore
         var visible = await TaskLedgerMessages.VisibleAsync(connection, transaction, owner, conversation, ledger, token);
         var (_, _, sinceProgress) = await CountContinuationsAsync(connection, transaction, owner, conversation, stored.ClosedParts, token);
         return new(stored.Revision, coding ? "lead" : "chat", main || ledger.Goal.Length == 0 ? null : ledger.Goal, stored.CreatedAt, sinceProgress, maximum,
-            ledger.Earlier, [.. ledger.Parts.Where(part => !part.Closed).Concat(ledger.ClosedList).Select(part => new ViewPart(part.Id, part.Title,
+            ledger.Earlier, ledger.EarlierDone, [.. ledger.Parts.Where(part => !part.Closed).Concat(ledger.ClosedList).Select(part => new ViewPart(part.Id, part.Title,
                 part.DoneWhen, part.After, part.Note, coding ? ledger.StateOf(part, team) : part.State, [.. part.Agents.Select(agent => agent.Handle)],
                 [.. (part.Messages ?? []).Where(visible.ContainsKey).Select(message => visible[message])]))]);
     }

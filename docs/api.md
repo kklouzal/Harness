@@ -303,10 +303,10 @@ The stream's transient `tool-call-delta` events carry a tool call while the prov
 #### The task ledger
 
 `ledger` in the `conversation-state` snapshot is the conversation's [task ledger](coding.md#the-task-ledger), or `null` without one, while the setting is off and where the conversation has none:
-`{ revision, kind, goal, updatedAt, continuations, maximumContinuations, earlier, parts: [{ id, title, doneWhen, after, note, state, agents, messages }] }`.
+`{ revision, kind, goal, updatedAt, continuations, maximumContinuations, earlier, earlierDone, parts: [{ id, title, doneWhen, after, note, state, agents, messages }] }`.
 
 - `kind` is `chat` or `lead` (a coding conversation's lead). `goal` is the lead's own goal, `null` without one and while the user's [goal](#the-goal) stands.
-- `parts` has every part that is not closed, without a limit, in the order they were written, then at most 40 closed ones in the order they were closed. `earlier` counts closed parts that are no longer listed. `title`, `note` and `doneWhen` have at most 300 characters.
+- `parts` has every part that is not closed, without a limit, in the order they were written, then at most 40 closed ones in the order they were closed. `earlier` counts closed parts that are no longer listed, and `earlierDone` those of them that were done, so that progress can be counted over all parts. `title`, `note` and `doneWhen` have at most 300 characters.
 - `state` is `done`, `dropped`, `blocked` or `rule` as the agent set it. An open part is `open` in a chat; for a lead it is what Harness computes at the read: `working`, `unmerged`, `ended`, `ready` or `waiting`.
 - `after` holds part ids and `agents` the handles of the subagents given the part, oldest first (a retired one stays).
 - `messages` are the ids of the user's messages in this conversation that the part comes from, oldest first, at most 8. A message that is not visible here is left out.

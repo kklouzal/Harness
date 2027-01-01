@@ -309,15 +309,40 @@ public sealed class TaskLedgerTests
     [Theory]
     [InlineData("m31", 31)]
     [InlineData(" M7 ", 7)]
-    [InlineData("31", null)]
+    [InlineData("31", 31)]
     [InlineData("m", null)]
     [InlineData("m123456789", null)]
     [InlineData("message-3", null)]
     public void AMessageIsNamedByItsNumber(string text, int? number)
     {
         Assert.Equal(number, TaskLedgerTool.MessageNumber(text));
-        // Naming none or a wrong one is no error.
-        Assert.Equal(number, Parse(JsonSerializer.Serialize(new { parts = new[] { new { id = "visa", title = "The visa", message = text } } })).Parts[0].Message);
+        // What is no number is no error: it links no message, and the result says so.
+        Assert.Equal(number ?? 0, Parse(JsonSerializer.Serialize(new { parts = new[] { new { id = "visa", title = "The visa", message = text } } })).Parts[0].Message);
+    }
+
+    [Theory]
+    [InlineData("31", 31)]
+    [InlineData("null", null)]
+    [InlineData("\" \"", null)]
+    [InlineData("3.5", 0)]
+    public void AMessageMayBeGivenAsANumberOrNotAtAll(string json, int? number) =>
+        Assert.Equal(number, Parse($$"""{"parts":[{"id":"visa","title":"The visa","message":{{json}}}]}""").Parts[0].Message);
+
+    [Fact]
+    public void ALedgerOfAnySizeKeepsToItsRoom()
+    {
+        static TaskLedger.Part Part(string id, string state) => new(id.PadRight(TaskLedger.MaximumIdCharacters, 'p'), new string('t', 300), null, [], state, null, []);
+        foreach (var state in new[] { TaskLedger.Open, TaskLedger.Blocked, TaskLedger.Done })
+        {
+            var ledger = new TaskLedger(new string('g', TaskLedger.MaximumGoalCharacters),
+                [.. Enumerable.Range(0, 400).Select(index => Part($"{index:D3}-", state)), .. Enumerable.Range(0, 100).Select(index => Part($"{index:D3}-r", TaskLedger.Rule))]);
+            foreach (var room in Enumerable.Range(0, 40).Select(step => TaskLedger.ShortestDescription + step * 100))
+            {
+                var text = ledger.Describe(Nobody, room);
+                Assert.InRange(text.Length, 1, room);
+                Assert.Matches(room < 500 ? "Task ledger" : " and [0-9]+ more", text);
+            }
+        }
     }
 
     [Fact]
@@ -335,7 +360,7 @@ public sealed class TaskLedgerTests
     [InlineData("""{"parts":[{"title":"Parser"}]}""", "Each part needs an id")]
     [InlineData("""{"parts":[{"id":"the parser"}]}""", "Each part needs an id")]
     [InlineData("""{"parts":[{"id":"parser"},{"id":"PARSER"}]}""", "parts has parser twice.")]
-    [InlineData("""{"parts":[{"id":"parser","status":"done"}]}""", "A part has no \"status\"; use id, title, done_when, after, state and note.")]
+    [InlineData("""{"parts":[{"id":"parser","status":"done"}]}""", "A part has no \"status\"; use id, title, done_when, after, state, note and message.")]
     [InlineData("""{"parts":[{"id":"parser","state":"working"}]}""", "The state of parser must be open, done, blocked or dropped")]
     [InlineData("""{"parts":[{"id":"parser","after":"store"}]}""", "after of parser must be an array of part ids.")]
     [InlineData("""{"parts":[{"id":"parser","title":7}]}""", "The title of parser must be text.")]
@@ -351,11 +376,22 @@ public sealed class TaskLedgerTests
         Assert.StartsWith(expected, error);
     }
 
-    [Fact]
-    public void EmptyArgumentsRead()
+    // A refusal names the fields of the form that the agent has.
+    [Theory]
+    [InlineData("""{"items":[]}""", "ledger has no \"items\"; use parts. To read the user's exact words for an item, use read.", "use goal and parts.")]
+    [InlineData("""{"parts":[{"id":"visa","status":"done"}]}""", "A part has no \"status\"; use id, title, state and message.", "done_when")]    public void ARefusalNamesTheFieldsOfItsForm(string json, string inChat, string asLead)
     {
-        Assert.True(Parse("{}").Reads);
-        Assert.True(Parse("""{"goal":null,"parts":[]}""").Reads);
-        Assert.False(Parse("""{"goal":"Ship it."}""").Reads);
+        string? Error(HarnessToolDefinition form) => RunWorker.AdmitToolCall(new("call-1", TaskLedgerTool.Name, json), "test", [form]).Error;
+        Assert.Contains(inChat, Error(TaskLedgerTool.ChatToolDefinition), StringComparison.Ordinal);
+        Assert.Contains(asLead, Error(TaskLedgerTool.ToolDefinition), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"goal":null,"parts":[],"read":""}""")]
+    public void EmptyArgumentsAskForTheWholeLedger(string json)
+    {
+        var arguments = Parse(json);
+        Assert.Equal((null, 0, null), (arguments.Goal, arguments.Parts.Count, arguments.Read));
     }
 }

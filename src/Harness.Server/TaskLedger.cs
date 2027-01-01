@@ -87,7 +87,7 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
     /// <summary>A change to one part, by id: null leaves a value as it is, an empty text or list clears it.</summary>
     internal sealed record Change(string Id, string? Title, string? DoneWhen, IReadOnlyList<string>? After, string? State, string? Note)
     {
-        /// <summary>The number of the user's summarized message that the part comes from, as the model named it.</summary>
+        /// <summary>The number of the user's summarized message that the part comes from, as the model named it; 0: what it gave is no number.</summary>
         internal int? Message { get; init; }
     }
 
@@ -106,8 +106,8 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
     /// <summary>Where changes are made: in an ordinary chat or by a coding lead, and what they come from.</summary>
     /// <param name="MainGoal">The user's /goal stands, so the ledger needs no goal of its own.</param>
     /// <param name="Message">The user's message that the turn answers (<see cref="Part.Messages"/>); null in a turn without one.</param>
-    /// <param name="Named">The messages that changes name by number, by the changed part's id.</param>
-    internal sealed record Origin(bool Chat = false, bool MainGoal = false, Guid? Message = null, IReadOnlyDictionary<string, Guid>? Named = null);
+    /// <param name="Named">The messages that changes name by number, by the changed part's id; null: the number is no message's, so none is linked.</param>
+    internal sealed record Origin(bool Chat = false, bool MainGoal = false, Guid? Message = null, IReadOnlyDictionary<string, Guid?>? Named = null);
 
     /// <summary>
     /// The ledger after the agent's changes; unnamed parts stay as they are. A closed part that gets a new title and no state is
@@ -147,7 +147,7 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
             // A chat's agent that writes a closed item again means that it is wanted again, in the same words too.
             var state = change.State ?? (part.Closed && (renamed || origin.Chat && change.Title is not null) ? part.WasRule ? Rule : Open : part.State);
             var closes = state is Done or Dropped;
-            var message = origin.Named?.GetValueOrDefault(change.Id) is { } named && named != Guid.Empty ? named
+            var message = origin.Named is { } numbers && numbers.TryGetValue(change.Id, out var named) ? named
                 : renamed || part.Closed && !closes ? origin.Message : null;
             parts[index] = part with
             {
@@ -313,7 +313,8 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
     private const int MaximumNamesCharacters = 1_100;
 
     /// <summary>One line, ids only: "Ledger: 3 of 12 parts done. Ready to start: a, b. Working: c. … Rules: d."</summary>
-    internal string Summary(IReadOnlyList<SubagentStore.RosterMember> team)
+    /// <param name="maximum">What the ids may take; those without room are counted.</param>
+    internal string Summary(IReadOnlyList<SubagentStore.RosterMember> team, int maximum = MaximumNamesCharacters)
     {
         (string State, string Label)[] groups =
         [
@@ -321,7 +322,7 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
             (Waiting, "Waiting for others"), (Blocked, "Blocked"), (Rule, "Rules")
         ];
         var states = Parts.ToLookup(part => StateOf(part, team), part => part.Id);
-        var left = MaximumNamesCharacters;
+        var left = maximum;
         return $"Ledger: {Progress}." + string.Concat(groups.Where(group => states[group.State].Any())
             .Select(group =>
             {
@@ -412,8 +413,9 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
     /// <summary>
     /// The whole ledger as the lead reads it: closed parts by id, each other with its state, title, when it is done and note.
     /// Over <paramref name="maximum"/> characters the parts that wait lose those details first, then all do; when lists of
-    /// needed parts or subagents are still too long, only the parts' ids are left, by state. Rules keep their words as long as
-    /// they fit in.
+    /// needed parts or subagents are still too long, only the parts' ids are left, by state, and those without room are
+    /// counted. Rules keep their words as long as they fit in, and so does the goal after that. The shortest form takes at most
+    /// <see cref="ShortestDescription"/>.
     /// </summary>
     internal string Describe(IReadOnlyList<SubagentStore.RosterMember> team, int maximum = MaximumDescribedCharacters, Shown? shown = null)
     {
@@ -421,17 +423,33 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
         if (Parts.All(part => part.Settled))
         {
             var goal = shown.MainGoal ? "" : Goal;
-            var finished = (Parts.Any(part => part.Closed) || Earlier > 0 ? $"Task ledger: finished, {Progress}." : "Task ledger: no parts yet.") +
-                (goal.Length == 0 ? "" : " The goal was: " +
-                    $"{(goal.Length > FinishedGoalCharacters ? TextBounds.Truncate(goal, FinishedGoalCharacters) + "…" : goal)}\nA new goal with new parts starts a new ledger.");
-            return finished.Length + Rules(shown).Length <= maximum ? finished + Rules(shown)
-                : $"{finished}\nRules of the user: {Names(Parts.Where(part => part.State == Rule).Select(part => part.Id))}.{Shortened}";
+            var finished = Parts.Any(part => part.Closed) || Earlier > 0 ? $"Task ledger: finished, {Progress}." : "Task ledger: no parts yet.";
+            var was = goal.Length == 0 ? "" : " The goal was: " +
+                $"{(goal.Length > FinishedGoalCharacters ? TextBounds.Truncate(goal, FinishedGoalCharacters) + "…" : goal)}\nA new goal with new parts starts a new ledger.";
+            if (finished.Length + was.Length + Rules(shown).Length is var whole && whole <= maximum) return finished + was + Rules(shown);
+            return Parts.All(part => part.State != Rule) ? finished : Named(finished, was, room =>
+                $"\nRules of the user: {Names(Parts.Where(part => part.State == Rule).Select(part => part.Id), room)}.{Shortened}");
         }
         foreach (var detail in new[] { Detail.All, Detail.NotWaiting, Detail.None })
             if (Text(team, detail, shown) is var text && text.Length <= maximum) return text;
         var names = $"Task ledger.{OwnGoal(shown)}\n{Summary(team)}";
-        return names.Length + Rules(shown).Length + Shortened.Length <= maximum ? names + Rules(shown) + Shortened : names + Shortened;
+        return names.Length + Rules(shown).Length + Shortened.Length <= maximum ? names + Rules(shown) + Shortened
+            : Named("Task ledger.", OwnGoal(shown), room => $"\n{Summary(team, room)}{Shortened}");
+
+        // The goal when it leaves room to name some parts, and as many ids as the rest allows. An id takes more than it does counted.
+        string Named(string start, string ofGoal, Func<int, string> ids)
+        {
+            var room = maximum - start.Length - ids(0).Length;
+            if (room - ofGoal.Length >= LeastNames) (start, room) = (start + ofGoal, room - ofGoal.Length);
+            return start + ids(Math.Clamp(room, 0, MaximumNamesCharacters));
+        }
     }
+
+    /// <summary>What a ledger takes at most in a status that has no room even for its parts' names, and with room for them.</summary>
+    internal const int ShortestDescription = 420, NamedDescription = ShortestDescription + MaximumNamesCharacters;
+
+    // Some ten ids.
+    private const int LeastNames = 200;
 
     private string OwnGoal(Shown shown) => Goal.Length == 0 || shown.MainGoal ? "" : $" Goal: {Goal}";
 
@@ -540,7 +558,7 @@ internal static partial class TaskLedgerTool
             additionalProperties = false
         }), RequiresStrictArguments: false);
 
-    /// <summary>The form of an ordinary chat (HarnessToolCatalog.OrdinaryRootTools).</summary>
+    /// <summary>The form of an ordinary chat (HarnessToolCatalog.All); a project's lead gets the other one (HarnessToolCatalog.CodingRootTools).</summary>
     internal static readonly HarnessToolDefinition ChatToolDefinition = new(Name,
         "Your task ledger: what the user asked for and has not got yet, and the rules they set. parts: the items to add or change, " +
         "by id; the others stay as they are. state: open, blocked (waits for the user or for something to happen), rule (holds " +
@@ -576,15 +594,12 @@ internal static partial class TaskLedgerTool
 
     /// <summary>Goal and changes, or what to read; all absent: read the whole ledger.</summary>
     /// <param name="Read">The id of a part, the number of a message or "goal".</param>
-    internal sealed record Arguments(string? Goal, IReadOnlyList<TaskLedger.Change> Parts, string? Read = null)
-    {
-        internal bool Reads => Goal is null && Parts.Count == 0;
-    }
+    internal sealed record Arguments(string? Goal, IReadOnlyList<TaskLedger.Change> Parts, string? Read = null);
 
-    [GeneratedRegex("^m([0-9]{1,7})$")]
+    [GeneratedRegex("^m?([0-9]{1,7})$")]
     private static partial Regex NumberPattern();
 
-    /// <summary>The number in "m31", or null.</summary>
+    /// <summary>The number in "m31" or "31", or null.</summary>
     internal static int? MessageNumber(string? text) =>
         text is not null && NumberPattern().Match(text.Trim().ToLowerInvariant()) is { Success: true } match
             ? int.Parse(match.Groups[1].ValueSpan, System.Globalization.CultureInfo.InvariantCulture) : null;
@@ -595,16 +610,17 @@ internal static partial class TaskLedgerTool
     [GeneratedRegex("^[a-z0-9][a-z0-9-]*$")]
     private static partial Regex IdPattern();
 
-    internal static bool TryParseArguments(string argumentsJson, out Arguments? arguments, out string? error)
+    /// <param name="chat">The call is one of an ordinary chat: a refusal names the fields of its form. The fields of a lead are taken all the same.</param>
+    internal static bool TryParseArguments(string argumentsJson, out Arguments? arguments, out string? error, bool chat = false)
     {
         arguments = null;
         try
         {
             using var document = JsonDocument.Parse(argumentsJson, new() { MaxDepth = 8 });
             var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object) return Fail("ledger arguments must be one JSON object with goal and parts.", out error);
+            if (root.ValueKind != JsonValueKind.Object) return Fail("ledger arguments must be one JSON object.", out error);
             if (Unknown(root, ["goal", "parts", "read"]) is { } unknown)
-                return Fail($"ledger has no \"{unknown}\"; use goal and parts. To read a part's exact words, use read.", out error);
+                return Fail($"ledger has no \"{unknown}\"; use {(chat ? "parts" : "goal and parts")}. To read the user's exact words for {(chat ? "an item" : "a part")}, use read.", out error);
             if (!TryText(root, "goal", TaskLedger.MaximumGoalCharacters, "goal", out var goal, out error)
                 || !TryText(root, "read", TaskLedger.MaximumIdCharacters, "read", out var read, out error)) return false;
             var changes = new List<TaskLedger.Change>();
@@ -615,7 +631,7 @@ internal static partial class TaskLedgerTool
                         "[{\"id\":\"parser\",\"title\":\"Read the config file\"}].", out error);
                 foreach (var part in parts.EnumerateArray())
                 {
-                    if (!TryChange(part, out var change, out error)) return false;
+                    if (!TryChange(part, chat, out var change, out error)) return false;
                     if (changes.Any(other => other.Id == change!.Id)) return Fail($"parts has {change!.Id} twice.", out error);
                     changes.Add(change!);
                 }
@@ -631,12 +647,12 @@ internal static partial class TaskLedgerTool
         }
     }
 
-    private static bool TryChange(JsonElement part, out TaskLedger.Change? change, out string? error)
+    private static bool TryChange(JsonElement part, bool chat, out TaskLedger.Change? change, out string? error)
     {
         change = null;
         if (part.ValueKind != JsonValueKind.Object) return Fail("Each of parts must be an object with an id.", out error);
         if (Unknown(part, ["id", "title", "done_when", "after", "state", "note", "message"]) is { } unknown)
-            return Fail($"A part has no \"{unknown}\"; use id, title, done_when, after, state and note.", out error);
+            return Fail($"A part has no \"{unknown}\"; use id, title, {(chat ? "state and message" : "done_when, after, state, note and message")}.", out error);
         if (!TryId(part.TryGetProperty("id", out var value) ? value : default, out var id))
             return Fail($"Each part needs an id: lower-case letters, digits and hyphens, at most {TaskLedger.MaximumIdCharacters}, for example parser.", out error);
         if (!TryText(part, "title", TaskLedger.MaximumAcceptedCharacters, $"The title of {id}", out var title, out error)
@@ -658,8 +674,9 @@ internal static partial class TaskLedgerTool
                 if (!after.Contains(needed)) after.Add(needed);
             }
         }
-        // A hint that never causes an error: what is no number of a summarized message is ignored (TaskLedgerStore.ApplyAsync).
-        var message = part.TryGetProperty("message", out var number) && number.ValueKind == JsonValueKind.String ? MessageNumber(number.GetString()) : null;
+        // Never an error: a wrong number links nothing, and the result says so (TaskLedgerStore.ApplyAsync).
+        int? message = !part.TryGetProperty("message", out var number) || number.ValueKind == JsonValueKind.Null
+            || number.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(number.GetString()) ? null : MessageNumber(number.ToString()) ?? 0;
         change = new(id, string.IsNullOrEmpty(title) ? null : title, doneWhen, after, state, note) { Message = message };
         return true;
     }

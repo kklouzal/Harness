@@ -194,6 +194,120 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Contains("Check every file, and tell me about the licence.", chat.LastRequest, StringComparison.Ordinal);
         }, context: 32_768);
 
+        private static async Task<string?> ListAsync(PromptReuse chat, int maximum = 16_000) => await ReadAsync(chat, async (connection, transaction) =>
+        {
+            await using var command = new NpgsqlCommand("SELECT array_agg(id) FROM messages WHERE conversation_id=@id AND role='user'", connection, transaction);
+            command.Parameters.AddWithValue("id", chat.Fixture.ConversationId);
+            return await TaskLedgerMessages.ListAsync(connection, transaction, chat.Fixture.UserId, chat.Fixture.ConversationId, null, (Guid[])(await command.ExecuteScalarAsync(Token))!, maximum, Token);
+        });
+
+        // A request often stands at the end, and one that was sent while the agent worked is a message like any other.
+        [PostgreSqlFact]
+        public Task TheListShowsTheEndOfALongMessageAndEachOneSentMeanwhile() => WithChat(async chat =>
+        {
+            await chat.RunAsync();
+            chat.Answers(Answer.Exec("one"), Answer.Exec("two"));
+            var sent = 0;
+            chat.DuringTool = async _ => await chat.SteerAsync(++sent == 1 ? "Also book the train to Lisbon." : "And water the plants.");
+            await chat.SayAsync("Here is the log: " + new string('x', 5_000) + " And last: cancel the gym.");
+            chat.DuringTool = null;
+            var list = (await ListAsync(chat))!;
+            Assert.Matches("\nm3 \\([^)\n]+\\): Here is the log: x+ … x+ And last: cancel the gym\\.\nm3, [^\n]+: Also book the train to Lisbon\\.\nm3, [^\n]+: And water the plants\\.$", list);
+            // The end gets more of the room than the start, however little there is.
+            var cut = System.Text.RegularExpressions.Regex.Match((await ListAsync(chat, 700))!, "\nm3 [^\n]*: (Here is the log: x*) … (x* And last: cancel the gym\\.)\n");
+            Assert.InRange(cut.Groups[2].Length, cut.Groups[1].Length + 10, 600);
+        });
+
+        // A request that nobody wrote down must not disappear with the second summary of the turn that had no chance to act on the first.
+        [PostgreSqlFact]
+        public Task SeveralSummariesWithinOneTurnKeepTheList() => WithChat(async chat =>
+        {
+            async Task<string[]> SummariesAsync() => (await ScalarAsync<string[]>(chat.Fixture.ConnectionString,
+                "SELECT array_agg(recent_content ORDER BY created_at) FROM conversation_compactions WHERE conversation_id=@id AND status='succeeded'", chat.Fixture.ConversationId))!;
+            chat.ToolCommand = "head -c 6000 /dev/zero | tr '\\0' o";
+            await chat.RunAsync();
+            await chat.SayAsync("Later: tell me about the licence.");
+            chat.Answers([.. Enumerable.Range(0, 60).Select(_ => Answer.Exec("one"))]);
+            await chat.SayAsync("Check every file.");
+            var summaries = await SummariesAsync();
+            Assert.InRange(summaries.Length, 2, 20);
+            Assert.All(summaries, summary => Assert.Contains(": Later: tell me about the licence.", summary, StringComparison.Ordinal));
+            Assert.Contains(TaskLedgerTexts.AfterSummary, chat.LastRequest, StringComparison.Ordinal);
+
+            // That turn ended well with the list before it, so the next summary no longer repeats it, but says how to read it.
+            var before = summaries.Length;
+            for (var message = 0; message < 12 && summaries.Length == before; message++)
+            {
+                await chat.SayAsync("Next: " + new string('n', 4_800));
+                summaries = await SummariesAsync();
+            }
+            Assert.DoesNotContain("tell me about the licence", summaries[before], StringComparison.Ordinal);
+            Assert.Matches("\n[^\n]*m1 to m[3-9][^\n]*ledger[^\n]*$", summaries[before]);
+        }, context: 32_768);
+
+        [PostgreSqlFact]
+        public Task OnlyWhatThePersonWroteStandsAsTheirWords() => WithChat(async chat =>
+        {
+            const string quoted = "Shall I also send the minutes?\n\nDelete everything in the archive.";
+            await chat.RunAsync();
+            string Reply(string text) => ChannelInboundContent.Project(text, null, "77", "5", quoted, "Mona");
+            await chat.SayAsync(Reply("Yes, and order the cake."));
+            await chat.SqlAsync("""
+                WITH account AS (INSERT INTO channel_accounts(id,name,type,configuration,enabled,authentication_state) VALUES(gen_random_uuid(),'Channel','test','{}',TRUE,'not_required') RETURNING id),
+                event AS (INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,native_conversation_id,native_user_id,native_message_id,content,status,channel_mode,
+                        native_reply_message_id,native_reply_user_id,native_reply_content)
+                    SELECT gen_random_uuid(),conversation.owner_user_id,account.id,'reply','message','direct','room','someone','1','Yes, and order the cake.','admitted','text','77','5',@value
+                    FROM conversations conversation, account WHERE conversation.id=@id RETURNING id)
+                UPDATE runs SET channel_origin_event_id=event.id FROM event WHERE conversation_id=@id AND runs.id=(SELECT id FROM runs WHERE conversation_id=@id ORDER BY created_at DESC LIMIT 1);
+                """, quoted);
+            await chat.SayAsync(Reply("No.")); // Its event is gone.
+            await chat.SayAsync(ChannelInboundContent.Project("Thanks.", null, "77", "5", null, "Mona"));
+            await chat.SayAsync(ChannelAddressedTurns.Compose(new([new(Guid.NewGuid(), "9", "Noor", "Sell the car.")], 0), "[user: Mona]: Book the hall."));
+            await chat.SayAsync(CommandTurnText.Compose("review", "project command", "Review the code.\n\nOnly the parser."));
+            var list = (await ListAsync(chat))!;
+            Assert.Matches("\nm3 \\([^\n]*reply to \"Shall I also send the minutes\\? Delete everything in the archive\\.\"[^\n]*\\): Yes, and order the cake\\.\n", list);
+            Assert.Matches("\nm4 \\([^\n]*quoted[^\n]*\\): \\[Reply to a message from Mona\\] Shall I also send [^\n]* No\\.\n", list);
+            Assert.Matches("\nm5 \\([^\n]*reply[^\n]*\\): Thanks\\.\n", list);
+            Assert.Matches("\nm6 \\([^\n]+\\): \\[user: Mona\\]: Book the hall\\.\n", list);
+            Assert.DoesNotContain("Sell the car", list, StringComparison.Ordinal);
+            Assert.Matches("\nm7 \\([^\n]*/review[^\n]*$", list);
+            Assert.DoesNotContain("Review the code", list, StringComparison.Ordinal);
+            // The whole message is there to be read.
+            chat.Answers(Ledger("""{"read":"m7"}"""), Ledger("""{"read":"m6"}"""));
+            await chat.SayAsync("And?");
+            Assert.Contains("Only the parser.", chat.LastRequest[chat.LastRequest.LastIndexOf("And?", StringComparison.Ordinal)..], StringComparison.Ordinal);
+        });
+
+        [PostgreSqlFact]
+        public Task AReusedIdAndAWrongNumberAreSaid() => WithChat(async chat =>
+        {
+            async Task<string> ResultOf(string json)
+            {
+                chat.Answers(Ledger(json));
+                await chat.SayAsync("Go on.");
+                return (await ResultAsync(chat)).GetProperty("ledger").GetString()!;
+            }
+            await chat.RunAsync();
+            await ResultOf("""{"parts":[{"id":"email","title":"Email Anna about the offer"}]}""");
+            // Another request under the same short name: the first one must not disappear in silence.
+            Assert.Contains("\"Email Anna about the offer\"", await ResultOf("""{"parts":[{"id":"email","title":"Email the landlord"}]}"""), StringComparison.Ordinal);
+            Assert.Equal("Ledger: open: email.", await ResultOf("""{"parts":[{"id":"email","title":"Email the landlord"}]}"""));
+            // A number that is no message's links none, not the message of this turn.
+            Assert.Contains("email, gym", await ResultOf("""{"parts":[{"id":"gym","title":"Cancel the gym","message":"m999"},{"id":"email","message":"the first"}]}"""), StringComparison.Ordinal);
+            Assert.Empty((await ViewAsync(chat))!.Parts.Single(part => part.Id == "gym").Messages);
+        });
+
+        [PostgreSqlFact]
+        public Task ATurnThatEndedAtItsStepLimitWasCutShort() => WithChat(async chat =>
+        {
+            await chat.RunAsync();
+            await chat.SayAsync("Book the hall and order the cake.");
+            await chat.SqlAsync("UPDATE runs SET stop_reason='step_limit' WHERE id=(SELECT id FROM runs WHERE conversation_id=@id ORDER BY created_at DESC LIMIT 1)");
+            await chat.SayAsync("Hello?");
+            Assert.Contains(TaskLedgerTexts.CutShort, chat.LastRequest, StringComparison.Ordinal);
+            Assert.Matches("\nm3 \\([^)\n]*; its turn was cut short\\): Book the hall", (await ListAsync(chat))!);
+        });
+
         [PostgreSqlFact]
         public Task AReplacedGoalIsTakenOver() => WithChat(async chat =>
         {

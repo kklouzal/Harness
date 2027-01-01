@@ -52,7 +52,7 @@ internal sealed class TaskLedgerStatus
         await using (var command = new NpgsqlCommand($"""
             SELECT EXISTS (SELECT 1 FROM task_ledger_revisions WHERE conversation_id=@conversation), {RunResponse.WakeSql("run")},
                 -- The last turn before this one that had words of the user.
-                COALESCE((SELECT previous.status IN ('failed','cancelled') FROM runs previous JOIN execution_scopes scope ON scope.id=previous.execution_scope_id
+                COALESCE((SELECT {TaskLedgerMessages.CutShortSql("previous")} FROM runs previous JOIN execution_scopes scope ON scope.id=previous.execution_scope_id
                     WHERE previous.execution_scope_id=run.execution_scope_id AND previous.owner_user_id=run.owner_user_id
                       AND (previous.created_at, previous.id)<(run.created_at, run.id) AND previous.transcript_hidden_by IS NULL
                       AND (scope.context_reset_at IS NULL OR previous.created_at>scope.context_reset_at)
@@ -92,11 +92,14 @@ internal sealed class TaskLedgerStatus
     /// <summary>The ledger has something to do that a branch of the conversation took along.</summary>
     internal bool HasOpen => _ledger?.Parts.Any(part => part.State == TaskLedger.Open) == true;
 
-    /// <summary>The main goal before a lead's own lines: whole when no copy is near, else how it begins; null without one.</summary>
-    internal string? LeadGoal(IReadOnlyList<HarnessMessage> context) => _lead && MainGoal ? GoalBlock(GoalDue(context) ? MaximumGoalCharacters : ShortGoalCharacters) : null;
+    /// <summary>The main goal before a lead's own lines, in the forms it may take, the preferred one first: whole when no copy is near,
+    /// how it begins, and at last only that it stands. Empty without one.</summary>
+    internal IReadOnlyList<string> LeadGoals(IReadOnlyList<HarnessMessage> context) => !_lead || !MainGoal ? [] :
+        [.. GoalDue(context) ? [GoalBlock(MaximumGoalCharacters)] : Array.Empty<string>(), GoalBlock(ShortGoalCharacters),
+            TaskLedgerTexts.MainGoalNamed(_goal!.Value.Status == "blocked" ? "waits for the user" : _goal.Value.Status)];
 
-    /// <summary>The room that a lead's status needs beside the team's lines: for its main goal, and for the sentences at its end.</summary>
-    internal int Reserved(string? mainGoal) => (mainGoal is null ? 0 : mainGoal.Length + 1) + (Ending(int.MaxValue, []).Last is { } last ? last.Length + 1 : 0);
+    /// <summary>The room that the sentences at the end of a lead's status need (<see cref="Lines"/>). In a chat, the ledger itself gives way.</summary>
+    internal int Reserved => !_lead ? 0 : (_listed ? TaskLedgerTexts.AfterSummary.Length + 1 : 0) + (Ending(int.MaxValue, []).Last is { } last ? last.Length + 1 : 0);
 
     /// <summary>
     /// The last lines of a run's new status within <paramref name="room"/> characters: what does not fit is left out, the copies
@@ -107,6 +110,12 @@ internal sealed class TaskLedgerStatus
     internal (string Lines, string? Told)? Lines(IReadOnlyList<HarnessMessage> context, int room)
     {
         var before = new List<string>();
+        // Said only once after a summary, so it has the first claim.
+        if (_listed && TaskLedgerTexts.AfterSummary.Length < room && !context.Any(message => message.Content?.Contains(TaskLedgerTexts.AfterSummary, StringComparison.Ordinal) == true))
+        {
+            before.Add(TaskLedgerTexts.AfterSummary);
+            room -= TaskLedgerTexts.AfterSummary.Length + 1;
+        }
         var (names, last) = Ending(room, context);
         var left = room - (names is null ? 0 : names.Length + 1) - (last is null ? 0 : last.Length + 1);
         string? told = null, earlier = null;
@@ -114,11 +123,6 @@ internal sealed class TaskLedgerStatus
             foreach (var characters in new[] { MaximumGoalCharacters, ShortGoalCharacters })
                 if (told is null && EarlierGoal(replaced, characters) is var block && block.Length < left)
                     (earlier, told, left) = (block, replaced, left - block.Length - 1);
-        if (_listed && TaskLedgerTexts.AfterSummary.Length < left && !context.Any(message => message.Content?.Contains(TaskLedgerTexts.AfterSummary, StringComparison.Ordinal) == true))
-        {
-            before.Add(TaskLedgerTexts.AfterSummary);
-            left -= TaskLedgerTexts.AfterSummary.Length + 1;
-        }
         if (!_lead && Copy(context, left - 1) is { } copy) before.Insert(0, copy);
         // The sentence that asks for a change stands nearest to the user's message.
         string?[] lines = [.. before, .. earlier is null ? new[] { names is null ? last : last is null ? names : $"{names} {last}" } : [names, earlier, last]];

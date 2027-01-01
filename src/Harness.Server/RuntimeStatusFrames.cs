@@ -365,7 +365,7 @@ internal static class RuntimeStatusFrames
 // rendered frame is reused and no new status is created or counted.
 internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, bool recorded,
     Func<bool, string, CancellationToken, Task<bool>> record,
-    Func<int, CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
+    Func<IReadOnlyList<string>, int, CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
     Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null, bool multiUserChannel = false,
     string? scheduleLine = null, string? mcpLine = null, bool datesPrompt = false, string? questionLine = null,
     string? branchLine = null, TaskLedgerStatus? ledger = null, Func<string, CancellationToken, Task>? replacedGoalTold = null)
@@ -373,17 +373,10 @@ internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, 
     /// <summary>The provider's template writes the day the context began at the start of the prompt (ProviderThinkingProfile.Date).</summary>
     internal bool DatesPrompt { get; } = datesPrompt;
 
-    /// <summary>A cron run's deadline line (ScheduledRunTimeLimit.StatusLine) for its new status.</summary>
-    internal string? ScheduleLine { get; } = scheduleLine;
-
-    /// <summary>What the user switched among the MCP tools since the last run (McpRunSelection.SinceLastRunAsync), for its new status.</summary>
-    internal string? McpLine { get; } = mcpLine;
-
-    /// <summary>Which of the agent's questions the user has not answered (PendingUserQuestionStore.NoticeAsync), for its new status.</summary>
-    internal string? QuestionLine { get; } = questionLine;
-
-    /// <summary>For the first turn of a branch (<see cref="ConversationBranchNote"/>).</summary>
-    internal string? BranchLine { get; } = branchLine;
+    /// <summary>Lines of its new status: a cron run's deadline (ScheduledRunTimeLimit.StatusLine), what the user switched among the MCP
+    /// tools since the last run (McpRunSelection.SinceLastRunAsync), which of the agent's questions they have not answered
+    /// (PendingUserQuestionStore.NoticeAsync), and the note of a branch's first turn (<see cref="ConversationBranchNote"/>).</summary>
+    private readonly string[] _lines = [.. new[] { scheduleLine, mcpLine, questionLine, branchLine }.OfType<string>()];
 
     /// <summary>The run's multi-user channel decision: its new status carries MultiUserChannel.FrameRule.</summary>
     internal bool MultiUserChannel { get; } = multiUserChannel;
@@ -391,17 +384,29 @@ internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, 
     /// <summary>What the run's new status says of its task ledger and of the user's goal; null without the ledger.</summary>
     internal TaskLedgerStatus? Ledger { get; } = ledger;
 
-    /// <summary>The run's team lines for its new status (none outside a team).</summary>
-    /// <param name="reserved">The characters of their room that a lead's main goal and last lines take.</param>
-    internal Task<SubagentStore.TeamStatus?> ReadTeamAsync(int reserved, CancellationToken cancellationToken) =>
-        team is null ? Task.FromResult<SubagentStore.TeamStatus?>(null) : team(reserved, cancellationToken);
+    /// <summary>A run's status, and what becomes known to its agent with it (<see cref="RecordToldAsync"/>).</summary>
+    internal sealed record Composed(string Status, SubagentStore.TeamStatus? Team, string? ReplacedGoal);
 
-    /// <summary>The recorded status tells of the goal that the user's newer one replaced (ConversationGoals.RecordToldAsync).</summary>
-    internal Task RecordReplacedGoalAsync(string replaced, CancellationToken cancellationToken) =>
-        replacedGoalTold is null ? Task.CompletedTask : replacedGoalTold(replaced, cancellationToken);
+    /// <summary>The run's new status: <paramref name="status"/> with the lines of its team, its ledger and what changed.</summary>
+    /// <param name="context">The run's prompt without this status.</param>
+    internal async Task<Composed> ComposeAsync(string status, IReadOnlyList<HarnessMessage> context, CancellationToken cancellationToken)
+    {
+        // A status beyond its bound fails the turn: the team's lines, with a lead's goal and ledger, get the room that the others leave.
+        var lines = team is null ? null : await team(Ledger?.LeadGoals(context) ?? [],
+            RuntimeStatusFrames.MaximumContentLength - status.Length - _lines.Sum(line => line.Length + 1) - (Ledger?.Reserved ?? 0) - 1, cancellationToken);
+        foreach (var line in lines is null ? _lines : [lines.Lines, .. _lines]) status = RuntimeContextStatusService.WithTeam(status, line);
+        // Last, so nearest to the user's message, and in the room that is left.
+        var last = Ledger?.Lines(context, RuntimeStatusFrames.MaximumContentLength - status.Length - 1);
+        return new(last is { } ofLedger ? RuntimeContextStatusService.WithTeam(status, ofLedger.Lines) : status, lines, last?.Told);
+    }
 
-    internal Task RecordTeamAsync(SubagentStore.TeamStatus status, CancellationToken cancellationToken) =>
-        teamRecorded is null ? Task.CompletedTask : teamRecorded(status, cancellationToken);
+    /// <summary>The recorded status is part of the run's input: the board posts it names are read, and the goal that the user's
+    /// newer one replaced is told (ConversationGoals.RecordToldAsync).</summary>
+    internal async Task RecordToldAsync(Composed composed, CancellationToken cancellationToken)
+    {
+        if (composed.Team is { } read && teamRecorded is not null) await teamRecorded(read, cancellationToken);
+        if (composed.ReplacedGoal is { } replaced && replacedGoalTold is not null) await replacedGoalTold(replaced, cancellationToken);
+    }
 
     /// <summary>Whose execution environment the frame reports on.</summary>
     internal Guid OwnerUserId { get; } = ownerUserId;
