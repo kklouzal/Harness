@@ -87,7 +87,7 @@ import {
   type ErrorScope,
   type RequestGuard,
 } from './appState.ts'
-import { AgentsWorkspace } from './AgentsWorkspace.tsx'
+import { AgentActiveMemory, AgentsWorkspace } from './AgentsWorkspace.tsx'
 import { isRecord } from './jsonValues.ts'
 import { ChatWorkspace, type ChatWorkspaceHandle } from './ChatWorkspace.tsx'
 import { MemoryWikiPanel, MemoryWikiWorkspace } from './MemoryWikiWorkspace.tsx'
@@ -119,7 +119,7 @@ const SkillLibraryView = splitView(() => import('./SkillLibraryView.tsx').then((
 const CommandPalette = splitView(() => import('./CommandPalette.tsx').then((module) => module.CommandPalette))
 
 const splitViews: Partial<Record<WorkspaceViewId, { prepare: () => void }>> = {
-  account: AccountView, 'channel-bindings': SettingsPanel, cron: CronJobsView, devices: DevicesView, help: HelpView,
+  account: AccountView, agents: AgentActiveMemory, 'channel-bindings': SettingsPanel, cron: CronJobsView, devices: DevicesView, help: HelpView,
   'memory-wiki': MemoryWikiPanel, settings: SettingsPanel, 'skill-library': SkillLibraryView, usage: UsageView,
 }
 /** Fetches the code of a view that is likely to be opened next (ShellHeader). */

@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './icons.tsx'
-import { AgentActiveMemory, type MemoryOverrideDraft } from './AgentActiveMemory.tsx'
+import type { MemoryOverrideDraft } from './AgentActiveMemory.tsx'
 import { AgentHeartbeat, type HeartbeatEdits } from './AgentHeartbeat.tsx'
 import { AgentInstructionFiles } from './AgentInstructionFiles.tsx'
 import { setAgentEditorOpener } from './agentEditorLink.ts'
@@ -36,6 +36,10 @@ import {
 import type { ProviderPluginDescriptor, ProviderRecord } from './providerRegistry.ts'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import { useDiscardConfirmation, useSessionDraft } from './DiscardChangesDialog.tsx'
+import { LazyView, splitView } from './ViewLoading.tsx'
+
+// It comes with the first agent that is opened: the first load of the app has no use for it.
+export const AgentActiveMemory = splitView(() => import('./AgentActiveMemory.tsx').then((module) => module.AgentActiveMemory))
 
 // Names need not be unique (the server allows duplicates), but every agent selector lists names only.
 const AGENT_NAME_TAKEN = 'Another agent already has this name. Agent lists show names only, so the two would look the same.'
@@ -533,7 +537,9 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   ? <small id="edit-agent-background-after-error" role="alert">{editBackgroundAfterError}</small>
                   : <small id="edit-agent-background-after-help">Leave blank for never. The Run in background button works either way.</small>}
               </section>
-              <AgentActiveMemory openMemoryStatus={controls.openMemoryStatus} agentId={editingAgent.id} agentName={editingAgent.name} key={editingAgent.id} override={memoryOverride} onOverride={changeOverride} />
+              <LazyView label="Active memory" wrap={(content) => <section aria-label="Active memory" className={`${workspaceClasses.surface} agent-active-memory`}>{content}</section>}>
+                <AgentActiveMemory openMemoryStatus={controls.openMemoryStatus} agentId={editingAgent.id} agentName={editingAgent.name} key={editingAgent.id} override={memoryOverride} onOverride={changeOverride} />
+              </LazyView>
               <section aria-label={`Delete ${editingAgent.name}`} className="agent-danger-zone">
                 <div>
                   <div>
