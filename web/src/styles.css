@@ -2401,6 +2401,10 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form > .composer-actions { order: 9; grid-column: 4; display: flex; align-items: center; gap: 0.375rem; margin-block: 0.375rem; margin-left: 0; }
 .message-form .reasoning-expand-toggle, .subagent-transcript-footer .reasoning-expand-toggle { display: inline-flex; align-items: center; gap: 0.375rem; margin: 0 var(--space-2) 0 0; color: var(--color-muted); font-size: var(--text-2xs); font-weight: 500; white-space: nowrap; cursor: pointer; }
 .reasoning-expand-toggle input { margin: 0; }
+/* In the popup each option is a row as wide as it: the whole row is the checkbox's label. */
+.composer-display-options .reasoning-expand-toggle { min-height: 2.25rem; margin: 0; padding: 0 var(--space-3) 0 var(--space-2); border-radius: var(--radius-control); }
+.composer-display-options .reasoning-expand-toggle:hover { color: var(--color-text); background: var(--color-surface-raised); }
+@media (pointer: coarse) { .composer-display-options .reasoning-expand-toggle { min-height: 2.75rem; } }
 .composer-view-toggles { display: contents; }
 /* A narrow composer on a wide screen (small window, open inspector): the toggles take their own line above
    the actions, so neither runs over Attach nor pushes Send out. The phone layout stacks on its own. */
@@ -2431,10 +2435,6 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 @container (max-width: 560px) {
   .context-inline { display: none; }
   .context-toggle { display: inline-flex; flex: none; gap: var(--space-1); min-height: var(--control-height-sm); padding: 0 var(--space-2); font-size: var(--text-xs); }
-/* In the popup each option is a row as wide as it: the whole row is the checkbox's label. */
-.composer-display-options .reasoning-expand-toggle { min-height: 2.25rem; margin: 0; padding: 0 var(--space-3) 0 var(--space-2); border-radius: var(--radius-control); }
-.composer-display-options .reasoning-expand-toggle:hover { color: var(--color-text); background: var(--color-surface-raised); }
-@media (pointer: coarse) { .composer-display-options .reasoning-expand-toggle { min-height: 2.75rem; } }
   .message-form > .attachment-controls > span { display: none; }
   .message-form > .attachment-controls button { width: 2rem; padding: 0; }
   .message-form .attach-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

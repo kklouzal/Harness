@@ -4105,6 +4105,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <div aria-label="Conversation settings" className="conversation-settings" data-open={conversationSettingsOpen || undefined}
               id="conversation-settings" onKeyDown={(event) => { if (event.key === 'Escape' && conversationSettingsOpen) { event.stopPropagation(); closeConversationSettings() } }}
               // Tabbing out of the sheet closes it: it is not modal, and nothing behind it should take focus while it is open.
+              // A press on its own text or space focuses the sheet itself, not the page behind it.
+              tabIndex={conversationSettingsOpen ? -1 : undefined}
               onBlur={(event) => { if (conversationSettingsOpen && event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setConversationSettingsOpen(false) }}
               ref={conversationSettingsRef} role={conversationSettingsOpen ? 'dialog' : 'group'}>
             <div className="conversation-settings-heading"><strong>Conversation settings</strong>
@@ -4136,8 +4138,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                   || conversationModelCatalog.models.length === 0}
                 id="conversation-model"
                 onChange={(event) => switchConversationModel(event.target.value)}
-              // A press on its own text or space focuses the sheet itself, not the page behind it.
-              tabIndex={conversationSettingsOpen ? -1 : undefined}
                 title={(selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel) + lockedHint}
                 value={selectedConversation.selectedModel}
               >
