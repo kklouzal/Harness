@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Npgsql;
 
 /// <summary>
@@ -14,6 +15,8 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
     private const int WaitingLength = 300;
     // How a waiting change is about the query: it has half of its words.
     private const double WaitingShare = 0.5;
+    // The reranker's whole time: without an answer by then the list is the one the search made.
+    internal static readonly TimeSpan RerankBudget = TimeSpan.FromSeconds(1);
 
     // A question about something said a moment ago finds nothing else: that is no proof that nothing was said.
     internal const string InContextNote = "No message outside your context was found; those still in it are not listed.";
@@ -60,7 +63,8 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
             {
                 if (embedding is not null)
                 {
-                    found = await messages.SearchAsync(owner, agent, arguments.Query, arguments.Limit, cancellationToken, embedding, inContext);
+                    found = await messages.SearchAsync(owner, agent, arguments.Query, arguments.Limit, cancellationToken, embedding, inContext,
+                        Pool(arguments.Limit));
                     note = await PendingNoteAsync(messages, runId, cancellationToken);
                 }
                 else
@@ -80,11 +84,16 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
                     + "; only saved memories were searched, so missing results are not proof of absence.";
             }
         }
-        var hits = Merge(
-            [.. pages.Select(page => new Found(Score(page.Cosine, page.Text, 1), Page: page))],
-            [.. found.Where(message => texts.Add(MemoryRecallSearch.NormalizeBody(message.Content)))
-                .Select(message => new Found(Score(message.SemanticScore, message.Content, message.RecencyScore), Message: message))],
+        Found[] pageHits = [.. pages.Select(OfPage)];
+        var hits = Merge(pageHits,
+            [.. found.Take(arguments.Limit).Where(message => texts.Add(MemoryRecallSearch.NormalizeBody(message.Content))).Select(OfMessage)],
             arguments.Limit, hit => hit.Score);
+        if (embedding is not null)
+            hits = await RerankedAsync(hits,
+                // Both begin with the same pages; those keep the passages they are shown with.
+                [.. pageHits, .. MemoryRecallSearch.ToolResults(saved.Candidates, Pool(arguments.Limit), words, new HashSet<string>(StringComparer.Ordinal))
+                    .Skip(pageHits.Length).Select(OfPage)],
+                [.. found.Select(OfMessage)], arguments, words, runId, cancellationToken);
         var sources = messages is null ? new Dictionary<Guid, MessageSource>()
             : await messages.SourcesAsync(owner, [.. hits.Where(hit => hit.Message is not null).Select(hit => hit.Message!.SourceMessageId)], cancellationToken);
         var results = hits.Select(hit => hit.Page is { } page ? Result(page) : Result(hit.Message!, words, sources)).ToArray();
@@ -96,10 +105,55 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
             note = ToolResultNote.Join(waiting is null ? null : WaitingNote, note)
         });
 
-        // One scale for both sides (the messages' own, MemoryStore.SearchSql); a page is as good as new. Null: found by words
-        // while its embedding is still made.
+        Found OfPage(MemoryRecallSearch.PageHit page) => new(Score(page.Cosine, page.Text, 1), Page: page);
+        Found OfMessage(MemoryStore.MemorySearchResult message) =>
+            new(Score(message.SemanticScore, message.Content, message.RecencyScore), Message: message);
+
+        // The same sum for both sides (the messages' own, MemoryStore.SearchSql); a page is as good as new. Null: found by
+        // words while its embedding is still made.
         double? Score(double? cosine, string text, double recency) =>
             (embedding is null ? words.Share(text) : cosine + 0.08 * words.Share(text)) + 0.02 * recency;
+    }
+
+    // How many hits of each side a reranker may choose from.
+    private static int Pool(int limit) => Math.Min(2 * limit, MemoryTools.MaxLimit);
+
+    /// <summary>
+    /// The list with the places that are open to all hits given to the best by the reranking default
+    /// (<see cref="MemoryRecallSelection"/>), or <paramref name="shown"/> as it is without one, when nothing can be chosen
+    /// and when it fails. It reads what the model would be shown.
+    /// </summary>
+    private async Task<List<Found>> RerankedAsync(List<Found> shown, IReadOnlyList<Found> pages, IReadOnlyList<Found> found,
+        MemoryTools.MemorySearchArguments arguments, RecallWords words, Guid runId, CancellationToken cancellationToken)
+    {
+        var bodies = pages.SelectMany(hit => hit.Page!.Bodies).ToHashSet(StringComparer.Ordinal);
+        Found[] others = [.. found.Where(hit => shown.Contains(hit) || !bodies.Contains(MemoryRecallSearch.NormalizeBody(hit.Message!.Content)))];
+        Found[] all = [.. shown, .. Merge(pages, others, pages.Count + others.Length, hit => hit.Score).Where(hit => !shown.Contains(hit))];
+        MemoryRecallSelection.Hit[] hits = [.. all.Select(hit => new MemoryRecallSelection.Hit(hit.Page is not null, hit.Score is not null,
+            hit.Page?.Bodies ?? [MemoryRecallSearch.NormalizeBody(hit.Message!.Content)]))];
+        var open = MemoryRecallSelection.Open(hits, shown.Count, arguments.Limit);
+        if (open.Length == 0) return shown;
+        OptionalReranking.Reranker? reranker;
+        try
+        {
+            reranker = await messages!.Reranking.FindAsync(owner, cancellationToken);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            if (logger?.IsEnabled(LogLevel.Warning) == true)
+                logger.LogWarning(exception, "The reranking default could not be read for memory_search of run {RunId}", runId);
+            return shown;
+        }
+        if (reranker is null) return shown;
+        var started = Stopwatch.GetTimestamp();
+        string[] documents = [.. open.Select(hit => all[hit].Page?.Snippet ?? words.Cut(all[hit].Message!.Content, MemoryTools.MaxSnippetLength).Text)];
+        var scores = await OptionalReranking.ScoreAsync(reranker, MemoryTools.SearchName, arguments.Query, documents, RerankBudget, logger, cancellationToken);
+        if (scores is null) return shown;
+        var chosen = MemoryRecallSelection.Choose(hits, shown.Count, arguments.Limit, open, scores);
+        if (logger?.IsEnabled(LogLevel.Information) == true)
+            logger.LogInformation("memory_search of run {RunId}: {Documents} documents reranked in {Milliseconds} ms, {Changed} of {Results} results changed",
+                runId, documents.Length, (int)Stopwatch.GetElapsedTime(started).TotalMilliseconds, chosen.Count(hit => hit >= shown.Count), chosen.Length);
+        return [.. chosen.Select(hit => all[hit])];
     }
 
     private object Result(MemoryRecallSearch.PageHit page) => new
@@ -137,7 +191,7 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
         for (int page = 0, message = 0; page < pages.Count || message < messages.Count;)
             if (message == messages.Count || page < pages.Count && pageScores[page] >= messageScores[message]) merged.Add((pages[page], true, page++));
             else merged.Add((messages[message], false, message++));
-        var kept = limit >= 3 ? limit / 3 : 0;
+        var kept = KeptForEachSide(limit);
         var free = limit - Math.Min(kept, pages.Count) - Math.Min(kept, messages.Count);
         return [.. merged.Where(hit => hit.Rank < kept || free-- > 0).Select(hit => hit.Hit)];
 
@@ -152,6 +206,8 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
             return standing;
         }
     }
+
+    internal static int KeptForEachSide(int limit) => limit / 3;
 
     private static bool IsTimeout(Exception exception) =>
         exception is TimeoutException or NpgsqlException { InnerException: TimeoutException };

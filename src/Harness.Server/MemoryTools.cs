@@ -796,6 +796,10 @@ internal sealed partial class MemoryStore
         }
     }
 
+    /// <summary>
+    /// The agent's messages nearest to the query, best first, at most <paramref name="limit"/>; with a
+    /// <paramref name="pool"/> that many of the same candidates, which begin with the results of the limit alone.
+    /// </summary>
     internal async Task<IReadOnlyList<MemorySearchResult>> SearchAsync(
         Guid ownerUserId,
         Guid agentId,
@@ -803,7 +807,8 @@ internal sealed partial class MemoryStore
         int limit,
         CancellationToken cancellationToken,
         QueryEmbedding? embedding = null,
-        MessagesInContext? inContext = null)
+        MessagesInContext? inContext = null,
+        int? pool = null)
     {
         embedding ??= await EmbedQueryAsync(ownerUserId, query, cancellationToken);
         var candidateLimit = Math.Max(40, limit * 8);
@@ -840,7 +845,7 @@ internal sealed partial class MemoryStore
                 reader.GetFieldValue<string[]>(9),
                 reader.GetGuid(10)));
         }
-        return Diverse(candidates, limit, inContext);
+        return Diverse(candidates, pool ?? limit, inContext);
     }
 
     internal const int MaxReportedPendingIndexMessages = 1_000;

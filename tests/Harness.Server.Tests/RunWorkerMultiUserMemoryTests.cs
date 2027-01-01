@@ -94,6 +94,46 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        // A refused lookup sends nothing anywhere: neither the query for its vector nor a memory to the reranker.
+        [PostgreSqlFact]
+        public async Task ARefusedLookupAsksNoEmbeddingOrRerankingProvider()
+        {
+            await using var schema = new PrivatePostgresSchema();
+            var fixture = await CreatePrivateInstanceFixture(schema);
+            var cs = fixture.ConnectionString;
+            await ConfigureCodexProvider(fixture);
+            await ActiveMemoryTestSupport.ConfigureAsync(cs);
+            var services = ActiveMemoryTestSupport.Create(cs);
+            var wiki = new MemoryWikiStore(cs);
+            foreach (var place in new[] { "garden", "pond", "cellar", "well" })
+                await wiki.UpsertAsync(fixture.UserId, fixture.AgentId, "home/" + place, place, $"The {place} pump is new.");
+            await ActiveMemoryTestSupport.IndexPassagesAsync(services.Store);
+            var (embedded, claim) = (services.Embedding.Calls, (await RunWorker.ClaimAsync(cs, TestContext.Current.CancellationToken))!);
+
+            async Task<string> LookUpAsync(RunWorker.RunClaim run)
+            {
+                var result = "";
+                var executor = new DelegateTurnExecutor(async (_, request, token) =>
+                {
+                    result = (await request.OrderedToolCallback!(new(new("lookup", MemoryTools.SearchName, """{"query":"garden pump","limit":2}"""), []), token)).Content;
+                    return new("thread", "turn", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+                });
+                await ExecuteClaimedRunAsync(cs, null, Workspace(fixture), null, run, providerTurnExecutor: executor,
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                    toolPolicy: new ToolCallPolicyChain([new ChannelToolsPolicy()]), runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100),
+                    memoryStore: services.Store, memoryWikiStore: wiki, memoryEditQueue: new MemoryEditQueue(cs));
+                return result;
+            }
+
+            Assert.Contains("memory lookups are off in this channel", await LookUpAsync(claim with { DisabledToolSet = ChannelToolSwitches.Set(Retrieval) }), StringComparison.Ordinal);
+            Assert.Equal((embedded, 0), (services.Embedding.Calls, services.Reranker.Calls));
+
+            // The same lookup where it is allowed asks each of them once.
+            await InsertQueuedRunAsync(fixture, "Look again.");
+            Assert.Contains("garden pump", await LookUpAsync((await RunWorker.ClaimAsync(cs, TestContext.Current.CancellationToken))!), StringComparison.Ordinal);
+            Assert.Equal((embedded + 1, 1), (services.Embedding.Calls, services.Reranker.Calls));
+        }
+
         [PostgreSqlFact]
         public async Task AMultiUserBindingsSubConversationsCannotLookUpMemory()
         {

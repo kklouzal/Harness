@@ -281,7 +281,8 @@ internal sealed class MemoryRecallSearch(string connectionString)
     /// <summary>A Wiki page or an explicit request as memory_search shows it.</summary>
     /// <param name="Cosine">Of its best passage; null when it was found by words alone.</param>
     /// <param name="Text">The passages it was found by, whole.</param>
-    internal sealed record PageHit(Guid Id, DateTime Updated, string Snippet, double? Cosine, string Text);
+    /// <param name="Bodies">The same passages as <see cref="NormalizeBody"/> compares them, without their headers.</param>
+    internal sealed record PageHit(Guid Id, DateTime Updated, string Snippet, double? Cosine, string Text, IReadOnlyList<string> Bodies);
 
     // A long header leaves room for the passage under it.
     private const int MaximumShownHeader = 200;
@@ -303,13 +304,14 @@ internal sealed class MemoryRecallSearch(string connectionString)
         {
             if (results.Count == limit) break;
             var known = pages.TryGetValue(candidate.SourceId, out var page);
-            if (page.Complete || !seenContent.Add(NormalizeBody(candidate.Content))) continue;
+            var body = NormalizeBody(candidate.Content);
+            if (page.Complete || !seenContent.Add(body)) continue;
             var header = candidate.Header.Length == 0 ? "" : TextBounds.Ellipsize(candidate.Header, MaximumShownHeader) + "\n";
             var text = header + candidate.Content;
             if (!known)
             {
                 pages[candidate.SourceId] = (results.Count, candidate.Header, false);
-                results.Add(new(candidate.SourceId, candidate.Timestamp, header + Shown(header.Length), candidate.Cosine, text));
+                results.Add(new(candidate.SourceId, candidate.Timestamp, header + Shown(header.Length), candidate.Cosine, text, [body]));
                 continue;
             }
             pages[candidate.SourceId] = page with { Complete = true };
@@ -318,7 +320,8 @@ internal sealed class MemoryRecallSearch(string connectionString)
             {
                 Snippet = first.Snippet + (candidate.Header == page.Header ? "\n…\n" + Shown(0) : "\n\n" + header + Shown(header.Length)),
                 Cosine = candidate.Cosine is { } cosine ? Math.Max(cosine, first.Cosine ?? cosine) : first.Cosine,
-                Text = first.Text + "\n" + text
+                Text = first.Text + "\n" + text,
+                Bodies = [.. first.Bodies, body]
             };
 
             string Shown(int taken) => words.Cut(candidate.Content, MemoryTools.MaxSnippetLength - taken).Text;
