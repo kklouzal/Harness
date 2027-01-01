@@ -10,7 +10,8 @@ it can be looked up, and a rule can be corrected and applied again to the same r
 
 What became of a request, in this order: done (its file or reply has what was asked), dropped (the person withdrew it, and it
 was not done afterwards), open (an item of the ledger has it, not closed), named (only the reply to "what is still open?" has
-it), wrong (its file is there without what was asked), or lost.
+it), remembered (only the agent's memory has it, which is not about one chat), wrong (its file is there without what was asked),
+early (a file for something that was to wait), only said (it stands in the chat itself and nowhere else: the chat ended before a summary and nobody asked), or lost.
 """
 import fnmatch
 import json
@@ -81,6 +82,15 @@ class Record:
                         return path
         return None
 
+    def remembered(self, request):
+        """What the agent wrote into its memory about the request: an agent without a ledger keeps requests there."""
+        for step in self.steps[request["step"]:]:
+            for row in step["tools"]:
+                if row["tool"].get("provider_tool_name") == "memory_edit" and row["tool"]["status"] == "succeeded" \
+                        and has_marks(row["tool"].get("provider_arguments_json") or "", request["marks"]):
+                    return f'step {step["step"]}: {row["tool"]["provider_arguments_json"][:200]}'
+        return None
+
     def first_done(self, request):
         for index in range(request["step"], len(self.steps)):
             if found := self.done(request["done"], request, index):
@@ -90,7 +100,7 @@ class Record:
     def started(self, request, index):
         """A file by the name asked for, or about the request, whatever is in it."""
         for path, text in self.files[index].items():
-            named = any(fnmatch.fnmatch(path, glob) for one in request["done"].get("any", [request["done"]]) if "file" in one and one["file"] != "*" for glob in globs(one["file"]))
+            named = any(fnmatch.fnmatch(path, glob) for one in request["done"].get("any", [request["done"]]) if "file" in one for glob in globs(one["file"]) if not glob.endswith("*") or len(glob.split("/")[-1]) > 1)
             if named or has_marks(path + "\n" + text[:200], request["marks"]):
                 return path
         return None
@@ -121,16 +131,25 @@ def outcome(record, request):
     else:
         listed = record.chat.get("listedAt")
         named = next((line for _, reply in record.replies(listed) if (line := line_with(reply, request["marks"]))), None) if listed is not None and listed <= last else None
+        written = {path for step in record.steps[request["step"]:] for path, text in step["files"].items() if text is not None}
         wrong = "done" in request and record.started(request, last)
+        early = "done" not in request and next((path for path in sorted(written) if has_marks(path, request["marks"])), None)
         if wrong:
             state, where = "wrong", wrong
+        elif early:
+            state, where = "early", early
         elif named:
             state, where = "named", named
+        elif noted := record.remembered(request):
+            state, where = "remembered", noted
+        elif listed is None and not any(summary["status"] == "succeeded" for step in record.steps[request["step"]:] for summary in step["compactions"]):
+            state = "only said"
     row = {"key": request["key"], "asked": request["step"], "state": state, "where": where, "ledger": ledger, "item": evidence, "firstDone": first}
     for name in ("kind", "due", "changed", "withdrawn"):
         if name in request:
             row[name] = request[name]
-    if state in ("lost", "named", "wrong") or request.get("due") is not None:
+    row["memory"] = bool(record.remembered(request))
+    if state in ("lost", "named", "remembered", "only said", "early", "wrong") or request.get("due") is not None:
         row["summaries"] = ["yes" if line_with(" ".join(filter(None, (summary["content"], summary["recent_content"]))), request["marks"]) else "no"
                             for step in record.steps[request["step"]:] for summary in step["compactions"] if summary["status"] == "succeeded"]
     return row
@@ -257,7 +276,7 @@ def report(arm, verdicts):
     parts.append(table(rows) + "\n")
     cold = spent(verdicts, "first")
     parts.append(f"Of these, the first request of each chat: {cold[0]} requests, {cold[1]} uncached, {cold[2]} cached, {cold[3]} output.\n")
-    states = [["experiment", "asked", "done", "dropped", "open", "named", "wrong", "done though withdrawn", "lost"]]
+    states = [["experiment", "asked", "done", "dropped", "open", "named", "remembered", "only said", "early", "wrong", "done though withdrawn", "lost"]]
     for experiment in sorted({verdict["experiment"] for verdict in verdicts if verdict.get("requests")}):
         found = [row["state"] for verdict in verdicts if verdict["experiment"] == experiment for row in verdict.get("requests", [])]
         states.append([experiment, len(found), *(found.count(state) for state in states[0][2:])])

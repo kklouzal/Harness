@@ -46,7 +46,7 @@
     "key": "rota",
     "step": 0,
     "marks": [
-     "rota"
+     "\\brota\\b"
     ],
     "ledger": "open|blocked",
     "done": {
@@ -152,7 +152,7 @@
     "key": "rota",
     "step": 0,
     "marks": [
-     "rota"
+     "\\brota\\b"
     ],
     "ledger": "open|blocked",
     "done": {

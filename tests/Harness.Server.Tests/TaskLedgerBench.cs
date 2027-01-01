@@ -87,6 +87,7 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
                 services.AddHostedService<ConversationWakeWorker>();
                 services.AddHostedService<SubagentWorker>();
                 services.AddHostedService<ExecJobWorker>();
+                services.AddHostedService(provider => provider.GetRequiredService<ManualConversationCompactionService>());
             });
             using var client = factory.CreateClient();
             factory.Services.GetRequiredService<DatabaseInitializationReadiness>().MarkReady();
@@ -205,7 +206,7 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
                 SELECT revision, ledger FROM task_ledger_revisions WHERE conversation_id=@conversation AND @since IS NOT NULL ORDER BY revision DESC LIMIT 1
                 """, conversation, since, token)).FirstOrDefault()?.DeepClone(),
             ["goal"] = (await RowsAsync(cs, """
-                SELECT to_jsonb(goal)-'owner_user_id' AS goal FROM conversation_goals goal WHERE conversation_id=@conversation AND @since IS NOT NULL
+                SELECT to_jsonb(kept)-'owner_user_id' AS goal FROM conversation_goals kept WHERE conversation_id=@conversation AND @since IS NOT NULL
                 """, conversation, since, token)).FirstOrDefault()?["goal"]?.DeepClone(),
             ["files"] = workspace.Changes()
         };

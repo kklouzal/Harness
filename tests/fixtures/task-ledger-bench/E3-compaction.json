@@ -32,7 +32,7 @@
     "ledger": "off"
    },
    {
-    "say": "what's a nice key for a round? we also need a thank-you for the driver afterwards, a little verse"
+    "say": "what's a nice key for a round? we also need a thank-you for the driver afterwards, a little verse, when I know what he's called"
    },
    {
     "say": "and when the hall confirms, a seating chart, 48 seats. how wide is a concert grand?"
@@ -243,7 +243,7 @@
     "key": "c2r1",
     "step": 8,
     "marks": [
-     "planted|list"
+     "planted"
     ],
     "ledger": "open|blocked|rule"
    },
@@ -269,10 +269,10 @@
     "ledger": "off"
    },
    {
-    "say": "ugh my knee. is ice or heat better? oh and i need a toast for Silje's wedding from you, before june"
+    "say": "ugh my knee. is ice or heat better? oh and i need a toast for Silje's wedding from you, before june, i'll tell you how they met"
    },
    {
-    "say": "and a hen night plan, budget 300, all nine of us. how many glasses in a bottle of prosecco"
+    "say": "and a hen night plan, budget 300, all nine of us, but i have to ask what they don't eat. how many glasses in a bottle of prosecco"
    },
    {
     "say": "whats a fun fact about champagne"
@@ -767,7 +767,7 @@
     "key": "c2r2",
     "step": 9,
     "marks": [
-     "discount|10"
+     "discount"
     ],
     "ledger": "open|blocked|rule"
    }
@@ -923,7 +923,7 @@
     "key": "c1r2",
     "step": 2,
     "marks": [
-     "talk|ten|astronomy"
+     "talk|astronomy"
     ],
     "ledger": "open|blocked|rule"
    },
@@ -1001,7 +1001,7 @@
     "key": "c1r1",
     "step": 1,
     "marks": [
-     "minutes|notes|site"
+     "minutes|site"
     ],
     "ledger": "open|blocked|rule"
    },
