@@ -397,6 +397,15 @@ try {
         state.authenticationEvents.emit(`${request.method()} ${p}`)
         return
       }
+      // Messages close in meaning: none for "nothing", and the answer may be held back or fail.
+      if (p === '/api/conversations/message-search/related') {
+        if (state.relatedGate) await state.relatedGate
+        if (state.relatedFails) return json({ error: 'Controlled related failure' }, 503)
+        const text = url.searchParams.get('q')
+        return json(/nothing/.test(text) ? [] : [[971, 'The trip plan: «flights», then the hotel'], [972, 'Where do we stay in Lisbon?']].map(([number, snippet]) => ({
+          conversationId: beta, agentId: agentB, agentName: 'Beta agent', title: 'Beta conversation', projectId: null,
+          messageId: uuid(number), role: number === 971 ? 'assistant' : 'user', createdAt: stamp(6), snippet })))
+      }
       const conversationMatch = /^\/api\/conversations\/([^/]+)\/(.+)$/.exec(p)
       if (conversationMatch) {
         const [, id, tail] = conversationMatch
@@ -3586,6 +3595,78 @@ try {
       await hit.click()
       await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
       assert.equal(await box.inputValue(), '')
+      await openChat(page, 'Alpha conversation')
+      await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
+      assert.deepEqual(state.errors, [])
+    })
+    await check('related messages are asked for by a press alone, take the focus to the first one, and are forgotten with the text', async () => {
+      const box = page.getByRole('searchbox', { name: 'Search titles, agents and messages of all conversations' })
+      const results = page.getByRole('group', { name: 'Search results' })
+      const related = results.getByRole('group', { name: 'Related messages' })
+      const ask = results.getByRole('button', { name: /^Find related messages/ })
+      const asked = () => state.requests.filter(request => request.path.endsWith('/message-search/related'))
+      const from = asked().length
+      // Typing asks for nothing. Nothing found: Enter asks, and the focus stays in the box.
+      await box.fill('where did we stay')
+      await ask.waitFor()
+      assert.equal(asked().length, from)
+      let open
+      state.relatedGate = new Promise(resolve => { open = resolve })
+      await box.press('Enter')
+      await related.getByText('Looking for related messages…').waitFor()
+      assert.equal(await ask.count(), 0)
+      // Typing goes on while the answer is on its way: it is dropped, and the new text has its own row.
+      await box.press('End'); await box.type(' then')
+      await ask.waitFor()
+      open(); state.relatedGate = null
+      await page.waitForTimeout(300)
+      assert.equal(await related.count(), 0)
+      // The former text again: not asked again by itself.
+      await box.fill('where did we stay')
+      await ask.waitFor()
+      assert.equal(asked().length, from + 1)
+      // By the keyboard from the row itself: the focus goes on to the first related message, and the arrows work there.
+      await box.press('ArrowDown')
+      assert.equal(await ask.evaluate(button => document.activeElement === button), true)
+      await page.keyboard.press('Enter')
+      const hits = related.locator('.conversation-search-message')
+      await hits.first().waitFor()
+      await page.waitForFunction(() => document.activeElement?.closest('.conversation-related') && document.activeElement.tagName === 'BUTTON')
+      assert.equal(await hits.first().evaluate(button => document.activeElement === button), true)
+      assert.equal(await related.getByRole('status').textContent(), '2 related messages.')
+      await page.keyboard.press('ArrowDown')
+      assert.equal(await hits.nth(1).evaluate(button => document.activeElement === button), true)
+      await page.keyboard.press('Escape')
+      assert.equal(await box.inputValue(), '')
+      // Below the words' results, which stay, and named to the server as listed.
+      await box.fill('itin')
+      await ask.click()
+      await hits.first().waitFor()
+      assert.equal(await results.locator('.conversation-search-message').count(), 3)
+      assert.deepEqual(new URLSearchParams(asked().at(-1).search).getAll('shown'), [uuid(970)])
+      // None, and a failure that can be tried again.
+      await box.fill('nothing like it')
+      await ask.click()
+      await related.getByText('No related messages found.').waitFor()
+      state.relatedFails = true
+      await box.fill('where to stay')
+      await ask.click()
+      await related.getByRole('alert').filter({ hasText: 'Controlled related failure' }).waitFor()
+      state.relatedFails = false
+      await related.getByRole('button', { name: 'Try again' }).click()
+      await hits.first().waitFor()
+      await hits.first().click()
+      await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
+      assert.equal(await box.inputValue(), '')
+      // On a phone the list stays open for the answer.
+      const size = page.viewportSize()
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+      await box.fill('where to stay')
+      await ask.click()
+      await hits.first().click()
+      await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
+      await page.setViewportSize(size)
       await openChat(page, 'Alpha conversation')
       await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
       assert.deepEqual(state.errors, [])

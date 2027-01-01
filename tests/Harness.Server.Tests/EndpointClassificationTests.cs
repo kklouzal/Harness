@@ -120,6 +120,7 @@ public sealed class EndpointClassificationTests
         "GET /api/commands",
         "GET /api/conversations",
         "GET /api/conversations/message-search",
+        "GET /api/conversations/message-search/related",
         "GET /api/conversations/search",
         "GET /api/conversations/{conversationId}/attachments",
         "GET /api/conversations/{conversationId}/channel-chatter",

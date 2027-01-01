@@ -27,6 +27,7 @@ internal static class FeatureEndpoints
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
         app.MapGet("/api/conversations/search", SearchConversationsAsync);
         app.MapConversationMessageSearch();
+        app.MapConversationRelatedMessages();
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);

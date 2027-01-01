@@ -43,6 +43,10 @@ public sealed class DeliveredMessagesPostgreSqlTests
         Assert.Equal(listed[1].GetProperty("id").GetGuid(), hit.GetProperty("messageId").GetGuid());
         Assert.Equal(listed[0].GetProperty("id").GetGuid(),
             Assert.Single(await fixture.GetAsync("/api/conversations/message-search?q=Original")).GetProperty("messageId").GetGuid());
+        // So does a related one, which is not offered again beside that hit.
+        Assert.Equal(listed[1].GetProperty("id").GetGuid(),
+            Assert.Single(await fixture.GetAsync("/api/conversations/message-search/related?q=striped%20zebras")).GetProperty("messageId").GetGuid());
+        Assert.Empty(await fixture.GetAsync($"/api/conversations/message-search/related?q=striped%20zebras&shown={listed[1].GetProperty("id").GetGuid()}"));
     }
 
     [PostgreSqlFact]

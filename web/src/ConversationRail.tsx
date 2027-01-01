@@ -18,6 +18,9 @@ import { onMousePress } from './earlyReads.ts'
 import { useFocusAfter } from './focusRestore.ts'
 import { Icon } from './icons.tsx'
 import { chatSetupCopy, type ChatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
+import { LazyView, splitView } from './ViewLoading.tsx'
+
+const RelatedMessages = splitView(() => import('./RelatedMessages.tsx').then((module) => module.RelatedMessages))
 
 /** The accepted bounded attention page and its navigation (owned by App). */
 export type AttentionView = {
@@ -289,7 +292,8 @@ export function ChatSetupNotice({ need, administrator, open, headingLevel = 'h2'
  * Finds a conversation by title, or by the text of a message, across every agent of the account (GET
  * /api/conversations/search and …/message-search). Results replace nothing: they are listed under the box while it
  * holds text, and choosing one opens it, a message hit at that message. An agent's name finds its conversations. Escape,
- * or clearing the box, closes them.
+ * or clearing the box, closes them. The last row asks for related messages (RelatedMessages.tsx): only a press does, or
+ * Enter when nothing was found.
  */
 function ConversationSearch({ open, openMessage, selectedConversationId }: {
   open: (conversationId: string) => void; openMessage: (hit: MessageSearchHit) => void; selectedConversationId: string | null
@@ -299,8 +303,11 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
   type Found = { query: string; titles: ConversationSearchHit[] | null; messages: MessageSearchHit[] | null; error: string | null }
   const [found, setFound] = useState<Found | null>(null)
   const [attempt, setAttempt] = useState(0)
+  // The text whose related messages were asked for. Other text forgets it, also when it comes back.
+  const [related, setRelated] = useState<string | null>(null)
   const text = query.trim()
   useEffect(() => {
+    setRelated(null)
     if (!text) { setFound(null); return }
     const controller = new AbortController()
     // A short pause, so a typed word is one pair of requests (titles and message text).
@@ -319,6 +326,12 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
   }, [text, attempt])
   const current = found?.query === text ? found : null
   const choose = (conversationId: string) => { open(conversationId); setQuery('') }
+  const messageRow = (hit: MessageSearchHit) => <button className={`${workspaceClasses.row} conversation-search-message`} key={hit.messageId}
+    onClick={() => { openMessage(hit); setQuery('') }} title={`Open at this message · ${hit.role === 'user' ? 'You' : hit.agentName}, ${formatDateTime(hit.createdAt)}`} type="button">
+    <span className="agent-list-copy"><strong>{hit.title}</strong>
+      <small>{hit.agentName}{hit.projectId ? ' · coding' : ''} · {hit.role === 'user' ? 'you' : 'reply'} · {formatDateTime(hit.createdAt)}</small>
+      <small className="conversation-search-snippet">{hit.snippet}</small></span>
+  </button>
   const nothing = current !== null && current.error === null && current.titles?.length === 0 && current.messages?.length === 0
   return <div className="conversation-search" onKeyDown={event => {
     if (!query || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
@@ -367,12 +380,15 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
         <span className="agent-list-copy"><strong>{hit.title}</strong><small>{hit.agentName}{hit.projectId ? ' · coding' : ''}</small></span>
       </button>)}
       {current?.messages && current.messages.length > 0 && <p className="context-label">Messages</p>}
-      {current?.messages?.map((hit) => <button className={`${workspaceClasses.row} conversation-search-message`} key={hit.messageId}
-        onClick={() => { openMessage(hit); setQuery('') }} title={`Open at this message · ${hit.role === 'user' ? 'You' : hit.agentName}, ${formatDateTime(hit.createdAt)}`} type="button">
-        <span className="agent-list-copy"><strong>{hit.title}</strong>
-          <small>{hit.agentName}{hit.projectId ? ' · coding' : ''} · {hit.role === 'user' ? 'you' : 'reply'} · {formatDateTime(hit.createdAt)}</small>
-          <small className="conversation-search-snippet">{hit.snippet}</small></span>
-      </button>)}
+      {current?.messages?.map(messageRow)}
+      {current?.messages && (related === text
+        ? <LazyView label="Related messages"><RelatedMessages query={text} row={messageRow} shown={current.messages} /></LazyView>
+        : <button className={`${workspaceClasses.row} conversation-search-related`} onClick={(event) => {
+          setRelated(text)
+          event.stopPropagation() // It opens nothing: on a phone the list stays.
+        }} onFocus={RelatedMessages.prepare} onPointerEnter={RelatedMessages.prepare} type="button">
+          <span className="agent-list-copy"><strong>Find related messages</strong><small>By meaning or some of the words</small></span>
+        </button>)}
     </div>}
   </div>
 }
