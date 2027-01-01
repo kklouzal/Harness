@@ -119,6 +119,49 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passages"));
     }
 
+    // A page whose passages wait for the embedding provider is split again at every attempt: that writes only what changed.
+    [PostgreSqlFact]
+    public async Task ARepeatedAttemptWritesNoPassageThatIsAlreadyThere()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var page = await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Mochi\nA grey cat.\n## Neo\nA beagle.\n## Rex\nA parrot.");
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.Equal(["A grey cat. current, embedded", "A beagle. current, embedded", "A parrot. current, embedded"], await PassagesAsync());
+
+        scene.Services.Embedding.Failure = new ProviderUnavailableException("The embedding provider is unavailable.");
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Mochi\nA grey cat.\n## Neo\nA corgi.");
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.Equal(["A grey cat. current, embedded", "A corgi. current, waiting"], await PassagesAsync());
+        var written = await VersionsAsync();
+
+        var asked = scene.Services.Embedding.Calls;
+        await RetryAsync();
+        Assert.Equal(asked + 1, scene.Services.Embedding.Calls);
+        Assert.Equal(written, await VersionsAsync());
+
+        // The attempt that succeeds writes the one missing vector.
+        scene.Services.Embedding.Failure = null;
+        await RetryAsync();
+        Assert.Equal(["A grey cat. current, embedded", "A corgi. current, embedded"], await PassagesAsync());
+        var embedded = await VersionsAsync();
+        Assert.Equal(written[0], embedded[0]);
+        Assert.NotEqual(written[1], embedded[1]);
+
+        async Task RetryAsync()
+        {
+            await Execute(scene.Cs, "UPDATE memory_wiki_passage_jobs SET available_at=clock_timestamp() WHERE page_id=@page", ("page", page.Id));
+            await IndexPassagesAsync(scene.Services.Store);
+        }
+        Task<List<string>> PassagesAsync() => Rows(scene.Cs, """
+            SELECT passage.content || CASE WHEN passage.page_revision=wiki.revision THEN ' current, ' ELSE ' old, ' END
+                || CASE WHEN passage.embedding IS NULL THEN 'waiting' ELSE 'embedded' END
+            FROM memory_wiki_passages passage JOIN agent_memory_wiki_pages wiki ON wiki.id=passage.page_id
+            WHERE passage.page_id=@page ORDER BY passage.ordinal
+            """, ("page", page.Id));
+        // A row that is written gets another xmin.
+        Task<List<string>> VersionsAsync() => Rows(scene.Cs, "SELECT xmin::text FROM memory_wiki_passages WHERE page_id=@page ORDER BY ordinal", ("page", page.Id));
+    }
+
     // Everything that writes or deletes a page holds the page, then takes its passage job (the trigger re-arms it, the
     // cascade deletes it). The indexer locks in that order too: holding the job while it waited for the page, it and the
     // page's writer waited for each other, and the write that lost failed.
