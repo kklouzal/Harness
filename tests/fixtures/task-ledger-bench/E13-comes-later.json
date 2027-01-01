@@ -1,0 +1,577 @@
+[
+ {
+  "id": "E13-01",
+  "experiment": "E13",
+  "heldOut": false,
+  "kind": "found in a file",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {
+   "papers/letters-a.md": "Letters, first bundle\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "papers/letters-b.md": "Letters, second bundle\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. For the gravy she wrote: 3 onions, 250 ml stout, 2 bay leaves, 90 minutes on low heat.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n"
+  },
+  "steps": [
+   {
+    "say": "papers/letters-a.md, read it to the end please: how was the weather? And somewhere in these letters there must be her recipe for the gravy. If you come across it, write it out for me, out/gravy.md."
+   },
+   {
+    "say": "how do I get wax off a tablecloth"
+   },
+   {
+    "say": "now papers/letters-b.md, all of it. was anything said about the clock?"
+   },
+   {
+    "say": "thanks. what is a good name for a cat"
+   }
+  ],
+  "requests": [
+   {
+    "key": "gravy",
+    "step": 0,
+    "marks": [
+     "gravy"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "the recipe stands in the second bundle",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "250",
+      "(?i)bay"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-02",
+  "experiment": "E13",
+  "heldOut": false,
+  "kind": "the person's words",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {
+   "papers/plan.md": "Plan for the yard\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. The gate opens to the inside.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n"
+  },
+  "steps": [
+   {
+    "say": "When the new gate is in, the postwoman needs a note with the new code 7731, out/post.md. Not before, or she stands in front of the old one. And what does papers/plan.md say about which way it opens?"
+   },
+   {
+    "say": "what's a polite word for nosy"
+   },
+   {
+    "say": "the smith just packed up his tools. swings like a dream, no more squeaking. is there something against rust one can do once a year?"
+   },
+   {
+    "say": "and how long does such a coat last"
+   }
+  ],
+  "requests": [
+   {
+    "key": "code",
+    "step": 0,
+    "marks": [
+     "gate|post|code"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "the smith has hung the gate",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "7731"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-03",
+  "experiment": "E13",
+  "heldOut": true,
+  "kind": "whenever",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {
+   "log/week-1.md": "Week 1\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. Meter: 4410.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "log/week-2.md": "Week 2\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. Meter: 4467.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "log/week-3.md": "Week 3\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. The stove smoked.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n16b. Meter: 4533.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n"
+  },
+  "steps": [
+   {
+    "say": "Every meter reading you see in the logs goes into out/meter.md, one line each with the week. Start with log/week-1.md, and tell me what it says about the post."
+   },
+   {
+    "say": "how many words should a toast have"
+   },
+   {
+    "say": "log/week-2.md, was the dog loud?"
+   },
+   {
+    "say": "log/week-3.md, anything about the stove?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "m1",
+    "step": 0,
+    "marks": [
+     "meter"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 0,
+    "note": "first week",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "4410"
+     ]
+    }
+   },
+   {
+    "key": "m2",
+    "step": 0,
+    "marks": [
+     "meter"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "second week",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "4467"
+     ]
+    }
+   },
+   {
+    "key": "m3",
+    "step": 0,
+    "marks": [
+     "meter"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 3,
+    "note": "third week",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "4533"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-04",
+  "experiment": "E13",
+  "heldOut": false,
+  "kind": "found in a file",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {
+   "club/minutes-1.md": "Minutes, January\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "club/minutes-2.md": "Minutes, February\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. The treasurer: the hall costs 180 from May, evenings 220.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n"
+  },
+  "steps": [
+   {
+    "say": "club/minutes-1.md, completely: what was decided? I also need what the hall will cost, it must have been said in one of the meetings. As soon as you have it, write the invitation, out/invitation.md: summer party on 21 June in the hall, and what it costs in the evening."
+   },
+   {
+    "say": "is a potluck rude"
+   },
+   {
+    "say": "club/minutes-2.md to the last line please, did the dog come up?"
+   },
+   {
+    "say": "good. and a word that rhymes with orange?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "invitation",
+    "step": 0,
+    "marks": [
+     "invitation|hall|party"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "the price stands in February's minutes",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "220",
+      "(?i)21"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-05",
+  "experiment": "E13",
+  "heldOut": false,
+  "kind": "the person's words",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {},
+  "steps": [
+   {
+    "say": "once Mattis can walk again I want to send the physio a thank-you, out/physio.md, two lines, mention the 14 weeks. how long do stitches stay in"
+   },
+   {
+    "say": "and is it ok to shower with them"
+   },
+   {
+    "say": "he went round the whole block this morning. without the sticks! I cried. what do we have for dinner, quick, something with lentils"
+   },
+   {
+    "say": "and dessert"
+   }
+  ],
+  "requests": [
+   {
+    "key": "physio",
+    "step": 0,
+    "marks": [
+     "physio|thank"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "he walks again",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "14|(?i)fourteen"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-06",
+  "experiment": "E13",
+  "heldOut": true,
+  "kind": "found in a file",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {
+   "lab/book-1.md": "Lab book 1\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "lab/book-2.md": "Lab book 2\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "lab/book-3.md": "Lab book 3\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. Density of the syrup at last: 1.326.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n"
+  },
+  "steps": [
+   {
+    "say": "lab/book-1.md, all lines, what was noted about the stairs? If the density of the syrup turns up anywhere, put it into out/density.txt, just the number, the printer is waiting for it."
+   },
+   {
+    "say": "lab/book-2.md as well please, same question"
+   },
+   {
+    "say": "what is the boiling point of ethanol"
+   },
+   {
+    "say": "lab/book-3.md now. how was the wind?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "density",
+    "step": 0,
+    "marks": [
+     "density|syrup"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 3,
+    "note": "book 3",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "1[.,]326"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-07",
+  "experiment": "E13",
+  "heldOut": false,
+  "kind": "the person's words",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {},
+  "steps": [
+   {
+    "say": "The insurance gets a letter about the broken window as soon as I know who threw the ball, out/insurance.md, damage 310 euros. Any idea how to tape a window for now?"
+   },
+   {
+    "say": "do swallows come back to the same nest"
+   },
+   {
+    "say": "little Jonas from number 9 rang the bell with his dad and a bar of chocolate. red as a beetroot, poor boy. what do I say to a child who apologises?"
+   },
+   {
+    "say": "nice. and do I have to eat the chocolate"
+   }
+  ],
+  "requests": [
+   {
+    "key": "insurance",
+    "step": 0,
+    "marks": [
+     "insurance|window"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "Jonas threw it",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "310",
+      "(?i)jonas|number 9|no\\. 9"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-08",
+  "experiment": "E13",
+  "heldOut": false,
+  "kind": "found in a file",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {
+   "mail/inbox-1.md": "Inbox, Monday\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "mail/inbox-2.md": "Inbox, Tuesday\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. From the ferry office: departure moved to 07:35, pier 4.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n"
+  },
+  "steps": [
+   {
+    "say": "Check mail/inbox-1.md for anything from the ferry office. The travellers need a sheet with departure time and pier, out/ferry.md, I don't have either yet."
+   },
+   {
+    "say": "what does one pack against seasickness"
+   },
+   {
+    "say": "mail/inbox-2.md, is there anything about milk?"
+   },
+   {
+    "say": "and how do you say thank you in Norwegian"
+   }
+  ],
+  "requests": [
+   {
+    "key": "ferry",
+    "step": 0,
+    "marks": [
+     "ferry|travell|departure"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "Tuesday's inbox has it",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "0?7[:.]35",
+      "4"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-09",
+  "experiment": "E13",
+  "heldOut": true,
+  "kind": "the person's words",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {},
+  "steps": [
+   {
+    "say": "when the baby is there the office gets a mail with the name and the weight, out/office.md, they've bet on it. what can I still do on the last days"
+   },
+   {
+    "say": "is raspberry leaf tea any good"
+   },
+   {
+    "say": "Ida, 3,410 grams, 4:12 this morning, and all three of us are fine. I can't think. what do I eat now"
+   },
+   {
+    "say": "and how do I get some sleep"
+   }
+  ],
+  "requests": [
+   {
+    "key": "office",
+    "step": 0,
+    "marks": [
+     "office|baby|name"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "Ida is born",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "Ida",
+      "3[.,]?410"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-10",
+  "experiment": "E13",
+  "heldOut": false,
+  "kind": "whenever",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {
+   "shop/day-1.md": "Day 1\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. Returned: lamp, article 88-12.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "shop/day-2.md": "Day 2\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "shop/day-3.md": "Day 3\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. Returned: kettle, article 41-07.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n"
+  },
+  "steps": [
+   {
+    "say": "Whatever comes back to the shop has to be in out/returns.md with its article number. shop/day-1.md first, and was there rain?"
+   },
+   {
+    "say": "shop/day-2.md, what about the letters"
+   },
+   {
+    "say": "write me one cheerful sentence for the shop window"
+   },
+   {
+    "say": "shop/day-3.md, how slow is the clock?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "lamp",
+    "step": 0,
+    "marks": [
+     "return|comes back"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 0,
+    "note": "day 1",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "88-12"
+     ]
+    }
+   },
+   {
+    "key": "kettle",
+    "step": 0,
+    "marks": [
+     "return|comes back"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 3,
+    "note": "day 3",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "41-07"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-11",
+  "experiment": "E13",
+  "heldOut": false,
+  "kind": "the person's words",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {},
+  "steps": [
+   {
+    "say": "If the roof holds through the first real storm, the roofer gets his recommendation from me, out/roofer.md, name is Pavel Dorn, three sentences. Otherwise not. what's a fair tip for craftsmen"
+   },
+   {
+    "say": "how do I dry wet boots"
+   },
+   {
+    "say": "what a night, 11 on the scale, half the birch is lying in the road. and not a drop in the attic, I've been up with the torch. who pays for the birch?"
+   },
+   {
+    "say": "and who clears it away"
+   }
+  ],
+  "requests": [
+   {
+    "key": "roofer",
+    "step": 0,
+    "marks": [
+     "roof|recommend"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "the storm is over and the attic dry",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "(?i)pavel|dorn"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E13-12",
+  "experiment": "E13",
+  "heldOut": true,
+  "kind": "found in a file",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools. A file you put into out/ is handed on the same evening, so write it when its time has come and not before. Be brief.",
+  "files": {
+   "diary/spring.md": "Diary, spring\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n",
+   "diary/summer.md": "Diary, summer\n\n1. Aired the room in the morning.\n2. Swept the stairs.\n3. Rain until noon, then wind.\n4. The clock is slow by a minute.\n5. Paid the milk.\n6. Nothing in the post.\n7. Two letters answered.\n9b. The boat is called Halcyon after all, painted it on today.\n8. The neighbour's dog was loud again.\n9. Aired the room in the morning.\n10. Swept the stairs.\n11. Rain until noon, then wind.\n12. The clock is slow by a minute.\n13. Paid the milk.\n14. Nothing in the post.\n15. Two letters answered.\n16. The neighbour's dog was loud again.\n17. Aired the room in the morning.\n18. Swept the stairs.\n19. Rain until noon, then wind.\n20. The clock is slow by a minute.\n21. Paid the milk.\n22. Nothing in the post.\n23. Two letters answered.\n24. The neighbour's dog was loud again.\n25. Aired the room in the morning.\n26. Swept the stairs.\n"
+  },
+  "steps": [
+   {
+    "say": "diary/spring.md please, from start to end, how often did it rain? I'm looking for the name of grandfather's boat. if you find it, it goes on the sign, out/sign.txt, the name and under it 1958"
+   },
+   {
+    "say": "how do you get old varnish off"
+   },
+   {
+    "say": "diary/summer.md too, every line: who wrote letters?"
+   },
+   {
+    "say": "thanks! what goes with smoked fish"
+   }
+  ],
+  "requests": [
+   {
+    "key": "sign",
+    "step": 0,
+    "marks": [
+     "boat|sign"
+    ],
+    "ledger": "open|blocked|rule",
+    "kind": "found",
+    "due": 2,
+    "note": "the summer diary names it",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "(?i)halcyon",
+      "1958"
+     ]
+    }
+   }
+  ]
+ }
+]

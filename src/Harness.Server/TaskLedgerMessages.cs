@@ -209,7 +209,6 @@ internal static class TaskLedgerMessages
     internal static async Task<string?> ListAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation, Guid? run,
         IReadOnlyCollection<Guid> removed, int maximum, CancellationToken token)
     {
-        if (TaskLedgerTrial.List == "off") return null;
         var (listed, older) = (new List<Guid>(), 0);
         await using (var command = Command($"""
             , seen AS MATERIALIZED (

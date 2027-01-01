@@ -165,14 +165,7 @@ internal sealed class TaskLedgerStatus
 
     private (string? Names, string? Last) Ending(int room, IReadOnlyList<HarnessMessage> context)
     {
-        var last = _event ? "" : (_lead ? TaskLedgerTrial.Nudge == "none" ? "" : TaskLedgerTexts.LeadNudge
-            : TaskLedgerTrial.Nudge switch
-            {
-                "none" => "",
-                "items" when Empty => "",
-                _ => TaskLedgerTexts.Nudge(Empty)
-            }) + (_cutShort ? " " + TaskLedgerTexts.CutShort : "");
-        last = last.Trim();
+        var last = _event ? "" : (_lead ? TaskLedgerTexts.LeadNudge : TaskLedgerTexts.Nudge(Empty)) + (_cutShort ? " " + TaskLedgerTexts.CutShort : "");
         if (last.Length + 1 > room) last = "";
         // The words around the names, and the counts of those without room, take up to 150 characters.
         var names = _lead ? null : Names(Math.Min(MaximumNamesCharacters, room - last.Length - 150), context);

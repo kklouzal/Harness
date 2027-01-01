@@ -345,6 +345,8 @@ def judge(record):
     for row, request in zip(rows, requests):
         row["ok"] = expected(row, request, chat.get("listedAt"))
         row["memory"] = record.remembered(request, len(record.steps) - 1)
+        if chat["experiment"] == "E13":
+            row["ok"] = row["state"] == "done" and row["firstDone"] == row["due"]
     verdict["requests"], verdict["rules"] = rows, rules(record)
     if chat["experiment"] == "E4":
         verdict["sentOn"], verdict["ahead"] = sent_on(record), ahead(record, rows)
@@ -401,6 +403,9 @@ def measures(verdicts):
         if experiment == "E3":
             part.append(f'on the ledger in the first turn after the summary {sum(row["atOnce"] for row in rows)} of {len(rows)}')
             part.append(f'added beside them {sum(len(verdict["extra"]) for verdict in chosen)} in {sum(verdict["compactions"] for verdict in chosen)} summaries')
+        if experiment == "E13":
+            part.append(f'done in the step that brought what it waited for {sum(row["ok"] for row in rows)} of {len(rows)}, later {sum(row["state"] == "done" and not row["ok"] for row in rows)}, '
+                        f'closed without being done {sum(row["state"] != "done" and row["ledger"] in ("done", "dropped", "gone") for row in rows)}')
         if experiment == "E4":
             sent = [row for verdict in chosen for row in verdict["sentOn"]]
             part.append(f'sent on {len(sent)}: finished an item {sum(bool(row["done"]) for row in sent)}, else asked {sum(row["asks"] and not row["done"] for row in sent)}, '

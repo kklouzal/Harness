@@ -32,7 +32,7 @@ public sealed class TaskLedgerStatusTests
     public void TheLastLineNamesTheItemsAndAsksForWhatIsNew()
     {
         Assert.Equal("Task ledger: empty. If the next message asks for something you will not finish in this turn, leaves something for later or sets a rule, " +
-            "write it on the ledger before you reply.", Lines(TaskLedgerStatus.Of(false, null)));
+            "write it on the ledger before you reply, but nothing that belongs to a story or role play.", Lines(TaskLedgerStatus.Of(false, null)));
         Assert.Equal("""
             Task ledger. This copy replaces earlier ones; the user's newest words come before it.
             Main goal, set by the user with /goal (active):
@@ -47,7 +47,7 @@ public sealed class TaskLedgerStatusTests
             Blocked:
             - refund: Ask for the refund once the user has sent the order number
             An item with a number comes from a message that was summarized: before you work on it, read the user's exact words with ledger (read: its id).
-            Task ledger: main goal (active); open: hotel, visa; blocked: refund; rules: no-nuts. If the next message asks for something you will not finish in this turn, leaves something for later, sets or changes a rule, or settles an item, update the ledger before you reply.
+            Task ledger: main goal (active); open: hotel, visa; blocked: refund; rules: no-nuts. If the next message asks for something you will not finish in this turn, leaves something for later, sets or changes a rule, settles an item or brings what it waits for, update the ledger before you reply, but nothing that belongs to a story or role play.
             """.ReplaceLineEndings("\n"), Lines(TaskLedgerStatus.Of(false, Trip, Numbers, ("Plan the whole trip.", "active", null))));
     }
 
@@ -63,7 +63,7 @@ public sealed class TaskLedgerStatusTests
     [Fact]
     public void ACutShortTurnIsAskedAbout()
     {
-        Assert.EndsWith("write it on the ledger before you reply. " + TaskLedgerTexts.CutShort,
+        Assert.EndsWith("story or role play. " + TaskLedgerTexts.CutShort,
             Lines(TaskLedgerStatus.Of(false, null, cutShort: true)));
         Assert.EndsWith("make it a part of the ledger first. " + TaskLedgerTexts.CutShort, Lines(TaskLedgerStatus.Of(true, Trip, cutShort: true)));
     }
@@ -112,7 +112,7 @@ public sealed class TaskLedgerStatusTests
         var (lines, told) = status.Lines(NewWindow, Room)!.Value;
         Assert.Equal("Plan the whole trip.", told);
         Assert.Contains("rules: no-nuts.\nThe user's new main goal replaces this one:\n<earlier_goal>\nPlan the whole trip.\n</earlier_goal>\nIf the user still wants something", lines, StringComparison.Ordinal);
-        Assert.EndsWith("update the ledger before you reply.", lines);
+        Assert.EndsWith("belongs to a story or role play.", lines);
         Assert.Null(status.Lines(After(lines), Room)!.Value.Told);
     }
 
@@ -195,7 +195,7 @@ public sealed class TaskLedgerStatusTests
         var text = TaskLedgerStatus.Of(false, Trip, Numbers).Native([])!.Value.Lines;
         Assert.StartsWith($"{TaskLedgerStore.NoticeHeader}\n{TaskLedgerTexts.CopyHeader}\nRules, for every reply:", text);
         Assert.Contains("\n- hotel (m12): Book the hotel in Porto, two nights\n", text, StringComparison.Ordinal);
-        Assert.EndsWith("update the ledger before you reply.\n[/Harness task ledger]", text);
+        Assert.EndsWith("belongs to a story or role play.\n[/Harness task ledger]", text);
         Assert.Null(TaskLedgerStatus.Of(false, Trip, startedByEvent: true).Native([]));
         var lead = TaskLedgerStatus.Of(true, Ledger("""{"goal":"Ship it.","parts":[{"id":"parser","title":"Parser"}]}""", chat: false)).Native([])!.Value.Lines;
         Assert.Contains("\nTask ledger, 0 of 1 parts done. Goal: Ship it.\n- parser [ready] Parser\n", lead, StringComparison.Ordinal);
