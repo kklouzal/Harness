@@ -359,6 +359,11 @@ public sealed partial class SkillEvidenceRegressionTests
         Assert.Equal([percent], (await List("?query=" + Uri.EscapeDataString("%"))).Ids);
         Assert.Empty((await List("?query=_")).Ids);
         Assert.Equal([alpha], (await List("?status=active&query=ROLLOUT")).Ids);
+        // Several words: every one, in any order, in the title or the summary, with the same cursor.
+        Assert.Equal([alpha], (await List("?query=" + Uri.EscapeDataString("bundle  alpha"))).Ids);
+        Assert.Equal([percent], (await List("?query=" + Uri.EscapeDataString("line % delta"))).Ids);
+        Assert.Empty((await List("?query=" + Uri.EscapeDataString("alpha snapshot"))).Ids);
+        Assert.Equal([beta], (await List($"?after={alpha}&query=" + Uri.EscapeDataString("a rollout"))).Ids);
         // The filtered counts still describe the whole library.
         Assert.Equal(2, (await List("?status=shadow")).Root.GetProperty("counts").GetProperty("active").GetInt32());
         // A cursor continues in title order; one whose skill is gone ends the listing.

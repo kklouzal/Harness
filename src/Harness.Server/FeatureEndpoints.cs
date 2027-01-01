@@ -1504,7 +1504,7 @@ internal static class FeatureEndpoints
         Guid Id, Guid AgentId, string AgentName, string Title, Guid? ProjectId, DateTime? LastActivityAt, DateTime? CreatedAt);
 
     // GET /api/conversations/search?q=&limit=: the caller's conversations of every agent whose title, or whose agent's
-    // name, contains the text (case-insensitive, the text taken literally): those matching by title first, each group most
+    // name, has every typed word (TypedWords): those with them all in the title first, each group most
     // recently active first. The same conversations the web's list shows: no cron-job conversations and no subagent
     // children. No message text: an account has at most a few thousand conversations, which the owner index reads
     // directly; searching message text needs a text index of its own.
@@ -1521,10 +1521,12 @@ internal static class FeatureEndpoints
             FROM conversations c
             INNER JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
             LEFT JOIN coding_conversations cc ON cc.conversation_id=c.id
-            CROSS JOIN LATERAL (SELECT c.title ILIKE '%' || @pattern || '%' ESCAPE '\' AS title) match
+            CROSS JOIN LATERAL (SELECT NOT EXISTS (SELECT 1 FROM unnest(@patterns) word
+                WHERE c.title NOT ILIKE word ESCAPE '\') AS title) match
             LEFT JOIN LATERAL (SELECT {ConversationDirectory.LastActivitySql} AS last_activity_at) activity ON true
             WHERE c.owner_user_id=@owner
-              AND (match.title OR a.name ILIKE '%' || @pattern || '%' ESCAPE '\')
+              AND (match.title OR NOT EXISTS (SELECT 1 FROM unnest(@patterns) word
+                  WHERE c.title NOT ILIKE word ESCAPE '\' AND a.name NOT ILIKE word ESCAPE '\'))
               AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
               AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=c.id)
             ORDER BY match.title DESC, activity.last_activity_at DESC NULLS LAST, c.title, c.id
@@ -1534,8 +1536,7 @@ internal static class FeatureEndpoints
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-        // LIKE wildcards in the text are matched as themselves.
-        command.Parameters.AddWithValue("pattern", text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_"));
+        command.Parameters.AddWithValue("patterns", TypedWords.PatternsOf(text));
         command.Parameters.AddWithValue("limit", limit ?? 20);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
