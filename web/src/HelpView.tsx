@@ -172,6 +172,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Write and edit</h4>
             <ul>
               <li>Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line. Choose <strong>Attach files</strong>, drop files anywhere on the conversation, or paste a file into the box.</li>
+              <li>To send a picture, video, clip or file that is already in the chat again, drag it into the message box, or choose <strong>Attach</strong> beside it. A picture you opened large has <strong>Attach to message</strong>. The files of a subagent go to your message for the main agent.</li>
               <li>Click a picture or video to see it large. <strong>Actual size</strong> shows every pixel of a big picture. Press <kbd>Esc</kbd> or click beside the picture to close.</li>
               <li><strong>Copy</strong> copies a message’s Markdown source. Each code block has its own copy button.</li>
               <li><strong>Edit</strong> puts a message back in the box. Sending the edit hides the original message and everything after it, then continues from there.</li>
@@ -179,6 +180,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Use the controls beside the title for the provider, model and thinking level. Where there is no room for them, choose the button with the model’s name: it opens all of them. If the list fails to load, choose <strong>Reload models</strong>.</p>
             <p><strong>MCP</strong> shows how many tool servers are on in this conversation and opens a switch for each. A switch acts at once and only here. After a change the model reads the conversation again once, which costs tokens. <strong>Choose single tools</strong> opens the tools of each server. You can filter them by name there. Clear the filter to select all tools or none.</p>
             <p>You can change <strong>MCP</strong> at any time, also while the agent or its subagents work. A tool you switch off stops at once: a call already sent completes, and the next one is refused. A tool you switch on reaches the agent at its next step. With Codex and Claude Code it comes with the next turn, and a running subagent gets it with its next task. A server that an Administrator switched off is shown as off; what you chose for it is kept.</p>
+            <p>While the agent works, a small cat beside its name shows what it is doing: reading, thinking, using a tool or waiting for subagents. If your device is set to reduce motion, the cat holds still and new text appears without fading in.</p>
             <h4>Send another message while the agent works</h4>
             <ul>
               <li><strong>Queue</strong> adds a separate turn. You can edit or delete a waiting message until it is sent.</li>
