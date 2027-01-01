@@ -169,7 +169,7 @@ internal static class TaskLedgerStore
                 else if (turn.Summarized) named[part.Id] = turn.Root;
             if (named.Where(part => part.Value is null).Select(part => part.Key).ToArray() is { Length: > 0 } wrong) note += TaskLedgerTexts.NoSuchMessage(wrong);
             ledger = TaskLedger.Apply(ledger, goal, arguments.Parts, team,
-                new(chat, main is not null, turns.FirstOrDefault(turn => turn.RunId == claim.Id)?.Root, named));
+                new(chat, turns.FirstOrDefault(turn => turn.RunId == claim.Id)?.Root, named));
             // The same short name for another request would take the first one's place unseen.
             if (arguments.Parts.Where(part => part.Title is not null).Join(before?.Parts.Where(part => !part.Closed) ?? [], part => part.Id, part => part.Id,
                     (now, was) => (was.Id, Was: was.Title, Now: now.Title!)).Where(line => !string.Equals(line.Was, line.Now, StringComparison.OrdinalIgnoreCase))
@@ -285,11 +285,10 @@ internal static class TaskLedgerStore
     /// Sends a lead on that ended its turn with parts it could go on with and nobody at work: records a follow-up in the
     /// transaction that completes the run, delivered like a subagent's report. Not in Plan mode; not when something else
     /// resumes the conversation (a waiting message of the user, an open question, a subagent that works or has yet to report, a
-    /// background job, a wait, an undelivered event); not when the lead did not touch the ledger since the user's last message, so a question
-    /// beside the task stays a question; and at most the setting's number of times in a row without progress. An ordinary chat is
-    /// never sent on: measured, such a turn did nothing but tell the user what waits. A Stop revokes the follow-up and a later
-    /// run replaces it
-    /// (<see cref="ConversationWakeStore.UnsuppressedWakeSql"/>).
+    /// background job, a wait, an undelivered event); not when the lead did not touch the ledger since the user's last message,
+    /// so a question beside the task stays a question; and at most the setting's number of times in a row without progress. An
+    /// ordinary chat is never sent on: measured, such a turn did nothing but tell the user what waits. A Stop revokes the
+    /// follow-up and a later run replaces it (<see cref="ConversationWakeStore.UnsuppressedWakeSql"/>).
     /// </summary>
     /// <returns>Whether a follow-up was recorded. The scheduler is signalled when any run ends.</returns>
     internal static async Task<bool> ContinueAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim,
@@ -415,7 +414,8 @@ internal static class TaskLedgerStore
         var ledger = stored.Ledger;
         var team = coding ? await SubagentStore.RosterAsync(connection, transaction, conversation, token) : [];
         var visible = await TaskLedgerMessages.VisibleAsync(connection, transaction, owner, conversation, ledger, token);
-        var (_, _, sinceProgress) = await CountContinuationsAsync(connection, transaction, owner, conversation, stored.ClosedParts, token);
+        // Only a lead is sent on.
+        var sinceProgress = coding ? (await CountContinuationsAsync(connection, transaction, owner, conversation, stored.ClosedParts, token)).SinceProgress : 0;
         return new(stored.Revision, coding ? "lead" : "chat", main || ledger.Goal.Length == 0 ? null : ledger.Goal, stored.CreatedAt, sinceProgress, maximum,
             ledger.Earlier, ledger.EarlierDone, [.. ledger.Parts.Where(part => !part.Closed).Concat(ledger.ClosedList).Select(part => new ViewPart(part.Id, part.Title,
                 part.DoneWhen, part.After, part.Note, coding ? ledger.StateOf(part, team) : part.State, [.. part.Agents.Select(agent => agent.Handle)],

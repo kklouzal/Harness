@@ -104,10 +104,9 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
         + Parts.Count(part => part.State is Done or Blocked || part is { State: Dropped, WasRule: false });
 
     /// <summary>Where changes are made: in an ordinary chat or by a coding lead, and what they come from.</summary>
-    /// <param name="MainGoal">The user's /goal stands, so the ledger needs no goal of its own.</param>
     /// <param name="Message">The user's message that the turn answers (<see cref="Part.Messages"/>); null in a turn without one.</param>
     /// <param name="Named">The messages that changes name by number, by the changed part's id; null: the number is no message's, so none is linked.</param>
-    internal sealed record Origin(bool Chat = false, bool MainGoal = false, Guid? Message = null, IReadOnlyDictionary<string, Guid?>? Named = null);
+    internal sealed record Origin(bool Chat = false, Guid? Message = null, IReadOnlyDictionary<string, Guid?>? Named = null);
 
     /// <summary>
     /// The ledger after the agent's changes; unnamed parts stay as they are. A closed part that gets a new title and no state is
