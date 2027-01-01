@@ -417,8 +417,10 @@ public sealed class ClaudeCodeRuntimeBoundaryTests
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var path = Path.Combine(Home, "parent-pid");
-            while (!File.Exists(path) || !File.Exists(Path.Combine(Home, "child-pid"))) await Task.Delay(10, timeout.Token);
-            var pid = int.Parse(File.ReadAllText(path), System.Globalization.CultureInfo.InvariantCulture);
+            // The file is there a moment before its content.
+            int pid;
+            while (!File.Exists(path) || !File.Exists(Path.Combine(Home, "child-pid"))
+                || !int.TryParse(File.ReadAllText(path), System.Globalization.CultureInfo.InvariantCulture, out pid)) await Task.Delay(10, timeout.Token);
             try
             {
                 using var process = Process.GetProcessById(pid);

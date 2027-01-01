@@ -47,7 +47,7 @@ public sealed class ContextEstimateEndpointTests
             estimate.EnsureSuccessStatusCode();
             Assert.Contains(handler.AppliedMessages, applied => applied.SequenceEqual(new[]
             {
-                ("system", HarnessTranscript.WithCompactionAwareness("Answer carefully.")),
+                ("system", HarnessTranscript.WithCompactionAwareness("Answer carefully.\n\n" + TaskLedgerTexts.ChatPrompt)),
                 ("user", "New question")
             }));
         }
@@ -185,13 +185,13 @@ public sealed class ContextEstimateEndpointTests
             AssertEstimateCalls(handler.Requests[candidateStart..], readsMetadata: false, exactCounts: 1);
             Assert.Contains(handler.AppliedMessages, messages => messages.SequenceEqual(new[]
             {
-                ("system", HarnessTranscript.WithCompactionAwareness("Exact system")),
+                ("system", HarnessTranscript.WithCompactionAwareness("Exact system\n\n" + TaskLedgerTexts.ChatPrompt)),
                 ("user", "First"),
                 ("user", "Second")
             }));
             Assert.Contains(handler.AppliedMessages, messages => messages.SequenceEqual(new[]
             {
-                ("system", HarnessTranscript.WithCompactionAwareness("Exact system")),
+                ("system", HarnessTranscript.WithCompactionAwareness("Exact system\n\n" + TaskLedgerTexts.ChatPrompt)),
                 ("user", "First"),
                 ("user", "Second"),
                 ("user", "Candidate")
