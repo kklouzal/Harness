@@ -13,6 +13,7 @@
     "test:history": "node ../scripts/test-chat-history.mjs",
     "test:latency": "node ../scripts/test-latency.mjs",
     "test:history-windows": "node ../scripts/test-history-windows.mjs",
+    "test:live-tool-calls": "node ../scripts/test-live-tool-calls.mjs",
     "test:scroll-lock": "node ../scripts/test-scroll-lock.mjs",
     "test:wiki-search": "node ../scripts/test-wiki-web-search.mjs",
     "test:runtime": "node ../scripts/test-runtime-settings.mjs",

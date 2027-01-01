@@ -3,7 +3,8 @@ import type { ConversationCompaction, MaintenanceFailure, Run } from './appTypes
 import type { LiveToolCallStart } from './appState.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MessageBody, StreamingAssistantBody } from './messageBody.ts'
-import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInitial } from './AppPrimitives.tsx'
+import { ConversationCompactionBubble, assistantInitial } from './AppPrimitives.tsx'
+import { LiveToolCallGroup } from './LiveToolCallGroup.tsx'
 import { McpUnhostedElicitations } from './McpElicitations.tsx'
 import { DeviceUnhostedConfirmations } from './DeviceConfirmations.tsx'
 import { ProviderWaitNotice } from './ProviderWaitNotice.tsx'
@@ -14,7 +15,6 @@ import { waitingText, type WaitingMessage, type WaitingMessages } from './pendin
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
 const MaintenanceNotices = memo(MaintenanceFailureNotices)
-const ToolCallsStarted = memo(ToolCallStartedGroupBubble)
 const CompactionBubble = memo(ConversationCompactionBubble)
 
 type ChatLiveTailProps = {
@@ -61,7 +61,7 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
     {partialAssistant !== null && <PartialAssistant assistantName={assistantName} content={partialAssistant} />}
     {toolCallStarts.length > 0 && (
-      <ToolCallsStarted expandTools={expandTools} toolCalls={toolCallStarts} />
+      <LiveToolCallGroup expandTools={expandTools} toolCalls={toolCallStarts} />
     )}
     {pendingCompaction && (
       <CompactionBubble compaction={pendingCompaction} />

@@ -13,6 +13,7 @@ import type {
   RunProviderWait,
   ToolExecution as SnapshotToolExecution,
 } from './appTypes.ts'
+import type { ToolCallPiece } from './liveToolCalls.ts'
 import { isProviderMetrics } from './providerTelemetry.ts'
 import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
@@ -344,8 +345,13 @@ export type LiveToolCallStart = {
   conversationId: string
   runId: string
   sequence: number
-  providerCallId: string
+  /** Null while a call being written has none that is its own. */
+  providerCallId: string | null
   name: string
+  /** Its number among the calls whose arguments are streamed (liveToolCalls.ts). */
+  call?: number
+  /** The call is recorded: the next state has it, and takes this row's place. */
+  recorded?: true
 }
 type ValidConversationState = {
   conversationId: string
@@ -482,7 +488,30 @@ export function applyToolCallStart(
     item.runId === started.runId && item.providerCallId === started.providerCallId)
   if (existing) return current
   return [...current, started].sort((left, right) =>
-    left.sequence - right.sequence || compareText(left.providerCallId, right.providerCallId))
+    left.sequence - right.sequence || compareText(left.providerCallId ?? '', right.providerCallId ?? ''))
+}
+
+/** The row of a call whose arguments are streamed. It is the row its start announced, when that came with the same ID. */
+export function applyToolCallPiece(
+  current: LiveToolCallStart[],
+  { conversationId, runId, call, providerCallId, name, ended }: ToolCallPiece,
+): LiveToolCallStart[] {
+  const index = current.findIndex((item) => item.runId === runId && (item.call === call
+    || item.call === undefined && providerCallId !== null && item.providerCallId === providerCallId))
+  const existing = current[index]
+  if (!existing)
+    return ended ? current : [...current, { conversationId, runId, call, providerCallId, name, sequence: (current.at(-1)?.sequence ?? 0) + 1 }]
+  if (ended === 'dropped') return current.filter((item) => item !== existing)
+  return current.map((item) => item === existing ? { ...item, call, providerCallId, ...(ended === 'kept' ? { recorded: true as const } : {}) } : item)
+}
+
+/** The rows a new state leaves: those it has as recorded calls go. */
+export function settleToolCallStarts(
+  current: readonly LiveToolCallStart[],
+  tools: readonly Pick<SnapshotToolExecution, 'runId' | 'providerCallId'>[],
+  runs: readonly Pick<SnapshotRun, 'id' | 'status'>[],
+): LiveToolCallStart[] {
+  return reconcileToolCallStarts(current.filter((started) => !started.recorded), tools, runs)
 }
 
 export function retainToolCallStartsForRun(

@@ -11,8 +11,8 @@ import { waitingMessages } from './pendingSteering.ts'
 import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds, type QuestionTool } from './askUser.ts'
 import { ApiError, api, createRequestId, failureText, jsonRequest, mergeOrdered } from './appApi.ts'
 import {
-  applyToolCallStart, decodePendingQuestionReceipts, isConversationState, isToolCallStart, reconcileReadMembership,
-  reconcileToolCallStarts, reconcileToolExecutions, snapshotNeedsHistoryReconciliation, type LiveToolCallStart,
+  applyToolCallPiece, applyToolCallStart, decodePendingQuestionReceipts, isConversationState, isToolCallStart, reconcileReadMembership,
+  reconcileToolCallStarts, reconcileToolExecutions, settleToolCallStarts, snapshotNeedsHistoryReconciliation, type LiveToolCallStart,
 } from './appState.ts'
 import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, PendingSteering, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
@@ -45,6 +45,7 @@ import { Icon } from './icons.tsx'
 import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
+import { LiveToolCallContext, createLiveToolCallStore, isToolCallPiece } from './liveToolCalls.ts'
 import { AnswerClock } from './answerDeadline.ts'
 import { BackgroundCommandContext, useTranscriptBackgroundCommands, withMovedCommandJobs } from './backgroundCommand.ts'
 import { useStableCallback } from './workspaceControls.ts'
@@ -326,6 +327,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const [attempt, setAttempt] = useState(0)
   // The child's own MCP activity: its tool calls' progress and the requests for input they make (answered here).
   const [mcpLive] = useState(createMcpLiveStore)
+  const [liveToolCalls] = useState(() => createLiveToolCallStore())
   const [mcpElicitations, setMcpElicitations] = useState<McpElicitation[]>(NO_ELICITATIONS)
   // A subagent's commands move to the background as the main agent's do; a Cron job's do not.
   const commands = useTranscriptBackgroundCommands(conversationId)
@@ -337,7 +339,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     floorRef.current = undefined
     setHasOlderHistory(false)
     setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null)
-    mcpLive.clearProgress(); setMcpElicitations(NO_ELICITATIONS)
+    mcpLive.clearProgress(); liveToolCalls.clear(); setMcpElicitations(NO_ELICITATIONS)
     setView({ loading: true, problem: null })
     const controller = new AbortController()
     const reasoning = createContentLoader({
@@ -479,7 +481,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
             pendingSteering: snapshot.pendingSteering ?? null,
             maintenanceFailures: snapshot.maintenanceFailures ?? [],
           }))
-          setToolCallStarts(current => reconcileToolCallStarts(current, snapshot.toolExecutions, snapshot.runs))
+          setToolCallStarts(current => settleToolCallStarts(current, snapshot.toolExecutions, snapshot.runs))
           setProviderProgress(current => current && snapshot.runs.some(run => run.id === current.runId
             && (run.status === 'queued' || run.status === 'running')) ? current : null)
           setMcpElicitations(snapshot.mcpElicitations ?? NO_ELICITATIONS)
@@ -510,6 +512,12 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           setProviderProgress(current => current?.runId === parsed.runId ? null : current)
           setToolCallStarts(current => applyToolCallStart(current, parsed))
         })
+        events.addEventListener('tool-call-delta', (event) => {
+          const parsed = parse(event)
+          if (stopped || !isToolCallPiece(parsed, conversationId) || !liveToolCalls.apply(parsed)) return
+          setProviderProgress(current => current?.runId === parsed.runId ? null : current)
+          setToolCallStarts(current => applyToolCallPiece(current, parsed))
+        })
         events.addEventListener('provider-progress', (event) => {
           const parsed = parse(event)
           if (stopped || !isProviderProgress(parsed, conversationId)) return
@@ -523,7 +531,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         })
       },
       () => {
-        setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null); mcpLive.clearProgress()
+        setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null); mcpLive.clearProgress(); liveToolCalls.clear()
         setView(current => current.problem?.startsWith('Live updates disconnected') ? { ...current, problem: null } : current)
         // A reconnect may have missed any number of changes.
         if (receivedSnapshot) void reconcileHistory()
@@ -549,7 +557,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       compaction.dispose()
       if (olderHistoryRef.current === loadOlderHistory) olderHistoryRef.current = null
     }
-  }, [conversationId, attempt, mcpLive, noun, HISTORY_PROBLEM])
+  }, [conversationId, attempt, liveToolCalls, mcpLive, noun, HISTORY_PROBLEM])
 
   const { messages, reasoningMessages, runs, toolExecutions, compactions, olderCompactions, maintenanceFailures } = child
   const successfulCompactions = useMemo(() => mergeHistoricalCompactions(compactions, olderCompactions, compactions)
@@ -685,7 +693,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
     </div>}
-    <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider
+    <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><LiveToolCallContext.Provider value={liveToolCalls}><BackgroundCommandContext.Provider
       value={subject === SUBAGENT_SUBJECT ? commands : null}><div
       aria-label={subject.transcriptLabel}
       className="messages subagent-messages"
@@ -742,7 +750,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       </div>
     </div>
     <JumpToLatest following={history.following} jump={history.jumpToLatest} />
-    </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock>
+    </BackgroundCommandContext.Provider></LiveToolCallContext.Provider></McpLiveContext.Provider></AnswerClock>
     {answers && <OpenQuestions action={null} agentName={assistantName} directId={!activeRun && questions.open.length === 1 && questions.open[0]!.runId === latestRun?.id ? questions.open[0]!.id : null}
       locked={null} note={activeRun ? `This ${noun} is working. An answer it cannot take now is refused and stays here, so you can send it when the run ends.` : null} onAnswer={answerQuestion} onDismiss={dismissQuestion}
       sentIds={questions.sent} tools={questions.open} />}

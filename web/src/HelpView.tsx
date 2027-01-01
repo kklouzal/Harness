@@ -197,7 +197,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>To give the conversation more room, choose the arrow at the top right of the conversation: it puts the provider, model, thinking, subagents, node and MCP controls away and brings them back. <strong>Stop</strong> stays, and so does <strong>MCP</strong> while a server needs your attention. After a reply, <strong>Usage</strong> at the end of the line at the message box does the same for token counts and speeds; on a phone they are away until you ask for them. This browser remembers both choices.</p>
             <p>Open the gear beside <strong>Skills</strong> to change what you see.</p>
             <ul>
-              <li><strong>Expand Tools</strong> opens tool groups, which start collapsed.</li>
+              <li><strong>Expand Tools</strong> opens tool groups, which start collapsed. Where the provider sends it, a tool call appears while the agent still writes it; open it to follow the command or file.</li>
               <li><strong>Expand Reasoning</strong> shows the model’s thinking.</li>
               <li><strong>Show Injections</strong> shows remembered facts, status and instructions Harness added to the prompt.</li>
             </ul>

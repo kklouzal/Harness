@@ -150,6 +150,7 @@ import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { isMcpToolProgress, mcpPaths, mcpServerInUse, readMcpAttachResult, type McpConversationSelection, type McpElicitation } from './mcp.ts'
 import type { DeviceConfirmation } from './deviceProtections.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
+import { LiveToolCallContext, createLiveToolCallStore, isToolCallPiece } from './liveToolCalls.ts'
 import { AnswerClock } from './answerDeadline.ts'
 import type {
   Agent,
@@ -169,6 +170,7 @@ import type {
 import { editedTurnSkills, skillRefusalText, withSkill } from './skillChips.ts'
 import {
   acquireRequest,
+  applyToolCallPiece,
   applyToolCallStart,
   conversationSelectionMatches,
   decodeRunProviderMetrics,
@@ -188,6 +190,7 @@ import {
   reconcileToolExecutions,
   releaseRequest,
   RunProviderMetricsDecodeError,
+  settleToolCallStarts,
   transitionConversationLoad,
   type LiveToolCallStart,
   type RequestGuard,
@@ -472,6 +475,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   // MCP tool progress (events), pending elicitations and device confirmations (snapshots) of the shown conversation; rows read them per tool.
   const [mcpLive] = useState(createMcpLiveStore)
+  // What the calls being written say so far (events); only their rows read it.
+  const [liveToolCalls] = useState(() => createLiveToolCallStore())
   const [pendingCards, setPendingCards] = useState<{ conversationId: string; elicitations: McpElicitation[]; deviceConfirmations: DeviceConfirmation[] } | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
@@ -1300,6 +1305,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setListedPendingSteering(null)
     setServerQueue(EMPTY_SERVER_QUEUE)
     setToolCallStarts([])
+    liveToolCalls.clear()
     setProviderProgress(null)
     mcpLive.clearProgress()
     setPendingCards(null)
@@ -1455,7 +1461,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setServerQueue((current) => current.conversationId === conversationId && current.hold === (snapshot.queueHold ?? null)
         && sameServerQueue(current.entries, snapshot.queuedTurns ?? [])
         ? current : { conversationId, entries: snapshot.queuedTurns ?? [], hold: snapshot.queueHold ?? null })
-      setToolCallStarts((current) => reconcileToolCallStarts(
+      setToolCallStarts((current) => settleToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
       ))
       setProviderProgress((current) => current && snapshot.runs.some((run) =>
@@ -1602,6 +1608,20 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setProviderProgress((current) => current?.runId === parsed.runId ? null : current)
       setToolCallStarts((current) => applyToolCallStart(current, parsed))
     }
+    const consumeToolCallPiece = (event: Event) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse((event as MessageEvent).data)
+      } catch {
+        return
+      }
+      if (!isCurrentLifecycle() || !isToolCallPiece(parsed, conversationId)) return
+      // More text of a call changes only what its row reads from the store.
+      if (!liveToolCalls.apply(parsed)) return
+      const piece = parsed
+      setProviderProgress((current) => current?.runId === piece.runId ? null : current)
+      setToolCallStarts((current) => applyToolCallPiece(current, piece))
+    }
     const consumeProviderProgress = (event: Event) => {
       let parsed: unknown
       try {
@@ -1673,6 +1693,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         events.addEventListener('assistant-reset', (event) =>
           consumeDelta(event as MessageEvent, true))
         events.addEventListener('tool-call-started', consumeToolCallStart)
+        events.addEventListener('tool-call-delta', consumeToolCallPiece)
         events.addEventListener('provider-progress', consumeProviderProgress)
         events.addEventListener('tool-progress', consumeToolProgress)
       },
@@ -1688,6 +1709,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           requestHistoryReconciliation()
         if (isCurrentLifecycle()) {
           setToolCallStarts([])
+          liveToolCalls.clear()
           setProviderProgress(null)
           mcpLive.clearProgress()
         }
@@ -4236,7 +4258,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {shownSubagent ? <SubagentTranscript active={active} assistantName={shownSubagent.name ?? shownSubagent.title} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} stopRef={stopShownSubagent} />
-        : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider value={backgroundCommands}><div
+        : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><LiveToolCallContext.Provider value={liveToolCalls}><BackgroundCommandContext.Provider value={backgroundCommands}><div
           className="messages"
           ref={chatHistory.scrollerRef}
         >
@@ -4317,7 +4339,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </div>
         </div>
         <JumpToLatest following={chatHistory.following} jump={chatHistory.jumpToLatest} />
-        </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock>}
+        </BackgroundCommandContext.Provider></LiveToolCallContext.Provider></McpLiveContext.Provider></AnswerClock>}
         {!shownSubagent && <>
         {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p className="conversation-context-loading" id="conversation-context-status" role="status">{loadingMessages && transcriptRows.length > 0 ? 'Checking for newer messages…' : 'Loading conversation contexts…'}</p>}
         {selectedConversation && currentExecutionScopeRead?.error && <p id="conversation-context-status" role="status">
