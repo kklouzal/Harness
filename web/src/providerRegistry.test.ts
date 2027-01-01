@@ -28,6 +28,7 @@ import {
   providerEligibleForRole,
   providerFormFieldGroups,
   providerEmbeddingChange,
+  providerEmbeddingRebuild,
   providerModelFor,
   providerPurposeModelFields,
   providerPurposeNotes,
@@ -866,6 +867,27 @@ test('Settings says what the server really does for each purpose, and which dime
   assert.match(providerEmbeddingChange(usedFor(['embeddings'], swapped))!, /\(768 dimensions before, 1,024 now\)\.$/)
   assert.match(providerEmbeddingChange(usedFor(['embeddings'], { ...swapped, isDefaultEmbedding: true }))!, /makes the ones for memory search again/)
   assert.throws(() => usedFor(['embeddings'], { embeddingSpaceChangedAt: 'yesterday' }), /state is invalid/)
+})
+
+test('the form says before saving when memory search would get other vectors', () => {
+  const warns = (saved: ReturnType<typeof usedFor>, change: Record<string, unknown> = {}, configuration: Record<string, string> = {}) => {
+    const draft = makeProviderDraft(saved, useForPlugins)
+    return providerEmbeddingRebuild({ ...draft, ...change, configuration: { ...draft.configuration, ...configuration } }, saved, tensorFold)
+  }
+  const both = usedFor(['conversations', 'embeddings'], { isDefaultEmbedding: true })
+  assert.equal(warns(both), null)
+  // Without a model of its own, Embeddings follows the main one; naming the old one keeps the vectors.
+  assert.match(warns(both, { model: 'next' })!, /again with “next”.*set embeddingModel to “chat”/)
+  assert.equal(warns(both, { model: 'next' }, { embeddingModel: ' chat ' }), null)
+  const own = usedFor(['conversations', 'embeddings'], { isDefaultEmbedding: true }, { embeddingModel: 'embed' })
+  assert.equal(warns(own, { model: 'next' }), null)
+  assert.match(warns(own, {}, { embeddingModel: '' })!, /again with “chat”.*to “embed”/)
+  assert.match(warns(usedFor(['embeddings'], { isDefaultEmbedding: true }), { model: 'next' })!, /set Model to “chat”/)
+  assert.match(warns(both, {}, { baseUrl: 'http://192.0.2.9:8080' })!, /from the new address/)
+  assert.equal(warns(both, {}, { baseUrl: 'http://models.invalid' }), null)
+  // Nothing is made again for a provider that memory search does not use, and an unfinished form says nothing yet.
+  assert.equal(warns(usedFor(['conversations', 'embeddings']), { model: 'next' }), null)
+  assert.equal(warns(both, { model: '' }), null)
 })
 
 test('music and sound-effect generation are separate default roles with fixed server models', () => {

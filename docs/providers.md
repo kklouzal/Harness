@@ -22,7 +22,7 @@ Providers from before the setting get one from the migration job, once: one with
 
 One server can serve several models under one address, so a provider used for more than one purpose can name a model for each: the main **Model** is the conversations' one, and **Embedding model** (`embeddingModel`) and **Reranking model** (`rerankingModel`) appear in the form while their purpose is ticked beside another. An empty one means the main model, and with a single purpose the main model is the only one asked for. **Discover models** reads the server's list once and offers it in each of the fields. A saved change drops the model of a purpose that is no longer ticked.
 
-Every embedding or reranking request, the check below, the vectors' identity, the active memory profile and the list of default roles use the model of their purpose, resolved in one place (`ProviderConfig.For`; in SQL `ProviderUsage.ModelSql`). So another main model leaves the vectors alone while the embedding model is named, and naming the main model there changes nothing.
+Every embedding or reranking request, the check below, the vectors' identity, the active memory profile and the list of default roles use the model of their purpose, resolved in one place (`ProviderConfig.For`; in SQL `ProviderUsage.ModelSql`). So another main model leaves the vectors alone while the embedding model is named, and naming the main model there changes nothing. While it is empty, another main model is also another embedding model: the form of the embedding default says so before it is saved.
 
 The same provider can hold the conversation, embedding and reranking defaults at once. Its conversations come first:
 

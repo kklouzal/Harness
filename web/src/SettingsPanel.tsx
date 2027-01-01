@@ -37,6 +37,7 @@ import {
   type ProviderRecord,
   fixedProviderModels,
   providerEmbeddingChange,
+  providerEmbeddingRebuild,
   providerModelFor,
   providerPurposeModelFields,
   providerPurposeNotes,
@@ -310,6 +311,7 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
     setProviderForm, setProviderModelCatalog, visibleProviderFormErrors } = settings
   const { primary, advanced } = providerFormFieldGroups(providerFormPlugin)
   const discovers = providerSupports(providerFormPlugin, 'modelCatalog')
+  const embeddingRebuild = providerEmbeddingRebuild(providerForm, settings.editingProvider, providerFormPlugin)
   // An opaque identity, not a retained copy of the form or a closure over its secrets.
   const version = useMemo(() => Symbol(), [settings.editingProvider, providerForm, providerPlugins])
   const [review, setReview] = useState<{ version: symbol; baseUrl: string | null; model: string } | null>(null)
@@ -372,6 +374,7 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
       </div>
       {advanced.length > 0 && <ProviderAdvancedFields fields={advanced} key={`${providerFormMode}:${settings.editingProvider?.id ?? ''}:${providerForm.type}`} settings={settings} />}
       <label className="provider-checkbox"><input disabled={providerMutation !== null} checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
+      {embeddingRebuild && <p className="provider-network-warning" role="status">{embeddingRebuild}</p>}
       <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{settings.providerFormSaving ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
     </form>
   </>

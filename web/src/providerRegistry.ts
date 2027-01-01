@@ -1068,6 +1068,27 @@ export function providerPurposeNotes(provider: ProviderRecord, status: RegistryP
   })
 }
 
+/**
+ * What a form says before it is saved when the draft gives memory search other vectors: another embedding model, which is
+ * also what another main model is while Embedding model is empty, or another address. Null when they stay.
+ */
+export function providerEmbeddingRebuild(draft: ProviderDraft, saved: ProviderRecord | undefined, plugin: ProviderPluginDescriptor | undefined): string | null {
+  if (!saved?.isDefaultEmbedding || !providerSupportsPurpose(plugin, 'embedding', providerDraftUseFor(plugin, draft.configuration))) return null
+  const text = (key: string | undefined) => {
+    const value = key === undefined ? undefined : draft.configuration[key]
+    return typeof value === 'string' ? value.trim() : ''
+  }
+  const own = providerPurposeModelFields(plugin, draft.configuration).find((field) => field.projectionName === 'embeddingModel')
+  const before = providerModelFor(saved, plugin, 'embedding')
+  const model = text(own?.key) || providerModelValue(draft.type, draft.model)
+  let address = null
+  try { address = new URL(text(baseUrlField(plugin)?.key)).href } catch { /* The field says what is wrong with it. */ }
+  if (!model || !address || model === before && address === saved.baseUrl) return null
+  const rebuild = 'Memory search uses the embeddings of this provider. Once you save, Harness makes all its vectors again'
+  return model === before ? `${rebuild}, from the new address.`
+    : `${rebuild} with “${model}”. To keep the present ones, set ${own?.label ?? 'Model'} to “${before}”.`
+}
+
 /** What happened when another model began to answer embeddings under unchanged settings (the server noted when). */
 export function providerEmbeddingChange(provider: ProviderRecord): string | null {
   const { embeddingSpaceChangedAt: at, embeddingPreviousDimensions: before, embeddingDimensions: now } = provider
