@@ -19,7 +19,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
     }
 
-    private static EmbeddingSpaceGuard SpaceGuard(HttpMessageHandler handler, int ownersPerPass = 100)
+    private static EmbeddingSpaceGuard SpaceGuard(HttpMessageHandler handler, int ownersPerPass = 100, TimeProvider? clock = null)
     {
         var factory = new Factory(handler);
         var context = new OpenAiCompatibleContextService(factory);
@@ -30,7 +30,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             new LlamaCppProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory)),
             new VllmProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory))]);
         return new EmbeddingSpaceGuard(InstanceScope.ConnectionString!, catalog,
-            NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System)
+            NullLogger<EmbeddingSpaceGuard>.Instance, clock ?? TimeProvider.System)
         { OwnersPerPass = ownersPerPass };
     }
 
@@ -101,6 +101,59 @@ public sealed partial class MemoryStorePostgreSqlTests
             Assert.False(await fixture.JobExistsAsync(source));
             Assert.Equal(await fixture.ReadMemoryIdAsync(source),
                 Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None)).Id);
+        }
+
+        // Each sample is compared with its own stored vector, and the samples of a pass are one request.
+        [PostgreSqlFact]
+        public async Task ThreeSamplesAreOneRequest()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var handler = new EmbeddingHandler(text => text.EndsWith("alpha", StringComparison.Ordinal) ? [1, 0, 0]
+                : text.EndsWith("beta", StringComparison.Ordinal) ? [0, 1, 0] : [0, 0, 1]);
+            var store = fixture.Store(handler);
+            foreach (var text in new[] { "alpha", "beta", "gamma", "delta" })
+                await IndexAsync(fixture, store, await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", text));
+            var (calls, inputs) = (handler.CallCount, handler.Inputs.Count);
+
+            Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+
+            Assert.Equal(calls + 1, handler.CallCount);
+            Assert.Equal(["beta", "delta", "gamma"], handler.Inputs.Skip(inputs).Select(input => input[DocumentPrefix.Length..]).Order());
+            Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+        }
+
+        // The index worker waits for the pass: a server that hangs holds it for a minute, or the provider's timeout when shorter.
+        [PostgreSqlTheory]
+        [InlineData(900, 60)]
+        [InlineData(20, 20)]
+        public async Task AServerThatNeverAnswersEndsThePassWithinAMinute(int requestTimeout, int expected)
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            await IndexAsync(fixture, fixture.Store(new EmbeddingHandler(_ => [1, 0, 0])),
+                await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "waiting alpha"));
+            await QueryAsync($"""
+                UPDATE providers p SET request_timeout_seconds={requestTimeout}
+                FROM provider_defaults d WHERE d.owner_user_id IS NULL AND p.id=d.default_embedding_provider_id
+                """, fixture.OwnerA);
+            var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+            var guard = SpaceGuard(new ResponseHandler(async (_, token) =>
+            {
+                asked.SetResult();
+                await Task.Delay(Timeout.Infinite, token);
+                throw new InvalidOperationException("The request was not cancelled.");
+            }), clock: clock);
+
+            var pass = guard.VerifyAsync(CancellationToken.None, fixture.OwnerA);
+            await asked.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            clock.Advance(TimeSpan.FromSeconds(expected - 1));
+            await Task.Delay(100);
+            Assert.False(pass.IsCompleted);
+            clock.Advance(TimeSpan.FromSeconds(1));
+
+            Assert.Equal(0, await pass.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+            Assert.Equal(EmbeddingSpaceGuard.VerificationInterval - TimeSpan.FromSeconds(expected), guard.UntilDue);
         }
 
         [PostgreSqlFact]

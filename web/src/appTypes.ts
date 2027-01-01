@@ -133,8 +133,6 @@ export type StorageGovernanceStatus = {
   eligibleStagedFileBytes: number
   semanticIndexCount: number
   semanticIndexBytes: number
-  eligibleSemanticIndexCount: number
-  retiredSemanticIndexCount: number
   wikiPageCount: number
   wikiBytes: number
   dreamBacklog: number

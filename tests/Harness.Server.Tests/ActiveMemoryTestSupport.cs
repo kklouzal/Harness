@@ -68,13 +68,11 @@ internal static class ActiveMemoryTestSupport
         public ProviderPluginDescriptor Descriptor { get; } = new(RerankerType, "Test reranker", ProviderCapabilities.Reranking, []);
         internal int Calls;
         internal Exception? Failure;
-        internal Func<string, IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<double>>>? Reply;
 
         public Task<IReadOnlyList<double>> RerankAsync(ProviderConfig provider, string query, IReadOnlyList<string> documents, CancellationToken token)
         {
             Interlocked.Increment(ref Calls);
             if (Failure is not null) throw Failure;
-            if (Reply is not null) return Reply(query, documents, token);
             var words = ActiveMemoryText.ContentWords(query).ToHashSet(StringComparer.Ordinal);
             return Task.FromResult<IReadOnlyList<double>>(documents.Select(document =>
                 ActiveMemoryText.ContentWords(document).Distinct(StringComparer.Ordinal).Count(words.Contains) / (double)Math.Max(1, words.Count)).ToArray());

@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-71 catalog from schema 76: what came after (73 to 76), and schema 72, which only changed how a changed source
+// Restores the schema-71 catalog from schema 77: what came after (73 to 77), and schema 72, which only changed how a changed source
 // finds what was learned from it.
 public static class SkillSourceTriggerSchemaRollback
 {

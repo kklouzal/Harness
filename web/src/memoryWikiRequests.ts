@@ -131,7 +131,8 @@ export function startWikiDirectoryRead(environment: WikiRequestEnvironment): (()
     setWikiNext(page.nextCursor)
     setWikiPages(pages)
     setSelectedWikiPageId((current) => sameListing && !restore
-      ? keepMemoryWikiSelection(current, pages)
+      // A search without results may have a related page open.
+      ? wikiQuery && current ? current : keepMemoryWikiSelection(current, pages)
       : reconcileMemoryWikiSelection(restore ?? current, pages))
   }).catch((error) => {
     if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiListGenerationRef.current === generation) {

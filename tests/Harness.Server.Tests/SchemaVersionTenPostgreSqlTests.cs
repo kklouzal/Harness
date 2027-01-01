@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionTenPostgreSqlTests
 {
     // Everything schema 10 added, taken away again.
-    internal const string RestoreSchemaNineSql = SchemaVersionElevenPostgreSqlTests.RestoreSchemaTenSql + """
+    internal static readonly string RestoreSchemaNineSql = SchemaVersionElevenPostgreSqlTests.RestoreSchemaTenSql + """
         UPDATE harness_schema_version SET version = 9;
         DROP TABLE IF EXISTS feedback_curation_jobs, feedback_embeddings, feedback_topic_members, feedback_topic_versions,
             feedback_review_messages, feedback_topics, feedback_screenshots, feedback;

@@ -1298,9 +1298,6 @@ internal sealed partial class MemoryMaintenanceStore
                     embedding_dimensions=@embedding_dimensions,
                     embedding_revision=@revision,
                     embedding_provider_fingerprint=@provider_fingerprint,
-                    last_reviewed_revision=LEAST(
-                        state.last_reviewed_revision, @revision - 1),
-                    last_reviewed_at=NULL,
                     updated_at=clock_timestamp()
                 FROM agent_memory_wiki_pages page
                 WHERE state.page_id=@page_id

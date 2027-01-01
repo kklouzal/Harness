@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionSixPostgreSqlTests
 {
     // Everything schema 6 added, taken away again.
-    internal const string RestoreSchemaFiveSql = SchemaVersionSevenPostgreSqlTests.RestoreSchemaSixSql + """
+    internal static readonly string RestoreSchemaFiveSql = SchemaVersionSevenPostgreSqlTests.RestoreSchemaSixSql + """
         UPDATE harness_schema_version SET version = 5;
         ALTER TABLE provider_defaults DROP CONSTRAINT provider_defaults_private_no_audio,
             DROP COLUMN default_music_generation_provider_id, DROP COLUMN default_sound_effect_generation_provider_id;

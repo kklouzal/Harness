@@ -12,6 +12,7 @@ internal static class MemoryWikiEndpoints
     {
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki", ListAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/directory", DirectoryAsync);
+        app.MapGet("/api/agents/{agentId:guid}/memory-wiki/related", RelatedAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/pages/{pageId:guid}/links", LinksAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/maintenance", GetMaintenanceAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/pages/{pageId:guid}", GetByIdAsync);
@@ -250,29 +251,55 @@ internal static class MemoryWikiEndpoints
         });
     }
 
+    private static IResult? InvalidQuery(string normalized) =>
+        normalized.Length == 0 || !TextBounds.IsPersistable(normalized) || normalized.EnumerateRunes().Count() > MaxQueryLength
+            ? Results.BadRequest(new { error = "Wiki query must contain 1–200 valid Unicode characters." }) : null;
+
+    private static async Task<bool> OwnsAgentAsync(Guid agentId, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
+        await using var exists = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);", ownerDb.Connection);
+        exists.Parameters.AddWithValue("agent", agentId); exists.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        return await exists.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    private static object Listed(MemoryWikiStore.DirectoryEntry item) => new
+    { item.Id, item.Path, item.Title, item.CreatedAt, item.UpdatedAt, item.Bytes, revision = item.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture) };
+
+    // Beside a search the person sent (Enter or Search, never typing): the query goes to the embedding provider, which holds
+    // the pages already, for at most the time memory_search gives it. Without a provider the same search goes by words.
+    private static async Task<IResult> RelatedAsync(Guid agentId, string? query, MemoryWikiStore wikiStore, MemoryStore memory,
+        IConfiguration configuration, CurrentIdentity currentIdentity, ILogger<MemoryWikiStore> logger, CancellationToken cancellationToken)
+    {
+        var normalized = query?.Trim() ?? "";
+        if (InvalidQuery(normalized) is { } invalid) return invalid;
+        if (!await OwnsAgentAsync(agentId, configuration, currentIdentity, cancellationToken))
+            return Results.NotFound(new { error = "Memory wiki not found." });
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var embedding = await memory.TryEmbedSearchAsync(currentIdentity.User.Id, normalized, logger, cancellationToken);
+        var pages = await wikiStore.RelatedPagesAsync(currentIdentity.User.Id, agentId, normalized, embedding, cancellationToken);
+        if (logger.IsEnabled(LogLevel.Information))
+            logger.LogInformation("Related Wiki pages: {Pages} shown, by meaning {ByMeaning}, {Milliseconds} ms",
+                pages.Count, embedding is not null, (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        return Results.Ok(new { pages = pages.Select(Listed) });
+    }
+
     private static async Task<IResult> DirectoryAsync(Guid agentId, string? query, string? after, int? limit,
         MemoryWikiStore wikiStore, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         var normalized = query?.Trim();
-        if (normalized is not null && (normalized.Length == 0 || !TextBounds.IsPersistable(normalized)
-            || normalized.EnumerateRunes().Count() > MaxQueryLength))
-            return Results.BadRequest(new { error = "Wiki query must contain 1–200 valid Unicode characters." });
+        if (normalized is not null && InvalidQuery(normalized) is { } invalid) return invalid;
         var size = limit ?? DefaultLimit;
         if (size is < 1 or > MaxLimit) return Results.BadRequest(new { error = "Wiki page limit must be from 1 to 100." });
         // The agent check's scope ends before the store opens its own, so the request holds one connection at a time.
-        await using (var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken))
-        {
-            await using var exists = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);", ownerDb.Connection);
-            exists.Parameters.AddWithValue("agent", agentId); exists.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-            if (await exists.ExecuteScalarAsync(cancellationToken) is not true) return Results.NotFound(new { error = "Memory wiki not found." });
-        }
+        if (!await OwnsAgentAsync(agentId, configuration, currentIdentity, cancellationToken))
+            return Results.NotFound(new { error = "Memory wiki not found." });
         try
         {
             var page = await wikiStore.DirectoryAsync(currentIdentity.User.Id, agentId, normalized, after, size, cancellationToken);
             return Results.Ok(new
             {
-                pages = page.Pages.Select(item => new
-                { item.Id, item.Path, item.Title, item.CreatedAt, item.UpdatedAt, item.Bytes, revision = item.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture) }),
+                pages = page.Pages.Select(Listed),
                 page.HasMore,
                 page.NextCursor
             });
@@ -312,25 +339,17 @@ internal static class MemoryWikiEndpoints
             return Results.BadRequest(new { error = $"Limit must be an integer from 1 to {MaxLimit}." });
         }
 
-        // The query is a literal substring: its LIKE metacharacters (and the
-        // escape character itself) are escaped, so % and _ match only themselves.
-        const string sql = """
+        const string sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM agents
                 WHERE id = @agent_id AND owner_user_id = @owner_user_id
             );
 
-            WITH pattern AS (
-                SELECT '%' || replace(replace(replace(@query::text, '\', '\\'), '%', '\%'), '_', '\_') || '%' AS value
-            )
             SELECT id, path, title, created_at, updated_at
-            FROM agent_memory_wiki_pages, pattern
+            FROM agent_memory_wiki_pages
             WHERE owner_user_id = @owner_user_id
               AND agent_id = @agent_id
-              AND (@query::text IS NULL
-                   OR title ILIKE pattern.value ESCAPE '\'
-                   OR path ILIKE pattern.value ESCAPE '\'
-                   OR markdown ILIKE pattern.value ESCAPE '\')
+              AND {MemoryWikiStore.HasWordsSql}
             ORDER BY updated_at DESC, path, id
             LIMIT @limit;
             """;
@@ -341,7 +360,7 @@ internal static class MemoryWikiEndpoints
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         command.Parameters.AddWithValue("agent_id", agentId);
-        command.Parameters.AddWithValue("query", NpgsqlDbType.Text, (object?)normalizedQuery ?? DBNull.Value);
+        command.Parameters.AddWithValue("words", TypedWords.Of(normalizedQuery));
         command.Parameters.AddWithValue("limit", boundedLimit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);

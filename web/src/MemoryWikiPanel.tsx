@@ -5,6 +5,7 @@ import { SettingsDirtyContext } from './settingsDirty.ts'
 import { browseWikiTopic, showNextWikiTopics, showPreviousWikiTopics } from './memoryWikiRequests.ts'
 import { wikiLintLabel, type WikiLinks } from './wikiNavigation.ts'
 import { PageHistory } from './WikiHistoryPanel.tsx'
+import { RelatedWikiPages, type RelatedWikiSearch } from './RelatedWikiPages.tsx'
 import { WikiTopicTree } from './WikiTopicTree.tsx'
 import { MemoryRequestForm, MemoryStatusPage } from './MemoryStatusPage.tsx'
 import { pageEditPrefix } from './memoryEdits.ts'
@@ -52,6 +53,8 @@ export type MemoryWikiPanelProps = {
   wikiPages: MemoryWikiPageSummary[]
   wikiQuery: string
   wikiQueryInput: string
+  /** The last search the person sent, and the pages near it. */
+  wikiRelated: RelatedWikiSearch | null
   setSelectedWikiPageId: Dispatch<SetStateAction<string | null>>
   setWikiAfter: Dispatch<SetStateAction<string | null>>
   setWikiLoading: Dispatch<SetStateAction<boolean>>
@@ -60,14 +63,15 @@ export type MemoryWikiPanelProps = {
   setWikiQuery: Dispatch<SetStateAction<string>>
   setWikiQueryInput: Dispatch<SetStateAction<string>>
   setWikiRefresh: Dispatch<SetStateAction<number>>
+  setWikiRelated: Dispatch<SetStateAction<RelatedWikiSearch | null>>
 }
 
 /** Lazily loaded Memory Wiki view; all request state is owned by MemoryWikiWorkspace. */
 export function MemoryWikiPanel({
   agents, loadingAgents, agentsLoadFailed, openConversation, selectAgent, selectedAgent, selectedWikiPage, selectedWikiPageId, statusShown, setStatusShown, wikiAfter, wikiCursorHistory, wikiError, wikiLinks,
   wikiLoading, wikiMaintenance, wikiMaintenanceUnavailable, wikiNext, wikiPageLoading, wikiPageNavigationPending,
-  wikiPages, wikiQuery, wikiQueryInput, setSelectedWikiPageId, setWikiAfter, setWikiLoading,
-  setWikiMaintenanceRefresh, setWikiNext, setWikiQuery, setWikiQueryInput, setWikiRefresh,
+  wikiPages, wikiQuery, wikiQueryInput, wikiRelated, setSelectedWikiPageId, setWikiAfter, setWikiLoading,
+  setWikiMaintenanceRefresh, setWikiNext, setWikiQuery, setWikiQueryInput, setWikiRefresh, setWikiRelated,
 }: MemoryWikiPanelProps) {
   // The status request form and the article correction form are mutually exclusive.
   const dirty = useRef(false)
@@ -126,7 +130,10 @@ export function MemoryWikiPanel({
           {searchable && <form className="wiki-search" onSubmit={(event) => {
             event.preventDefault()
             const next = normalizeMemoryWikiQuery(wikiQueryInput)
-            if (next !== wikiQuery) readDirectory(() => setWikiQuery(next))
+            const near = () => setWikiRelated(next ? { query: next, pages: null, error: null } : null)
+            if (next !== wikiQuery) readDirectory(() => { setWikiQuery(next); near() })
+            // The same search once more: a topic opened from a page's path, or related pages that could not be read.
+            else if (wikiRelated?.query !== next || wikiRelated.error !== null) near()
             // Results belong to the directory. Keep it open on a phone until the user picks a page.
             event.stopPropagation()
           }}>
@@ -146,6 +153,8 @@ export function MemoryWikiPanel({
               <WikiTopicTree searching={Boolean(wikiQuery)} pages={wikiPages} selected={shownPageId} select={selectPage} />
               {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 0 && <p className="muted">{wikiAfter ? 'No more pages.' : wikiQuery ? 'No page matches this search.'
                 : <><span>No Wiki pages yet.</span> Open <strong>Memory status</strong> to ask this agent to remember something.</>}</p>}
+              {selectedAgent && wikiQuery && wikiRelated?.query === wikiQuery && <RelatedWikiPages agentId={selectedAgent.id} listing={wikiLoading}
+                request={api} search={wikiRelated} select={selectPage} selected={shownPageId} setSearch={setWikiRelated} />}
             </div>
             {paged && <div className="wiki-topic-footer">
               <div className="wiki-pagination">

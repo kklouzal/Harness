@@ -249,7 +249,8 @@ internal sealed class ActiveMemoryCalibrationWorker(
             if (requested) await RefuseRequestAsync(owner, agent, cancellationToken);
             return "unavailable";
         }
-        // Without the embeddings or the scores there is nothing to measure: the run waits until their servers are back.
+        // Without the embeddings or the scores there is nothing to measure: the run waits while an outage of their providers is
+        // known. A failed rerank opens none, so a provider that only reranks is found out by the run itself (search_unavailable).
         if (outages?.Get(models.Embedding.Id) is not null || models.Reranker is { } down && outages?.Get(down.Provider.Id) is not null) return "deferred";
         // Idle-time only: a busy or down judge defers the whole run to a later pass.
         if (!await loadGate.TryAdmitAsync(judge, BackgroundProviderWorkload.ActiveMemoryCalibration, cancellationToken)) return "deferred";

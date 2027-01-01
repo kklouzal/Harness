@@ -53,13 +53,14 @@ public sealed partial class MemoryStorePostgreSqlTests
         {
             CallCount++;
             using var document = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(cancellationToken));
-            var input = document.RootElement.GetProperty("input").GetString()!;
-            Inputs.Add(input);
+            var input = document.RootElement.GetProperty("input");
+            string[] texts = input.ValueKind == JsonValueKind.String ? [input.GetString()!] : [.. input.EnumerateArray().Select(text => text.GetString()!)];
+            Inputs.AddRange(texts);
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(JsonSerializer.Serialize(new
                 {
-                    data = new[] { new { index = 0, embedding = embedding(input) } }
+                    data = texts.Select((text, index) => new { index, embedding = embedding(text) })
                 }))
             };
             response.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
@@ -308,17 +309,13 @@ public sealed partial class MemoryStorePostgreSqlTests
             "SELECT memory_id FROM agent_memories WHERE source_message_id = @id",
             command => command.Parameters.AddWithValue("id", sourceId));
 
-        internal Task RetireMemoryAsync(Guid sourceId, Guid memoryId) => ExecuteAsync("""
-            INSERT INTO memory_index_retirements (
-                source_message_id, owner_user_id, agent_id, memory_id, reason)
-            VALUES (@source, @owner, @agent, @memory, 'dreamed_and_consolidated');
-            DELETE FROM memory_index_jobs WHERE source_message_id=@source;
+        // As a repair of a malformed vector leaves it, and the migration to schema 77: no vector, and a job that keeps the id.
+        internal Task LoseVectorAsync(Guid sourceId, Guid memoryId) => ExecuteAsync("""
+            INSERT INTO memory_index_jobs (source_message_id, memory_id) VALUES (@source, @memory);
             DELETE FROM agent_memories WHERE source_message_id=@source;
             """, command =>
         {
             command.Parameters.AddWithValue("source", sourceId);
-            command.Parameters.AddWithValue("owner", OwnerA);
-            command.Parameters.AddWithValue("agent", AgentA);
             command.Parameters.AddWithValue("memory", memoryId);
         });
 
@@ -494,7 +491,9 @@ public sealed partial class MemoryStorePostgreSqlTests
                 for (var attempt = 0; attempt < 10; attempt++)
                 {
                     await fixture.PrioritizeJobsAsync(sourceId);
-                    Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                    // The pass ends with it, so the other waiting messages are not claimed one by one.
+                    Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                    Assert.InRange(store.NextIndexJobDue!.Value, BackgroundProviderLoadGate.RecheckDelay, TimeSpan.FromMinutes(5));
                 }
                 var job = await fixture.ReadJobAsync(sourceId);
                 Assert.Equal((0, false), (job.FailureAttempts, job.Quarantined));
@@ -540,7 +539,9 @@ public sealed partial class MemoryStorePostgreSqlTests
                 for (var attempt = 0; attempt < 10; attempt++)
                 {
                     await fixture.PrioritizeJobsAsync(sourceId);
-                    Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                    // The pass ends with it, so the other waiting messages are not claimed one by one.
+                    Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                    Assert.InRange(store.NextIndexJobDue!.Value, BackgroundProviderLoadGate.RecheckDelay, TimeSpan.FromMinutes(5));
                 }
                 Assert.Empty(tracker.Current());
                 Assert.Equal(1, handler.CallCount);
@@ -550,7 +551,7 @@ public sealed partial class MemoryStorePostgreSqlTests
 
                 var unreachable = fixture.Store(new DelegatingStub((_, _) => throw new HttpRequestException("connection refused")), tracker);
                 await fixture.PrioritizeJobsAsync(sourceId);
-                Assert.True(await unreachable.ProcessNextIndexJobAsync(CancellationToken.None));
+                Assert.False(await unreachable.ProcessNextIndexJobAsync(CancellationToken.None));
                 Assert.Single(tracker.Current());
             }
             finally
@@ -818,7 +819,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task RetiredVectorKeepsItsNeutralIdAndRebuildsAttachmentProjectionForGet()
+        public async Task AMessageWithoutItsVectorKeepsItsNeutralIdAndRebuildsAttachmentProjectionForGet()
         {
             var fixture = await Fixture.CreateAsync();
             try
@@ -832,7 +833,7 @@ public sealed partial class MemoryStorePostgreSqlTests
                 Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
                 var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
 
-                await fixture.RetireMemoryAsync(sourceId, memoryId);
+                await fixture.LoseVectorAsync(sourceId, memoryId);
 
                 var recalled = await store.GetAsync(
                     fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);

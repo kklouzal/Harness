@@ -256,14 +256,14 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ?? throw new InvalidOperationException(
             $"The embedding dimensions of provider '{provider.Name}' are not known yet.");
 
-    public async Task<IReadOnlyList<float[]>> EmbedChunksAsync(ProviderConfig provider, string input,
+    public async Task<IReadOnlyList<float[]>> EmbedChunksAsync(ProviderConfig provider, string text, Func<string, string> format,
         int expectedDimensions, CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => embeddingTransport.EmbedChunksAsync(provider, input, expectedDimensions, cancellationToken),
+        () => embeddingTransport.EmbedChunksAsync(provider, text, format, expectedDimensions, cancellationToken),
         $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
 
     public async Task<IReadOnlyList<IReadOnlyList<float[]>>> EmbedBatchChunksAsync(ProviderConfig provider,
-        IReadOnlyList<string> inputs, int expectedDimensions, CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => embeddingTransport.EmbedBatchChunksAsync(provider, inputs, expectedDimensions, cancellationToken),
+        IReadOnlyList<string> texts, Func<string, string> format, int expectedDimensions, CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => embeddingTransport.EmbedBatchChunksAsync(provider, texts, format, expectedDimensions, cancellationToken),
         $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
 
     public Task<IReadOnlyList<double>> RerankAsync(ProviderConfig provider, string query, IReadOnlyList<string> documents,

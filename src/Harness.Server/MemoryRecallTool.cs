@@ -48,7 +48,7 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
         }
         var (searchWords, literal) = ActiveMemoryText.SearchWords(arguments.Query);
         var saved = await wiki.Recall.SearchAsync(owner, agent, searchWords, embedding,
-            new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true, literal, words.NamesQuery),
+            new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true, literal, words),
             MemoryRecallSearch.ListSize, cancellationToken);
         var texts = new HashSet<string>(StringComparer.Ordinal);
         var pages = MemoryRecallSearch.ToolResults(saved.Candidates, arguments.Limit, words, texts);

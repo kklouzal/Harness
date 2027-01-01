@@ -23,11 +23,11 @@ internal sealed class MemoryRecallSearch(string connectionString)
     /// What one search reads. <paramref name="LiteralWords"/> matches the words as written (PostgreSQL's <c>simple</c>
     /// configuration, computed per passage) instead of English full text: memory_search's query of only stop words, such as
     /// a person named Will or May, which English full text cannot match at all. Saved memories only, never transcripts.
-    /// <paramref name="Names"/> are more terms of the text query: names as written (<see cref="RecallWords.NamesQuery"/>),
-    /// which full text keeps as one word.
+    /// <paramref name="Query"/> is the query as memory_search reads it: its names are more terms of the text query
+    /// (<see cref="RecallWords.NamesQuery"/>), and its words place a text without a vector (<see cref="PlaceWaiting"/>).
     /// </summary>
     internal sealed record Scope(bool Transcripts, Guid? ExcludeConversation, bool ExplicitRemembers, bool WholePageFallback,
-        bool LiteralWords = false, string Names = "");
+        bool LiteralWords = false, RecallWords? Query = null);
 
     internal sealed record Result(IReadOnlyList<ActiveMemoryCandidate> Candidates, IReadOnlyList<double> VectorBackground);
 
@@ -207,7 +207,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
     {
         if (scope.LiteralWords && scope.Transcripts)
             throw new ArgumentException("Literal-word matching applies to saved memories only.", nameof(scope));
-        var tsquery = string.Join(" | ", new[] { ActiveMemoryText.TsQuery(words), scope.Names }.Where(terms => terms.Length > 0));
+        var tsquery = string.Join(" | ", new[] { ActiveMemoryText.TsQuery(words), scope.Query?.NamesQuery ?? "" }.Where(terms => terms.Length > 0));
         var rows = new List<Row>();
         // One snapshot: curation replaces an explicit request with Wiki content atomically.
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
@@ -232,6 +232,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
             await ReadAsync(transcripts, rows, wiki: false, cancellationToken);
         }
         await ownerDb.CommitAsync(cancellationToken);
+        if (embedding is not null && scope.Query is { } query) PlaceWaiting(rows, query);
         var now = DateTime.UtcNow;
         var fused = rows.Select(row => new ActiveMemoryCandidate(row.Key, row.Wiki, row.SourceId, row.Title, row.Header,
                 row.Wiki ? row.Content : BestWindow(row.Content, words), row.Timestamp, row.Cosine, row.LexicalMatch,
@@ -241,6 +242,29 @@ internal sealed class MemoryRecallSearch(string connectionString)
         var background = rows.Where(row => row.VectorRank is not null && row.Cosine is { } cosine && double.IsFinite(cosine))
             .Select(row => row.Cosine!.Value).OrderDescending().Take(ListSize).ToArray();
         return new(fused, background);
+    }
+
+    // A saved text whose vector is still made (a new or edited page, a request that waits for curation) is missing in the
+    // list by meaning because its place there is unknown, not because it is far off. So its place by words stands for
+    // both, counted among all saved texts found: behind each that has more of the query's words, or as many and a vector
+    // or a better place in its list of words. A long page counts by its best part, as a passage is one. The text that was
+    // asked for comes first this way, and one that only shares a common word stays behind those that share more. Outside
+    // the first ListSize it keeps the points of its one list, as all do when no vector is missing or none was asked for.
+    // Chosen with the questions of tests/fixtures/memory-search-recall.json.
+    private static void PlaceWaiting(List<Row> rows, RecallWords query)
+    {
+        static bool Waits(Row row) => row.Wiki && row.Cosine is null;
+        if (!rows.Any(Waits)) return;
+        var found = rows.Select(row => (Row: row, Waits: Waits(row),
+            Share: query.Share(row.Header + "\n" + query.Cut(row.Content, WikiPassages.TargetLength).Text))).ToArray();
+        for (var index = 0; index < found.Length; index++)
+        {
+            var (row, waits, share) = found[index];
+            if (!waits) continue;
+            var place = found.Count(other => other.Share > share
+                || other.Share == share && (!other.Waits || other.Row.LexicalRank <= row.LexicalRank));
+            if (place <= ListSize) rows[index] = row with { VectorRank = place, LexicalRank = place };
+        }
     }
 
     private static double Fuse(Row row, DateTime now)

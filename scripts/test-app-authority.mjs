@@ -124,7 +124,7 @@ try {
   let storageRole = {}
   const storage = { minimumAgeDays: 120, eligibleBefore: stamp, databaseBytes: 1024, messageCount: 4, messageBytes: 20,
     attachedFileCount: 0, attachedFileBytes: 0, stagedFileCount: 0, stagedFileBytes: 0, eligibleStagedFileCount: 0, eligibleStagedFileBytes: 0,
-    semanticIndexCount: 0, semanticIndexBytes: 0, eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0,
+    semanticIndexCount: 0, semanticIndexBytes: 0,
     wikiPageCount: 0, wikiBytes: 0, dreamBacklog: 0, channelPayloadCount: 0, channelPayloadBytes: 0,
     eligibleChannelPayloadCount: 0, canonicalHistoryAutomaticDeletion: false, pendingManagedCopyRetirements: 2, blockedManagedCopyRetirements: 1 }
   const attachmentBytes = Buffer.from('a')
