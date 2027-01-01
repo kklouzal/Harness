@@ -11,7 +11,7 @@ const FADE_MS = 100
 const LETTER_MS = 12
 const SPREAD_MS = 120
 /** The steps from invisible (0) to solid, one highlight each (styles.css has as many rules). */
-export const ARRIVING_STEPS = 8
+const ARRIVING_STEPS = 8
 /** Longer than a stream's first piece, or than what comes between two frames: text that was there before (an opened chat, a
  * connection or a tab that came back) or a whole reply at once. It is shown as it is. */
 const FIRST_LETTERS = 64
@@ -74,7 +74,11 @@ class ArrivingText {
   private changed = false
   private unseen = false
 
-  constructor(element: HTMLElement) { this.element = element }
+  /** `standing`: the text it has now was shown before, in another element. Only what comes after it fades. */
+  constructor(element: HTMLElement, standing: boolean) {
+    this.element = element
+    if (standing) this.text = this.read()
+  }
 
   /** After each commit of the element. The next frame, before it is drawn, looks for new letters: once for all its commits. */
   update() {
@@ -125,7 +129,7 @@ class ArrivingText {
       }
     }
     const count = this.text.length - known
-    if (count > (known === 0 ? FIRST_LETTERS : LETTERS_AT_ONCE) || this.unseen || reducedMotion?.matches) this.arrivals = []
+    if (count > (known === 0 ? FIRST_LETTERS : LETTERS_AT_ONCE) || this.unseen || noFade?.matches) this.arrivals = []
     else if (count > 0) this.arrivals = withArrival(unsettled(this.arrivals, now), known, this.text.length, now)
     this.moveAnchor()
   }
@@ -176,7 +180,8 @@ class ArrivingText {
   }
 }
 
-const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')
+/** Where letters come solid. With forced colours a highlight is painted like a selection, whatever its rule says. */
+const noFade = globalThis.matchMedia?.('(prefers-reduced-motion: reduce), (forced-colors: active)')
 const supported = typeof Highlight === 'function' && typeof StaticRange === 'function' && globalThis.CSS?.highlights !== undefined
 // The page's highlights belong to all texts together: one per step, filled anew in each frame while a letter fades.
 const steps: Highlight[] = []
@@ -201,22 +206,24 @@ function draw() {
 
 /**
  * Lets the text of `element` fade in as it grows, whatever renders it. Call it in the component that renders the text, so that
- * it runs after each of its commits.
+ * it runs after each of its commits. `standing`: the text it begins with was already shown elsewhere, and does not fade again.
  */
-export function useArrivingText(element: RefObject<HTMLElement | null>) {
+export function useArrivingText(element: RefObject<HTMLElement | null>, standing = false) {
   const text = useRef<ArrivingText | null>(null)
   useLayoutEffect(() => () => {
     if (text.current && texts.delete(text.current)) schedule()
     text.current = null
   }, [])
   useLayoutEffect(() => {
-    if (supported && element.current) (text.current ??= new ArrivingText(element.current)).update()
+    if (supported && element.current) (text.current ??= new ArrivingText(element.current, standing)).update()
   })
 }
 
 /** Plain text that is being written: an element with that text, which fades in as it grows. */
-export function ArrivingPlainText({ as, className, text }: { as: 'p' | 'pre' | 'code' | 'span'; className?: string | undefined; text: string }): ReactNode {
+export function ArrivingPlainText({ as, className, standing, text }: {
+  as: 'p' | 'pre' | 'code' | 'span'; className?: string | undefined; standing?: boolean; text: string
+}): ReactNode {
   const element = useRef<HTMLElement>(null)
-  useArrivingText(element)
+  useArrivingText(element, standing)
   return createElement(as, { className, ref: element }, text)
 }

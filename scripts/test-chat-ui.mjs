@@ -162,7 +162,7 @@ try {
       await page.getByRole('button', { name: 'Viewed image' }).last().waitFor()
       await drag(page.getByRole('button', { name: 'Generated image' }).last(), box)
       await page.waitForFunction(() => document.querySelectorAll('.staged-attachments li').length === 4)
-      await page.locator('.viewed-media-actions').last().getByRole('button', { name: 'Attach to message' }).press('Enter')
+      await page.locator('.viewed-media-actions').last().getByRole('button', { name: 'Attach to your message' }).press('Enter')
       await page.locator('.viewed-media-actions').last().getByRole('button', { name: 'Attached' }).waitFor()
       await page.locator('.attach-clip').last().click()
       await page.waitForFunction(() => document.querySelectorAll('.staged-attachments li').length === 6)
@@ -173,10 +173,10 @@ try {
       answer = { status: 413, json: { error: 'A turn may stage at most 6 files.' } }
       await files.getByRole('button', { name: 'kettle.png', exact: true }).click()
       const viewer = page.getByRole('dialog', { name: 'kettle.png' })
-      await viewer.getByRole('button', { name: 'Attach to message' }).click()
+      await viewer.getByRole('button', { name: 'Attach to your message' }).click()
       await viewer.getByRole('alert').getByText('A turn may stage at most 6 files.').waitFor()
       answer = null
-      await viewer.getByRole('button', { name: 'Attach to message' }).click()
+      await viewer.getByRole('button', { name: 'Attach to your message' }).click()
       await viewer.getByRole('button', { name: 'Attached' }).waitFor()
       await page.keyboard.press('Escape')
       await viewer.waitFor({ state: 'detached' })
@@ -318,13 +318,13 @@ try {
     await close()
   })
 
-  await check('thinking fades in too; text that was there, a long piece, and reduced motion do not', async () => {
+  await check('thinking fades in too; text that was there, a long piece, reduced motion and forced colours do not', async () => {
     const id = chatId(5)
     fixture.start(id, 'Think'); const run = fixture.conversation(id).runs.at(-1)
     const think = (sequence, text, reset = false) => fixture.emit(id, 'assistant-delta', { conversationId: id, runId: run.id, sequence, text, reset, complete: false, reasoning: true })
     const thinking = '.partial-reasoning .plain-message-body'
     for (const [name, options, first, fades] of [['thinking', {}, 'Let me see', true], ['there before', {}, 'Known since before this page was opened, so it stands there at once.', false],
-      ['reduced motion', { reducedMotion: 'reduce' }, 'Let me see', false]]) {
+      ['reduced motion', { reducedMotion: 'reduce' }, 'Let me see', false], ['forced colours', { forcedColors: 'active' }, 'Let me see', false]]) {
       const { page, close } = await openChat(5, options)
       if (await page.locator('.messages [data-expand-reasoning]').count() === 0) {
         await page.getByRole('button', { name: 'Conversation display options' }).click()

@@ -4265,7 +4265,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <McpConversationControl active={active} conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
               contextTokens={contextEstimateIdentity?.conversationId === selectedConversationId ? contextEstimate?.currentPromptTokens ?? null : null}
               onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
-            {activeRun && <button className="run-button" disabled={cancellingRunId !== null} onClick={cancelRun} type="button"
+            {activeRun && <button className={stopNamesMain ? 'run-button names-main' : 'run-button'} disabled={cancellingRunId !== null} onClick={cancelRun} type="button"
               aria-describedby={listedQueuedTurns.length > 0 && !shownSubagent ? 'queue-explanation' : undefined}
               aria-keyshortcuts={shownSubagent ? undefined : 'Escape'}
               title={`Stop ${stopNamesMain ? 'only the main agent' : 'this response'}${shownSubagent ? '' : ' (Esc or /stop)'}.${workingSubagents > 0 ? ' Its subagents go on working.' : ''} The next queued message follows.`}>

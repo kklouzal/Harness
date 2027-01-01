@@ -102,6 +102,45 @@ try {
     run.finish()
   })
 
+  await check('what was solid stays so when lines close and when the recorded row takes the place', async () => {
+    const run = turn('Write the other file.'), call = run.call('file_create')
+    const solid = () => page.waitForFunction(() => CSS.highlights.size === 0)
+    // Every letter that is not solid in some frame from now on.
+    const watch = () => page.evaluate(() => {
+      const faint = window.__faint = new Set()
+      const look = () => {
+        if (window.__faint !== faint) return
+        for (const [, highlight] of CSS.highlights) for (const { startContainer, startOffset, endOffset } of highlight)
+          for (const letter of startContainer.data.slice(startOffset, endOffset)) faint.add(letter)
+        requestAnimationFrame(look)
+      }
+      look()
+    })
+    const faint = () => page.evaluate(() => [...window.__faint].join(''))
+    call.write('')
+    await summary.filter({ hasText: 'Writing file_create…' }).click()
+    call.write(`{"content":"${'a line\\n'.repeat(288)}QQQQ`)
+    await live.locator('pre').filter({ hasText: 'QQQQ' }).waitFor()
+    await solid()
+    assert.equal(await live.locator('.written-chunk').count(), 0)
+    await watch()
+    call.write('YYYY'.repeat(10))
+    await live.locator('.written-chunk').waitFor()
+    call.write('ZZZZ')
+    await live.locator('pre').filter({ hasText: 'YZZZZ' }).waitFor()
+    await solid()
+    assert.match(await faint(), /^Y?Z$/, 'only new letters fade')
+    await watch()
+    call.end('kept')
+    call.record()
+    fixture.publish(chat)
+    await live.waitFor({ state: 'detached' })
+    await transcript.locator('.tool-group').last().locator('pre.written-arguments').filter({ hasText: 'YZZZZ' }).waitFor()
+    await frames()
+    assert.equal(await faint(), '', 'the recorded row shows the text as it was')
+    run.finish()
+  })
+
   await check('several calls at once: a late ID, one that comes to nothing, one that is kept', async () => {
     const run = turn('Two things.'), first = run.call('exec', null), second = run.call('file_read')
     first.write('{"command":"npm te')
@@ -126,7 +165,8 @@ try {
     await page.evaluate(() => {
       const row = document.querySelector('.tool-group-composing')
       window.__outside = 0
-      window.__watch = new MutationObserver((records) => { for (const { target } of records) if (!row.contains(target)) window.__outside++ })
+      // The cat at "working…" moves by its own clock, not with the pieces.
+      window.__watch = new MutationObserver((records) => { for (const { target } of records) if (!row.contains(target) && !target.parentElement?.closest('.working-figure')) window.__outside++ })
       window.__watch.observe(document.querySelector('.messages'), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'open'] })
     })
     await call.pieces(Array.from({ length: 16_000 }, (_, line) => `this is line ${line}\\n`).join(''), 1_600)

@@ -27,7 +27,7 @@ export function MediaThumbnail({ media, onError, ref }: { media: ViewableMedia; 
   const drag = useAttachableDrag(media.file)
   const { kind, name, source } = media
   return createElement('button', { 'aria-haspopup': 'dialog', className: 'media-thumbnail', onClick: () => view({ ...media, attaching }), ref,
-    title: kind === 'image' ? 'Enlarge' : 'Play', type: 'button', ...drag },
+    title: (kind === 'image' ? 'Enlarge' : 'Play') + ('draggable' in drag ? '. You can also drag it into the message box.' : ''), type: 'button', ...drag },
   kind === 'image'
     ? createElement('img', { alt: name, className: 'attachment-image', loading: 'lazy', onError, src: source })
     : createElement('video', { 'aria-label': name, className: 'attachment-video', onError, playsInline: true, preload: 'metadata', src: source }),
