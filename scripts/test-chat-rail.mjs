@@ -356,6 +356,8 @@ try {
       assert.equal(await railWidth(page), width)
       await pull(page, frame.x + 560)
       await page.setViewportSize({ width: 800, height: 900 })
+      const edge = await divider(page).boundingBox(), panel = await page.locator('.jobs-inspector').boundingBox()
+      assert.ok(panel.y > 700 && edge.y + edge.height <= panel.y + 1, 'the edge ends above the panel at the bottom')
       assert.ok(await page.locator('.workspace-content').evaluate((element) => element.getBoundingClientRect().width) >= 350)
       await page.setViewportSize({ width: 1300, height: 1000 })
       assert.ok(Math.abs(await railWidth(page) - 560) <= 4)

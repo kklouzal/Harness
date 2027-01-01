@@ -3315,7 +3315,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .skill-library-list > li > .workspace-toolbar { grid-column: 1; grid-row: auto; justify-content: flex-start; margin-top: var(--space-2); }
   .skill-library-pages { justify-content: space-between; }
   .workspace-frame[data-view="chat"]:is(:has(> .jobs-inspector), :has(> .coding-inspector.open)) { --rail-room: 22rem; }
-  .workspace-frame[data-view="chat"]:has(> .jobs-inspector:not(.coding-inspector.open)) > .rail-divider { grid-row: 1; }
+  .workspace-frame[data-view="chat"]:has(> .jobs-inspector:not(.coding-inspector.open)) > .rail-divider { grid-row: 1 / 2; }
   /* An open coding inspector takes the conversation's place; its back control returns. */
   [data-view="chat"]:has(> .coding-inspector.open) { grid-template-columns: var(--rail-width) minmax(0, 1fr); }
   [data-view="chat"]:has(> .coding-inspector.open) > .workspace-content { display: none; }
