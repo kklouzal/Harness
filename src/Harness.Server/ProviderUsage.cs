@@ -60,7 +60,7 @@ internal static class ProviderUsage
     internal static readonly ProviderConfigurationFieldDescriptor Field = new(
         ConfigurationKey, "Use for", ProviderConfigurationFieldType.Choices,
         HelpText: "Conversations: chats, and the background work on a chat model (compaction, memory curation, skill learning, feedback curation). "
-            + "Embeddings: turns text into vectors for memory search. Reranking: scores relevance for active memory.",
+            + "Embeddings: turns text into vectors for memory search. Reranking: scores what active memory and memory search find.",
         Projection: ProviderConfigurationProjection.UseFor,
         Options: [new(ConversationsValue, "Conversations"), new(EmbeddingsValue, "Embeddings"), new(RerankingValue, "Reranking")]);
 
