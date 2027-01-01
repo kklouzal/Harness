@@ -196,7 +196,7 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetDefaultSoundEffectGenerationAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
-    /// <summary>The instance reranker with its reranking model (active memory's relevance gate); null when none is configured.</summary>
+    /// <summary>The instance reranker with its reranking model (OptionalReranking); null when none is configured.</summary>
     Task<ProviderConfig?> GetDefaultRerankingAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Npgsql;
 
 /// <summary>
@@ -14,6 +15,11 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
     private const int WaitingLength = 300;
     // How a waiting change is about the query: it has half of its words.
     private const double WaitingShare = 0.5;
+    // The reranker reads so many hits of each side at most. Messages are then read as for so many results, 160 rows: with the
+    // 48 of six results it found 6 of 768 measured answers less, and the query takes 5 ms longer at 20,000 messages (125 ms).
+    private const int RerankedOfEachSide = MemoryRecallSearch.ListSize;
+    // The reranker's whole time: without an answer by then the list is the one the search made.
+    internal static readonly TimeSpan RerankBudget = TimeSpan.FromSeconds(1);
 
     // A question about something said a moment ago finds nothing else: that is no proof that nothing was said.
     internal const string InContextNote = "No message outside your context was found; those still in it are not listed.";
@@ -52,15 +58,19 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
         if (pages.Count == 0 && messages is null) throw new InvalidOperationException("Memory tools are unavailable for this run.");
 
         // Whatever was not searched is said, so that an empty or short result never passes for complete recall.
-        IReadOnlyList<MemoryStore.MemorySearchResult> found = [];
+        IReadOnlyList<MemoryStore.MemorySearchResult> read = [], found = [];
         string? note = null;
+        var noMessage = false;
+        var reranker = embedding is null ? null : await RerankerAsync(runId, cancellationToken);
         if (messages is not null)
         {
             try
             {
                 if (embedding is not null)
                 {
-                    found = await messages.SearchAsync(owner, agent, arguments.Query, arguments.Limit, cancellationToken, embedding, inContext);
+                    read = await messages.CandidatesAsync(owner, agent, arguments.Query, reranker is null ? arguments.Limit : RerankedOfEachSide,
+                        cancellationToken, embedding, inContext);
+                    found = MemoryStore.Diverse(MemoryStore.Nearest(read, arguments.Limit), arguments.Limit, inContext);
                     note = await PendingNoteAsync(messages, runId, cancellationToken);
                 }
                 else
@@ -68,7 +78,7 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
                     (found, words) = await messages.SearchWordsAsync(owner, agent, words, arguments.Limit, inContext, cancellationToken);
                     note = unavailable!.Message + " Everything was searched by words only: try other words before concluding that nothing is known.";
                 }
-                if (found.Count == 0 && inContext is not null) note = ToolResultNote.Join(note, InContextNote);
+                noMessage = found.Count == 0 && inContext is not null;
             }
             catch (Exception exception) when (!cancellationToken.IsCancellationRequested && (pages.Count > 0 || IsTimeout(exception)))
             {
@@ -85,6 +95,9 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
             [.. found.Where(message => texts.Add(MemoryRecallSearch.NormalizeBody(message.Content)))
                 .Select(message => new Found(Score(message.SemanticScore, message.Content, message.RecencyScore), Message: message))],
             arguments.Limit, hit => hit.Score);
+        if (reranker is not null) hits = await RerankedAsync(reranker, hits, saved.Candidates, read, inContext, arguments, words, runId, cancellationToken);
+        // The reranker may have chosen a message beyond those the list without it comes from.
+        if (noMessage && hits.All(hit => hit.Message is null)) note = ToolResultNote.Join(note, InContextNote);
         var sources = messages is null ? new Dictionary<Guid, MessageSource>()
             : await messages.SourcesAsync(owner, [.. hits.Where(hit => hit.Message is not null).Select(hit => hit.Message!.SourceMessageId)], cancellationToken);
         var results = hits.Select(hit => hit.Page is { } page ? Result(page) : Result(hit.Message!, words, sources)).ToArray();
@@ -100,6 +113,53 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
         // while its embedding is still made.
         double? Score(double? cosine, string text, double recency) =>
             (embedding is null ? words.Share(text) : cosine + 0.08 * words.Share(text)) + 0.02 * recency;
+    }
+
+    private async Task<OptionalReranking.Reranker?> RerankerAsync(Guid runId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await messages!.Reranking.FindAsync(owner, cancellationToken);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            if (logger?.IsEnabled(LogLevel.Warning) == true)
+                logger.LogWarning(exception, "The reranking default could not be read for memory_search of run {RunId}", runId);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The list by the reranker's scores, or <paramref name="shown"/>, the list without them, when nothing else was found and when
+    /// there are none. The reranker reads the hits beyond the list too, each as the model would be shown it, and the best get the
+    /// places by the rules of <see cref="Merge"/>. Only a page of the list without a score of its own (just saved, not
+    /// indexed yet) keeps its place, and stands first.
+    /// </summary>
+    private async Task<List<Found>> RerankedAsync(OptionalReranking.Reranker reranker, List<Found> shown, IReadOnlyList<ActiveMemoryCandidate> saved,
+        IReadOnlyList<MemoryStore.MemorySearchResult> read, MessagesInContext? inContext, MemoryTools.MemorySearchArguments arguments,
+        RecallWords words, Guid runId, CancellationToken cancellationToken)
+    {
+        Found[] staying = [.. shown.Where(hit => hit.Score is null)];
+        var texts = new HashSet<string>(StringComparer.Ordinal);
+        var pages = MemoryRecallSearch.ToolResults(saved, RerankedOfEachSide, words, texts);
+        var found = MemoryStore.Diverse(read, RerankedOfEachSide, inContext).Where(message => texts.Add(MemoryRecallSearch.NormalizeBody(message.Content))).ToArray();
+        if (staying.Length == arguments.Limit || pages.Count + found.Length <= shown.Count) return shown;
+        pages.RemoveAll(page => staying.Any(hit => hit.Page!.Id == page.Id));
+        string[] documents = [.. pages.Select(page => page.Snippet), .. found.Select(message => words.Cut(message.Content, MemoryTools.MaxSnippetLength).Text)];
+        var started = Stopwatch.GetTimestamp();
+        var scores = await OptionalReranking.ScoreAsync(reranker, MemoryTools.SearchName, arguments.Query, documents, RerankBudget, logger, cancellationToken);
+        if (scores is null) return shown;
+        // OrderByDescending is stable: equal scores keep the order of the search.
+        var best = Merge(
+            [.. staying, .. pages.Select((page, index) => new Found(scores[index], Page: page)).OrderByDescending(hit => hit.Score)],
+            [.. found.Select((message, index) => new Found(scores[pages.Count + index], Message: message)).OrderByDescending(hit => hit.Score)],
+            arguments.Limit, hit => hit.Score ?? double.PositiveInfinity);
+        if (logger?.IsEnabled(LogLevel.Information) == true)
+            logger.LogInformation("memory_search of run {RunId}: {Documents} documents reranked in {Milliseconds} ms, {Changed} of {Results} results changed",
+                runId, documents.Length, (int)Stopwatch.GetElapsedTime(started).TotalMilliseconds, best.Count(hit => !shown.Any(same => Id(same) == Id(hit))), best.Count);
+        return best;
+
+        static Guid Id(Found hit) => hit.Page?.Id ?? hit.Message!.Id;
     }
 
     private object Result(MemoryRecallSearch.PageHit page) => new
