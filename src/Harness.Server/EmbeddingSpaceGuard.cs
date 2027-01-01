@@ -27,6 +27,8 @@ internal sealed class EmbeddingSpaceGuard
     // tokens whatever the server's context size was or is (a small-context model can
     // split even a short input). The byte bound only limits verification cost.
     internal const int MaxSampleBytes = 4096;
+    // The index worker waits for the answer, so a server that hangs may not hold it for the provider's own, much longer timeout.
+    internal static readonly TimeSpan RequestLimit = TimeSpan.FromSeconds(60);
     internal const string ProbeInput = "Harness embedding space probe.";
     internal static readonly TimeSpan VerificationInterval = TimeSpan.FromMinutes(10);
     internal static readonly TimeSpan MinimumRequestedInterval = TimeSpan.FromMinutes(1);
@@ -194,16 +196,17 @@ internal sealed class EmbeddingSpaceGuard
         var fresh = new List<(Guid SourceId, float[] Vector)>(samples.Count);
         try
         {
-            foreach (var (sourceId, content) in samples.Count > 0 ? samples : [(Guid.Empty, ProbeInput)])
-            {
-                using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                operation.CancelAfter(provider.RequestTimeout);
-                // Stored vectors embed documents, so the fresh ones use the same document format.
-                var vectors = await capability!.EmbedChunksAsync(provider, content, EmbeddingTaskFormats.DocumentFormat(provider, null), configured, operation.Token);
-                if (vectors.Count < 1) throw new ProviderProtocolException("Embedding chunk count was invalid.");
-                // A fresh split covers only part of the stored whole-input vector.
-                if (sourceId != Guid.Empty && vectors.Count == 1) fresh.Add((sourceId, vectors[0]));
-            }
+            string[] contents = samples.Count > 0 ? [.. samples.Select(sample => sample.Content)] : [ProbeInput];
+            using var deadline = new CancellationTokenSource(provider.RequestTimeout < RequestLimit ? provider.RequestTimeout : RequestLimit, _clock);
+            using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            // Stored vectors embed documents, so the fresh ones use the same document format.
+            var vectors = await capability!.EmbedBatchChunksAsync(provider, contents,
+                EmbeddingTaskFormats.DocumentFormat(provider, null), configured, operation.Token);
+            if (vectors.Count != contents.Length || vectors.Any(chunks => chunks.Count < 1))
+                throw new ProviderProtocolException("Embedding chunk count was invalid.");
+            // A fresh split covers only part of the stored whole-input vector.
+            for (var index = 0; index < samples.Count; index++)
+                if (vectors[index].Count == 1) fresh.Add((samples[index].SourceId, vectors[index][0]));
         }
         catch (EmbeddingDimensionMismatchException mismatch)
             when (mismatch.ActualDimensions is >= 1 and <= HarnessProviderLimits.MaxEmbeddingDimensions)

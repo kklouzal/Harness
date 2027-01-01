@@ -53,13 +53,14 @@ public sealed partial class MemoryStorePostgreSqlTests
         {
             CallCount++;
             using var document = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(cancellationToken));
-            var input = document.RootElement.GetProperty("input").GetString()!;
-            Inputs.Add(input);
+            var input = document.RootElement.GetProperty("input");
+            string[] texts = input.ValueKind == JsonValueKind.String ? [input.GetString()!] : [.. input.EnumerateArray().Select(text => text.GetString()!)];
+            Inputs.AddRange(texts);
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(JsonSerializer.Serialize(new
                 {
-                    data = new[] { new { index = 0, embedding = embedding(input) } }
+                    data = texts.Select((text, index) => new { index, embedding = embedding(text) })
                 }))
             };
             response.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
