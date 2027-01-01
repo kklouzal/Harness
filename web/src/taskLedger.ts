@@ -33,9 +33,10 @@ export type TaskLedger = {
   continuations: number
   /** The setting; 0 never sends it on. */
   maximumContinuations: number
-  /** Parts done or dropped that are no longer listed. */
+  /** Parts done or dropped that are no longer listed, and how many of them were done. */
   earlier: number
-  /** In the agent's order. However many are not closed, all of them are here. */
+  earlierDone: number
+  /** First what is not closed, in the agent's order and however many, then what is, in the order it was closed. */
   parts: TaskLedgerPart[]
 }
 
@@ -69,7 +70,7 @@ export function isTaskLedger(value: unknown): value is TaskLedger | null {
     || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))
     || !isCount(value.continuations) || !isCount(value.maximumContinuations)
     || value.maximumContinuations > MAXIMUM_TASK_LEDGER_CONTINUATIONS
-    || !isCount(value.earlier) || !Array.isArray(value.parts) || !value.parts.every(isPart)) return false
+    || !isCount(value.earlier) || !isCount(value.earlierDone) || value.earlierDone > value.earlier || !Array.isArray(value.parts) || !value.parts.every(isPart)) return false
   const ids = new Set(value.parts.map((part) => part.id))
   return ids.size === value.parts.length
     && value.parts.every((part) => part.after.every((id) => id !== part.id && ids.has(id)))
@@ -77,10 +78,12 @@ export function isTaskLedger(value: unknown): value is TaskLedger | null {
 
 const inState = (parts: readonly TaskLedgerPart[], state: TaskLedgerPartState): number => parts.filter((part) => part.state === state).length
 
-/** How much of a lead's task is done, out of the parts not dropped; a rule is no part of it. */
-export function taskLedgerProgress(parts: readonly TaskLedgerPart[]): string {
-  const wanted = parts.length - inState(parts, 'dropped') - inState(parts, 'rule')
-  return wanted === 0 ? 'no parts left' : `${inState(parts, 'done')} of ${wanted} done`
+export const isClosedPart = (part: TaskLedgerPart): boolean => part.state === 'done' || part.state === 'dropped'
+
+/** How much of a lead's task is done, out of the parts not dropped, as the agent reads it (TaskLedger.Progress); a rule is no part of it. */
+export function taskLedgerProgress({ parts, earlierDone }: Pick<TaskLedger, 'parts' | 'earlierDone'>): string {
+  const wanted = earlierDone + parts.length - inState(parts, 'dropped') - inState(parts, 'rule')
+  return wanted === 0 ? 'no parts left' : `${earlierDone + inState(parts, 'done')} of ${wanted} done`
 }
 
 const needYou = (count: number) => count === 1 ? '1 needs you' : `${count} need you`
@@ -91,14 +94,14 @@ const highlights: Record<TaskLedger['kind'], readonly (readonly [TaskLedgerPartS
 }
 
 /** What the closed panel says of the ledger, most important first; it shows as many as fit on its line. */
-export function taskLedgerLine({ kind, parts }: Pick<TaskLedger, 'kind' | 'parts'>): { state: TaskLedgerPartState | null; text: string }[] {
+export function taskLedgerLine({ kind, parts, earlierDone }: Pick<TaskLedger, 'kind' | 'parts' | 'earlierDone'>): { state: TaskLedgerPartState | null; text: string }[] {
   const rules = inState(parts, 'rule')
   const counts = highlights[kind].flatMap(([state, text]) => {
     const count = inState(parts, state)
     return count === 0 ? [] : [{ state, text: text(count) }]
   })
   return [
-    ...(parts.length === rules ? [] : kind === 'lead' ? [{ state: null, text: taskLedgerProgress(parts) }]
+    ...(parts.length === rules ? [] : kind === 'lead' ? [{ state: null, text: taskLedgerProgress({ parts, earlierDone }) }]
       : counts.length === 0 ? [{ state: null, text: 'nothing to do' }] : []),
     ...counts,
     ...(rules === 0 ? [] : [{ state: 'rule' as const, text: rules === 1 ? '1 rule' : `${rules} rules` }]),

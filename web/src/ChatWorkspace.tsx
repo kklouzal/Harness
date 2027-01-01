@@ -211,7 +211,7 @@ import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefus
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { TaskLedgerPanel } from './TaskLedger.tsx'
-import type { TaskLedger } from './taskLedger.ts'
+import { isClosedPart, type TaskLedger } from './taskLedger.ts'
 import { OpenQuestions, useQuestionStorage, type QuestionAction } from './QuestionPicker.tsx'
 import { removeQuestionDraft } from './questionDrafts.ts'
 import type { ConversationGoal } from './goal.ts'
@@ -4450,6 +4450,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           compactConversation={stableCompactConversation}
           contextEmpty={conversationContextEmpty}
           questionsOpen={pendingQuestionIds.length > 0}
+          ledgerOpen={taskLedger?.parts.some((part) => !isClosedPart(part)) ?? false}
           contextStatus={contextStatus}
           discardQueuedTurn={stableDiscardQueuedTurn}
           editedQueuedTurn={editedQueuedTurn}

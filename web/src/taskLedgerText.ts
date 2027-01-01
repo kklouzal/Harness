@@ -1,7 +1,5 @@
 // The words of the opened Task Ledger (TaskLedgerBody.tsx). They are loaded with it, so the closed line does not wait for them.
-import type { TaskLedger, TaskLedgerPart } from './taskLedger.ts'
-
-const isClosed = (part: TaskLedgerPart): boolean => part.state === 'done' || part.state === 'dropped'
+import { isClosedPart, type TaskLedger, type TaskLedgerPart } from './taskLedger.ts'
 
 const listed = (items: readonly string[]): string =>
   items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`
@@ -19,7 +17,7 @@ export function taskLedgerPartLabel(part: TaskLedgerPart, parts: readonly TaskLe
     case 'ended': return 'Needs checking'
     case 'ready': return 'Ready'
     case 'waiting': {
-      const places = parts.flatMap((other, index) => part.after.includes(other.id) && !isClosed(other) ? [String(index + 1)] : [])
+      const places = parts.flatMap((other, index) => part.after.includes(other.id) && !isClosedPart(other) ? [String(index + 1)] : [])
       return places.length === 0 ? 'Waiting' : `Waiting for ${places.length === 1 ? 'part' : 'parts'} ${listed(places)}`
     }
   }

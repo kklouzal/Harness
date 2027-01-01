@@ -1,10 +1,12 @@
 // The main goal at the top of the opened Task Ledger (docs/commands.md, Goals): what the user set with /goal, where it stands, and
 // the buttons that do what /goal does.
 import { useId, useRef, type FormEvent } from 'react'
+import { focusIfDropped } from './focusRestore.ts'
 import { goalFollowUpText, goalStatusText, isGoalText, MAXIMUM_GOAL_CHARACTERS, type ConversationGoal } from './goal.ts'
 
-/** `run` sends /goal with these arguments; true once the server accepted it. `draft` is the text being edited, null while it is not. */
-export function ConversationGoalSection({ goal, runActive, questionOpen, busy, run, draft, setDraft }: {
+/** `run` sends /goal with these arguments; true once the server accepted it. `draft` is the text being edited, null while it is not.
+ * `ended` is called when the goal was stopped or dismissed: this section, with the focus in it, goes with the next snapshot. */
+export function ConversationGoalSection({ goal, runActive, questionOpen, busy, run, draft, setDraft, ended }: {
   goal: ConversationGoal
   runActive: boolean
   /** The agent asked the user something and waits for the answer. */
@@ -13,6 +15,7 @@ export function ConversationGoalSection({ goal, runActive, questionOpen, busy, r
   run: (argument: string) => Promise<boolean>
   draft: string | null
   setDraft: (draft: string | null) => void
+  ended: () => void
 }) {
   const headingId = useId(), edit = useRef<HTMLButtonElement>(null)
   const followUps = goalFollowUpText(goal)
@@ -26,7 +29,16 @@ export function ConversationGoalSection({ goal, runActive, questionOpen, busy, r
     // A refused goal stays in the form, to be sent again.
     if (await run(draft.trim())) close()
   }
-  const stop = async () => { if (await run('stop')) setDraft(null) }
+  // The pressed button is disabled while the command runs, and the other one takes its place.
+  const change = async (argument: 'pause' | 'resume') => {
+    await run(argument)
+    focusIfDropped(() => edit.current)
+  }
+  const stop = async () => {
+    if (!await run('stop')) { focusIfDropped(() => edit.current); return }
+    setDraft(null)
+    ended()
+  }
   return (
     <section aria-labelledby={headingId} className="ledger-goal" data-status={goal.status}>
       <h3 id={headingId}>Main goal</h3>
@@ -37,8 +49,8 @@ export function ConversationGoalSection({ goal, runActive, questionOpen, busy, r
       <div className="ledger-goal-actions">
         <button aria-expanded={draft !== null} disabled={busy && draft === null} onClick={() => draft === null ? setDraft(goal.text) : close()} ref={edit} type="button">Edit</button>
         {goal.status === 'active'
-          ? <button disabled={busy} onClick={() => void run('pause')} title="This turn ends as usual, and the agent is not sent on (/goal pause)." type="button">Pause</button>
-          : goal.status !== 'met' && <button disabled={busy} onClick={() => void run('resume')} title="The agent goes on with this goal (/goal resume)." type="button">Resume</button>}
+          ? <button disabled={busy} onClick={() => void change('pause')} title="This turn ends as usual, and the agent is not sent on (/goal pause)." type="button">Pause</button>
+          : goal.status !== 'met' && <button disabled={busy} onClick={() => void change('resume')} title="The agent goes on with this goal (/goal resume)." type="button">Resume</button>}
         <button disabled={busy} onClick={() => void stop()} title="The conversation goes on without this goal (/goal stop)." type="button">
           {goal.status === 'met' ? 'Dismiss' : 'Stop goal'}</button>
       </div>

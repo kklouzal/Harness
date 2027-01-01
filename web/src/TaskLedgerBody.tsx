@@ -16,10 +16,12 @@ const CLOSED_SHOWN = 10
 /** Nobody has to be asked, and nothing but the work itself is missing: also a lead's part that other parts come before. */
 const isToDo = ({ state }: TaskLedgerPart): boolean => state !== 'done' && state !== 'dropped' && state !== 'blocked' && state !== 'rule'
 
-export function TaskLedgerBody({ ledger, goal, id, draft, setDraft, setOpen, links, runGoal, busy, runActive, questionOpen, showMessage, prepareMessage }:
+export function TaskLedgerBody({ ledger, goal, goalEnded, id, draft, setDraft, setOpen, links, runGoal, busy, runActive, questionOpen, showMessage, prepareMessage }:
   TaskLedgerActions & {
     ledger: TaskLedger | null
     goal: ConversationGoal | null
+    /** The main goal was stopped or dismissed: the focus leaves its section, which goes. */
+    goalEnded: () => void
     id: string
     draft: string | null
     setDraft: (draft: string | null) => void
@@ -40,7 +42,7 @@ export function TaskLedgerBody({ ledger, goal, id, draft, setDraft, setOpen, lin
     if (onPhone()) setOpen(false)
     action()
   }
-  // A part is named by its place ("Waiting for parts 2 and 3"), so a lead's parts keep their numbers in every section.
+  // A part is named by its place ("Waiting for parts 2 and 3"), so a lead's parts are numbered through all sections.
   const parts = ledger?.parts.filter((part) => part.state !== 'rule') ?? []
   const row = (part: TaskLedgerPart) => <li data-state={part.state} key={part.id} value={lead && part.state !== 'rule' ? parts.indexOf(part) + 1 : undefined}>
     <div className="task-ledger-item">
@@ -68,7 +70,7 @@ export function TaskLedgerBody({ ledger, goal, id, draft, setDraft, setOpen, lin
   const continued = lead && taskLedgerContinuationText(ledger)
   return (
     <div aria-label="Task Ledger" className="task-ledger-body" id={id} ref={body} role="region" tabIndex={0}>
-      {goal ? <ConversationGoalSection busy={busy} draft={draft} goal={goal} questionOpen={questionOpen} run={runGoal} runActive={runActive} setDraft={setDraft} />
+      {goal ? <ConversationGoalSection busy={busy} draft={draft} ended={goalEnded} goal={goal} questionOpen={questionOpen} run={runGoal} runActive={runActive} setDraft={setDraft} />
         : ledger?.goal && <section><h3>Goal</h3><p className="task-ledger-goal">{ledger.goal}</p></section>}
       {continued && <p className="task-ledger-continued">{continued}</p>}
       <Parts numbered={lead} parts={parts.filter(isToDo)} row={row} title="To do" />

@@ -8,7 +8,7 @@ const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')
 const part = (id: string, extra: Partial<TaskLedgerPart> = {}): TaskLedgerPart =>
   ({ id, title: `Part ${id}`, doneWhen: null, after: [], note: null, state: 'ready', agents: [], messages: [], ...extra })
 const ledger = (extra: Partial<TaskLedger> = {}): TaskLedger => ({
-  revision: 4, kind: 'lead', earlier: 0, goal: 'Move the importer to streams; done when its tests pass.', updatedAt: '2026-12-01T09:00:00.1234567Z',
+  revision: 4, kind: 'lead', earlier: 0, earlierDone: 0, goal: 'Move the importer to streams; done when its tests pass.', updatedAt: '2026-12-01T09:00:00.1234567Z',
   continuations: 0, maximumContinuations: 3,
   parts: [part('parser', { state: 'done', doneWhen: 'Its tests pass', agents: ['scout1', 'code-writer2'] }), part('writer', { after: ['parser'] })], ...extra })
 
@@ -17,7 +17,7 @@ test('the task ledger field is null or a whole ledger', () => {
   assert.equal(isTaskLedger(ledger()), true)
   assert.equal(isTaskLedger(ledger({ parts: [] })), true)
   // However much is open, the whole of it is shown.
-  assert.equal(isTaskLedger(ledger({ kind: 'chat', goal: null, earlier: 12, continuations: 30, maximumContinuations: 0,
+  assert.equal(isTaskLedger(ledger({ kind: 'chat', goal: null, earlier: 12, earlierDone: 12, continuations: 30, maximumContinuations: 0,
     parts: Array.from({ length: 300 }, (_, index) => part(`p${index}`, { state: 'open', title: 't'.repeat(300), doneWhen: 'd'.repeat(300), note: 'n'.repeat(300),
       messages: Array.from({ length: 8 }, (_, message) => id(message)) })) })), true)
   for (const state of taskLedgerPartStates) assert.equal(isTaskLedger(ledger({ parts: [part('a', { state })] })), true, state)
@@ -25,7 +25,7 @@ test('the task ledger field is null or a whole ledger', () => {
 
 test('a malformed task ledger is refused', () => {
   const bad: unknown[] = [undefined, [], 'ledger', {},
-    ...[{ revision: 0 }, { revision: 1.5 }, { goal: '' }, { goal: ' ' }, { goal: undefined }, { kind: 'plan' }, { kind: undefined }, { earlier: -1 }, { earlier: null }, { updatedAt: 'today' }, { updatedAt: 1 },
+    ...[{ revision: 0 }, { revision: 1.5 }, { goal: '' }, { goal: ' ' }, { goal: undefined }, { kind: 'plan' }, { kind: undefined }, { earlier: -1 }, { earlier: null }, { earlierDone: undefined }, { earlierDone: 1 }, { updatedAt: 'today' }, { updatedAt: 1 },
       { continuations: -1 }, { continuations: '1' }, { maximumContinuations: 21 }, { maximumContinuations: null }, { parts: null },
       { parts: [part('a'), part('a')] }].map((change) => ({ ...ledger(), ...change })),
     ...[{ id: 'Parser' }, { id: '-a' }, { id: 'a'.repeat(25) }, { title: '' }, { title: 't'.repeat(301) }, { doneWhen: undefined }, { doneWhen: '' },
@@ -48,16 +48,19 @@ test('a conversation snapshot has no ledger or a whole one, and the field of the
 test('the closed line of a lead counts what is done of the wanted parts, then what matters most urgent first, and last the rules', () => {
   const parts = [part('a', { state: 'done' }), part('b', { state: 'dropped' }), part('c'), part('d'), part('e', { state: 'ended' }),
     part('f', { state: 'unmerged' }), part('g', { state: 'working' }), part('h', { state: 'blocked' }), part('i', { state: 'waiting', after: ['c'] })]
-  const line = (...of: TaskLedgerPart[]) => taskLedgerLine({ kind: 'lead', parts: of }).map((item) => item.text)
+  const line = (...of: TaskLedgerPart[]) => taskLedgerLine({ kind: 'lead', parts: of, earlierDone: 0 }).map((item) => item.text)
   assert.deepEqual(line(...parts), ['1 of 8 done', '1 needs you', '1 working', '1 not merged', '1 to check', '2 ready'])
   assert.deepEqual(line(...parts.slice(0, 1), part('r', { state: 'rule' }), part('s', { state: 'rule' })), ['1 of 1 done', '2 rules'])
   assert.deepEqual(line(part('a', { state: 'blocked' }), part('b', { state: 'blocked' })), ['0 of 2 done', '2 need you'])
   assert.deepEqual(line(part('r', { state: 'rule' })), ['1 rule'])
-  assert.equal(taskLedgerProgress([part('b', { state: 'dropped' })]), 'no parts left')
+  assert.equal(taskLedgerProgress({ parts: [part('b', { state: 'dropped' })], earlierDone: 0 }), 'no parts left')
+  // Parts that are no longer listed still count, as the agent reads it.
+  assert.equal(taskLedgerProgress({ parts: parts.slice(0, 4), earlierDone: 50 }), '51 of 53 done')
+  assert.equal(taskLedgerProgress({ parts: [], earlierDone: 2 }), '2 of 2 done')
 })
 
 test('the closed line of a chat counts what is to do, what waits and the rules', () => {
-  const line = (...states: TaskLedgerPart['state'][]) => taskLedgerLine({ kind: 'chat', parts: states.map((state, index) => part(`p${index}`, { state })) })
+  const line = (...states: TaskLedgerPart['state'][]) => taskLedgerLine({ kind: 'chat', earlierDone: 0, parts: states.map((state, index) => part(`p${index}`, { state })) })
   assert.deepEqual(line('rule', 'open', 'blocked', 'open', 'done', 'dropped'),
     [{ state: 'open', text: '2 to do' }, { state: 'blocked', text: '1 waiting' }, { state: 'rule', text: '1 rule' }])
   // What was closed can still be looked at.

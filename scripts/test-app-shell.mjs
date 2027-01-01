@@ -120,9 +120,9 @@ const maintenance = {
     lastError: 'context_unavailable', completedAt: stamp(1), lastSucceededAt: null, nextDueAt: stamp(3600) },
   consolidation: null,
 }
-const ledger = { revision: 2, kind: 'lead', earlier: 0, goal: 'Ship the release', updatedAt: stamp(2), continuations: 0, maximumContinuations: 3, parts: [
-  { id: 'build', title: 'Build the packages', doneWhen: 'All packages are signed', after: [], note: null, state: 'done', agents: ['builder1'], messages: [] },
-  { id: 'publish', title: 'Publish them', doneWhen: null, after: ['build'], note: 'Which date?', state: 'blocked', agents: [], messages: [] }] }
+const ledger = { revision: 2, kind: 'lead', earlier: 0, earlierDone: 0, goal: 'Ship the release', updatedAt: stamp(2), continuations: 0, maximumContinuations: 3, parts: [
+  { id: 'publish', title: 'Publish them', doneWhen: null, after: ['build'], note: 'Which date?', state: 'blocked', agents: [], messages: [] },
+  { id: 'build', title: 'Build the packages', doneWhen: 'All packages are signed', after: [], note: null, state: 'done', agents: ['builder1'], messages: [] }] }
 const snapshot = (conversationId, extra = {}) => ({ conversationId, agentId: agentA, messages: messages[conversationId],
   runs: runs[conversationId], reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [],
   taskLedger: null, ledger: null, maintenanceFailures: [], ...extra })

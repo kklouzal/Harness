@@ -14,7 +14,7 @@ internal sealed class GoalCommands(IConfiguration configuration, AssistantDeltaB
     public IEnumerable<CommandDefinition> Commands =>
     [
         new("goal", "Keep working until a goal is met", CommandKind.Turn, RunAsync,
-            new("goal", "What should be done at the end; or pause, resume or stop; omit to show the goal", "[goal|pause|resume|stop]"),
+            new("goal", "What should be done at the end; or pause, resume or stop; omit to show the goal and the task ledger", "[goal|pause|resume|stop]"),
             Availability: (route, _, _) => ValueTask.FromResult(!route.IsSubagentChild), HelpSummary: "keep working until a goal is met"),
     ];
 

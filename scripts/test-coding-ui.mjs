@@ -307,30 +307,30 @@ function addTeam(state, conversationId, agentId) {
       { number: 3 })]
 }
 
-// A lead's task ledger with a part in every state. Its subagents are addSubagents' and one that retired long ago.
+// A lead's task ledger with a part in every state, in the server's order: what is not closed, then what is. Its subagents are addSubagents' and one that retired long ago.
 const retired = 'schema-notes-1'
 const ledgerPart = (id, title, state, extra = {}) => ({ id, title, doneWhen: null, after: [], note: null, state, agents: [], messages: [], ...extra })
-const taskLedger = (extra = {}) => ({ revision: 7, kind: 'lead', earlier: 0, continuations: 0, maximumContinuations: 3, updatedAt: stamp(26),
+const taskLedger = (extra = {}) => ({ revision: 7, kind: 'lead', earlier: 0, earlierDone: 0, continuations: 0, maximumContinuations: 3, updatedAt: stamp(26),
   goal: 'Move the config importer to the streaming parser. Done when the old parser is gone, all tests pass and the notes for users are written.',
   parts: [
-    ledgerPart('schema', 'Write down the config format', 'done', { doneWhen: 'Every key has a type and a default', agents: [retired] }),
     ledgerPart('lexer', 'Test the lexer', 'ended', { doneWhen: 'Comments and escapes are covered', agents: [handles.finished] }),
     ledgerPart('parser', 'Audit the parser for places that need the whole file in memory', 'working', { after: ['schema'], agents: [handles.finished, handles.running],
       doneWhen: 'Each place is listed with a way to stream it', note: 'The second subagent took over after the first one found the shared buffer.' }),
     ledgerPart('importer', 'Switch the importer', 'waiting', { after: ['schema', 'lexer', 'parser'], doneWhen: 'The importer tests pass without the old parser' }),
-    ledgerPart('cache', 'Keep the parse cache', 'dropped', { note: 'Streaming is fast enough without it.' }),
     ledgerPart('errors', 'Show the line of a broken value', 'unmerged', { agents: [handles.finished] }),
     ledgerPart('limits', 'Decide how large a config file may be', 'blocked', { note: 'Which limit do you want: 10 MB as today, or none? Large customers asked for 50 MB.' }),
-    ledgerPart('notes', 'Write the notes for users', 'ready', { doneWhen: 'They say what changed and what to do' })],
+    ledgerPart('notes', 'Write the notes for users', 'ready', { doneWhen: 'They say what changed and what to do' }),
+    ledgerPart('schema', 'Write down the config format', 'done', { doneWhen: 'Every key has a type and a default', agents: [retired] }),
+    ledgerPart('cache', 'Keep the parse cache', 'dropped', { note: 'Streaming is fast enough without it.' })],
   ...extra })
 // As long as a ledger may be: 40 parts, titles of 100 characters and one word that never breaks by itself.
 const longLedger = () => taskLedger({ continuations: 2, goal: 'Rewrite every module. '.repeat(27).trim(),
   parts: Array.from({ length: 40 }, (_, index) => ledgerPart(`part-${index + 1}`,
     index === 5 ? 'x'.repeat(100) : `Move module ${index + 1} to the new storage layer, with its tests, its documentation and its settings page`.slice(0, 100),
-    index < 14 ? 'done' : index === 30 ? 'blocked' : index < 20 ? 'working' : index < 24 ? 'ready' : 'waiting',
-    { doneWhen: 'All tests of the module pass and the old code of the module is gone. '.repeat(3).slice(0, 200).trim(), after: index < 24 || index === 30 ? [] : ['part-22', 'part-23'],
-      note: index === 30 ? 'The module needs a paid licence key: buy one, or say that the module may go.' : null,
-      agents: index < 20 ? [handles.finished, handles.running, handles.queued] : [] })) })
+    index >= 26 ? 'done' : index === 16 ? 'blocked' : index < 6 ? 'working' : index < 10 ? 'ready' : 'waiting',
+    { doneWhen: 'All tests of the module pass and the old code of the module is gone. '.repeat(3).slice(0, 200).trim(), after: index < 10 || index === 16 || index >= 26 ? [] : ['part-8', 'part-9'],
+      note: index === 16 ? 'The module needs a paid licence key: buy one, or say that the module may go.' : null,
+      agents: index < 6 || index >= 26 ? [handles.finished, handles.running, handles.queued] : [] })) })
 
 // Project terminals of the fixture: GET/POST .../terminals views (CodingTerminalView).
 const terminalView = (terminal) => ({ id: terminal.id, mode: terminal.mode, readOnly: terminal.mode === 'plan', state: 'open', createdAt: terminal.createdAt,
@@ -4714,9 +4714,9 @@ try {
       await body.getByText(/^Move the config importer to the streaming parser/).waitFor()
       assert.deepEqual(await sectionsOf(page), ['Goal', 'To do 5', 'Needs you 1', 'Done 1', 'Dropped 1'])
       assert.deepEqual(await partsOf(page).evaluateAll(items => items.map(item => [item.value, item.querySelector('.task-ledger-title').textContent.slice(0, 20),
-        item.querySelector('.task-ledger-state')?.textContent ?? null])), [[2, 'Test the lexer', 'Needs checking'], [3, 'Audit the parser for', 'Working'],
-        [4, 'Switch the importer', 'Waiting for parts 2 and 3'], [6, 'Show the line of a b', 'Not merged'], [8, 'Write the notes for ', 'Ready'],
-        [7, 'Decide how large a c', null], [1, 'Write down the confi', null], [5, 'Keep the parse cache', null]])
+        item.querySelector('.task-ledger-state')?.textContent ?? null])), [[1, 'Test the lexer', 'Needs checking'], [2, 'Audit the parser for', 'Working'],
+        [3, 'Switch the importer', 'Waiting for parts 1 and 2'], [4, 'Show the line of a b', 'Not merged'], [6, 'Write the notes for ', 'Ready'],
+        [5, 'Decide how large a c', null], [7, 'Write down the confi', null], [8, 'Keep the parse cache', null]])
       assert.equal(await partsOf(page).nth(4).getByText('Done when: They say what changed and what to do').count(), 1)
       assert.equal(await body.getByText(/Harness sent the agent/).count(), 0)
       assert.equal(await inList(body.getByText(/Which limit do you want/)), true, 'opening shows what the user must decide')
@@ -4787,6 +4787,7 @@ try {
       assert.equal(sent().length, before + 1)
       return sent().at(-1)
     }
+    const focused = locator => locator.and(page.locator(':focus')).waitFor()
     await check(`main goal, ${size}: a goal alone is one line that says where it stands; opened, pausing, resuming and stopping are /goal`, async () => {
       await toggle.waitFor()
       assert.match(await toggle.textContent(), /^Task Ledger, Goal active: All tests pass and the README/)
@@ -4802,11 +4803,13 @@ try {
         .map(child => child.textContent)), [], 'nothing leaves the panel')
       await shot(`goal-${size}`)
       assert.deepEqual(await press('Pause'), ['goal', 'pause'])
+      await focused(main.getByRole('button', { name: 'Edit', exact: true }))
       state.goals[c1] = goalOf({ status: 'blocked', reason: 'Which of the two flags should stay?' })
       await emitState(c1, agentA)
       await main.getByText('Which of the two flags should stay?').waitFor()
       assert.match(await toggle.textContent(), /Goal needs you/)
       assert.deepEqual(await press('Resume'), ['goal', 'resume'])
+      await focused(main.getByRole('button', { name: 'Edit', exact: true }))
       await toggle.click()
       assert.match(await toggle.textContent(), /Goal needs you: Which of the two flags should stay\?/, 'closed, it says what the agent needs')
       assert.ok((await ledger.boundingBox()).height < 45)
@@ -4818,6 +4821,8 @@ try {
       assert.equal(await main.getByRole('button', { name: 'Resume' }).count(), 0)
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       assert.deepEqual(await press('Dismiss'), ['goal', 'stop'])
+      // The panel goes with a goal that stood alone.
+      await focused(page.locator('#message'))
     })
     await check(`main goal, ${size}: it is edited in place, keeps the text while the panel is closed, and Escape leaves the edit and the message draft alone`, async () => {
       state.goals[c1] = goalOf()
@@ -4856,7 +4861,7 @@ try {
     await context.close()
   })
   // The ledger of an ordinary chat: what the user asked for and has not got yet, and the rules they set.
-  const chatLedger = (parts, extra = {}) => ({ revision: 3, kind: 'chat', goal: null, updatedAt: stamp(26), continuations: 0, maximumContinuations: 3, earlier: 0, parts, ...extra })
+  const chatLedger = (parts, extra = {}) => ({ revision: 3, kind: 'chat', goal: null, updatedAt: stamp(26), continuations: 0, maximumContinuations: 3, earlier: 0, earlierDone: 0, parts, ...extra })
   const requests = ['Book the hotel in Porto, two nights from Friday', 'Compare three train passes for the coast', 'Write the packing list once the weather is known']
   const asked = Array.from({ length: 12 }, (_, index) => ({ id: uuid(700 + index), conversationId: plain, runId: null, runSequence: null, role: index % 2 ? 'assistant' : 'user', createdAt: stamp(index),
     content: index === 0 ? 'Book the hotel in Porto, two nights from Friday, near the river and with breakfast.' : `Message ${index + 1} of the chat. ${'More about the trip. '.repeat(30)}` }))
@@ -4871,7 +4876,7 @@ try {
     ...Array.from({ length: 60 }, (_, index) => ledgerPart(`request-${index + 1}`, index === 5 ? 'x'.repeat(300)
       : index % 9 === 4 ? `Request ${index + 1}: ${'compare the offers, note what each one leaves out, and '.repeat(6)}`.slice(0, 299).trim() : `Request ${index + 1}: plan day ${index + 1} of the tour`, 'open', { messages: [asked[2].id] })),
     ...Array.from({ length: 5 }, (_, index) => ledgerPart(`rule-${index + 1}`, `Rule ${index + 1}: no more than ${index + 2} changes of train a day`, 'rule')),
-    ...Array.from({ length: 12 }, (_, index) => ledgerPart(`closed-${index + 1}`, `Finished ${index + 1}`, 'done'))], { earlier: 7 })
+    ...Array.from({ length: 12 }, (_, index) => ledgerPart(`closed-${index + 1}`, `Finished ${index + 1}`, 'done'))], { earlier: 7, earlierDone: 5 })
   const trip = { view: 'chat', agentId: agentA, conversationId: plain, settingsSection: 'connections', settingsRegistry: 'providers' }
   const withTrip = s => { s.transcripts[plain] = { messages: asked, runs: [], toolExecutions: [] } }
   sections.add(async () => {
@@ -4935,6 +4940,8 @@ try {
       await page.getByRole('region', { name: 'Main goal', exact: true }).waitFor()
       assert.deepEqual(await sectionsOf(page), ['Main goal', 'To do 3', 'Waiting 1', 'Rules 2', 'Done 1', 'Dropped 1'])
       await shot('chat-ledger-goal-open')
+      await page.getByRole('button', { name: 'Stop goal', exact: true }).click()
+      await toggle.and(page.locator(':focus')).waitFor()
       await toggle.click()
       assert.match(await toggle.textContent(), /^Task Ledger, Goal active: Plan the trip to Porto.*, 3 to do, 1 waiting, 2 rules$/)
       assert.deepEqual(await visibleLine(page), ['3 to do', '1 waiting', '2 rules'])
@@ -4942,10 +4949,16 @@ try {
       assert.equal(await ledger.count(), 1)
       delete state.goals[plain]
     })
+    await check('chat ledger: Clear context says that it empties the ledger', async () => {
+      await page.getByRole('button', { name: 'Clear context', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'The Task Ledger is emptied.' }).waitFor()
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    })
     await check('chat ledger: everything closed still says so and shows it; a ledger of rules only names them', async () => {
       state.taskLedgers[plain] = chatLedger([ledgerPart('visa', 'Check whether a visa is needed', 'done')])
       await emitState(plain, agentA)
       await page.waitForFunction(() => document.querySelector('.task-ledger-line')?.textContent === ', nothing to do')
+      assert.doesNotMatch(await page.getByRole('button', { name: 'Clear context', exact: true }).getAttribute('title'), /Task Ledger/, 'nothing that matters is lost')
       state.taskLedgers[plain] = chatLedger([ledgerPart('euros', 'Give every price in euros', 'rule')])
       await emitState(plain, agentA)
       await page.waitForFunction(() => document.querySelector('.task-ledger-line')?.textContent === ', 1 rule')
@@ -5199,7 +5212,7 @@ try {
   sections.add(async () => {
     for (const viewport of [{ width: 1366, height: 768 }, { width: 390, height: 844 }]) {
       const { context, page, emitState, shot } = await open({ viewport, navigation: coding, setup: s => { s.goals[c1] = goalOf(); s.taskLedgers[c1] = taskLedger({ goal: null,
-        parts: [...taskLedger().parts, ledgerPart('no-force', 'Never force a push', 'rule')] }) } })
+        parts: [ledgerPart('no-force', 'Never force a push', 'rule'), ...taskLedger().parts] }) } })
       await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
       await emitState(c1, agentA)
       await check(`the main goal and a lead's parts share one line above the messages at ${viewport.width} px`, async () => {

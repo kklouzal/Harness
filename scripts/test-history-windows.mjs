@@ -855,7 +855,7 @@ try {
       await shownAgain('Reply 120').waitFor()
       await again.idle()
       await again.emit('conversation-state', { ...liveWindow(found), ledger: { revision: 1, kind: 'chat', goal: null, updatedAt: at(120, 0), continuations: 0,
-        maximumContinuations: 3, earlier: 0, parts: [entry('first', 'The first request', messageOf('Question 1').id),
+        maximumContinuations: 3, earlier: 0, earlierDone: 0, parts: [entry('first', 'The first request', messageOf('Question 1').id),
           entry('gone', 'A request whose message is gone', 'eeeeeee2-0000-4000-8000-999999999999')] } })
       await again.page.locator('.task-ledger-toggle').click()
       assert.equal(await shownAgain('Question 1').count(), 0)
