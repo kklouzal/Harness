@@ -464,10 +464,12 @@ test('the selection draft toggles servers, tools and per-server all/none', () =>
 
 test('the header summary describes the saved selection', () => {
   const view = readMcpConversationSelection(selection())
-  assert.equal(mcpHeaderSummary(view), '2 tools · ~2k tokens')
-  assert.equal(mcpHeaderSummary(readMcpConversationSelection(selection({ totals: { enabledTools: 7, tokenEstimate: 3140 } }))), '7 tools · ~3.1k tokens')
-  assert.equal(mcpHeaderSummary(readMcpConversationSelection(selection({ totals: { enabledTools: 0, tokenEstimate: 0 } }))), 'Off')
-  assert.equal(mcpHeaderSummary(readMcpConversationSelection({ readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } })), 'No servers')
+  assert.deepEqual(mcpHeaderSummary(view), { text: '1 of 2 on', short: '1/2' })
+  // A switch on its way to the server counts already; a server that is off for everyone does not.
+  assert.equal(mcpHeaderSummary(view, new Map([[view.servers[1]!.serverId, true]])).text, '2 of 2 on')
+  assert.equal(mcpHeaderSummary(view, new Map([[view.servers[0]!.serverId, false]])).text, 'Off')
+  assert.equal(mcpHeaderSummary({ ...view, servers: view.servers.map(server => ({ ...server, status: 'disabled' })) }).text, 'Off')
+  assert.equal(mcpHeaderSummary(readMcpConversationSelection({ readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } })).text, 'No servers')
   // A failing server needs attention only while it is on.
   assert.equal(mcpServerNeedsAttention(view.servers[1]!), false)
   assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: true }), true)

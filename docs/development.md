@@ -283,6 +283,7 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | Command | Script | Covers |
 |---|---|---|
 | `npm run test:shell` | [`test-app-shell.mjs`](../scripts/test-app-shell.mjs) | Production App shell: code-split loading with the real `vite.config.ts`, render isolation (typing and streaming re-render only their owners), view-owner lifetimes, navigation, Channels, phone layouts |
+| `npm run test:chat` | [`test-chat-ui.mjs`](../scripts/test-chat-ui.mjs) | The chat in a browser, against the stand-in server of `test:latency`: the popups at the message box, files the chat shows dragged or put into the next message, text that fades in (once, in order, nothing left, none with reduced motion), and the figure beside “working…” |
 | `npm run test:views` | [`test-views.mjs`](../scripts/test-views.mjs) | Standalone views in StrictMode: wiki tree, channel bindings and their voice/multi-user options, Cron (editor, next run, Run now, run history, phone width), memory index, skills, web search, language packs, rules, Help, open questions (1, 3 and 96, both themes, three widths, keyboard). `HARNESS_VIEWS_ONLY=<regex>` runs only matching scenarios while developing; `HARNESS_VIEWS_SCREENSHOTS=<dir>` saves the named states |
 | `npm run test:styles` | [`test-styles.mjs`](../scripts/test-styles.mjs) | Production CSS: token contrast, forced colors, reduced motion, narrow layouts |
 | `npm run test:history` | [`test-chat-history.mjs`](../scripts/test-chat-history.mjs) | Transcript windowing, older-history loading and scroll retention |

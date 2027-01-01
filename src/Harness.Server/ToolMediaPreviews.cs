@@ -13,10 +13,10 @@ internal static class ToolMediaPreviews
     }
 
     // A branch's preview shares the bytes of its original's (content_of).
-    private const string Bytes =
+    internal const string Bytes =
         "COALESCE(preview.content, (SELECT holder.content FROM tool_media_previews holder WHERE holder.tool_execution_id=preview.content_of))";
 
-    private const string OwnedPreview = """
+    internal const string OwnedPreview = """
         FROM tool_media_previews preview
         INNER JOIN tool_executions tool ON tool.id=preview.tool_execution_id
         WHERE tool.id=@id AND tool.owner_user_id=@owner
@@ -59,20 +59,21 @@ internal static class ToolMediaPreviews
         if (Kind(mediaType) is null) return Results.NotFound();
         response.Headers.XContentTypeOptions = "nosniff";
         response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
-        var extension = mediaType switch
-        {
-            "image/png" => ".png",
-            "image/jpeg" => ".jpg",
-            "image/webp" => ".webp",
-            "video/mp4" => ".mp4",
-            "audio/wav" => ".wav",
-            _ => ".mkv"
-        };
         return Results.File(reader.GetFieldValue<byte[]>(0), mediaType,
-            fileDownloadName: download == true ? "viewed-media" + extension : null,
+            fileDownloadName: download == true ? FileName(mediaType) : null,
             enableRangeProcessing: true,
             entityTag: new Microsoft.Net.Http.Headers.EntityTagHeaderValue($"\"{reader.GetString(2)}\""));
     }
+
+    internal static string FileName(string mediaType) => "viewed-media" + mediaType switch
+    {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/webp" => ".webp",
+        "video/mp4" => ".mp4",
+        "audio/wav" => ".wav",
+        _ => ".mkv"
+    };
 
     private static string? Kind(string mediaType) => mediaType switch
     {

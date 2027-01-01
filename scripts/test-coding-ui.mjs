@@ -1070,7 +1070,7 @@ try {
     })
     await check('a coding conversation header carries the MCP control beside Provider, Model, Thinking and Subagents', async () => {
       const control = page.locator('.conversation-mcp-button')
-      await control.getByText('1 tool · ~900 tokens').waitFor()
+      await control.getByText('1 of 1 on').waitFor()
       // The control follows the selection controls (which share a wrapper), Subagents last among them.
       assert.equal(await control.evaluate(element => [...element.previousElementSibling.querySelectorAll('label')].at(-1)?.getAttribute('for')), 'conversation-subagents')
     })
@@ -3710,6 +3710,9 @@ try {
     })
     await check('subagents: the shown child’s MCP panel is its parent’s selection, read-only', async () => {
       await page.locator('.conversation-mcp-button').click()
+      const popup = page.getByRole('dialog', { name: 'MCP servers in this conversation' })
+      assert.equal(await popup.getByRole('switch', { name: 'github' }).isDisabled(), true)
+      await popup.getByRole('button', { name: 'Show the tools' }).click()
       const dialog = page.getByRole('dialog', { name: 'MCP tools' })
       await dialog.getByText('Subagents inherit the parent conversation’s MCP selection; change it from the parent conversation.').waitFor()
       assert.ok(state.requests.some(item => item.path === `/api/conversations/${childConversations.running}/mcp`), 'the child conversation is read')

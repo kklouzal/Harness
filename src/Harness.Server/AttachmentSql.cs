@@ -22,7 +22,7 @@ internal static class AttachmentSql
         """;
 
     // The bytes of the message_attachments row a: its own, or those of the row it shares them with (content_of: a branch's
-    // copy of a file). Their length is byte_length.
+    // copy of a file, or one attached again). Their length is byte_length.
     internal const string Content =
         "COALESCE(a.content, (SELECT holder.content FROM message_attachments holder WHERE holder.id=a.content_of))";
 

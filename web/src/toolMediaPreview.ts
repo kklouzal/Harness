@@ -1,6 +1,7 @@
 import { createElement, useEffect, useState, type MouseEvent } from 'react'
 import { ApiError, api } from './appApi.ts'
 import type { ToolExecution } from './appTypes.ts'
+import { AttachToMessage, useAttachableDrag } from './attachableFile.ts'
 import { GeneratedToolImage, generatedMediaTools } from './generatedToolImage.ts'
 import { MediaThumbnail } from './mediaThumbnail.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
@@ -80,17 +81,21 @@ export function ViewedMediaContent({ id, media }: { id: string; media: ViewedMed
   const [failed, setFailed] = useState(false)
   const path = `/api/tool-executions/${encodeURIComponent(id)}/media/content`
   const source = sessionResourceUrl(path), download = sessionResourceUrl(`${path}?download=true`)
+  const file = { toolExecutionId: id }
+  const drag = useAttachableDrag(file)
   const content = failed
     ? createElement('p', { className: 'tool-phase-note' }, 'Your browser could not display this media. You can download the saved file.')
     : media.kind === 'audio'
       ? createElement('audio', { className: 'attachment-audio', 'aria-label': 'Captured audio', controls: true,
         preload: 'metadata', src: source, onError: () => setFailed(true) })
-      : createElement(MediaThumbnail, { media: { kind: media.kind, name: media.kind === 'image' ? 'Viewed image' : 'Viewed video', source, download },
+      : createElement(MediaThumbnail, { media: { kind: media.kind, name: media.kind === 'image' ? 'Viewed image' : 'Viewed video', source, download, file },
         onError: () => setFailed(true) })
   return createElement('div', { tabIndex: -1 }, content,
     failed && createElement('button', { className: 'secondary-button', type: 'button', onClick: (event: MouseEvent<HTMLButtonElement>) => {
       event.currentTarget.parentElement?.focus({ preventScroll: true })
       setFailed(false)
     } }, 'Retry preview'),
-    createElement('a', { href: download, download: true }, 'Download viewed media'))
+    createElement('p', { className: 'viewed-media-actions' },
+      createElement(AttachToMessage, { className: 'link-button', file }),
+      createElement('a', { href: download, download: true, ...drag }, 'Download viewed media')))
 }

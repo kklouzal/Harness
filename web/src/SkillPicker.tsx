@@ -105,7 +105,7 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
 
   const full = staged.length >= MAX_ATTACHED_SKILLS
   const sizeNote = attachedSizeNote(staged)
-  return <div aria-label="Attach a skill" aria-modal="false" className="skill-picker" onKeyDown={onKeyDown} ref={panel} role="dialog">
+  return <div aria-label="Attach a skill" aria-modal="false" className="skill-picker" onKeyDown={onKeyDown} ref={panel} role="dialog" tabIndex={-1}>
     <div className="composer-popover-heading">
       <strong role="status">Skills · {staged.length} of {MAX_ATTACHED_SKILLS} attached</strong>
       <button className="link-button" type="button" onClick={close}>Done</button>

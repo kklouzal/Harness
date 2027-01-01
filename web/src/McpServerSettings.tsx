@@ -1013,7 +1013,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
           help={<>Pre-fills “Read-only” from the server’s own <code>readOnlyHint</code> for tools it lists. Annotations are claims by the server, not
             guarantees; leave this off unless you trust it.</>} />
         <Check checked={draft.defaultEnabled} id={`${id}-default`} label="Server on by default in new conversations" onChange={defaultEnabled => set({ defaultEnabled })}
-          help="New conversations start with this server on and its “On by default” tools checked. Existing conversations keep their own selection." />
+          help="New conversations start with this server on and its “On by default” tools checked. Existing conversations keep their own selection. Each conversation can switch it with the MCP button above the chat." />
         <Check checked={draft.offerPrompts} id={`${id}-offer-prompts`} label="Offer prompts as commands" onChange={offerPrompts => set({ offerPrompts })}
           help={<>The server’s prompts become slash commands such as <code>/{draft.name || 'name'}-review</code> in conversations where the server is on.</>} />
       </fieldset>

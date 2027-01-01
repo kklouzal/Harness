@@ -119,7 +119,7 @@ import { sessionResourceUrl } from './sessionTransport.ts'
 import { createLinkedReadCancellation } from './readCancellation.ts'
 import type { AttentionView } from './ConversationRail.tsx'
 import { attentionSummary } from './notifications.ts'
-import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
+import { isProviderProgress, workingActivity, type ProviderProgress } from './providerTelemetry.ts'
 import {
   RuntimeInspector,
   RuntimeInspectorBody,
@@ -147,7 +147,7 @@ import {
   type ProviderModelCatalog,
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
-import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
+import { AcknowledgedResponseError, ApiError, api, createRequestId, failureText, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
 import { JumpToLatest, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
@@ -206,6 +206,7 @@ import { waitingMessages, withoutWaiting, type LocalPendingSteering } from './pe
 import { QUEUE_ENTRY_GONE, applyQueueEdit, composeQueueList, sameServerQueue, serverQueuePath, serverQueuedAttachmentCount, withServerEntry, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
 import { ConversationFileDrop } from './ConversationFileDrop.tsx'
+import { MessageAttachingContext, type AttachableFile } from './attachableFile.ts'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
@@ -436,7 +437,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     stagedOwnerRef.current = JSON.stringify([selectedAgentIdRef.current, selectedConversationIdRef.current])
     setStagedAttachmentState(next)
   }
-  const [uploadingAttachments, setUploadingAttachments] = useState(false)
+  const [uploadingFiles, setUploadingAttachments] = useState(false)
+  // The conversations that shown files are being attached to (attachShownFile), one entry per file.
+  const [attachingTo, setAttachingTo] = useState<readonly string[]>([])
+  const uploadingAttachments = uploadingFiles || attachingTo.includes(selectedConversationId ?? '')
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const [attachmentAdmissionError, setAttachmentAdmissionError] = useState<string | null>(null)
   const [pendingUploadView, setPendingUploadView] = useState<AttachmentUploadView | null>(null)
@@ -745,11 +749,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const visibleProviderProgress = providerProgress?.runId === activeRun?.id
     ? providerProgress
     : null
-  const activeToolExecution = activeRun && toolExecutions.some((tool) =>
-    tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
-  const providerActivity = providerActivityText({ activeRun, providerProgress: visibleProviderProgress,
-    otherActivityVisible: visiblePartialReasoning !== null || visiblePartialAssistant !== null || visibleToolCallStarts.length > 0
-      || Boolean(activeToolExecution) || Boolean(pendingCompaction) || pausedRun !== null })
+  const toolsRunning = !activeRun ? 0 : toolExecutions.filter((tool) =>
+    tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running')).length
   // What this tab still holds itself (composerQueue.ts): sent from here, and kept across a reload.
   const localQueuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
@@ -2418,8 +2419,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setStagedAttachments(next)
   }
 
-  /** MCP resources the server staged for this conversation's next turn (`…/mcp/resources/attach`), added like uploads. */
-  function stageMcpAttachments(conversationId: string, attachments: Attachment[]) {
+  /** Files the server staged for this conversation's next turn (`…/mcp/resources/attach`, `…/attachments/copy`), added like uploads. */
+  function addStagedAttachments(conversationId: string, attachments: Attachment[]) {
     // Another conversation's staged files are read with it when it is shown again.
     if (selectedConversationIdRef.current !== conversationId) return
     const current = stagedOwnerRef.current === currentAttachmentScope() ? stagedAttachmentsRef.current : []
@@ -2677,17 +2678,37 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (batch) void runAttachmentBatch(batch)
   }
 
+  function filesRefusedByEdit() {
+    if (editedQueuedTurn) return 'Finish or cancel queued-message editing before attaching files.'
+    // An edited message is sent as text only (turnEdit.ts): a file staged now would ride along with a later message.
+    return editedTurn ? 'An edited message is sent without files. Send or cancel the edit before attaching files.' : null
+  }
+
+  /** Attaches a file that the chat shows. The server has it and makes the copy, so nothing is uploaded. Resolves to why not. */
+  async function attachShownFile(file: AttachableFile): Promise<string | null> {
+    const conversationId = selectedConversationId
+    if (!conversationId) return 'Open a conversation to attach files.'
+    const editRefusal = filesRefusedByEdit()
+    if (editRefusal) return editRefusal
+    setAttachmentAdmissionError(null)
+    setAttachingTo(current => [...current, conversationId])
+    try {
+      addStagedAttachments(conversationId, [await api<Attachment>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments/copy`, jsonRequest(file))])
+      return null
+    } catch (reason) {
+      return failureText(reason, 'The file could not be attached.')
+    } finally {
+      setAttachingTo(current => { const own = current.indexOf(conversationId); return current.filter((_, index) => index !== own) })
+    }
+  }
+
   function uploadAttachments(files: Iterable<File> | null) {
     const conversationId = selectedConversationId
     const agentId = selectedAgentId
     if (!conversationId || !agentId || !files) return
-    if (editedQueuedTurn) {
-      setAttachmentAdmissionError('Finish or cancel queued-message editing before attaching files.')
-      return
-    }
-    // An edited message is sent as text only (turnEdit.ts): a file staged now would ride along with a later message.
-    if (editedTurn) {
-      setAttachmentAdmissionError('An edited message is sent without files. Send or cancel the edit before attaching files.')
+    const editRefusal = filesRefusedByEdit()
+    if (editRefusal) {
+      setAttachmentAdmissionError(editRefusal)
       return
     }
     if (pendingAttachmentBatchRef.current || attachmentUploadRef.current) {
@@ -3810,6 +3831,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [selectedConversationId, currentExecutionScopes, currentExecutionScopeRead])
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
   const stableUploadAttachments = useStableCallback(uploadAttachments)
+  const stableAttachShownFile = useStableCallback(attachShownFile)
+  const dropShownFile = useStableCallback((file: AttachableFile) => void attachShownFile(file).then(problem => { if (problem) setAttachmentAdmissionError(problem) }))
   const stableRemoveStagedAttachment = useStableCallback(removeStagedAttachment)
   const stableAttachSkill = useStableCallback((skill: SkillChip) => {
     if (selectedConversationId) setStagedSkills(selectedConversationId, withSkill(stagedSkills, skill))
@@ -3954,6 +3977,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     selectedExecJobId, stableCancelExecJob, stableSettleExecJob, visibleExecJobs])
   // Subagents (docs/execution.md "Subagents"): Main's entry is this conversation's latest run.
   const mainSubagentStatus = mainStatus(latestRun, activeRun, listedSubagents?.items ?? [], mainStopped)
+  const working = workingActivity({ activeRun, providerProgress: visibleProviderProgress, thinking: visiblePartialReasoning !== null,
+    callsWritten: visibleToolCallStarts.length, toolsRunning,
+    waitsForSubagents: mainSubagentStatus === 'waiting',
+    shownElsewhere: Boolean(pendingCompaction) || pausedRun !== null
+      || (visiblePartialAssistant !== null && visibleToolCallStarts.length === 0 && toolsRunning === 0) })
   const mainSubagentRate = latestRun?.providerMetrics?.derivedOutputTokensPerSecond ?? null
   const subagentMain = useMemo(() => ({ status: mainSubagentStatus, rate: mainSubagentRate }), [mainSubagentRate, mainSubagentStatus])
   const teamListShown = Boolean(listedSubagents || shownSubagent || teamViewOpen)
@@ -3990,7 +4018,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // The task ledger is no team report: its handles open a subagent and offer nothing else.
   const taskLedgerLinks = useMemo((): SubagentLinks | null => subagentLinks && { ...subagentLinks, showTeam: null }, [subagentLinks])
   const currentMcpSelection = mcpSelection?.conversationId === selectedConversationId && !shownSubagent ? mcpSelection.selection : null
-  const stableStageMcpAttachments = useStableCallback(stageMcpAttachments)
+  const stableStageMcpAttachments = useStableCallback(addStagedAttachments)
   // The transcript's "Attach" on MCP resource links: servers still in this conversation's selection only.
   const mcpResourceLinks = useMemo((): McpResourceLinkActions | null => {
     if (!currentMcpSelection || !selectedConversationId) return null
@@ -4004,6 +4032,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       },
     }
   }, [currentMcpSelection, selectedConversationId, stableStageMcpAttachments])
+  // A shown subagent takes no messages: its files go to the message for the main agent, which is out of sight then.
+  const messageAttaching = useMemo(() => ({ attach: stableAttachShownFile, done: shownSubagent === null ? 'Attached' : 'Attached for the main agent' }),
+    [shownSubagent === null, stableAttachShownFile])
   const settingsProject = chatDialog?.kind === 'settings' && codingProjects.projects?.status === 'loaded'
     ? codingProjects.projects.value.find(project => project.id === chatDialog.projectId) ?? null : null
 
@@ -4156,6 +4187,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <div aria-label="Conversation settings" className="conversation-settings" data-open={conversationSettingsOpen || undefined}
               id="conversation-settings" onKeyDown={(event) => { if (event.key === 'Escape' && conversationSettingsOpen) { event.stopPropagation(); closeConversationSettings() } }}
               // Tabbing out of the sheet closes it: it is not modal, and nothing behind it should take focus while it is open.
+              // A press on its own text or space focuses the sheet itself, not the page behind it.
+              tabIndex={conversationSettingsOpen ? -1 : undefined}
               onBlur={(event) => { if (conversationSettingsOpen && event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setConversationSettingsOpen(false) }}
               ref={conversationSettingsRef} role={conversationSettingsOpen ? 'dialog' : 'group'}>
             <div className="conversation-settings-heading"><strong>Conversation settings</strong>
@@ -4284,7 +4317,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         )}
         {selectedConversation && !shownSubagent && !activeRun && latestRun && <PendingWakeNotice
           key={`${selectedConversation.id}:${latestRun.id}:${latestRun.status}`} conversationId={selectedConversation.id} />}
-        {shownSubagent ? <SubagentTranscript active={active} assistantName={shownSubagent.name ?? shownSubagent.title} back={showMain}
+        <MessageAttachingContext value={messageAttaching}>{shownSubagent ? <SubagentTranscript active={active} assistantName={shownSubagent.name ?? shownSubagent.title} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} stopRef={stopShownSubagent} />
         : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><LiveToolCallContext.Provider value={liveToolCalls}><BackgroundCommandContext.Provider value={backgroundCommands}><div
@@ -4357,7 +4390,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               partialReasoning={visiblePartialReasoning}
               pausedRun={pausedRun}
               pendingCompaction={pendingCompaction}
-              providerActivity={providerActivity}
+              providerActivity={working?.text ?? null}
+              workingScene={working?.scene ?? null}
               sending={shownSentTurn}
               serverClockOffset={serverClockOffset}
               stepwise={stepwiseRun}
@@ -4368,7 +4402,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </div>
         </div>
         <JumpToLatest following={chatHistory.following} jump={chatHistory.jumpToLatest} />
-        </BackgroundCommandContext.Provider></LiveToolCallContext.Provider></McpLiveContext.Provider></AnswerClock>}
+        </BackgroundCommandContext.Provider></LiveToolCallContext.Provider></McpLiveContext.Provider></AnswerClock>}</MessageAttachingContext>
         {!shownSubagent && <>
         {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p className="conversation-context-loading" id="conversation-context-status" role="status">{loadingMessages && transcriptRows.length > 0 ? 'Checking for newer messages…' : 'Loading conversation contexts…'}</p>}
         {selectedConversation && currentExecutionScopeRead?.error && <p id="conversation-context-status" role="status">
@@ -4516,7 +4550,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         <ConversationFileDrop blocked={!selectedConversation ? 'Open a conversation to attach files'
           : shownSubagent ? 'Files go to the main agent. Select Main to attach them.'
           : editedQueuedTurn || editedTurn ? 'Finish or cancel your edit before attaching files' : null}
-          onFiles={stableUploadAttachments} onRefused={setAttachmentAdmissionError} />
+          onFiles={stableUploadAttachments} onRefused={setAttachmentAdmissionError} onShownFile={dropShownFile} />
       </WorkspaceContent>
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
         <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector

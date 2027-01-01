@@ -1662,6 +1662,9 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .conversation-mcp-button { display: inline-flex; align-items: center; min-width: 0; max-width: 17rem; height: 2rem; min-height: 0; gap: 0.375rem; padding: 0 0.625rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); color: var(--color-text-item); background: var(--color-surface); box-shadow: none; font-size: var(--text-xs); font-weight: 550; }
 .conversation-mcp-label { color: var(--color-muted); font-size: var(--text-2xs); letter-spacing: 0.02em; }
 .conversation-mcp-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The same in short ("2/3"), where a narrow pane has no room for the words. */
+.conversation-mcp-count { display: none; }
+.conversation-mcp-count::before { content: attr(data-count); }
 .conversation-mcp-signin { flex: none; color: var(--color-attention); white-space: nowrap; }
 .conversation-mcp-button[data-attention]::before { content: ""; width: 0.375rem; height: 0.375rem; flex: none; border-radius: 50%; background: var(--color-attention); }
 /* The button that puts the header's controls away keeps the top right corner in every layout; the header leaves it room
@@ -1693,7 +1696,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
    opening it again loses nothing. */
 .workspace-header[data-collapsed] { min-height: 0; padding-block: var(--space-1); }
 .workspace-header[data-collapsed] :is(.workspace-toolbar, .conversation-mcp-button) { flex: none; }
-.workspace-header[data-collapsed] :is(.conversation-settings-toggle, .conversation-settings, .conversation-mcp-button:not([data-attention], :focus, :has(+ .mcp-dialog))) { display: none; }
+.workspace-header[data-collapsed] :is(.conversation-settings-toggle, .conversation-settings, .conversation-mcp-button:not([data-attention], :focus, :has(+ :is(.mcp-dialog, .mcp-switches)))) { display: none; }
 /* The disabled controls show that the selection is locked and say why in their tooltips and at the top of the opened settings; this sentence is for screen readers. */
 .conversation-settings > .provider-switch-note.selection-locked { display: none; }
 .workspace-header[data-collapsed] ~ .provider-switch-note.selection-locked { display: none; }
@@ -1712,6 +1715,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
   .conversation-settings:not([data-open]) > :is([for="conversation-provider"], [for="conversation-model"], [for="conversation-thinking"]) { display: none; }
   .conversation-selection-field select { max-width: 10rem; }
   .conversation-mcp-button { flex: 0 1 auto; max-width: 11rem; }
+  .conversation-mcp-button:not(:has(> .conversation-mcp-signin)) { flex: none; }
 }
 /* The open inspector, a tablet and a phone: the node goes into the sheet too. */
 @container chat-content (max-width: 52rem) {
@@ -1720,10 +1724,12 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] select { max-width: 7rem; padding-right: 1.5rem; }
   .conversation-settings-toggle > .conversation-settings-thinking { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .workspace-toolbar:has(> .run-button) > .conversation-mcp-button > .conversation-mcp-value { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .workspace-toolbar:has(> .run-button) > .conversation-mcp-button > .conversation-mcp-count { display: inline; }
   /* Put away, the MCP control is its name and the attention dot, before Stop as on wide panes: its words (still read out)
      would take the title's room and run over Stop. */
   .workspace-header[data-collapsed] .conversation-mcp-button { order: 0; }
   .workspace-header[data-collapsed] :is(.conversation-mcp-value, .conversation-mcp-signin) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .workspace-header[data-collapsed] > .workspace-toolbar > .conversation-mcp-button > .conversation-mcp-count { display: none; }
 }
 @container chat-content (max-width: 44rem) {
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -1733,6 +1739,9 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 @container chat-content (max-width: 33rem) {
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] select { max-width: 6rem; }
   .conversation-mcp-button > .conversation-mcp-value { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .conversation-mcp-button > .conversation-mcp-count { display: inline; }
+  /* Beside Stop the model's name needs the room. */
+  .workspace-toolbar:has(> .run-button) > .conversation-mcp-button > .conversation-mcp-count { display: none; }
   .workspace-toolbar:has(.conversation-mcp-signin) > .conversation-settings:not([data-open]) > [for="conversation-subagents"] { display: none; }
   @media (min-width: 721px) {
     .conversation-settings:not([data-open]) > [for="conversation-subagents"] { display: none; }
@@ -1893,6 +1902,10 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .messages article.provider-activity p { margin: 0; color: var(--color-muted-strong); font-size: var(--text-xs); overflow-wrap: anywhere; }
 /* A run paused for its provider (ProviderWaitNotice): the activity pill in warning colours, its dot steady while it waits. */
 .messages article.provider-activity.provider-wait { border-color: var(--color-warning-soft-border); background: var(--color-warning-soft-bg); }
+/* The working box with its figure (workingFigure.ts): 13 by 3 characters without ligatures, whatever frame they show. The figure moves, so the headline needs no dot. */
+.messages article.provider-activity.working { border-radius: var(--radius-surface); padding-block: var(--space-1); }
+.messages article.provider-activity.working .message-header strong::before { content: none; }
+.messages .working-figure { contain: strict; flex: none; box-sizing: content-box; width: 13ch; height: 3.45em; margin: 0; padding: 0; border: 0; overflow: hidden; background: none; color: var(--color-accent-soft); font-size: 0.6875rem; line-height: 1.15; white-space: pre; font-variant-ligatures: none; user-select: none; }
 .messages article.provider-activity.provider-wait .message-header strong { color: var(--color-warning); }
 .messages article.provider-activity.provider-wait:not(.resuming) .message-header strong::before { background: var(--color-warning); animation: none; }
 .messages article.compaction-bubble { margin-block: var(--space-4); padding: var(--space-3) var(--space-4); border-color: var(--color-info-border); background: var(--color-info-bg); font-size: var(--text-sm); }
@@ -2288,6 +2301,25 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .assistant-message-table-scroll th, .language-pack-table th { color: var(--color-heading); background: var(--color-surface); font-size: 0.92em; font-weight: 600; }
 .assistant-message-table-scroll tbody tr:nth-child(even), .language-pack-table tbody tr:nth-child(even) { background: rgba(var(--rgb-overlay), 0.018); }
 
+/* Text being written (arrivingText.ts): its newest letters go from invisible to solid through these highlights, which change only
+   the colour. A highlight cannot see the colour of the text under it, so the ink says it again, with the rules' own selectors
+   from above; every other place of such text sets its --arriving-ink beside its color. */
+[data-arriving] { --arriving-ink: var(--color-text-item); }
+[data-arriving].plain-message-body { --arriving-ink: var(--color-muted-strong); }
+[data-arriving] :is(strong, h1, h2, h3, h4, h5, h6) { --arriving-ink: var(--color-text); }
+[data-arriving] blockquote { --arriving-ink: var(--color-text-soft); }
+[data-arriving] a { --arriving-ink: var(--color-accent-soft); }
+[data-arriving] code { --arriving-ink: var(--color-code-inline); }
+[data-arriving] th { --arriving-ink: var(--color-heading); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-0) { color: transparent; }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-1) { color: color-mix(in srgb, var(--arriving-ink) 12.5%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-2) { color: color-mix(in srgb, var(--arriving-ink) 25%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-3) { color: color-mix(in srgb, var(--arriving-ink) 37.5%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-4) { color: color-mix(in srgb, var(--arriving-ink) 50%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-5) { color: color-mix(in srgb, var(--arriving-ink) 62.5%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-6) { color: color-mix(in srgb, var(--arriving-ink) 75%, transparent); }
+:is([data-arriving], [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6, blockquote, a, code, th))::highlight(arriving-7) { color: color-mix(in srgb, var(--arriving-ink) 87.5%, transparent); }
+
 /* Composer: one card holding the draft, its files, the queue and the actions. Its parts are placed with
    order so the visual stack (draft, files, queue, actions, status) does not depend on optional rows. */
 .message-form {
@@ -2345,7 +2377,8 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .composer-skill-button .count-badge { min-width: 1.125rem; height: 1rem; padding: 0 0.25rem; }
 .skill-picker { overflow-y: auto; overscroll-behavior: contain; position: absolute; left: 0; bottom: calc(100% + var(--space-1)); z-index: var(--z-popover); display: flex; flex-direction: column; width: min(26rem, calc(100vw - 2rem)); max-height: min(26rem, 60dvh); padding: var(--space-2); border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); text-align: left; }
 .skill-picker.composer-display-options { width: max-content; }
-.composer-display-options > .composer-view-toggles { display: grid; gap: var(--space-2); padding: var(--space-1) var(--space-2); }
+.composer-display-options > .composer-view-toggles { display: grid; }
+:is(.skill-picker, .conversation-settings)[tabindex="-1"]:focus { outline: none; }
 .skill-picker-head { display: grid; gap: var(--space-2); }
 .skill-picker-head input { width: 100%; margin: 0; }
 .skill-picker-origins { display: inline-flex; gap: 0; justify-self: start; border: 1px solid var(--color-border); border-radius: var(--radius-control); overflow: hidden; }
@@ -2377,7 +2410,14 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .staged-attachments span, .message-attachments span { min-width: 0; overflow-wrap: anywhere; }
 .staged-attachments strong, .message-attachments strong { font-weight: 550; }
 .staged-attachments small, .message-attachments small { display: block; margin-top: 0.15rem; color: var(--color-muted); font-size: var(--text-2xs); }
-.message-attachments a { flex: none; font-size: var(--text-xs); font-weight: 550; }
+/* What to do with a shown file: attach it to the next message, download it. What can be dragged into the message box says so. */
+.message-file-actions, .viewed-media-actions { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: var(--space-1) var(--space-3); }
+.message-attachments .message-file-actions { flex: none; max-width: 50%; font-size: var(--text-xs); font-weight: 550; }
+.viewed-media-actions { justify-content: flex-start; margin: var(--space-1) 0 0; font-size: var(--text-xs); font-weight: 550; }
+.attach-clip { display: block; margin: 0 0 var(--space-2); }
+.attach-problem { flex-basis: 100%; color: var(--color-danger); }
+.message-attachments strong[draggable] { cursor: grab; }
+@media (pointer: coarse) { :is(.message-file-actions, .viewed-media-actions) > *, .attach-clip { min-height: 2.5rem; align-content: center; } }
 .attachment-item-main { display: grid; min-width: 0; flex: 1; gap: var(--space-2); }
 .attachment-image, .attachment-video { display: block; width: auto; max-width: min(32rem, 100%); max-height: 24rem; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-inset); object-fit: contain; }
 /* The button around either (mediaThumbnail.ts), limited like them: its width is otherwise what the media would take without that limit. */
@@ -2430,6 +2470,10 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form > .composer-actions { order: 9; grid-column: 4; display: flex; align-items: center; gap: 0.375rem; margin-block: 0.375rem; margin-left: 0; }
 .message-form .reasoning-expand-toggle, .subagent-transcript-footer .reasoning-expand-toggle { display: inline-flex; align-items: center; gap: 0.375rem; margin: 0 var(--space-2) 0 0; color: var(--color-muted); font-size: var(--text-2xs); font-weight: 500; white-space: nowrap; cursor: pointer; }
 .reasoning-expand-toggle input { margin: 0; }
+/* In the popup each option is a row as wide as it: the whole row is the checkbox's label. */
+.composer-display-options .reasoning-expand-toggle { min-height: 2.25rem; margin: 0; padding: 0 var(--space-3) 0 var(--space-2); border-radius: var(--radius-control); }
+.composer-display-options .reasoning-expand-toggle:hover { color: var(--color-text); background: var(--color-surface-raised); }
+@media (pointer: coarse) { .composer-display-options .reasoning-expand-toggle { min-height: 2.75rem; } }
 .composer-view-toggles { display: contents; }
 /* A narrow composer on a wide screen (small window, open inspector): the toggles take their own line above
    the actions, so neither runs over Attach nor pushes Send out. The phone layout stacks on its own. */
@@ -2713,7 +2757,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 /* Media over the page (MediaViewer.tsx): the window but for a margin, on phones all of it. */
 .media-viewer { width: calc(100vw - 2rem); max-width: none; height: calc(100dvh - 2rem); max-height: none; }
 .media-viewer > .app-dialog-body { display: flex; padding: 0; overflow: hidden; }
-.media-viewer > .app-dialog-footer > * { min-height: var(--control-height); padding: 0 var(--space-3); flex: 0 1 auto; }
+.media-viewer > .app-dialog-footer > * { min-height: var(--control-height); padding: 0 var(--space-3); flex: 0 1 auto; font-size: var(--text-xs); }
 .media-viewer button[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text); }
 .media-viewer-stage { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--color-inset); }
 .media-viewer-stage > * { margin: auto; }
@@ -2731,6 +2775,25 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .app-dialog-body { min-height: 0; padding: var(--space-4) var(--space-5); overflow-y: auto; flex: 1 1 auto; overscroll-behavior: contain; font-size: var(--text-sm); line-height: 1.55; }
 .app-dialog-body > p { margin: 0 0 var(--space-3); color: var(--color-text-soft); }
 .app-dialog-footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3) var(--space-5); flex: none; border-top: 1px solid var(--color-divider); background: var(--color-surface); }
+/* The popup of the header's MCP button (McpSwitches.tsx), under the header; on a phone a sheet along the bottom. */
+.mcp-switches { position: absolute; top: calc(100% + var(--space-1)); right: var(--space-4); z-index: var(--z-popover); display: grid; gap: var(--space-2); width: min(24rem, calc(100% - 2 * var(--space-4))); max-height: min(30rem, 70dvh); padding: var(--space-3); overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text-soft); background: var(--color-popover); box-shadow: var(--shadow-popover); font-size: var(--text-xs); animation: popover-in 160ms var(--ease); transform-origin: top right; }
+.mcp-switches:focus { outline: none; }
+.mcp-switches > :is(p, ul) { margin: 0; padding: 0; line-height: 1.45; }
+.mcp-switches > ul { display: grid; list-style: none; }
+.mcp-switches li { display: flex; align-items: center; gap: var(--space-2); border-radius: var(--radius-control); }
+.mcp-switches li:hover { background: var(--color-surface-raised); }
+.mcp-switches li > .mcp-server-switch { display: flex; flex: 1 1 0; gap: var(--space-3); min-width: 0; min-height: 2.75rem; margin: 0; padding: var(--space-1) var(--space-2); cursor: pointer; }
+.mcp-switches li > .mcp-server-switch:has(:disabled) { cursor: default; }
+.mcp-switches li > .mcp-server-switch > input { flex: none; }
+.mcp-switches li > .mcp-server-switch > span { display: grid; min-width: 0; }
+.mcp-switches li strong { color: var(--color-text); font-size: var(--text-sm); font-weight: 550; overflow-wrap: anywhere; }
+.mcp-switches li small { color: var(--color-muted-strong); font-size: var(--text-2xs); font-weight: 400; }
+.mcp-switches li small[data-attention] { color: var(--color-attention); }
+.mcp-switches li > .link-button { flex: none; margin-right: var(--space-2); }
+.mcp-switches > .secondary-button { justify-self: start; }
+@media (max-width: 720px) {
+  .mcp-switches { position: fixed; top: auto; right: 0; bottom: 0; left: 0; z-index: 41; width: auto; max-height: 70dvh; padding: var(--space-3) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom)); border-radius: var(--radius-surface) var(--radius-surface) 0 0; }
+}
 .mcp-dialog-note { margin: 0 0 var(--space-3); border: 1px solid var(--color-warning-border); border-radius: var(--radius-control); }
 .mcp-dialog-total { min-width: 0; margin: 0 auto 0 0; color: var(--color-muted-strong); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .mcp-dialog-total strong { color: var(--color-text); }

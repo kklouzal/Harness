@@ -24,7 +24,7 @@ import {
   historyFloorAfterRead, historyFloorOfSnapshot, historyRelease, readHistory, releasedHistoryFloor, withinHistoryWindow,
   type HistoryFloor,
 } from './historyWindow.ts'
-import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
+import { isProviderProgress, tokensPerSecondLabel, workingActivity, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
@@ -688,10 +688,10 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     stopRef.current = escapeStop
     return () => { stopRef.current = null }
   }, [escapeStop, stopRef, stoppable])
-  const providerActivity = providerActivityText({ activeRun, providerProgress,
-    otherActivityVisible: reasoningText !== null || assistantText !== null || visibleToolCallStarts.length > 0 || Boolean(pendingCompaction)
-      || pausedRun !== null
-      || Boolean(activeRun && toolExecutions.some(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))) })
+  const toolsRunning = !activeRun ? 0 : toolExecutions.filter(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running')).length
+  const working = workingActivity({ activeRun, providerProgress, thinking: reasoningText !== null, callsWritten: visibleToolCallStarts.length, toolsRunning,
+    waitsForSubagents: details.status === 'waiting' && details.waiting !== 'unknown' && details.waiting.waitingFor === 'children',
+    shownElsewhere: Boolean(pendingCompaction) || pausedRun !== null || (assistantText !== null && visibleToolCallStarts.length === 0 && toolsRunning === 0) })
 
   return <>
     <SubagentBanner stop={stop} subject={subject} back={back} branch={details.branch ?? null} coding={coding} error={details.error} waiting={details.waiting} pausedFor={pausedRun?.providerWait
@@ -750,7 +750,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           partialReasoning={reasoningText}
           pausedRun={pausedRun}
           pendingCompaction={pendingCompaction}
-          providerActivity={providerActivity}
+          providerActivity={working?.text ?? null}
+          workingScene={working?.scene ?? null}
           sending={null}
           serverClockOffset={serverClockOffset}
           takeBackSteering={null}

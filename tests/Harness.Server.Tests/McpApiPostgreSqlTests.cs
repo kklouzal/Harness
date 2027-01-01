@@ -364,6 +364,90 @@ public sealed class McpApiPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
+    // One switch per server, in a conversation that is older than the server and so has none of its tools on. What the next run is
+    // offered is what harness_mcp_run_tools reads when it is claimed, for every provider.
+    [PostgreSqlTheory]
+    [InlineData("ordinary")]
+    [InlineData("project")]
+    [InlineData("channel")]
+    public async Task ASwitchedOnServerBringsItsToolsAndASwitchedOffOneOffersNothing(string kind)
+    {
+        var (owner, connectionString) = await OwnerAsync("switch");
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026);
+        reference.Tools = [McpReferenceServer.Tool("echo"), McpReferenceServer.Tool("other")];
+        try
+        {
+            await using var factory = ApiFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            async Task<string?> SqlAsync(string sql, Guid? server = null)
+            {
+                await using var command = new NpgsqlCommand(sql, connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                command.Parameters.AddWithValue("agent", conversation.AgentId);
+                if (server is { } id) command.Parameters.AddWithValue("server", id);
+                return await command.ExecuteScalarAsync() as string;
+            }
+            if (kind == "project")
+                await SqlAsync("""
+                    INSERT INTO projects(id,owner_user_id,name,default_branch,state,main_commit)
+                        VALUES(gen_random_uuid(),@owner,'Project','main','ready',repeat('a',40));
+                    INSERT INTO project_branches(conversation_id,project_id,owner_user_id,agent_id,branch_name,base_commit,worktree_state)
+                        SELECT @conversation,id,@owner,@agent,'harness/work-12345678',repeat('a',40),'pending' FROM projects WHERE owner_user_id=@owner;
+                    INSERT INTO coding_conversations(conversation_id,owner_user_id,project_id)
+                        SELECT @conversation,@owner,id FROM projects WHERE owner_user_id=@owner
+                    """);
+            if (kind == "channel")
+                await SqlAsync("""
+                    WITH account AS (INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
+                        VALUES(gen_random_uuid(),@owner,'Account','cloak','{}','authenticated',TRUE) RETURNING id)
+                    INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id)
+                        SELECT gen_random_uuid(),@owner,account.id,@agent,@conversation,'Room','group','server','room' FROM account
+                    """);
+            Task<string?> OfferedAsync() => SqlAsync("""
+                SELECT string_agg(tool->>'tool_name', ',' ORDER BY tool->>'tool_name')
+                FROM jsonb_array_elements(harness_mcp_run_tools(@owner, @conversation)) tool
+                """);
+
+            var added = await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers",
+                new { name = "ref", url = reference.Url.AbsoluteUri, allowPrivateNetwork = true }), HttpStatusCode.Created);
+            var id = added.GetProperty("id").GetGuid();
+            await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/test", new { expectedRevision = 1 }), HttpStatusCode.OK);
+            Assert.Null(await OfferedAsync());
+            async Task SwitchAsync(bool on)
+            {
+                var view = await JsonAsync(await client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/mcp",
+                    new { servers = new[] { new { serverId = id, enabled = on } } }), HttpStatusCode.OK);
+                McpWireContract.Selection(view);
+                Assert.Equal(on, Assert.Single(view.GetProperty("servers").EnumerateArray()).GetProperty("enabled").GetBoolean());
+            }
+
+            // No tool is on by default: all come on with the server.
+            await SwitchAsync(true);
+            Assert.Equal("echo,other", await OfferedAsync());
+            await SwitchAsync(false);
+            Assert.Null(await OfferedAsync());
+            // What the conversation chose stays through off and on.
+            await JsonAsync(await client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/mcp",
+                new { servers = new[] { new { serverId = id, tools = new[] { new { name = "echo", enabled = false } } } } }), HttpStatusCode.OK);
+            await SwitchAsync(true);
+            Assert.Equal("other", await OfferedAsync());
+            // A change that names tools, the dialog's, is taken as it is: a server without tools.
+            await JsonAsync(await client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/mcp",
+                new { servers = new[] { new { serverId = id, enabled = true, tools = new[] { new { name = "other", enabled = false } } } } }), HttpStatusCode.OK);
+            Assert.Null(await OfferedAsync());
+            // The tools on by default come on, once there are some; /mcp does the same.
+            await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}/tools/echo", new { defaultEnabled = true }), HttpStatusCode.OK);
+            await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/commands",
+                new { name = "mcp", arguments = "on ref", requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK);
+            Assert.Equal("echo", await OfferedAsync());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task StalledListingsAndStaleConfigurationsNeitherHoldNorLeakAConnection()
     {

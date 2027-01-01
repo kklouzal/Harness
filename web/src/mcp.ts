@@ -395,11 +395,12 @@ export function approximateTokens(tokens: number): string {
 }
 export const toolCount = (tools: number) => `${tools} tool${tools === 1 ? '' : 's'}`
 
-/** The conversation header control's value beside its "MCP" label, e.g. "7 tools · ~3.1k tokens". */
-export function mcpHeaderSummary(selection: McpConversationSelection): string {
-  if (selection.servers.length === 0) return 'No servers'
-  if (selection.totals.enabledTools === 0) return 'Off'
-  return `${toolCount(selection.totals.enabledTools)} · ${approximateTokens(selection.totals.tokenEstimate)}`
+/** The conversation header control's value beside its "MCP" label, e.g. "2 of 3 on", and "2/3" where that has no room; `wanted` holds switches on their way to the server. */
+export function mcpHeaderSummary(selection: McpConversationSelection, wanted: ReadonlyMap<string, boolean> = new Map()): { text: string; short: string } {
+  const { servers } = selection
+  if (servers.length === 0) return { text: 'No servers', short: '' }
+  const on = servers.filter(server => server.status !== 'disabled' && (wanted.get(server.serverId) ?? server.enabled)).length
+  return on === 0 ? { text: 'Off', short: 'Off' } : { text: `${on} of ${servers.length} on`, short: `${on}/${servers.length}` }
 }
 /** On in this conversation and not switched off or removed by an Administrator. */
 export const mcpServerInUse = (server: McpConversationServer) => server.enabled && server.status !== 'disabled'

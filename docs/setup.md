@@ -101,6 +101,12 @@ or the words of a message. Press **Esc** to stop the response you see, as
 goes into the message box. Chat keeps the open conversation across view changes and
 same-tab reloads.
 
+Files go into the message box by **Attach files**, by pasting or by dropping them, also
+pictures and files that the chat itself shows ([attach a file again](media.md#attach-a-file-again)).
+The **MCP** button above the chat switches tool servers on and off for this conversation
+([MCP](mcp.md#selection)). While the agent works, a small cat shows what it is doing, and
+new text fades in letter by letter. Both hold still when the device asks for reduced motion.
+
 The **Agents** page manages agent creation, editing and deletion. Choosing an
 agent there does not change Chat or discard its draft, and **New chat** in the
 editor's header starts a conversation with that agent. Deleting an agent
