@@ -32,7 +32,7 @@ internal sealed class LiveProvider
     private string Type { get; }
     // Created through the API after the server started, rather than by the instance configuration.
     private bool Registered => Type != ProviderTypes.TensorFold || Key is not null;
-    private string BaseUrl { get; }
+    internal string BaseUrl { get; }
     internal string Model { get; }
     private string? Key { get; }
     private Guid? _providerId;
@@ -88,8 +88,10 @@ internal sealed class LiveProvider
     }
 
     /// <summary>The server's credential key, so a provider credential can be stored as in production.</summary>
-    internal void ConfigureServices(IServiceCollection services)
+    /// <param name="traffic">Bounds and records what is sent; by default as HARNESS_TEST_LIVE_TRAFFIC says.</param>
+    internal void ConfigureServices(IServiceCollection services, LiveTraffic? traffic = null)
     {
+        (traffic ?? LiveTraffic.FromEnvironment(BaseUrl))?.Attach(services);
         services.RemoveAll<CredentialProtector>();
         services.AddSingleton(_protector);
     }
@@ -119,6 +121,21 @@ internal sealed class LiveProvider
         }
         using var preferred = await client.PutAsync($"/api/providers/default-chat/{_providerId}", null, token);
         Assert.True(preferred.IsSuccessStatusCode, $"The {Type} provider was not made the chat preference: {(int)preferred.StatusCode}.");
+    }
+
+    /// <summary>After <see cref="RegisterAsync"/>: the instance's compaction provider is this one too, so history can be summarized.</summary>
+    internal async Task SummarizeAsync(string cs, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(cs);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO provider_defaults (owner_user_id) VALUES (NULL) ON CONFLICT DO NOTHING;
+            UPDATE provider_defaults SET default_compaction_provider_id=(SELECT id FROM providers WHERE model=@model ORDER BY (id=@provider) DESC LIMIT 1)
+            WHERE owner_user_id IS NULL;
+            """, connection);
+        command.Parameters.AddWithValue("model", Model);
+        command.Parameters.AddWithValue("provider", _providerId ?? Guid.Empty);
+        await command.ExecuteNonQueryAsync(token);
     }
 
     /// <summary>Points a conversation at the created provider (its members inherit it from the runs that create them).</summary>
