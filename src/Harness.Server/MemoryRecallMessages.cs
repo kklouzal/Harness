@@ -219,7 +219,7 @@ internal sealed partial class MemoryStore
         [.. words.Terms.Select(term => term.Search), MessageWordSearch.All(words.Terms.Select(term => term.Search))];
 
     // Exact duplicates, a text already in context and one long conversation do not fill a small result. The order is kept.
-    private static List<MemorySearchResult> Diverse(IEnumerable<MemorySearchResult> candidates, int limit, MessagesInContext? inContext)
+    internal static List<MemorySearchResult> Diverse(IEnumerable<MemorySearchResult> candidates, int limit, MessagesInContext? inContext)
     {
         var results = new List<MemorySearchResult>(limit);
         var texts = new HashSet<string>(StringComparer.Ordinal);

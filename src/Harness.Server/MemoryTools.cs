@@ -796,10 +796,7 @@ internal sealed partial class MemoryStore
         }
     }
 
-    /// <summary>
-    /// The agent's messages nearest to the query, best first, at most <paramref name="limit"/>; with a
-    /// <paramref name="pool"/> that many of the same candidates, which begin with the results of the limit alone.
-    /// </summary>
+    /// <summary>The agent's messages nearest to the query, best first, at most <paramref name="limit"/>.</summary>
     internal async Task<IReadOnlyList<MemorySearchResult>> SearchAsync(
         Guid ownerUserId,
         Guid agentId,
@@ -807,11 +804,23 @@ internal sealed partial class MemoryStore
         int limit,
         CancellationToken cancellationToken,
         QueryEmbedding? embedding = null,
-        MessagesInContext? inContext = null,
-        int? pool = null)
+        MessagesInContext? inContext = null) =>
+        Diverse(await CandidatesAsync(ownerUserId, agentId, query, limit, cancellationToken, embedding, inContext), limit, inContext);
+
+    /// <summary>
+    /// What <see cref="SearchAsync"/> chooses from, in the same order: every message it reads for <paramref name="limit"/>
+    /// results (<see cref="ReadFor"/>), also repeated texts and more than two of one conversation.
+    /// </summary>
+    internal async Task<List<MemorySearchResult>> CandidatesAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        string query,
+        int limit,
+        CancellationToken cancellationToken,
+        QueryEmbedding? embedding = null,
+        MessagesInContext? inContext = null)
     {
         embedding ??= await EmbedQueryAsync(ownerUserId, query, cancellationToken);
-        var candidateLimit = Math.Max(40, limit * 8);
 
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(SearchSql, ownerDb.Connection);
@@ -824,7 +833,7 @@ internal sealed partial class MemoryStore
         command.Parameters.AddWithValue("provider_fingerprint", NpgsqlDbType.Bytea, embedding.Fingerprint);
         command.Parameters.AddWithValue("index_version", IndexVersion);
         command.Parameters.AddWithValue("embedding", ToVectorLiteral(embedding.Vector));
-        command.Parameters.AddWithValue("candidate_limit", candidateLimit);
+        command.Parameters.AddWithValue("candidate_limit", ReadFor(limit));
         AddInContext(command, inContext);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var candidates = new List<MemorySearchResult>();
@@ -845,7 +854,20 @@ internal sealed partial class MemoryStore
                 reader.GetFieldValue<string[]>(9),
                 reader.GetGuid(10)));
         }
-        return Diverse(candidates, pool ?? limit, inContext);
+        return candidates;
+    }
+
+    private static int ReadFor(int limit) => Math.Max(40, limit * 8);
+
+    /// <summary>
+    /// Of <see cref="CandidatesAsync"/> for a greater limit those that it reads for <paramref name="limit"/>: the nearest by
+    /// meaning alone, as <see cref="SearchSql"/> lists them. The order is kept.
+    /// </summary>
+    internal static IEnumerable<MemorySearchResult> Nearest(IReadOnlyList<MemorySearchResult> candidates, int limit)
+    {
+        var nearest = candidates.OrderByDescending(message => message.SemanticScore).ThenByDescending(message => message.CreatedAt)
+            .ThenBy(message => message.Id).Take(ReadFor(limit)).Select(message => message.Id).ToHashSet();
+        return candidates.Where(message => nearest.Contains(message.Id));
     }
 
     internal const int MaxReportedPendingIndexMessages = 1_000;
