@@ -202,8 +202,19 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>When an agent asks questions, they open above the message box, and Chat shows a count. Choose an answer or type your own, and skip what you do not want to answer. You can keep chatting meanwhile: the questions stay until you answer or dismiss them. When a device requests approval, look for a card in the conversation. A device request nobody answers within 5 minutes declines by itself, and nothing is run.</p>
             <p>When the queue is on hold and no work is running, <strong>Clear context</strong> and <strong>Compact</strong> leave the queue intact. This can also happen if a deletion stops work and then fails. Editing an earlier message puts the edit first. Deleting the conversation discards the queue after showing how many messages will be lost.</p>
             <p>The title shows when work is running, waiting to start, paused for a provider or compacting. <strong>Paused until</strong> shows an agent’s timer and reason. Choose <strong>Cancel</strong> to prevent that timer from resuming the conversation.</p>
+            <h4>Keep requests and rules in a long conversation</h4>
+            <p>The agent notes what you asked for and have not got yet, and the rules you set, on the <strong>Task Ledger</strong>. They stay there when older messages are summarized, so your requests are not forgotten in a long conversation. What the agent does at once needs no entry.</p>
+            <p>The Task Ledger is one line above the messages, and is there once something is on it. Open it to read everything:</p>
+            <ul>
+              <li><strong>Main goal</strong> is what you set with <code>/goal</code>, in your words. Only you change it. When you set a new one, the agent keeps what still matters of the old one as an entry.</li>
+              <li><strong>To do</strong> is what the agent can work on. <strong>Waiting</strong> needs something first: an answer from you, or something that has not happened yet. <strong>Rules</strong> hold until you change them.</li>
+              <li><strong>Done</strong> and <strong>Dropped</strong> show what was closed last, so you can check it.</li>
+              <li><strong>Show message</strong> goes to the message an entry comes from.</li>
+              <li><strong>Correct</strong> starts a message to the agent about an entry. Finish it, for example with “drop this” or “this is not done yet”, and send it. You can also just tell the agent without opening the ledger.</li>
+            </ul>
+            <p>After the agent finished an entry, it can go on with the next one by itself. This uses tokens without a new message from you, and <strong>Stop</strong> ends it. Administrators turn that or the whole ledger off in Settings → Runtime → Task Ledger. Channels with several people, home voice devices, scheduled jobs and subagents have no Task Ledger.</p>
             <h4>Manage context and display options</h4>
-            <p>The line at the message box shows how much of the model’s context the conversation uses. Harness summarizes older history as context fills. A divider stays in the chat where that happened; open it to read the summary the agent works with. <strong>Compact</strong> summarizes it now. <strong>Clear context</strong> starts with empty model context, ends the task ledger, closes the agent’s open questions and keeps your messages on screen. On a phone, both actions are under <strong>Context</strong> beside Send.</p>
+            <p>The line at the message box shows how much of the model’s context the conversation uses. Harness summarizes older history as context fills. A divider stays in the chat where that happened; open it to read the summary the agent works with. <strong>Compact</strong> summarizes it now. <strong>Clear context</strong> starts with empty model context, empties the Task Ledger, closes the agent’s open questions and keeps your messages on screen. On a phone, both actions are under <strong>Context</strong> beside Send.</p>
             <p>To give the conversation more room, choose the arrow at the top right of the conversation: it puts the provider, model, thinking, subagents, node and MCP controls away and brings them back. <strong>Stop</strong> stays, and so does <strong>MCP</strong> while a server needs your attention. After a reply, <strong>Usage</strong> at the end of the line at the message box does the same for token counts and speeds; on a phone they are away until you ask for them. This browser remembers both choices.</p>
             <p>Open the gear beside <strong>Skills</strong> to change what you see.</p>
             <ul>
@@ -214,7 +225,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Let a long command run in the background</h4>
             <p>While the agent waits for a command such as a build, choose <strong>Run in background</strong> below it. This also works for commands on a device or on SSH hosts, for MCP calls, and in a subagent’s view. The command keeps running and is not restarted. The agent goes on with other work or ends its turn, and gets the result when the command ends, which also wakes a conversation that is not working. <strong>Stop</strong> does not end a command in the background: choose <strong>Cancel</strong> on it. The context cannot be cleared until it has ended.</p>
             <p>In <strong>Agents → Long commands</strong> you can have an agent’s commands move there by themselves after a number of seconds. This is experimental and off unless you enter a number.</p>
-            <p>Open <strong>Runtime</strong> to inspect and stop commands and terminals. While the phone keyboard is up, <strong>More</strong> brings back navigation, the task ledger, display controls and Runtime. Leaving the message box also restores them.</p>
+            <p>Open <strong>Runtime</strong> to inspect and stop commands and terminals. While the phone keyboard is up, <strong>More</strong> brings back navigation, the Task Ledger, display controls and Runtime. Leaving the message box also restores them.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-commands">
@@ -237,7 +248,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             </dl>
             <h4>Work towards a goal</h4>
             <p>Write <code>/goal</code> and what should be done at the end, for example <code>/goal All tests pass and the README explains the new option</code>. When the agent stops before that, Harness sends it on. The agent ends the goal itself with a last line that says what met it, or what it needs from you.</p>
-            <p>The goal is shown above the messages, where you can edit, pause, resume or stop it. <strong>Stop</strong> and a failed turn pause it. It also pauses when the agent was sent on 50 times. Each time uses tokens without a new message from you. Administrators change the number in Settings → Runtime → Goals.</p>
+            <p>The goal is the main goal of the <strong>Task Ledger</strong> above the messages. Open it to edit, pause, resume or stop the goal. <strong>Stop</strong> and a failed turn pause it. It also pauses when the agent was sent on 50 times. Each time uses tokens without a new message from you. Administrators change the number in Settings → Runtime → Goals.</p>
             <h4>Add a custom command</h4>
             <p>A command template is a Markdown file. Its text becomes the message, with <code>$ARGUMENTS</code>, <code>$1</code> and <code>$2</code> filled from what follows the command name.</p>
             <p>Administrators manage shared templates in Settings → Commands. Projects can store their own in <code>.harness/commands/</code>. Prompts from connected MCP servers appear in the same menu.</p>
@@ -251,8 +262,8 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>The bar above the messages shows the branch and its state. Use <strong>Plan</strong> to read and propose changes without editing files. Switch to <strong>Build</strong> to carry them out. Harness commits file changes to the conversation’s branch when a turn finishes.</p>
             <p>The project’s files, commands and git stay on Harness. To let the agent use one of your computers as well, for its screen, its files or a test there, choose it under <strong>Device</strong> above the messages. In Plan mode the agent can only look at a device: it cannot run commands, change files or use the mouse and keyboard there.</p>
             <h4>Follow a long task</h4>
-            <p>For a longer task, the main agent keeps a <strong>Task ledger</strong> above the messages: the goal, its parts, and which subagents work on them. Open it to read each part, or choose a subagent’s name to see its work. A part marked <strong>Needs you</strong> says what you must decide or provide. Answer in a message.</p>
-            <p>When the agent stops with parts it could go on with and nobody is working, Harness sends it back to work, at most three times in a row without progress. This uses tokens without a new message from you. Administrators change the number or turn the ledger off in Settings → Runtime → Task ledger.</p>
+            <p>In a coding conversation, the <strong>Task Ledger</strong> above the messages also holds the parts of the task and which subagents work on them. Open it to read each part, or choose a subagent’s name to see its work. A part under <strong>Needs you</strong> says what you must decide or provide. Answer in a message.</p>
+            <p>When the agent stops with parts it could go on with and nobody is working, Harness sends it back to work, at most three times in a row without progress. This uses tokens without a new message from you. Administrators change the number or turn the ledger off in Settings → Runtime → Task Ledger.</p>
             <h4>Review or restore changes</h4>
             <ul>
               <li><strong>Changes</strong> compares the branch with its base.</li>
@@ -445,7 +456,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Use the search field in <strong>Settings</strong> to search by section, provider or model. Try “timeouts” for Runtime. At the foot of the list, switch between Providers, Channels and MCP servers.</p>
             <ul>
               <li><strong>Providers</strong> shows outages and the next connection attempt. Waiting conversations resume when the provider returns.</li>
-              <li><strong>Runtime</strong> sets limits for context, commands, terminals, subagents and goals, and turns the task ledger on or off. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
+              <li><strong>Runtime</strong> sets limits for context, commands, terminals, subagents and goals, and turns the Task Ledger on or off. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
               <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers. The switch beside a server turns it off for every account without losing its settings or what each conversation chose.
                 For a shared sign-in, reopen the waiting page to continue. Restart replaces the pending attempt. Cancel sign-in keeps existing access.
                 Sign out removes the shared tokens and closes every account’s connections to that server.</li>

@@ -1,7 +1,7 @@
 /** The topic rail, Go to results and allowed Help fragments share this directory. */
 export const guideTopics = [
   { id: 'help-start', keywords: 'navigate search magnifier menu find dashboard setup', title: 'Getting around', summary: 'Views, search and status' },
-  { id: 'help-chat', keywords: 'messages conversations files attachments upload paste queue queued answer edit resend clear compact skills gear reasoning injections tools', title: 'Chat', summary: 'Messages, files and context' },
+  { id: 'help-chat', keywords: 'messages conversations files attachments upload paste queue queued answer edit resend clear compact skills gear reasoning injections tools task ledger goal requests rules', title: 'Chat', summary: 'Messages, files and context' },
   { id: 'help-commands', keywords: 'slash command templates autocomplete custom shortcuts', title: 'Slash commands', summary: 'Typed in the message box' },
   { id: 'help-coding', keywords: 'code git repository branch files terminal plan build rewind review pull request checkpoint task ledger parts', title: 'Coding', summary: 'Projects, changes and rewinds' },
   { id: 'help-teams', keywords: 'teammates tasks child messages delegation', title: 'Subagents', summary: 'Teams an agent starts' },

@@ -212,7 +212,6 @@ import { ConversationNodeField, ConversationNodeNotes, useConversationNode } fro
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { TaskLedgerPanel } from './TaskLedger.tsx'
 import type { TaskLedger } from './taskLedger.ts'
-import { ConversationGoalBar } from './ConversationGoal.tsx'
 import { OpenQuestions, useQuestionStorage, type QuestionAction } from './QuestionPicker.tsx'
 import { removeQuestionDraft } from './questionDrafts.ts'
 import type { ConversationGoal } from './goal.ts'
@@ -1141,22 +1140,27 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // message is gone by then (deleted, or hidden by a rewind since the search) says so and leaves the view at the
   // newest messages. A request that never reaches its conversation (the leave question was answered Keep editing)
   // lapses, so opening that conversation later by hand opens it at the bottom as usual.
-  const openMessageHit = useStableCallback((hit: MessageSearchHit) => {
+  const openMessageHit = useStableCallback((hit: Pick<MessageSearchHit, 'conversationId' | 'messageId' | 'runId'>) => {
     foundMessageRef.current = { conversationId: hit.conversationId, messageId: hit.messageId, runId: hit.runId, requestedAt: Date.now(), phase: 'waiting' }
     setFoundMessageNotice(null)
     setViewedSubagent(null)
     setFoundMessageRequests((count) => count + 1)
     if (hit.conversationId !== selectedConversationId) openConversation(hit.conversationId)
   })
+  // The Task Ledger's "Show message" knows no run: what is not loaded is looked for from the newest history back.
+  const showLedgerMessage = useStableCallback((messageId: string) => {
+    if (selectedConversationId) openMessageHit({ conversationId: selectedConversationId, messageId, runId: null })
+  })
   useEffect(() => {
     const target = foundMessageRef.current
     if (!target) return
     if (target.conversationId !== selectedConversationId) {
       if (Date.now() - target.requestedAt > 10_000) foundMessageRef.current = null
+      setFoundMessageNotice(null)
       return
     }
     if (loadingMessages || settledConversationId !== selectedConversationId || shownRows !== transcriptRows || target.phase === 'extending') return
-    if (chatHistory.reveal(`message:${target.messageId}`)) { foundMessageRef.current = null; return }
+    if (chatHistory.reveal(`message:${target.messageId}`)) { foundMessageRef.current = null; setFoundMessageNotice(null); return }
     const extend = olderHistoryRef.current
     // Its history could not be read (the page says so): the message is shown once a reload or the live state has it.
     const floor = historyFloorRef.current
@@ -1174,6 +1178,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     target.phase = 'extending'
     // A message without a run has no position to read from: older windows are read until one holds it.
+    if (target.runId === null) setFoundMessageNotice({ conversationId: target.conversationId, text: 'Looking for the message in older history…' })
     void extend(new AbortController().signal, target.runId ?? undefined).then((merged) => {
       if (foundMessageRef.current === target) look(merged && target.runId !== null ? 'extended' : 'waiting')
     }, (reason: unknown) => {
@@ -1469,7 +1474,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (membershipAuthoritative) compactionSnapshotRef.current = { items: snapshot.compactions, complete: compactionsComplete }
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
-      setTaskLedger(snapshot.taskLedger)
+      setTaskLedger(snapshot.ledger ?? null)
       conversationSubagents.observe({ conversationId, number: snapshot.subagentNumber ?? null })
       setGoal(snapshot.goal ?? null)
       setListedPendingSteering(snapshot.pendingSteering ?? null)
@@ -4015,7 +4020,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       },
     }
   }, [selectSubagent, selectedConversationId, selectedConversationIdRef, setShowSubagents, setTeamOpen, showSubagents, teamListShown])
-  // The task ledger is no team report: its handles open a subagent and offer nothing else.
+  // The Task Ledger is no team report: its handles open a subagent and offer nothing else.
   const taskLedgerLinks = useMemo((): SubagentLinks | null => subagentLinks && { ...subagentLinks, showTeam: null }, [subagentLinks])
   const currentMcpSelection = mcpSelection?.conversationId === selectedConversationId && !shownSubagent ? mcpSelection.selection : null
   const stableStageMcpAttachments = useStableCallback(addStagedAttachments)
@@ -4301,12 +4306,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         /></LazyView>}
         {!conversationSettingsOpen && selectionFeedback}
         {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
-        {selectedConversation && !shownSubagent && (goal || taskLedger) && <div className="conversation-bars">
-          {goal && <ConversationGoalBar key={`goal:${selectedConversation.id}`} busy={Boolean(commandNotice?.pending)}
-            goal={goal} questionOpen={pendingQuestionIds.length > 0} run={runGoalCommand} runActive={Boolean(activeRun)} />}
-          {taskLedger && taskLedgerLinks && <TaskLedgerPanel key={selectedConversation.id}
-            ledger={taskLedger} links={taskLedgerLinks} open={showTaskLedger} setOpen={setShowTaskLedger} />}
-        </div>}
+        {selectedConversation && !shownSubagent && taskLedgerLinks && (goal || taskLedger && (taskLedger.goal || taskLedger.parts.length > 0))
+          && <TaskLedgerPanel key={selectedConversation.id} busy={Boolean(commandNotice?.pending)} goal={goal} ledger={taskLedger} links={taskLedgerLinks}
+            open={showTaskLedger} prepareMessage={prepareCodingMessage} questionOpen={pendingQuestionIds.length > 0} runActive={Boolean(activeRun)}
+            runGoal={runGoalCommand} setOpen={setShowTaskLedger} showMessage={showLedgerMessage} />}
         {selectedConversation && !shownSubagent && conciseLatestRunStatus && (
           <p
             className={`run-status ${latestRun?.status ?? ''}`}

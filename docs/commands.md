@@ -58,7 +58,7 @@ On the web the answer is shown as a dismissible **side answer** above the compos
 - **Prompts.** A goal changes no system prompt and no tool definition; every text it adds is a message at the end or stands in a turn's status, and later requests repeat it unchanged.
 - **Notifications.** A turn that is followed by another sends none; the turn that ends or pauses the goal sends its usual one ([notifications](notifications.md)).
 
-The web shows the goal above the transcript with its state, how often the agent was sent on, and **Edit**, **Pause** or **Resume**, and **Stop goal** ([snapshot field `goal`](api.md#the-goal)).
+The web shows the goal as the main goal of the [Task Ledger](coding.md#the-task-ledger) above the transcript: its state and first words in the closed line, and, once that is opened, the whole text, how often the agent was sent on, and **Edit**, **Pause** or **Resume**, and **Stop goal** ([snapshot field `goal`](api.md#the-goal)).
 
 ## Templates
 
