@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -19,7 +20,10 @@ internal static class TaskLedgerMessages
     internal const int LeastListCharacters = 4_000;
     private const int MinimumListedCharacters = 60;
     // How many turns may end without a call of the ledger before a list after a summary counts as read.
-    private const int ChancesAfterSummary = 3;
+    internal const int ChancesAfterSummary = 3;
+    private const int MaximumUnlinkedRanges = 24;
+    /// <summary>In the arguments of a call of the ledger: it names one of the numbered messages, so the agent has gone through them.</summary>
+    internal const string NamesMessage = "\"m[0-9]+\"";
 
     // A part that a rewind took back is not visible; what joined a message before its first request belongs to it.
     private const string SteeringSql = """
@@ -196,8 +200,8 @@ internal static class TaskLedgerMessages
     /// <summary>
     /// What Harness writes at the end of a summary: the user's own messages among those it replaces, so that a request nobody
     /// wrote down can still be found, one line each, also for what they sent while the agent worked. Each says which item it
-    /// became, or that its turn was cut short. Those of earlier summaries are listed again until the agent has called
-    /// the ledger in a turn that the user started and that ended well with their line in its context, or has had
+    /// became, or that its turn was cut short. Those of earlier summaries are listed again until the agent has named
+    /// one of them to the ledger in a turn that the user started and that ended well with their line in its context, or has had
     /// <see cref="ChancesAfterSummary"/> such turns: a model often only answers the next question. So are those for which a list
     /// had no room. The last line says up to which number older messages can be read. Null without any message.
     /// </summary>
@@ -220,7 +224,8 @@ internal static class TaskLedgerMessages
                     ARRAY(SELECT left(line[1], 9)::integer FROM regexp_matches(summary.recent_content, '\nm([0-9]+) \(', 'g') line) AS numbers
                 FROM scope CROSS JOIN standing JOIN conversation_compactions summary ON summary.id=standing.id AND NOT summary.is_context_reset
                 CROSS JOIN LATERAL (SELECT count(*) AS turns, COALESCE(bool_or(EXISTS (SELECT 1 FROM tool_executions call WHERE call.run_id=run.id
-                        AND call.provider_tool_name='{TaskLedgerTool.Name}' AND call.status='succeeded' AND call.completed_at>standing.completed_at)), FALSE) AS called
+                        AND call.provider_tool_name='{TaskLedgerTool.Name}' AND call.status='succeeded' AND call.completed_at>standing.completed_at
+                        AND call.provider_arguments_json ~ '{NamesMessage}')), FALSE) AS called
                     FROM runs run WHERE run.execution_scope_id=scope.id AND run.owner_user_id=@owner_user_id AND run.transcript_hidden_by IS NULL
                     AND run.visible_through_sequence IS NULL AND run.status='succeeded' AND NOT {CutShortSql("run")} AND NOT {RunResponse.WakeSql("run")}
                     AND run.completed_at>standing.completed_at AND (standing.replaced_at IS NULL OR run.completed_at<standing.replaced_at)
@@ -255,13 +260,32 @@ internal static class TaskLedgerMessages
         string[] items = first ? [.. ledger?.Parts.Where(part => part.Messages?.Contains(message.Root) == true).Select(part => $"{part.Id}, {part.State}") ?? []] : [];
         string?[] known =
         [
-            first ? message.Time : null, note,
-            first && message.Files.Length > 0 ? "attached: " + TextBounds.Ellipsize(TaskLedgerTexts.OneLine(string.Join(", ", message.Files)), FileNamesCharacters) : null,
+            first ? message.Time : null,
+            // Here Unlinked finds it, whatever the words after it are.
             items.Length == 0 ? null : TaskLedgerTexts.SummaryItems(items.Length <= 6 ? items : [.. items[..6], $"{items.Length - 6} more"]),
+            note,
+            first && message.Files.Length > 0 ? "attached: " + TextBounds.Ellipsize(TaskLedgerTexts.OneLine(string.Join(", ", message.Files)), FileNamesCharacters) : null,
             first && message.CutShort ? TaskLedgerTexts.SummaryCutShort : null
         ];
         var words = string.Join("; ", known.OfType<string>());
         return new(message.Number, message.Name + (said.Later ? ", " + TaskLedgerTexts.SummaryLater : "") + (words.Length == 0 ? "" : $" ({words})") + ": ", TaskLedgerTexts.OneLine(text));
+    }
+
+    /// <summary>The numbers of the messages that a summary's list shows without an item, as in "m3 to m5, m9"; null without any.</summary>
+    internal static string? Unlinked(string? summary)
+    {
+        // The header begins a line; words of the person that repeat it do not.
+        var start = summary is null ? -1 : ("\n" + summary).LastIndexOf("\n" + TaskLedgerTexts.SummaryHeader, StringComparison.Ordinal);
+        if (start < 0) return null;
+        var ranges = new List<(int First, int Last)>();
+        foreach (Match line in Regex.Matches(summary![start..], @"^m(\d+) \([\d: -]+(?!; on the ledger: |[\d: -])", RegexOptions.Multiline | RegexOptions.CultureInvariant))
+        {
+            var number = int.Parse(line.Groups[1].Value, CultureInfo.InvariantCulture);
+            if (ranges.Count > 0 && ranges[^1].Last == number - 1) ranges[^1] = (ranges[^1].First, number);
+            else ranges.Add((number, number));
+        }
+        string[] named = [.. ranges.Take(MaximumUnlinkedRanges).Select(range => range.First == range.Last ? $"m{range.First}" : $"m{range.First} to m{range.Last}")];
+        return ranges.Count == 0 ? null : string.Join(", ", named) + (ranges.Count > named.Length ? $" and others up to m{ranges[^1].Last}" : "");
     }
 
     /// <summary>The person's own words of a message, without what others wrote in it: the messages of others that a channel collected

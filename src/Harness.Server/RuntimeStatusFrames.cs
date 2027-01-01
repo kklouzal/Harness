@@ -393,7 +393,7 @@ internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, 
     {
         // A status beyond its bound fails the turn: the team's lines, with a lead's goal and ledger, get the room that the others leave.
         var lines = team is null ? null : await team(Ledger?.LeadGoals(context) ?? [],
-            RuntimeStatusFrames.MaximumContentLength - status.Length - _lines.Sum(line => line.Length + 1) - (Ledger?.Reserved ?? 0) - 1, cancellationToken);
+            RuntimeStatusFrames.MaximumContentLength - status.Length - _lines.Sum(line => line.Length + 1) - (Ledger?.Reserved(context) ?? 0) - 1, cancellationToken);
         foreach (var line in lines is null ? _lines : [lines.Lines, .. _lines]) status = RuntimeContextStatusService.WithTeam(status, line);
         // Last, so nearest to the user's message, and in the room that is left.
         var last = Ledger?.Lines(context, RuntimeStatusFrames.MaximumContentLength - status.Length - 1);

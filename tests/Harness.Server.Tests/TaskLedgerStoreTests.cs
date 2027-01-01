@@ -366,13 +366,12 @@ public sealed partial class SubagentStoreTests
             foreach (var status2 in new[] { "active", "paused", "blocked" })
             {
                 status = await Compose(TaskLedgerStatus.Of(true, ledger, goal: (new string('m', ConversationGoals.MaximumCharacters), status2, new string('w', 1_000)),
-                    replaced: new string('r', ConversationGoals.MaximumCharacters), cutShort: true, listed: true), others);
+                    replaced: new string('r', ConversationGoals.MaximumCharacters), cutShort: true, unlinked: "m1 to m40"), others);
                 Assert.True(status.Length <= RuntimeStatusFrames.MaximumContentLength, $"The status with a main goal has {status.Length} characters.");
                 Assert.Contains("\nMain goal", status, StringComparison.Ordinal);
                 Assert.Contains("\nTask ledger", status, StringComparison.Ordinal);
                 Assert.Contains("\nTeam: waiting for your reply: ", status, StringComparison.Ordinal);
-                Assert.Contains(TaskLedgerTexts.AfterSummary, status, StringComparison.Ordinal);
-                Assert.EndsWith($"{TaskLedgerTexts.LeadNudge} {TaskLedgerTexts.CutShort}\n[/Harness context status]", status);
+                                Assert.EndsWith($"{TaskLedgerTexts.LeadNudge} {TaskLedgerTexts.CutShort}\n{TaskLedgerTexts.AfterSummary("m1 to m40")}\n[/Harness context status]", status);
                 Assert.All(others, line => Assert.Contains(line, status, StringComparison.Ordinal));
             }
 

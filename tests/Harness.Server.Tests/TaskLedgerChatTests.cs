@@ -161,19 +161,22 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await chat.SayAsync("Next: " + new string('n', 4_800));
             Assert.Matches("\nm3 \\([0-9-]+ [0-9:]+; on the ledger: hotel, open\\): Later: a hotel in Porto\\.\nm4 \\([0-9-]+ [0-9:]+\\): And do not forget the visa\\.\nm5 ", chat.LastRequest);
             Assert.DoesNotContain("nnnn".PadRight(700, 'n') + "\nm", chat.LastRequest, StringComparison.Ordinal);
-            // The first status after it, whenever that is, asks once, and gives the whole ledger with the message's number.
-            if (!chat.LastRequest.Contains(TaskLedgerTexts.AfterSummary, StringComparison.Ordinal)) await chat.SayAsync("Hello?");
+            // The first status after it, whenever that is, asks for what has no item, and gives the whole ledger with the message's number.
+            if (!chat.LastRequest.Contains(TaskLedgerTexts.AfterSummaryStart, StringComparison.Ordinal)) await chat.SayAsync("Hello?");
+            Assert.Contains(TaskLedgerTexts.AfterSummaryStart + "m1 to m2, m4 to m", chat.LastRequest, StringComparison.Ordinal);
             Assert.Contains("\n- hotel (m3): Book the hotel\n" + TaskLedgerTexts.NumberedItems, chat.LastRequest, StringComparison.Ordinal);
             await chat.SayAsync("And now?");
-            Assert.Equal(2, chat.LastRequest.Split(TaskLedgerTexts.AfterSummary).Length);
+            Assert.Equal(3, chat.LastRequest.Split(TaskLedgerTexts.AfterSummaryStart).Length);
 
             // What was not written down is added with its number, which then leads to the exact words.
             chat.Answers(Ledger("""{"parts":[{"id":"visa","title":"Ask for the visa","message":"m4"}]}"""), Ledger("""{"read":"visa"}"""));
             await chat.SayAsync("Go on.");
             Assert.EndsWith(":\nAnd do not forget the visa.", (await ResultAsync(chat)).GetProperty("words").GetString());
             Assert.Equal([await MessageAsync(chat, "And do not forget the visa.")], (await ViewAsync(chat))!.Parts.Single(part => part.Id == "visa").Messages);
+            // It has gone through the messages now, so the status stops asking.
             chat.Answers(Ledger("""{"read":"m3"}"""), Ledger("""{"read":"m999"}"""));
             await chat.SayAsync("And the first?");
+            Assert.Equal(4, chat.LastRequest.Split(TaskLedgerTexts.AfterSummaryStart).Length);
             Assert.Contains("There is no message m999 of the user here.", chat.LastRequest, StringComparison.Ordinal);
             Assert.Contains("Later: a hotel in Porto.", chat.LastRequest, StringComparison.Ordinal);
         }, context: 32_768);
@@ -230,7 +233,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var summaries = await SummariesAsync(chat);
             Assert.InRange(summaries.Length, 2, 20);
             Assert.All(summaries, summary => Assert.Contains(": Later: tell me about the licence.", summary, StringComparison.Ordinal));
-            Assert.Contains(TaskLedgerTexts.AfterSummary, chat.LastRequest, StringComparison.Ordinal);
+            Assert.Contains(TaskLedgerTexts.AfterSummaryStart, chat.LastRequest, StringComparison.Ordinal);
 
             // The agent has noted it with the list before it, so the next summary no longer repeats it, but says how to read it.
             chat.Answers(Ledger("""{"parts":[{"id":"licence","title":"Tell them about the licence","message":"m3"}]}"""));

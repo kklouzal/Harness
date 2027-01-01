@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
@@ -20,7 +21,8 @@ namespace Harness.Server.Tests;
 /// </summary>
 internal sealed class LiveTraffic(Uri server, string? directory = null, int? window = null)
 {
-    internal const int MaximumAtOnce = 2;
+    // More only where the server's owner allows it.
+    internal static readonly int MaximumAtOnce = Environment.GetEnvironmentVariable("HARNESS_TEST_LIVE_AT_ONCE") is { Length: > 0 } allowed ? int.Parse(allowed, CultureInfo.InvariantCulture) : 2;
     internal const int MaximumRefusals = 3;
     private static readonly string[] Paths = ["/health", "/v1/models", "/v1/tokenize", "/v1/chat/completions"];
     private static readonly SemaphoreSlim AtOnce = new(MaximumAtOnce, MaximumAtOnce);

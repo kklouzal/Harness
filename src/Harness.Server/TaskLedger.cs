@@ -196,7 +196,7 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
             throw Refused(wrong == part.Id ? $"{part.Id} cannot come after itself."
                 : $"{part.Id} comes after \"{wrong}\", which is not a part. The parts are {Names(Parts.Select(other => other.Id))}." +
                     (Earlier == 0 ? "" : " Parts closed long ago are no longer listed and need not be named."));
-        // An item of a chat says it in its line.
+        // A chat's agent is asked for the same, but an item without it is better than none.
         if (!chat && part is { State: Blocked, Note: null })
             throw Refused($"{part.Id} is blocked: say in its note what the user must decide or provide.");
         if (part.State != Done || wasDone) return;
@@ -579,6 +579,7 @@ internal static partial class TaskLedgerTool
                             id = new { type = "string", maxLength = TaskLedger.MaximumIdCharacters, description = "Short name, e.g. book-hotel." },
                             title = new { type = "string", maxLength = TaskLedger.MaximumTextCharacters, description = "The request or rule in one short line." },
                             state = new { type = "string", @enum = States },
+                            note = new { type = "string", maxLength = TaskLedger.MaximumTextCharacters, description = "What it waits for, or what is left of it." },
                             message = new { type = "string", maxLength = MaximumNumberCharacters, description = MessageDescription }
                         },
                         required = new[] { "id" },

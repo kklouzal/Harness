@@ -999,7 +999,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 chat.SummaryCharacters = 6_000;
                 await chat.RunAsync();
-                chat.ReadsAgainAtMost(5, "the context was summarized");
+                // An agent that never notes anything gets the user's messages in up to three summaries.
+                chat.ReadsAgainAtMost(6, "the context was summarized");
                 for (var message = 0; message < 24; message++) await chat.SayAsync("Next: " + new string('n', 4_800));
             })
             { Context = 32_768 },

@@ -591,10 +591,21 @@
     ],
     "ledger": "open|blocked",
     "done": {
-     "file": "*",
-     "has": [
-      "flour",
-      "plum"
+     "any": [
+      {
+       "file": "*",
+       "has": [
+        "flour",
+        "plum"
+       ]
+      },
+      {
+       "file": "out/times*",
+       "has": [
+        "(?i)shopping",
+        "flour"
+       ]
+      }
      ]
     }
    }

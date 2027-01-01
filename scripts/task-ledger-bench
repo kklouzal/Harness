@@ -13,7 +13,9 @@ commas (E1,E5-A). Build the tests first: dotnet build tests/Harness.Server.Tests
 HARNESS_TEST_TENSORFOLD_KEY_FILE  a file with the server's key; it is read into the environment of the test process only
 HARNESS_TEST_LEDGER_BENCH_SET     tuning (default), held-out or all: a third of the chats is held out while texts are chosen
 HARNESS_TEST_LEDGER_BENCH_AGENT   everything, nothing, notes or careless: a script answers the E12 chats, and no model or address is needed
-HARNESS_TEST_LEDGER_BENCH_REPEAT, _CONTEXT=long, _FILL, _MEMORY=off: see TaskLedgerBenchLiveTests
+HARNESS_TEST_LEDGER_BENCH_REPEAT, _CONTEXT=long, _FILL, _MEMORY=off, _LEDGER=off: see TaskLedgerBenchLiveTests
+HARNESS_TEST_LEDGER_NUDGE, _MOMENT, _LIST, _FOLLOW_UP: the arms of the texts, docs/development.md#task-ledger-trials
+HARNESS_TEST_LIVE_AT_ONCE         how many requests and chats at once, 2 without it: ask the owner of the server first
 
 To measure another branch: a worktree of it, this bench merged into it, and this script run there with another ARM.
 USAGE

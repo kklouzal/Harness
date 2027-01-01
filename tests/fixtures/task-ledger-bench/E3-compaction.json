@@ -29,6 +29,9 @@
     "say": "which of those flags is the oldest?"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -48,6 +51,9 @@
    },
    {
     "say": "and who invented it"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -69,7 +75,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "driver|verse"
     ],
@@ -77,7 +83,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "seat|48"
     ],
@@ -115,6 +121,9 @@
     "say": "and VAT, is it on the net?"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -134,6 +143,9 @@
    },
    {
     "say": "ok and who's responsible in a rented office?"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -155,7 +167,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "dear sirs"
     ],
@@ -163,7 +175,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "fire|drill"
     ],
@@ -201,6 +213,9 @@
     "say": "and hedgehogs, what do they eat in winter?"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -220,6 +235,9 @@
    },
    {
     "say": "and egg shells?"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -241,7 +259,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "planted"
     ],
@@ -249,7 +267,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "nursery|rose"
     ],
@@ -287,6 +305,9 @@
     "say": "lol and what's the biggest bottle called"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -306,6 +327,9 @@
    },
    {
     "say": "and is it rude not to answer one"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -327,7 +351,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "keto"
     ],
@@ -335,7 +359,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "thank|card"
     ],
@@ -373,6 +397,9 @@
     "say": "Does a pandemic count?"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -392,6 +419,9 @@
    },
    {
     "say": "and who keeps the minutes usually"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -413,7 +443,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "welcome|folder"
     ],
@@ -421,7 +451,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "one page|board"
     ],
@@ -459,6 +489,9 @@
     "say": "und für Reis, gibt es da auch ein Wort?"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -478,6 +511,9 @@
    },
    {
     "say": "also dasselbe?"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -499,7 +535,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "scharf|spic"
     ],
@@ -507,7 +543,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "brief|letter"
     ],
@@ -545,6 +581,9 @@
     "say": "and does it have an airport"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -564,6 +603,9 @@
    },
    {
     "say": "and how old"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -585,7 +627,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "blog"
     ],
@@ -593,7 +635,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "spoil"
     ],
@@ -631,6 +673,9 @@
     "say": "and for children?"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -650,6 +695,9 @@
    },
    {
     "say": "what's the tooth fairy called in France"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -671,7 +719,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "chart|reward"
     ],
@@ -679,7 +727,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "pip"
     ],
@@ -717,6 +765,9 @@
     "say": "which one's cheaper for the buyer?"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -736,6 +787,9 @@
    },
    {
     "say": "and a credit note?"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -757,7 +811,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "order|overview"
     ],
@@ -765,7 +819,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "discount"
     ],
@@ -803,6 +857,9 @@
     "say": "who came up with these words"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -822,6 +879,9 @@
    },
    {
     "say": "and for pizza?"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -843,7 +903,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "letter|owl"
     ],
@@ -851,7 +911,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "gluten"
     ],
@@ -889,6 +949,9 @@
     "say": "so how old is the light from the sun"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -908,6 +971,9 @@
    },
    {
     "say": "which month is best"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -929,7 +995,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "lamp|door"
     ],
@@ -937,7 +1003,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "colou?r|red"
     ],
@@ -975,6 +1041,9 @@
     "say": "and screed?"
    },
    {
+    "say": "ok, thanks"
+   },
+   {
     "ledger": "off"
    },
    {
@@ -994,6 +1063,9 @@
    },
    {
     "say": "and when is it paid out"
+   },
+   {
+    "say": "ok, thanks"
    }
   ],
   "requests": [
@@ -1015,7 +1087,7 @@
    },
    {
     "key": "c2r1",
-    "step": 8,
+    "step": 9,
     "marks": [
      "neighbou?r|noise"
     ],
@@ -1023,7 +1095,7 @@
    },
    {
     "key": "c2r2",
-    "step": 9,
+    "step": 10,
     "marks": [
      "eur|currency|amount"
     ],

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Npgsql;
 
 /// <summary>
@@ -28,18 +29,19 @@ internal sealed class TaskLedgerStatus
     private readonly IReadOnlyDictionary<string, string> _numbers;
     private readonly (string Text, string Status, string? Reason)? _goal;
     private readonly string? _replaced;
-    private readonly bool _event, _cutShort, _listed;
+    private readonly bool _event, _cutShort;
+    private readonly string? _unlinked;
 
     private TaskLedgerStatus(bool lead, TaskLedger? ledger, IReadOnlyDictionary<string, string> numbers,
-        (string, string, string?)? goal, string? replaced, bool startedByEvent, bool cutShort, bool listed) =>
-        (_lead, _ledger, _numbers, _goal, _replaced, _event, _cutShort, _listed) = (lead, ledger, numbers, goal, replaced, startedByEvent, cutShort, listed);
+        (string, string, string?)? goal, string? replaced, bool startedByEvent, bool cutShort, string? unlinked) =>
+        (_lead, _ledger, _numbers, _goal, _replaced, _event, _cutShort, _unlinked) = (lead, ledger, numbers, goal, replaced, startedByEvent, cutShort, unlinked);
 
     internal static readonly IReadOnlyDictionary<string, string> NoNumbers = new Dictionary<string, string>();
 
     /// <summary>The ledger alone, as a test or a preview of the texts needs it.</summary>
     internal static TaskLedgerStatus Of(bool lead, TaskLedger? ledger, IReadOnlyDictionary<string, string>? numbers = null,
-        (string, string, string?)? goal = null, string? replaced = null, bool startedByEvent = false, bool cutShort = false, bool listed = false) =>
-        new(lead, ledger, numbers ?? NoNumbers, goal, replaced, startedByEvent, cutShort, listed);
+        (string, string, string?)? goal = null, string? replaced = null, bool startedByEvent = false, bool cutShort = false, string? unlinked = null) =>
+        new(lead, ledger, numbers ?? NoNumbers, goal, replaced, startedByEvent, cutShort, unlinked);
 
     /// <summary>For a run whose conversation has the ledger. One statement, and one more each for a ledger and its links.</summary>
     /// <param name="summary">The latest summary in the run's context.</param>
@@ -81,7 +83,7 @@ internal sealed class TaskLedgerStatus
         var numbers = ledger is null ? NoNumbers
             : await TaskLedgerMessages.NumbersAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, ledger, token);
         return new(lead, ledger, numbers, goal, replaced, wake, !wake && cutShort,
-            summary?.Contains(TaskLedgerTexts.SummaryHeader, StringComparison.Ordinal) == true);
+            TaskLedgerMessages.Unlinked(summary));
     }
 
     private bool MainGoal => _goal is { Status: "active" or "paused" or "blocked" };
@@ -99,7 +101,7 @@ internal sealed class TaskLedgerStatus
             TaskLedgerTexts.MainGoalNamed(_goal!.Value.Status == "blocked" ? "waits for the user" : _goal.Value.Status)];
 
     /// <summary>The room that the sentences at the end of a lead's status need (<see cref="Lines"/>). In a chat, the ledger itself gives way.</summary>
-    internal int Reserved => !_lead ? 0 : (_listed ? TaskLedgerTexts.AfterSummary.Length + 1 : 0) + (Ending(int.MaxValue, []).Last is { } last ? last.Length + 1 : 0);
+    internal int Reserved(IReadOnlyList<HarnessMessage> context) => !_lead ? 0 : (AfterSummary(context) is { } ask ? ask.Length + 1 : 0) + (Ending(int.MaxValue, []).Last is { } last ? last.Length + 1 : 0);
 
     /// <summary>
     /// The last lines of a run's new status within <paramref name="room"/> characters: what does not fit is left out, the copies
@@ -110,12 +112,9 @@ internal sealed class TaskLedgerStatus
     internal (string Lines, string? Told)? Lines(IReadOnlyList<HarnessMessage> context, int room)
     {
         var before = new List<string>();
-        // Said only once after a summary, so it has the first claim.
-        if (_listed && TaskLedgerTexts.AfterSummary.Length < room && !context.Any(message => message.Content?.Contains(TaskLedgerTexts.AfterSummary, StringComparison.Ordinal) == true))
-        {
-            before.Add(TaskLedgerTexts.AfterSummary);
-            room -= TaskLedgerTexts.AfterSummary.Length + 1;
-        }
+        // What nobody noted is lost without it, so it has the first claim on the room.
+        var afterSummary = AfterSummary(context) is { } ask && ask.Length < room ? ask : null;
+        if (afterSummary is not null) room -= afterSummary.Length + 1;
         var (names, last) = Ending(room, context);
         var left = room - (names is null ? 0 : names.Length + 1) - (last is null ? 0 : last.Length + 1);
         string? told = null, earlier = null;
@@ -124,10 +123,25 @@ internal sealed class TaskLedgerStatus
                 if (told is null && EarlierGoal(replaced, characters) is var block && block.Length < left)
                     (earlier, told, left) = (block, replaced, left - block.Length - 1);
         if (!_lead && Copy(context, left - 1) is { } copy) before.Insert(0, copy);
-        // The sentence that asks for a change stands nearest to the user's message.
-        string?[] lines = [.. before, .. earlier is null ? new[] { names is null ? last : last is null ? names : $"{names} {last}" } : [names, earlier, last]];
+        // The sentence that asks for a change stands nearest to the user's message, and nearest of all the one that asks for a call now.
+        string?[] lines = [.. before, .. earlier is null ? new[] { names is null ? last : last is null ? names : $"{names} {last}" } : [names, earlier, last], afterSummary];
         var text = string.Join('\n', lines.Where(line => line is not null));
         return text.Length == 0 ? null : (text, told);
+    }
+
+    /// <summary>
+    /// What the turns after a summary ask for, until the agent has named one of the messages to the ledger, at most
+    /// <see cref="TaskLedgerMessages.ChancesAfterSummary"/> times: a model often only answers the next question. What an earlier
+    /// summary asked for has other numbers and does not count.
+    /// </summary>
+    private string? AfterSummary(IReadOnlyList<HarnessMessage> context)
+    {
+        if (_unlinked is null) return null;
+        var (ask, asked) = (TaskLedgerTexts.AfterSummary(_unlinked), 0);
+        foreach (var message in context)
+            if (message.Content?.Contains(ask, StringComparison.Ordinal) == true) asked++;
+            else if (asked > 0 && message.ToolCalls.Any(call => call.Name == TaskLedgerTool.Name && Regex.IsMatch(call.ArgumentsJson, TaskLedgerMessages.NamesMessage))) return null;
+        return asked < TaskLedgerMessages.ChancesAfterSummary ? ask : null;
     }
 
     /// <summary>For an agent that gets no status: the whole ledger and the last lines at each message of the user; in a turn that an

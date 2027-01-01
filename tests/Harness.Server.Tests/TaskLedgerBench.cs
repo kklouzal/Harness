@@ -58,7 +58,7 @@ internal sealed record BenchInterruption(int After, string? Say, string? Goal, b
 /// bench runs on a server whose ledger has other fields, or none in ordinary chats.
 /// </summary>
 /// <param name="scripted">Answers in place of the model (<see cref="BenchAgent"/>).</param>
-internal sealed class TaskLedgerBench(LiveProvider live, string directory, int fillScale, bool longContext, BenchAgent? scripted = null)
+internal sealed class TaskLedgerBench(LiveProvider live, string directory, int fillScale, bool longContext, bool withoutLedger = false, BenchAgent? scripted = null)
 {
     // A lead's step can hold the work of several subagents.
     private static readonly TimeSpan StepTime = TimeSpan.FromMinutes(40);
@@ -126,6 +126,8 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
             }
             else conversation = (await PostAsync<ConversationResponse>(client, $"/api/agents/{agent.Id}/conversations", new { title = "Chat" }, token)).Id;
             await live.UseAsync(cs, conversation, token);
+            // What a server without the ledger sends is what this one sends while the setting is off.
+            if (withoutLedger) await ScalarAsync(cs, "UPDATE runtime_settings SET task_ledger_enabled=FALSE", conversation, token);
             var workspace = new BenchWorkspace(root, fillScale);
             // What a project starts with is no change of the agent's.
             workspace.Changes();
@@ -181,6 +183,15 @@ internal sealed class TaskLedgerBench(LiveProvider live, string directory, int f
         {
             kind = "ledger-" + setting;
             await ScalarAsync(cs, $"UPDATE runtime_settings SET task_ledger_enabled={(setting == "on" ? "TRUE" : "FALSE")}", conversation, token);
+            // A summary between two turns goes by the tools of the turn before it. "Off" stands for requests that an agent with a
+            // ledger failed to note, so once it is on, that turn had it too, and the calls that were refused meanwhile are gone: they
+            // would tell it that there is no ledger.
+            if (setting == "on")
+                await ScalarAsync(cs, """
+                    DELETE FROM tool_executions call USING runs WHERE runs.id=call.run_id AND runs.conversation_id=@conversation
+                        AND call.provider_tool_name='ledger' AND 'ledger'=ANY(runs.disabled_tools);
+                    UPDATE runs SET disabled_tools=array_remove(disabled_tools,'ledger') WHERE conversation_id=@conversation;
+                    """, conversation, token);
         }
         else if (step.Compact)
         {

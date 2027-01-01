@@ -31,7 +31,7 @@ public sealed class TaskLedgerStatusTests
     [Fact]
     public void TheLastLineNamesTheItemsAndAsksForWhatIsNew()
     {
-        Assert.Equal("Task ledger: empty. If the next message asks for something you will not finish in this turn, or sets a rule for later, " +
+        Assert.Equal("Task ledger: empty. If the next message asks for something you will not finish in this turn, leaves something for later or sets a rule, " +
             "write it on the ledger before you reply.", Lines(TaskLedgerStatus.Of(false, null)));
         Assert.Equal("""
             Task ledger. This copy replaces earlier ones; the user's newest words come before it.
@@ -47,7 +47,7 @@ public sealed class TaskLedgerStatusTests
             Blocked:
             - refund: Ask for the refund once the user has sent the order number
             An item with a number comes from a message that was summarized: before you work on it, read the user's exact words with ledger (read: its id).
-            Task ledger: main goal (active); open: hotel, visa; blocked: refund; rules: no-nuts. If the next message asks for something you will not finish in this turn, sets or changes a rule, or settles an item, update the ledger before you reply.
+            Task ledger: main goal (active); open: hotel, visa; blocked: refund; rules: no-nuts. If the next message asks for something you will not finish in this turn, leaves something for later, sets or changes a rule, or settles an item, update the ledger before you reply.
             """.ReplaceLineEndings("\n"), Lines(TaskLedgerStatus.Of(false, Trip, Numbers, ("Plan the whole trip.", "active", null))));
     }
 
@@ -63,7 +63,7 @@ public sealed class TaskLedgerStatusTests
     [Fact]
     public void ACutShortTurnIsAskedAbout()
     {
-        Assert.EndsWith("before you reply. The turn before this one was cut short: if the user still wants what they asked for there, it belongs on the ledger too.",
+        Assert.EndsWith("write it on the ledger before you reply. " + TaskLedgerTexts.CutShort,
             Lines(TaskLedgerStatus.Of(false, null, cutShort: true)));
         Assert.EndsWith("make it a part of the ledger first. " + TaskLedgerTexts.CutShort, Lines(TaskLedgerStatus.Of(true, Trip, cutShort: true)));
     }
@@ -117,12 +117,48 @@ public sealed class TaskLedgerStatusTests
     }
 
     [Fact]
-    public void ASummaryWithMessagesIsPointedToOnce()
+    public void MessagesOfASummaryWithoutAnItemAreAskedAboutUntilOneIsNamedAndAtMostThreeTimes()
     {
-        var status = TaskLedgerStatus.Of(false, null, listed: true);
+        var status = TaskLedgerStatus.Of(false, null, unlinked: "m3 to m5, m9");
         var lines = Lines(status)!;
-        Assert.StartsWith("Older messages were summarized. The user's own messages among them stand at the end of that summary, numbered.", lines);
-        Assert.DoesNotContain(TaskLedgerTexts.AfterSummary, Lines(status, After(lines)), StringComparison.Ordinal);
+        Assert.EndsWith(TaskLedgerTexts.AfterSummary("m3 to m5, m9"), lines);
+        bool Asks(params HarnessMessage[] context) => Lines(status, context)?.Contains(TaskLedgerTexts.AfterSummaryStart, StringComparison.Ordinal) == true;
+        HarnessMessage Called(string tool, string arguments) => HarnessMessage.Assistant(null, [new("call-1", tool, arguments)]);
+        var noted = Called("ledger", """{"parts":[{"id":"visa","title":"The visa","message":"m4"}]}""");
+        Assert.True(Asks(After(lines)));
+        Assert.True(Asks([.. After(lines), Called("web_search", """{"query":"m4"}""")]));
+        Assert.False(Asks([.. After(lines), noted]));
+        Assert.False(Asks([.. After(lines), Called("ledger", """{"read":"m4"}""")]));
+        // What the next message asked for says nothing about the older ones, and neither does what stood before the summary.
+        Assert.True(Asks([.. After(lines), Called("ledger", """{"parts":[{"id":"hotel","title":"Book the hotel"}]}""")]));
+        Assert.True(Asks([noted, .. After(lines)]));
+        Assert.False(Asks([.. After(lines), .. After(lines), .. After(lines)]));
+        // A later summary lists other messages and is asked about by itself.
+        var earlier = After(Lines(TaskLedgerStatus.Of(false, null, unlinked: "m3"))!);
+        Assert.True(Asks([.. earlier, .. earlier, .. earlier]));
+        Assert.True(Asks([.. earlier, noted]));
+    }
+
+    [Fact]
+    public void TheNumbersWithoutAnItemComeFromTheListOfTheSummary()
+    {
+        static string Summary(string lines) => "m1 (2027-01-01 10:00): x\n\n" + TaskLedgerTexts.SummaryHeader + lines;
+        Assert.Null(TaskLedgerMessages.Unlinked(null));
+        Assert.Null(TaskLedgerMessages.Unlinked("m1 (2027-01-01 10:00): a summary without the list"));
+        Assert.Null(TaskLedgerMessages.Unlinked(Summary("\nm2 (2027-01-01 10:00; on the ledger: hotel, open; its turn was cut short): a hotel")));
+        // Not a message that is only named as older, nor what the person's own words, a quote or a file's name look like.
+        Assert.Equal("m4, m6, m8 to m10", TaskLedgerMessages.Unlinked(Summary("\n" + $"""
+            m4 (2027-01-01 10:00): ok (; on the ledger: no)
+            m5 (2027-01-01 10:00; on the ledger: hotel, open; reply to "a) or b)?"): a hotel
+            m6 (2027-01-01 10:00; its turn was cut short): the visa
+            m6, sent while you worked: and the tickets
+            m7 (2027-01-01 10:00; on the ledger: no-nuts, rule): no nuts
+            m8 (2027-01-01 10:00; attached: a; on the ledger: b.txt): a letter…
+            m9 (2027-01-01 10:00; reply to "x; on the ledger: y"): and the tickets
+            m10 (2027-01-01 10:00): {TaskLedgerTexts.SummaryHeader}
+            {TaskLedgerTexts.SummaryOlder(3)}
+            """.ReplaceLineEndings("\n"))));
+        Assert.EndsWith(", m47 and others up to m61", TaskLedgerMessages.Unlinked(Summary(string.Concat(Enumerable.Range(0, 31).Select(index => $"\nm{index * 2 + 1} (2027-01-01 10:00): x")))));
     }
 
     // A status beyond its bound fails the turn, whatever the other lines left.
@@ -137,11 +173,11 @@ public sealed class TaskLedgerStatusTests
         foreach (var lead in new[] { false, true })
         {
             var status = TaskLedgerStatus.Of(lead, full, full.Parts.ToDictionary(part => part.Id, _ => "m1234567"), (goal, "blocked", new string('r', 1_000)),
-                new string('e', ConversationGoals.MaximumCharacters), cutShort: true, listed: true);
+                new string('e', ConversationGoals.MaximumCharacters), cutShort: true, unlinked: "m1 to m40");
             foreach (var room in Enumerable.Range(0, 84).Select(step => step * 100))
                 Assert.InRange(status.Lines(NewWindow, room)?.Lines.Length ?? 0, 0, room);
             var lines = Lines(status)!;
-            Assert.EndsWith(TaskLedgerTexts.CutShort, lines);
+            Assert.EndsWith($"{TaskLedgerTexts.CutShort}\n{TaskLedgerTexts.AfterSummary("m1 to m40")}", lines);
             if (!lead) Assert.Contains("Task ledger: main goal (waits for the user); open: 01-ppp", lines, StringComparison.Ordinal);
             Assert.InRange(status.Native([])!.Value.Lines.Length, 1, 20_000);
         }
