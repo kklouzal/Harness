@@ -3,7 +3,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores schema 74 from schema 76: list orders (76), and schema 75 (ProviderUsage.SchemaSql): two columns, and Use for as the one word it was. A combination
+// Restores schema 74 from schema 77: what came after (76 and 77), and schema 75 (ProviderUsage.SchemaSql): two columns, and Use for as the one word it was. A combination
 // the word cannot say keeps what it says of it; TensorFold had no setting.
 public static class ProviderPurposesSchemaRollback
 {

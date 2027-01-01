@@ -21,7 +21,8 @@ namespace Harness.Server.Tests;
 /// server's <c>/tokenize</c> (a LiteLLM route in front of vLLM has none).</item>
 /// <item><c>HARNESS_TEST_LIVE_PROVIDER=llama.cpp</c>: the same way, a llama.cpp provider without a credential
 /// (<c>HARNESS_TEST_LLAMACPP_BASE_URL</c>, <c>HARNESS_TEST_LLAMACPP_MODEL</c>).</item>
-/// <item>Otherwise TensorFold (<c>HARNESS_TEST_TENSORFOLD_BASE_URL</c>, <c>HARNESS_TEST_TENSORFOLD_MODEL</c>), as before.</item>
+/// <item>Otherwise TensorFold (<c>HARNESS_TEST_TENSORFOLD_BASE_URL</c>, <c>HARNESS_TEST_TENSORFOLD_MODEL</c>): set by the
+/// instance configuration, or with <c>HARNESS_TEST_TENSORFOLD_KEY</c> created as the vLLM one is, its key a bearer credential.</item>
 /// </list>
 /// </summary>
 internal sealed class LiveProvider
@@ -30,7 +31,7 @@ internal sealed class LiveProvider
 
     private string Type { get; }
     // Created through the API after the server started, rather than by the instance configuration.
-    private bool Registered => Type != ProviderTypes.TensorFold;
+    private bool Registered => Type != ProviderTypes.TensorFold || Key is not null;
     private string BaseUrl { get; }
     internal string Model { get; }
     private string? Key { get; }
@@ -59,12 +60,14 @@ internal sealed class LiveProvider
         }
         else
         {
-            var (baseUrl, model) = (Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL"),
-                Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL"));
-            if (!string.IsNullOrWhiteSpace(baseUrl) && !string.IsNullOrWhiteSpace(model)) provider = new(ProviderTypes.TensorFold, baseUrl, model, null);
+            var (baseUrl, model, key) = (Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL"),
+                Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL"), Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_KEY"));
+            if (!string.IsNullOrWhiteSpace(baseUrl) && !string.IsNullOrWhiteSpace(model))
+                provider = new(ProviderTypes.TensorFold, baseUrl, model, string.IsNullOrWhiteSpace(key) ? null : key);
         }
         Assert.SkipWhen(provider is null || PostgreSqlFactAttribute.ConnectionString is null,
-            "Set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL, or HARNESS_TEST_LIVE_PROVIDER=vllm with " +
+            "Set HARNESS_TEST_TENSORFOLD_BASE_URL, HARNESS_TEST_TENSORFOLD_MODEL and, if the server asks for one, HARNESS_TEST_TENSORFOLD_KEY, " +
+            "or HARNESS_TEST_LIVE_PROVIDER=vllm with " +
             "HARNESS_TEST_VLLM_BASE_URL, HARNESS_TEST_VLLM_MODEL and HARNESS_TEST_VLLM_KEY, or =llama.cpp with HARNESS_TEST_LLAMACPP_BASE_URL " +
             "and HARNESS_TEST_LLAMACPP_MODEL, and the test database, to run the live scenario.");
         return provider!;
@@ -92,8 +95,8 @@ internal sealed class LiveProvider
     }
 
     /// <summary>
-    /// After the server started: the vLLM or llama.cpp provider, created as an Administrator does, and made the owner's chat
-    /// preference. A conversation created before this call is pointed at it with <see cref="UseAsync"/>.
+    /// After the server started: the provider the instance configuration does not set, created as an Administrator does, and
+    /// made the owner's chat preference. A conversation created before this call is pointed at it with <see cref="UseAsync"/>.
     /// </summary>
     internal async Task RegisterAsync(HttpClient client, CancellationToken token)
     {

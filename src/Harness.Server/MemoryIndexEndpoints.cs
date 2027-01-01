@@ -176,7 +176,6 @@ internal sealed partial class MemoryStore
                     AND memory.embedding_provider=provider.id::text AND memory.embedding_model={{ProviderUsage.ModelSql("provider", ProviderPurpose.Embedding)}}
                     AND memory.embedding_dimensions=provider.embedding_dimensions
                     AND memory.embedding_provider_fingerprint=harness_embedding_profile_fingerprint(provider)
-                    AND NOT EXISTS(SELECT 1 FROM memory_index_retirements retirement WHERE retirement.source_message_id=message.id)
                     AND NOT EXISTS(SELECT 1 FROM agent_memory_recall_suppressions suppression
                         WHERE suppression.owner_user_id=@owner AND suppression.agent_id=@agent
                           AND suppression.memory_id IN(memory.memory_id,message.id))

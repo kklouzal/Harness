@@ -120,7 +120,7 @@ internal sealed partial class MemoryStore
              WHERE suppression.owner_user_id = @owner_user_id AND suppression.agent_id = @agent_id
                AND suppression.memory_id IN ({alias}.id,
                    (SELECT indexed.memory_id FROM agent_memories indexed WHERE indexed.source_message_id = {alias}.id),
-                   (SELECT retired.memory_id FROM memory_index_retirements retired WHERE retired.source_message_id = {alias}.id))))
+                   (SELECT waiting.memory_id FROM memory_index_jobs waiting WHERE waiting.source_message_id = {alias}.id))))
         """;
 
     private static string RecallableConversationSql => $"""
@@ -155,9 +155,24 @@ internal sealed partial class MemoryStore
     // at 20,000 messages and put common words first. The messages are read in the order of their rank, until enough of them
     // may be recalled.
     internal static readonly string WordSearchSql = $"""
-        WITH hits AS MATERIALIZED (
+        WITH {WordRankingSql(RecallableConversationSql)}
+        SELECT m.id, m.conversation_id, m.role, left({DeliveredInput.VisibleContentSql}, {ConversationMessageSearch.MaximumIndexedCharacters}),
+               m.created_at, exp(-GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - m.created_at))) / (365.0 * 86400.0)),
+               ARRAY(SELECT found.messages::integer FROM found ORDER BY found.position)
+        FROM ranked JOIN messages m ON m.id = ranked.message_id
+        WHERE {RecallableSql("m")} AND {NotInContextSql("m")}
+        ORDER BY ranked.every_word DESC, ranked.weight DESC, ranked.created_at DESC, ranked.message_id
+        LIMIT {WordCandidates};
+        """;
+
+    /// <summary>
+    /// The queries hits, found (how many messages each search found) and ranked (each message by the weight of its words) over
+    /// @searches (<see cref="WordSearches"/>) in the conversations <c>own</c> that meet the condition <paramref name="conversations"/>.
+    /// </summary>
+    internal static string WordRankingSql(string conversations) => $"""
+        hits AS MATERIALIZED (
             SELECT hit.search, hit.message_id, hit.created_at
-            FROM harness_find_messages(@searches, ARRAY(SELECT own.id FROM conversations own WHERE {RecallableConversationSql}), {WordHits}) hit
+            FROM harness_find_messages(@searches, ARRAY(SELECT own.id FROM conversations own WHERE {conversations}), {WordHits}) hit
         ), found AS MATERIALIZED (
             SELECT asked.position, count(hits.message_id) AS messages
             FROM generate_subscripts(@searches, 1) asked(position) LEFT JOIN hits ON hits.search = asked.position
@@ -169,13 +184,6 @@ internal sealed partial class MemoryStore
             GROUP BY hits.message_id, hits.created_at
             ORDER BY every_word DESC, weight DESC, hits.created_at DESC, hits.message_id
         )
-        SELECT m.id, m.conversation_id, m.role, left({DeliveredInput.VisibleContentSql}, {ConversationMessageSearch.MaximumIndexedCharacters}),
-               m.created_at, exp(-GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - m.created_at))) / (365.0 * 86400.0)),
-               ARRAY(SELECT found.messages::integer FROM found ORDER BY found.position)
-        FROM ranked JOIN messages m ON m.id = ranked.message_id
-        WHERE {RecallableSql("m")} AND {NotInContextSql("m")}
-        ORDER BY ranked.every_word DESC, ranked.weight DESC, ranked.created_at DESC, ranked.message_id
-        LIMIT {WordCandidates};
         """;
 
     /// <summary>

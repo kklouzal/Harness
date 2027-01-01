@@ -26,6 +26,8 @@ try {
   const agentId='11111111-1111-4111-8111-111111111111', pageA='22222222-2222-4222-8222-222222222222', pageB='33333333-3333-4333-8333-333333333333'
   const wikiBase='/api/agents/'+agentId+'/memory-wiki', stamp='2026-09-14T00:00:00Z'
   const wikiPages=[{id:pageA,path:'systems/database',title:'Database',createdAt:stamp,updatedAt:stamp},{id:pageB,path:'systems/operations',title:'Operations',createdAt:stamp,updatedAt:stamp}]
+  const relatedPage={id:'88888888-8888-4888-8888-888888888888',path:'home/cellar',title:'Cellar',createdAt:stamp,updatedAt:stamp}
+  let relatedGate=null, failRelated=false
   const wikiRequests=[], searchWrites=[], editWrites=[]
   // Memory status: unavailable until a check supplies one (the first checks cover the Wiki without it).
   let maintenanceStatus=null
@@ -75,9 +77,14 @@ try {
         historyEntries=[{...historyEntries[0],id:'77777777-7777-4777-8777-777777777777',cause:'restore',restoredFrom:historyId,revision:9,changedAt:hours(0)},...historyEntries]
         return route.fulfill({json:{restored:true,page:{id:pageA,path:'systems/database',title:'Database',revision:10,updatedAt:hours(0)}}})
       }
+      if(pathname.endsWith('/related')){
+        await relatedGate
+        return failRelated?route.fulfill({status:503,json:{error:'Controlled related failure'}}):route.fulfill({json:{pages:/nothing/.test(url.searchParams.get('query'))?[]:[relatedPage]}})
+      }
+      if(pathname.endsWith('/directory')&&/room|nothing/.test(url.searchParams.get('query')))return route.fulfill({json:{pages:[],hasMore:false,nextCursor:null}})
       if(pathname.endsWith('/directory'))return route.fulfill({json:{pages:[wikiPages[url.searchParams.has('after')?1:0]],hasMore:!url.searchParams.has('after')||repeatCursor,nextCursor:!url.searchParams.has('after')||repeatCursor?'next':null}})
       if(pathname.endsWith('/links'))return route.fulfill({json:{backlinks:[],missingTargets:[],lint:[],incomplete:false,updatedAt:stamp}})
-      const selected=pathname.endsWith('/'+pageA)?wikiPages[0]:wikiPages[1]
+      const selected=pathname.endsWith('/'+pageA)?wikiPages[0]:pathname.endsWith('/'+relatedPage.id)?relatedPage:wikiPages[1]
       return route.fulfill({json:{...selected,markdown:'[Related page](wiki:systems/operations) and [External docs](https://example.invalid/docs), with a note[^é].\n\n[^é]: The note itself.'}})
     }
     if(pathname==='/api/web-search/settings'||pathname==='/api/web-search/test'){
@@ -154,6 +161,44 @@ try {
   assert.equal(await page.getByLabel('Search pages').inputValue(),'')
   assert.equal(await page.getByRole('button',{name:'Show all pages',exact:true}).count(),0)
   checks.push('Show all pages leaves a search and returns to the first directory page')
+
+  // Related pages: only for a search that was sent, below its results, and never in their way.
+  const relatedAsked=()=>wikiRequests.filter(url=>url.pathname.endsWith('/related')).map(url=>url.searchParams.get('query'))
+  const relatedPages=page.getByRole('region',{name:'Related pages'})
+  const before=relatedAsked().length
+  assert.equal(await relatedPages.count(),0)
+  let openRelated
+  relatedGate=new Promise(resolve=>{openRelated=resolve})
+  await page.getByLabel('Search pages').fill('warm room')
+  assert.equal(relatedAsked().length,before)
+  await page.getByLabel('Search pages').press('Enter')
+  await page.getByText('No page matches this search.',{exact:true}).waitFor()
+  await relatedPages.getByRole('status').filter({hasText:'Looking'}).waitFor()
+  openRelated();relatedGate=null
+  await relatedPages.getByRole('button',{name:/Cellar.*home\/cellar/}).click()
+  await page.locator('#wiki-page-title').filter({hasText:'Cellar'}).waitFor()
+  assert.equal(await relatedPages.getByRole('button',{name:/Cellar/}).getAttribute('aria-current'),'true')
+  // They outlive a look at another view, without being asked for again.
+  await page.getByRole('button',{name:'Account',exact:true}).first().click()
+  await page.getByRole('button',{name:'Memory Wiki',exact:true}).click()
+  await relatedPages.getByRole('button',{name:/Cellar/}).waitFor()
+  await page.locator('#wiki-page-title').filter({hasText:'Cellar'}).waitFor()
+  assert.deepEqual(relatedAsked().slice(before),['warm room'])
+  await page.getByLabel('Search pages').fill('nothing')
+  await page.getByRole('button',{name:'Search',exact:true}).click()
+  await relatedPages.getByRole('status').filter({hasText:'None found'}).waitFor()
+  failRelated=true
+  await page.getByLabel('Search pages').fill('room')
+  await page.getByRole('button',{name:'Search',exact:true}).click()
+  await relatedPages.getByRole('alert').filter({hasText:'Controlled related failure'}).waitFor()
+  failRelated=false
+  await relatedPages.getByRole('button',{name:'Try again',exact:true}).press('Enter')
+  await relatedPages.getByRole('button',{name:/Cellar/}).waitFor()
+  await page.waitForFunction(()=>document.activeElement?.classList.contains('wiki-related'))
+  await page.getByRole('button',{name:'Show all pages',exact:true}).click()
+  await page.locator('#wiki-page-title').filter({hasText:'Database'}).waitFor()
+  assert.equal(await relatedPages.count(),0)
+  checks.push('A sent Wiki search lists related pages below its results; typing, a second look and Show all pages ask for none')
 
   // Memory status: unavailable is said as such; then the page explains each conversation's wait.
   const statusRow=page.getByRole('button',{name:/^Memory status/})

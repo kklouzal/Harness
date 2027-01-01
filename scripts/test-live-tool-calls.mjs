@@ -104,17 +104,15 @@ try {
 
   await check('what was solid stays so when lines close and when the recorded row takes the place', async () => {
     const run = turn('Write the other file.'), call = run.call('file_create')
-    const solid = () => page.waitForFunction(() => CSS.highlights.size === 0)
-    // Every letter that is not solid in some frame from now on.
+    // New letters are painted in the frame after the text came; before it nothing is faint yet.
+    const solid = async () => { await frames(); await page.waitForFunction(() => CSS.highlights.size === 0) }
+    // Every letter that the page paints weaker from now on, taken where it does so: a busy machine skips frames.
     const watch = () => page.evaluate(() => {
-      const faint = window.__faint = new Set()
-      const look = () => {
-        if (window.__faint !== faint) return
-        for (const [, highlight] of CSS.highlights) for (const { startContainer, startOffset, endOffset } of highlight)
-          for (const letter of startContainer.data.slice(startOffset, endOffset)) faint.add(letter)
-        requestAnimationFrame(look)
+      const add = window.__add ??= Highlight.prototype.add, faint = window.__faint = new Set()
+      Highlight.prototype.add = function (range) {
+        for (const letter of range.startContainer.data.slice(range.startOffset, range.endOffset)) faint.add(letter)
+        return add.call(this, range)
       }
-      look()
     })
     const faint = () => page.evaluate(() => [...window.__faint].join(''))
     call.write('')

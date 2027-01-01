@@ -966,9 +966,7 @@ function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
             </div>
             <div>
               <dt>Memory search index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} entries · {compactByteCount(storageStatus.semanticIndexBytes)}
-                <small>What memory search looks through. An entry is retired once the Memory Wiki covers its message.</small>
-                {due(storageStatus.eligibleSemanticIndexCount, 'due to retire')}
-                {due(storageStatus.retiredSemanticIndexCount, 'retired so far')}
+                <small>What memory search looks through. An entry stays as long as its message.</small>
               </dd>
             </div>
             <div>

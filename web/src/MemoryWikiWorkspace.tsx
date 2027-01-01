@@ -12,6 +12,7 @@ import type { AgentPlaces } from './agentPlaces.ts'
 import type { Agent, MemoryMaintenanceStatus, MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
 import { resolveWikiAgentId } from './memoryWikiState.ts'
 import { LazyView, splitView } from './ViewLoading.tsx'
+import type { RelatedWikiSearch } from './RelatedWikiPages.tsx'
 
 export const MemoryWikiPanel = splitView(() => import('./MemoryWikiPanel.tsx').then((module) => module.MemoryWikiPanel))
 
@@ -57,6 +58,7 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
   }
   const [wikiQueryInput, setWikiQueryInput] = useState('')
   const [wikiQuery, setWikiQuery] = useState('')
+  const [wikiRelated, setWikiRelated] = useState<RelatedWikiSearch | null>(null)
   const [wikiAfter, setWikiAfter] = useState<string | null>(null)
   const [wikiNext, setWikiNext] = useState<string | null>(null)
   const wikiCursorHistory = useRef<Array<string | null>>([])
@@ -84,6 +86,7 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
     setStateAgentId(selectedAgentId)
     setWikiQueryInput('')
     setWikiQuery('')
+    setWikiRelated(null)
     setWikiAfter(null)
     setWikiNext(null)
     setWikiPages([])
@@ -140,6 +143,7 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
         setWikiQuery={setWikiQuery}
         setWikiQueryInput={setWikiQueryInput}
         setWikiRefresh={setWikiRefresh}
+        setWikiRelated={setWikiRelated}
         wikiAfter={wikiAfter}
         wikiCursorHistory={wikiCursorHistory}
         wikiError={wikiError}
@@ -153,6 +157,7 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
         wikiPages={wikiPages}
         wikiQuery={wikiQuery}
         wikiQueryInput={wikiQueryInput}
+        wikiRelated={wikiRelated}
       />
     </LazyView>
   )

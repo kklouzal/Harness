@@ -21,6 +21,10 @@ internal sealed class MemoryCuratorWorker(
     internal const int BatchSize = 5;
     internal const int MaxBatchesPerSweep = 8;
     internal const int MaxContextPages = 20;
+    // For each request, ahead of the pages found by words. In a replay of stored batches four supplied more of the pages
+    // the curator then changed than words alone, three or five pages a request (docs/memory.md).
+    internal const int NearestPagesPerRequest = 4;
+    internal static readonly TimeSpan NearestPagesTimeout = TimeSpan.FromSeconds(2);
     internal const int MaxContextMemories = 12;
     internal const int MaxContextUtf8Bytes = 131_072;
     internal const int MaxMemoryContextUtf8Bytes = 65_536;
@@ -395,8 +399,10 @@ internal sealed class MemoryCuratorWorker(
         var recentPages = await wikiStore.ListRecentAsync(first.OwnerUserId, first.AgentId, MaxContextPages, token);
         var pageQuery = BuildPageQuery(requests) ?? "";
         var reconciliationQuery = mode == CuratorMode.Change ? BuildQuery([first.Content]) : BuildReconciliationQuery(requests);
-        var directory = await wikiStore.TopicDirectoryAsync(first.OwnerUserId, first.AgentId, pageQuery, token);
-        var relevant = new List<MemoryWikiStore.WikiPage>(conflictPages);
+        var nearestPages = await NearestPagesAsync(requests, token);
+        var directory = await wikiStore.TopicDirectoryAsync(first.OwnerUserId, first.AgentId, pageQuery,
+            nearestPages.Select(page => page.Id).Distinct().ToArray(), token);
+        var relevant = new List<MemoryWikiStore.WikiPage>([.. conflictPages, .. nearestPages]);
         // Per-request routing prevents a long request from burying another
         // request's established subject in a combined bag of keywords.
         foreach (var request in requests)
@@ -928,6 +934,27 @@ internal sealed class MemoryCuratorWorker(
             + pages.Select(page => Encoding.UTF8.GetByteCount(page.Payload.Markdown))
                 .OrderDescending().Take(MaxOperations).Sum(value => (long)value);
         return (int)Math.Clamp(2048 + bytes, 4096, MaxCompletionTokens);
+    }
+
+    // The pages nearest in meaning to the messages the nominations rest on, from stored vectors: no provider is asked. Only
+    // their place among the supplied pages depends on it, so a fault or a slow answer leaves the order by words.
+    private async Task<IReadOnlyList<MemoryWikiStore.WikiPage>> NearestPagesAsync(
+        IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests, CancellationToken cancellationToken)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(NearestPagesTimeout);
+        try
+        {
+            return await wikiStore.NearestPagesAsync(requests[0].OwnerUserId, requests[0].AgentId,
+                requests.Select(request => request.EvidenceMessageIds).ToArray(), NearestPagesPerRequest, limit.Token);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning("The nearest pages for memory curation lease {LeaseId} could not be read; pages are chosen by words: {FailureDiagnostic}",
+                    requests[0].LeaseId, MaintenanceFailureDiagnostics.Describe(exception));
+            return [];
+        }
     }
 
     internal static IReadOnlyList<SelectedContextPage> SelectContextPages(

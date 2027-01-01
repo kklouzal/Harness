@@ -142,6 +142,55 @@ public sealed class MemoryRecallToolPostgreSqlTests
         Assert.Contains("greenhouse", Assert.Single(Snippets(await scene.SearchAsync("fuse of the greenhouse pump", 1))), StringComparison.Ordinal);
     }
 
+    // A page or a request that has no vector yet is unknown to the search by meaning, not far from the question.
+    [PostgreSqlFact]
+    public async Task WhatWasSavedJustNowIsFoundAndAWeakMatchHidesNothing()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var (wiki, requests) = (new MemoryWikiStore(scene.Cs), new MemoryEditQueue(scene.Cs));
+        async Task Page(string path, string text) => await wiki.UpsertAsync(scene.Owner, scene.Agent, path, path[5..], text);
+        foreach (var (path, text) in new[] { ("home/garden", "The garden pump runs at six."), ("home/heating", "The heating pump is loud."),
+            ("home/pond", "The pond pump is new."), ("home/cellar", "The cellar pump starts by itself."), ("home/car", "The fuel pump was replaced."),
+            ("home/boat", "The bilge pump needs a check."), ("home/pool", "The pool pump runs at night."), ("home/shed", "The shed pump has fuse F2.") })
+            await Page(path, text);
+        await IndexPassagesAsync(scene.Services.Store);
+        const string question = "fuse of the greenhouse pump";
+        var indexed = Snippets(await scene.SearchAsync(question));
+        Assert.Contains("F2", indexed[0], StringComparison.Ordinal);
+
+        // Six that wait and share one common word, one of them long and full of it: the results before them stay, in their order.
+        for (var index = 0; index < 5; index++) await requests.EnqueueAsync(scene.Owner, scene.Agent, MemoryEditAction.Remember, $"Pump catalogue {index} is on the desk.");
+        await Page("home/diary", string.Join("\n\n", Enumerable.Range(0, 60).Select(index => $"Day {index}: looked at the pump again, and the pump was as the pump always is.")));
+        var weak = Snippets(await scene.SearchAsync(question));
+        Assert.Equal(6, weak.Length);
+        Assert.Equal(indexed[0], weak[0]);
+        Assert.Equal(weak.Where(indexed.Contains), indexed.Where(weak.Contains));
+        Assert.True(weak.Count(indexed.Contains) >= 4, string.Join(" | ", weak));
+
+        // Two that answer, a page and a request that waits for curation: both stand beside the best that was indexed.
+        await Page("home/greenhouse", "The greenhouse pump takes fuse F7.");
+        await requests.EnqueueAsync(scene.Owner, scene.Agent, MemoryEditAction.Remember, "Spare fuse for the greenhouse pump: F9, in the blue tin.");
+        var strong = Snippets(await scene.SearchAsync(question));
+        foreach (var fuse in new[] { "F7", "F9", "F2" }) Assert.Contains(strong[..3], snippet => snippet.Contains(fuse, StringComparison.Ordinal));
+
+        // The same once its passages are written and only their vectors are missing. Active memory, whose thresholds were
+        // fitted to its own order, gives such a passage the points of the one list it is in, and reads no waiting text.
+        await scene.ExecuteAsync("""
+            UPDATE memory_wiki_passages SET embedding=NULL, embedding_fingerprint=NULL, embedding_dimensions=NULL
+            WHERE page_id=(SELECT id FROM agent_memory_wiki_pages WHERE path='home/shed')
+            """);
+        strong = Snippets(await scene.SearchAsync(question));
+        foreach (var fuse in new[] { "F7", "F9", "F2" }) Assert.Contains(strong[..4], snippet => snippet.Contains(fuse, StringComparison.Ordinal));
+        var active = (await wiki.Recall.SearchAsync(scene.Owner, scene.Agent, ActiveMemoryText.ContentWords(question),
+            await scene.Services.Store.EmbedQueryAsync(scene.Owner, question, CancellationToken.None),
+            new(Transcripts: true, ExcludeConversation: scene.Conversation, ExplicitRemembers: false, WholePageFallback: false),
+            MemoryRecallSearch.ListSize, CancellationToken.None)).Candidates;
+        Assert.Equal(8, active.Count);
+        var shed = Assert.Single(active, candidate => candidate.Cosine is null);
+        Assert.Equal(MemoryRecallSearch.WikiBoost / (MemoryRecallSearch.FusionK + 1), shed.Fused, 12);
+        Assert.Equal(shed, active[^1]);
+    }
+
     // Both ways to search read one condition (MemoryStore.RecallableSql), so a message is found by both or by neither.
     [PostgreSqlFact]
     public async Task BothSearchesFindTheSameMessagesAndOnlyThoseTheAgentMayRecall()

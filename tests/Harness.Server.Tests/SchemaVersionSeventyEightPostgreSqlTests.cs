@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-76 catalog from schema 78 (TaskLedgerStore.SchemaSql, ConversationGoals.SchemaSql): who has the task ledger, and two
+// Restores the schema-77 catalog from schema 78 (TaskLedgerStore.SchemaSql, ConversationGoals.SchemaSql): who has the task ledger, and two
 // columns of a goal. Before that, a release that is taken back makes the ledgers of projects readable for the one before it: LedgersSql.
 public static class TaskLedgerSchemaRollback
 {
@@ -34,7 +34,7 @@ public static class TaskLedgerSchemaRollback
         """;
 
     internal const string Sql = """
-        DO $restore76$ BEGIN
+        DO $restore77$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 78 THEN RETURN; END IF;
             ALTER TABLE conversation_goals DROP COLUMN replaced_goal, DROP COLUMN replaced_told_run_id;
             EXECUTE $exclusions$
@@ -47,8 +47,8 @@ public static class TaskLedgerSchemaRollback
         $body$;
         $exclusions$;
             EXECUTE format('ALTER FUNCTION harness_run_tool_exclusions(uuid, uuid) SET search_path = %I, pg_temp', current_schema());
-            UPDATE harness_schema_version SET version=76;
-        END $restore76$;
+            UPDATE harness_schema_version SET version=77;
+        END $restore77$;
 
         """;
 }
@@ -67,7 +67,7 @@ public sealed class SchemaVersionSeventyEightPostgreSqlTests
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
         var freshCatalog = await CatalogAsync(cs);
         await ExecuteAsync(cs, TaskLedgerSchemaRollback.Sql);
-        Assert.Equal(76, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal(77, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.NotEqual(freshCatalog, await CatalogAsync(cs));
         var (agent, chat, room) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         // Two turns each, the first without a stored list, as old runs are.
