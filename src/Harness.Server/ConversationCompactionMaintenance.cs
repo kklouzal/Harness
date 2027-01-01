@@ -434,6 +434,19 @@ internal sealed class ConversationCompactionMaintenance(
                 : await compactionService.SummarizePreparedConversationAsync(
                     compactionProvider, preparedArchive, cancellationToken, usageAttribution);
 
+            if (loaded.Ledger)
+            {
+                // A turn that is cut in two keeps its message, which the compaction that removes it lists.
+                var kept = groups.Skip(preparedPrefix.GroupCount).SelectMany(group => group.Messages).Select(message => message.Id).ToHashSet();
+                await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+                // A tenth of a small window, at about four characters a token.
+                if (await TaskLedgerMessages.ListAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversationId, triggerRunId,
+                        [.. sourceMessages.Where(message => message.Role == "user" && !kept.Contains(message.Id)).Select(message => message.Id)],
+                        Math.Min(ProviderCompactionService.MaxConversationSummaryCharacters - recentResult.Content.Length - 2,
+                            hasExactMetrics ? (int)Math.Min(contextMaximum * 4L / 10, int.MaxValue) : contextMaximum / 10), cancellationToken) is { } list)
+                    recentResult = recentResult with { Content = $"{recentResult.Content}\n\n{list}" };
+            }
+
             // A committed compaction retains lookup receipts, not procedural bodies,
             // including lookups in its protected suffix. Measure that actual projection.
             var retainedGroups = groups.Skip(preparedPrefix.GroupCount)
