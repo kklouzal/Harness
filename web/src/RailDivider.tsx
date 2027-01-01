@@ -68,6 +68,7 @@ export const RailDivider = memo(function RailDivider({ railId, waiting }: {
     observer.observe(rail)
     observer.observe(frameOf())
     return () => observer.disconnect()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [railId, shut])
 
   const release = () => {

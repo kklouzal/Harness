@@ -236,7 +236,8 @@ export async function latencyFixture(dist, { think = 15, chats = CHATS, longItem
     request.on('data', (chunk) => chunks.push(chunk))
     request.on('end', async () => {
       const text = Buffer.concat(chunks).toString()
-      const { status = 200, json } = await intercept(record) ?? api(url, text ? JSON.parse(text) : null)
+      const sent = text ? JSON.parse(text) : null
+      const { status = 200, json } = await intercept(record, sent) ?? api(url, sent)
       const body = json === undefined ? '' : JSON.stringify(json)
       const zipped = body.length > 1024 ? gzipSync(body, { level: 5 }) : null
       setTimeout(() => send(status, { 'content-type': 'application/json', ...(zipped ? { 'content-encoding': 'gzip' } : {}) }, zipped ?? body), think)
@@ -250,7 +251,7 @@ export async function latencyFixture(dist, { think = 15, chats = CHATS, longItem
     return sent
   }
   return {
-    /** `handler(request)` runs before an API answer: it may wait, and answers itself by returning { status, json }. */
+    /** `handler(request, body)` runs before an API answer: it may wait, and answers itself by returning { status, json }. */
     intercept: (handler) => { intercept = handler ?? (() => undefined) },
     /** Whether event streams are refused, as by a server that is starting. */
     refuseStreams: (refused) => { refuseStreams = refused },
@@ -258,6 +259,8 @@ export async function latencyFixture(dist, { think = 15, chats = CHATS, longItem
     /** Sends the conversation's current state, as after any durable change. */
     publish: (conversationId) => { changed(conversationId); return emit(conversationId, 'conversation-state', snapshot(conversation(conversationId))) },
     openStreams: () => streams.size,
+    /** Sends an event of the account's own stream (GET /api/notifications/events/v2) to every open page. */
+    notify: (type, value) => { for (const stream of streams) if (stream.record.path.startsWith('/api/notifications/')) stream.emit(type, value) },
     /** A conversation's running team: `step` counts up one member's tokens and publishes it, as a team at work does. */
     team: (conversationId, size) => {
       const id = (space, n) => `${space}0000000-0000-4000-8000-${String(n).padStart(12, '0')}`, now = Date.now()

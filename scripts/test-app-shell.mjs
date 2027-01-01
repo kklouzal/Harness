@@ -3084,10 +3084,11 @@ try {
     await page.goto(origin)
     await check('the list says that it loads, and offers both ways to start once the agents are known', async () => {
       await page.locator('.workspace-rail').getByText('Loading conversations…').waitFor()
-      assert.equal(await page.locator('.rail-new-conversation').count(), 0)
+      assert.equal(await page.locator('.rail-new').count(), 0)
       releaseAgents()
       await startButton(page).waitFor()
-      assert.deepEqual(await page.locator('.rail-new-conversation').allTextContents(), ['New conversation', 'New project'])
+      assert.deepEqual(await page.locator('.rail-new').evaluateAll((buttons) => buttons.map((button) => [button.textContent, button.ariaLabel, button.closest('.rail-section').querySelector('h3').textContent])),
+        [['New', 'New project', 'Projects'], ['New', 'New conversation', 'Chats']])
     })
     releaseAgents()
     await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
@@ -3230,7 +3231,7 @@ try {
     await page.goto(origin)
     await check('without an agent Chat leads to Agents, and the first agent makes a chat possible', async () => {
       await page.getByRole('button', { name: 'Go to Agents', exact: true }).waitFor()
-      assert.equal(await page.locator('.conversation-start, .conversation-search').count(), 0)
+      assert.equal(await page.locator('.rail-new, .conversation-search').count(), 0)
       await page.getByRole('button', { name: 'Go to Agents', exact: true }).click()
       await page.locator('#new-agent-name').fill('First agent')
       await page.getByRole('form', { name: 'Create agent' }).getByRole('button', { name: 'Create agent', exact: true }).click()
@@ -3250,7 +3251,7 @@ try {
       await page.getByRole('heading', { name: 'No agent selected' }).waitFor()
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       await page.getByRole('button', { name: 'Go to Agents', exact: true }).waitFor()
-      assert.equal(await page.locator('.conversation-start, .conversation-row').count(), 0)
+      assert.equal(await page.locator('.rail-new, .conversation-row').count(), 0)
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -3426,14 +3427,14 @@ try {
       await page.keyboard.press('Escape')
       assert.equal(await toggle.evaluate(element => document.activeElement === element), true)
     })
-    await check('the phone list shows both ways to start side by side and opens a chat of another agent', async () => {
+    await check('the phone list shows both ways to start beside their headings and opens a chat of another agent', async () => {
       // Phones open on the conversation; its back control reveals the conversation list.
       await page.getByRole('button', { name: 'Conversations', exact: true }).click()
-      const [chat, project, rail] = await page.evaluate(() => [...document.querySelectorAll('.rail-new-conversation'), document.querySelector('.workspace-rail')]
-        .map((element) => { const { left, right, top, bottom } = element.getBoundingClientRect(); return { left, right, top, bottom } }))
-      assert.ok(chat.left >= rail.left && project.right <= rail.right && project.left > chat.right, JSON.stringify({ chat, project, rail }))
-      assert.equal(chat.top, project.top)
-      assert.ok(chat.bottom - chat.top >= 40, 'large enough to touch')
+      const places = await page.locator('.rail-new').evaluateAll((buttons) => buttons.map((button) => {
+        const box = button.getBoundingClientRect(), heading = button.closest('.rail-section').querySelector('h3').getBoundingClientRect(), rail = button.closest('.workspace-rail').getBoundingClientRect()
+        return { height: box.height, beside: box.left >= heading.right && box.right <= rail.right && heading.top >= box.top && heading.bottom <= box.bottom }
+      }))
+      assert.deepEqual(places, [{ height: 40, beside: true }, { height: 40, beside: true }], 'beside the heading and large enough to touch')
       await openChat(page, 'Beta conversation')
       await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
       if (process.env.HARNESS_TEST_SCREENSHOT_DIR) {

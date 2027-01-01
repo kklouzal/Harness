@@ -73,8 +73,8 @@ function fixture() {
     projects: [project(p1, 'Harness web', { revision: 3 }), project(p2, 'Scratch')],
     projectConversations: {
       [p1]: [branch(c1, p1, agentA, 'Add the coding UI', 'add-the-coding-ui-1000'),
-        branch(c2, p1, agentB, 'Explore the parser', 'explore-the-parser-1000', { mode: 'plan', modeRevision: 2 }),
-        branch(c3, p1, agentA, 'Old spike', 'old-spike-1000', { status: 'merged' })],
+        branch(c2, p1, agentB, 'Explore the parser', 'explore-the-parser-1000', { mode: 'plan', modeRevision: 2, lastActivityAt: stamp(4) }),
+        branch(c3, p1, agentA, 'Old spike', 'old-spike-1000', { status: 'merged', lastActivityAt: stamp(3) })],
       [p2]: [], [p3]: [],
     },
     upstreams: { [p1]: { configured: true, url: 'https://github.com/example/harness-web', repositoryOwner: 'example', repositoryName: 'harness-web',
@@ -986,7 +986,7 @@ try {
     await check('one list has a Projects section and a Chats section, and opens on a chat', async () => {
       await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
       assert.deepEqual(await rail.locator('.rail-section h3').allTextContents(), ['Projects', 'Chats'])
-      assert.deepEqual(await rail.locator('.rail-new-conversation').allTextContents(), ['New conversation', 'New project'])
+      assert.deepEqual(await rail.locator('.rail-new').evaluateAll(buttons => buttons.map(button => button.ariaLabel)), ['New project', 'New conversation'])
       assert.equal(await rail.getByRole('combobox').count(), 0, 'no agent choice in the list')
       assert.equal(await page.locator('.coding-bar').count(), 0)
       await shot('desktop-conversation-list')
@@ -1169,7 +1169,7 @@ try {
     })
     await check('New conversation asks for the agent, the one used last chosen, and works by keyboard alone', async () => {
       const from = state.bodies.length
-      const start = rail.getByRole('button', { name: 'New conversation', exact: true }).first()
+      const start = rail.getByRole('region', { name: 'Chats' }).getByRole('button', { name: 'New conversation', exact: true })
       const dialog = page.getByRole('dialog', { name: 'New conversation' })
       await start.focus()
       await page.keyboard.press('Enter')
@@ -1192,7 +1192,7 @@ try {
     })
     await check('a title typed in the dialog is not lost without a question, and names the conversation', async () => {
       const dialog = page.getByRole('dialog', { name: 'New conversation' })
-      await rail.getByRole('button', { name: 'New conversation', exact: true }).first().click()
+      await rail.getByRole('region', { name: 'Chats' }).getByRole('button', { name: 'New conversation', exact: true }).click()
       await dialog.getByLabel('Title').fill('Notes')
       await page.keyboard.press('Escape')
       await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing' }).click()
@@ -3111,8 +3111,7 @@ try {
       await showList()
       await rail.getByRole('button', { name: 'All projects (' + state.projects.length + ')' }).waitFor()
       assert.equal(await rail.locator('.project-toggle').count(), 5)
-      const [chat, create] = await rail.locator('.rail-new-conversation').evaluateAll(buttons => buttons.map(button => { const { left, right, top } = button.getBoundingClientRect(); return { left, right, top } }))
-      if (size !== 'tablet') assert.ok(chat.top === create.top && chat.right < create.left, 'both ways to start are side by side')
+      assert.equal(await rail.locator('.rail-new').count(), 2, 'a way to start in each section')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`list-${size}-${theme}`)
       await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
@@ -3134,7 +3133,7 @@ try {
       if (narrow) await shot(`list-coding-rail-${size}-${theme}`)
     })
     await check(`both dialogs ${size} ${theme}: fit and name what they create`, async () => {
-      await rail.locator('.rail-new-conversation').first().click()
+      await rail.getByRole('region', { name: 'Chats' }).locator('.rail-new').click()
       const chat = page.getByRole('dialog', { name: 'New conversation' })
       await chat.getByRole('radio', { checked: true }).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
@@ -3142,7 +3141,7 @@ try {
       await page.keyboard.press('Escape')
       await chat.waitFor({ state: 'detached' })
       await showList()
-      await rail.locator('.rail-new-conversation').nth(1).click()
+      await rail.getByRole('region', { name: 'Projects' }).locator('.rail-new').click()
       const create = page.getByRole('dialog', { name: 'New project' })
       await create.getByLabel('Name').waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
@@ -3319,7 +3318,7 @@ try {
       return uuid(n)
     }
     const opened = {
-      'the New conversation dialog': { open: () => rail.locator('.rail-new-conversation').first().click(),
+      'the New conversation dialog': { open: () => rail.getByRole('region', { name: 'Chats' }).locator('.rail-new').click(),
         shown: () => page.getByRole('dialog', { name: 'New conversation' }) },
       'the New project dialog': { open: () => rail.getByRole('button', { name: 'New project', exact: true }).click(),
         shown: () => page.getByRole('dialog', { name: 'New project' }) },
@@ -4469,7 +4468,8 @@ try {
       await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
       await page.getByRole('button', { name: 'Conversations', exact: true }).click()
       await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
-      assert.deepEqual(await rail.locator('.rail-section h3').allTextContents(), ['Chats'], 'no Projects section without a project')
+      assert.deepEqual(await rail.locator('.rail-section h3').allTextContents(), ['Projects', 'Chats'])
+      await rail.getByText('No projects yet.').waitFor()
       assert.equal(state.requests.filter(r => r.path === '/api/account/execution').length, 0, 'a chat does no extra work')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await rail.getByRole('button', { name: 'New project', exact: true }).click()
