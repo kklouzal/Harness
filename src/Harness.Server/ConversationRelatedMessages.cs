@@ -151,8 +151,9 @@ internal static class ConversationRelatedMessages
         foreach (var (id, _) in scores.OrderByDescending(score => score.Value).ThenByDescending(score => messages[score.Key].Hit.CreatedAt).ThenBy(score => score.Key))
         {
             var row = messages[id];
-            if (string.IsNullOrWhiteSpace(row.Content) || !texts.Add(MemoryRecallSearch.NormalizeBody(row.Content))
-                || hits.Count(hit => hit.ConversationId == row.Hit.ConversationId) == MaximumPerConversation) continue;
+            // The text last: a message that its conversation has no place for leaves the text to another conversation.
+            if (string.IsNullOrWhiteSpace(row.Content) || hits.Count(hit => hit.ConversationId == row.Hit.ConversationId) == MaximumPerConversation
+                || !texts.Add(MemoryRecallSearch.NormalizeBody(row.Content))) continue;
             hits.Add(Shown(row, words));
             if (hits.Count == MaximumRows) break;
         }

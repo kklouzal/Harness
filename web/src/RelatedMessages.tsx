@@ -29,9 +29,9 @@ export function RelatedMessages({ query, shown, row }: {
       })
     return () => controller.abort()
   }, [query, shown, attempt])
-  // Still on the group that stands in for the pressed row: on to the first of what it asked for.
+  // Still on the group that stands in for the pressed row, or on its way there: on to the first of what it asked for.
   useEffect(() => {
-    if (found && document.activeElement === group.current) group.current?.querySelector('button')?.focus()
+    if (found && (document.activeElement === group.current || document.activeElement === document.body)) group.current?.querySelector('button')?.focus()
   }, [found])
   return <div aria-busy={!found} aria-labelledby={heading} className="conversation-related" ref={group} role="group" tabIndex={-1}>
     <p className="context-label" id={heading}>Related messages</p>

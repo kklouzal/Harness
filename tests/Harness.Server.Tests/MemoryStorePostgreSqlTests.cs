@@ -491,7 +491,9 @@ public sealed partial class MemoryStorePostgreSqlTests
                 for (var attempt = 0; attempt < 10; attempt++)
                 {
                     await fixture.PrioritizeJobsAsync(sourceId);
-                    Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                    // The pass ends with it, so the other waiting messages are not claimed one by one.
+                    Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                    Assert.InRange(store.NextIndexJobDue!.Value, BackgroundProviderLoadGate.RecheckDelay, TimeSpan.FromMinutes(5));
                 }
                 var job = await fixture.ReadJobAsync(sourceId);
                 Assert.Equal((0, false), (job.FailureAttempts, job.Quarantined));
@@ -537,7 +539,9 @@ public sealed partial class MemoryStorePostgreSqlTests
                 for (var attempt = 0; attempt < 10; attempt++)
                 {
                     await fixture.PrioritizeJobsAsync(sourceId);
-                    Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                    // The pass ends with it, so the other waiting messages are not claimed one by one.
+                    Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                    Assert.InRange(store.NextIndexJobDue!.Value, BackgroundProviderLoadGate.RecheckDelay, TimeSpan.FromMinutes(5));
                 }
                 Assert.Empty(tracker.Current());
                 Assert.Equal(1, handler.CallCount);
@@ -547,7 +551,7 @@ public sealed partial class MemoryStorePostgreSqlTests
 
                 var unreachable = fixture.Store(new DelegatingStub((_, _) => throw new HttpRequestException("connection refused")), tracker);
                 await fixture.PrioritizeJobsAsync(sourceId);
-                Assert.True(await unreachable.ProcessNextIndexJobAsync(CancellationToken.None));
+                Assert.False(await unreachable.ProcessNextIndexJobAsync(CancellationToken.None));
                 Assert.Single(tracker.Current());
             }
             finally

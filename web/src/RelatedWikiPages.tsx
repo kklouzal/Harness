@@ -1,5 +1,6 @@
 import { useEffect, type Dispatch, type SetStateAction } from 'react'
 import type { MemoryWikiPageSummary } from './appTypes.ts'
+import { catchDroppedFocus } from './focusRestore.ts'
 import { isRecord } from './jsonValues.ts'
 import { WikiTopicTree } from './WikiTopicTree.tsx'
 import { decodeWikiDirectory } from './wikiNavigation.ts'
@@ -45,7 +46,7 @@ export function RelatedWikiPages({ agentId, search, setSearch, listing, selected
   }, [agentId, search.query, waiting, request, setSearch])
   if (listing) return null
   const count = search.pages?.length ?? 0
-  return <section aria-busy={waiting} aria-labelledby="wiki-related-title" className="wiki-related">
+  return <section aria-busy={waiting} aria-labelledby="wiki-related-title" className="wiki-related" onClick={catchDroppedFocus}>
     <div className="wiki-topic-heading"><strong id="wiki-related-title">Related pages</strong>
       <small role="status">{waiting ? 'Looking…' : search.error !== null ? '' : count ? `${count} ${count === 1 ? 'page' : 'pages'}` : 'None found'}</small></div>
     {search.error !== null && <p className="muted" role="alert">Related pages could not be searched. {search.error}{' '}

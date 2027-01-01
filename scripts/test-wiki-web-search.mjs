@@ -192,8 +192,9 @@ try {
   await page.getByRole('button',{name:'Search',exact:true}).click()
   await relatedPages.getByRole('alert').filter({hasText:'Controlled related failure'}).waitFor()
   failRelated=false
-  await relatedPages.getByRole('button',{name:'Try again',exact:true}).click()
+  await relatedPages.getByRole('button',{name:'Try again',exact:true}).press('Enter')
   await relatedPages.getByRole('button',{name:/Cellar/}).waitFor()
+  await page.waitForFunction(()=>document.activeElement?.classList.contains('wiki-related'))
   await page.getByRole('button',{name:'Show all pages',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Database'}).waitFor()
   assert.equal(await relatedPages.count(),0)

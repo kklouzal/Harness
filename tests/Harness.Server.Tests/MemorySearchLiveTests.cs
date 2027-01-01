@@ -73,11 +73,12 @@ public sealed class MemorySearchLiveTests(ITestOutputHelper output)
         await ExecuteAsync(cs, "UPDATE provider_defaults SET default_reranking_provider_id=@reranker WHERE owner_user_id IS NULL", ("reranker", reranker));
         var reranking = (await registry.GetDefaultRerankingAsync(owner, token))!;
         var reranked = await SearchAllAsync();
+        var asked = server.Reranks > 0;
         var details = new List<object>();
         foreach (var (question, index) in questions.Select((question, index) => (question, index)))
             details.Add(await DetailsAsync(question, today[index], reranked[index]));
         await File.WriteAllTextAsync(Path.Combine(directory, "questions.json"), JsonSerializer.Serialize(details, JsonSerializerOptions.Web), token);
-        var report = Report(questions, today, reranked);
+        var report = (asked ? "" : "memory_search did not ask the reranker: both columns are the same list.\n\n") + Report(questions, today, reranked);
         output.WriteLine(report);
         await File.WriteAllTextAsync(Path.Combine(directory, "report.md"), report, token);
 

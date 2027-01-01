@@ -1221,8 +1221,8 @@ internal sealed partial class MemoryStore
         return count;
     }
 
-    // After a ProcessNextIndexJobAsync that found no job: how long until the earliest job in retry backoff becomes
-    // available (null when none waits). Single consumer: MemoryIndexWorker's loop.
+    // After a ProcessNextIndexJobAsync that returned false: how long until the earliest job in retry backoff becomes
+    // available (null when none waits), or until the embedding provider's pause ends. Single consumer: MemoryIndexWorker's loop.
     internal TimeSpan? NextIndexJobDue { get; private set; }
 
     internal async Task<bool> ProcessNextIndexJobAsync(CancellationToken cancellationToken)
@@ -1279,7 +1279,7 @@ internal sealed partial class MemoryStore
             if (EmbeddingPause(provider.ProviderId) is { } paused)
             {
                 await DeferIndexJobAsync(job, paused, workToken);
-                return true;
+                return EndPassUntil(paused);
             }
             using var operation = CancellationTokenSource.CreateLinkedTokenSource(workToken);
             operation.CancelAfter(provider.Provider.RequestTimeout);
@@ -1310,11 +1310,20 @@ internal sealed partial class MemoryStore
             if (await PauseEmbeddingAsync(embeddingProvider, job.OwnerUserId, exception, cancellationToken) is { } paused)
             {
                 await DeferIndexJobAsync(job, paused, cancellationToken);
-                return true;
+                return EndPassUntil(paused);
             }
             await RetryIndexJobAsync(job, MemoryIndexFailurePolicy.Classify(exception), cancellationToken);
             return true;
         }
+    }
+
+    // One provider embeds for every account, so its pause holds for all waiting messages: the pass ends instead of claiming
+    // and putting back each of them for as long as the server is away.
+    private bool EndPassUntil(DateTime paused)
+    {
+        var pause = paused - DateTime.UtcNow;
+        NextIndexJobDue = pause > BackgroundProviderLoadGate.RecheckDelay ? pause : BackgroundProviderLoadGate.RecheckDelay;
+        return false;
     }
 
     // How long the embedding work of a provider that also chats waits after its embedding route failed.

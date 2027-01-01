@@ -169,7 +169,7 @@ export function calibrationInProgress(view: Pick<ActiveMemoryView, 'calibrations
 export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bindingsEnabled' | 'nextCalibrationAt' | 'calibrations' | 'calibrationRequestedAt'>, now: number): string | null {
   if (view.nextCalibrationAt === undefined) return null
   if (view.calibrations[0]?.status === 'running') return 'A calibration is running now. Its result appears below when it finishes.'
-  if (view.calibrationRequestedAt) return 'Calibration requested. It starts as soon as the compaction model is idle, usually within a minute; its result appears below.'
+  if (view.calibrationRequestedAt) return 'Calibration requested. It starts as soon as the compaction model is idle and the embedding and reranking providers are not down, usually within a minute; its result appears below.'
   if (view.nextCalibrationAt === null)
     return 'Calibration runs weekly while active memory is on for this agent, one of its channel bindings or one of its voice devices. It is off everywhere, so none is scheduled.'
   const due = Date.parse(view.nextCalibrationAt)

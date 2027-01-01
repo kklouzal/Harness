@@ -168,6 +168,18 @@ public sealed class RelatedSearchPostgreSqlTests : IAsyncLifetime
     }
 
     [PostgreSqlFact]
+    public async Task ATextThatItsConversationHasNoPlaceForIsShownFromAnother()
+    {
+        _services.Embedding.Failure = new HttpRequestException("down");
+        var elsewhere = await MessageAsync(await ConversationAsync("Elsewhere"), "Cellar fan, attempt 0.", at: "2026-05-04T11:00:00Z");
+        var full = await ConversationAsync("Full");
+        var inFull = new List<Guid>();
+        for (var index = 0; index <= ConversationRelatedMessages.MaximumPerConversation; index++) inFull.Add(await MessageAsync(full, $"Cellar fan, attempt {index}.", at: $"2026-05-04T12:0{index}:00Z"));
+        var related = Messages(await RelatedAsync("cellar fan noise"));
+        Assert.Equal([.. inFull.Skip(1).Reverse(), elsewhere], related);
+    }
+
+    [PostgreSqlFact]
     public async Task RelatedMessagesNeverShowWhatTheSearchWouldNot()
     {
         const string text = "The greenhouse pump has fuse F7.";

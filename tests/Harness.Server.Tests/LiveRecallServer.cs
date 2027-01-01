@@ -35,6 +35,8 @@ internal sealed class LiveRecallServer(string embeddingUrl, string rerankerUrl, 
     /// <summary>How long the server took for the last rerank request, as measured when it was sent.</summary>
     internal double RerankMilliseconds { get; private set; }
     internal int Requests { get; private set; }
+    /// <summary>Rerank requests so far, those answered from the file included.</summary>
+    internal int Reranks { get; private set; }
 
     internal static string? Setting(string name) =>
         Environment.GetEnvironmentVariable("HARNESS_TEST_ACTIVE_MEMORY_" + name) is { } value && !string.IsNullOrWhiteSpace(value) ? value : null;
@@ -70,6 +72,7 @@ internal sealed class LiveRecallServer(string embeddingUrl, string rerankerUrl, 
                 reranked = Keep(new(Key(body), null, scores, milliseconds));
             }
             RerankMilliseconds = reranked.Milliseconds;
+            Reranks++;
             return Json(reranked.Body!);
         }
         string[] texts = input.ValueKind == JsonValueKind.Array ? [.. input.EnumerateArray().Select(item => item.GetString()!)] : [input.GetString()!];
