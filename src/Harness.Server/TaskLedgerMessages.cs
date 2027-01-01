@@ -18,6 +18,8 @@ internal static class TaskLedgerMessages
     internal const int MaximumListCharacters = 16_000;
     internal const int LeastListCharacters = 4_000;
     private const int MinimumListedCharacters = 60;
+    // How many turns may end without a call of the ledger before a list after a summary counts as read.
+    private const int ChancesAfterSummary = 3;
 
     // A part that a rewind took back is not visible; what joined a message before its first request belongs to it.
     private const string SteeringSql = """
@@ -194,9 +196,10 @@ internal static class TaskLedgerMessages
     /// <summary>
     /// What Harness writes at the end of a summary: the user's own messages among those it replaces, so that a request nobody
     /// wrote down can still be found, one line each, also for what they sent while the agent worked. Each says which item it
-    /// became, or that its turn was cut short. Those of earlier summaries are listed again until a turn that the user started
-    /// has ended well with their line in its context, also those for which a list had no room: until then no agent had its
-    /// chance to write them down. The last line says up to which number older messages can be read. Null without any message.
+    /// became, or that its turn was cut short. Those of earlier summaries are listed again until the agent has called
+    /// the ledger in a turn that the user started and that ended well with their line in its context, or has had
+    /// <see cref="ChancesAfterSummary"/> such turns: a model often only answers the next question. So are those for which a list
+    /// had no room. The last line says up to which number older messages can be read. Null without any message.
     /// </summary>
     /// <param name="removed">The messages that the summary replaces and that are not also kept.</param>
     internal static async Task<string?> ListAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation, Guid? run,
@@ -206,23 +209,27 @@ internal static class TaskLedgerMessages
         var (listed, older) = (new List<Guid>(), 0);
         await using (var command = Command($"""
             , seen AS MATERIALIZED (
-                -- The summaries that such a turn ended with. Only those behind the one that stands now: a rewind takes others back.
+                -- The summaries that such turns ended with. Only those behind the one that stands now: a rewind takes others back.
                 WITH RECURSIVE standing AS (
                     SELECT summary.id, summary.parent_compaction_id, summary.completed_at, NULL::timestamptz AS replaced_at
                     FROM scope JOIN conversation_compactions summary ON summary.id=scope.active_compaction_id
                     UNION ALL
                     SELECT earlier.id, earlier.parent_compaction_id, earlier.completed_at, standing.completed_at
                     FROM standing JOIN conversation_compactions earlier ON earlier.id=standing.parent_compaction_id)
-                SELECT summary.cutoff_kind, summary.cutoff_created_at, summary.recent_content ~ '(^|\n)m[0-9]+ (\(|to m|is )' AS lists,
+                SELECT summary.cutoff_kind, summary.cutoff_created_at, summary.recent_content ~ '(^|\n)m[0-9]+ (\(|to m|is )' AS lists, had.turns, had.called,
                     ARRAY(SELECT left(line[1], 9)::integer FROM regexp_matches(summary.recent_content, '\nm([0-9]+) \(', 'g') line) AS numbers
                 FROM scope CROSS JOIN standing JOIN conversation_compactions summary ON summary.id=standing.id AND NOT summary.is_context_reset
-                WHERE EXISTS (SELECT 1 FROM runs run WHERE run.execution_scope_id=scope.id AND run.owner_user_id=@owner_user_id AND run.transcript_hidden_by IS NULL
+                CROSS JOIN LATERAL (SELECT count(*) AS turns, COALESCE(bool_or(EXISTS (SELECT 1 FROM tool_executions call WHERE call.run_id=run.id
+                        AND call.provider_tool_name='{TaskLedgerTool.Name}' AND call.status='succeeded' AND call.completed_at>standing.completed_at)), FALSE) AS called
+                    FROM runs run WHERE run.execution_scope_id=scope.id AND run.owner_user_id=@owner_user_id AND run.transcript_hidden_by IS NULL
                     AND run.visible_through_sequence IS NULL AND run.status='succeeded' AND NOT {CutShortSql("run")} AND NOT {RunResponse.WakeSql("run")}
                     AND run.completed_at>standing.completed_at AND (standing.replaced_at IS NULL OR run.completed_at<standing.replaced_at)
-                    AND (run.id=summary.trigger_run_id OR run.started_at>standing.completed_at)))
+                    AND (run.id=summary.trigger_run_id OR run.started_at>standing.completed_at)) had
+                WHERE had.turns>0)
             -- A summary without a list, from before the ledger or no longer stored whole, stands for all that it replaced.
             SELECT turn.id, turn.number, turn.id=ANY(@removed)
-                OR NOT EXISTS (SELECT 1 FROM seen WHERE {SummarizedSql("seen")} AND (NOT seen.lists OR turn.number=ANY(seen.numbers)))
+                OR COALESCE((SELECT sum(CASE WHEN seen.called OR NOT seen.lists THEN {ChancesAfterSummary} ELSE seen.turns END) FROM seen
+                    WHERE {SummarizedSql("seen")} AND (NOT seen.lists OR turn.number=ANY(seen.numbers))), 0)<{ChancesAfterSummary}
             FROM turn JOIN messages m ON m.id=turn.id WHERE turn.summarized OR turn.id=ANY(@removed) ORDER BY turn.number;
             """, connection, transaction, owner, conversation, run))
         {

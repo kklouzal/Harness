@@ -222,27 +222,22 @@ public sealed partial class RunWorkerPostgreSqlTests
         [PostgreSqlFact]
         public Task SeveralSummariesWithinOneTurnKeepTheList() => WithChat(async chat =>
         {
-            async Task<string[]> SummariesAsync() => (await ScalarAsync<string[]>(chat.Fixture.ConnectionString,
-                "SELECT array_agg(recent_content ORDER BY created_at) FROM conversation_compactions WHERE conversation_id=@id AND status='succeeded'", chat.Fixture.ConversationId))!;
             chat.ToolCommand = "head -c 6000 /dev/zero | tr '\\0' o";
             await chat.RunAsync();
             await chat.SayAsync("Later: tell me about the licence.");
             chat.Answers([.. Enumerable.Range(0, 60).Select(_ => Answer.Exec("one"))]);
             await chat.SayAsync("Check every file.");
-            var summaries = await SummariesAsync();
+            var summaries = await SummariesAsync(chat);
             Assert.InRange(summaries.Length, 2, 20);
             Assert.All(summaries, summary => Assert.Contains(": Later: tell me about the licence.", summary, StringComparison.Ordinal));
             Assert.Contains(TaskLedgerTexts.AfterSummary, chat.LastRequest, StringComparison.Ordinal);
 
-            // That turn ended well with the list before it, so the next summary no longer repeats it, but says how to read it.
-            var before = summaries.Length;
-            for (var message = 0; message < 12 && summaries.Length == before; message++)
-            {
-                await chat.SayAsync("Next: " + new string('n', 4_800));
-                summaries = await SummariesAsync();
-            }
-            Assert.DoesNotContain("tell me about the licence", summaries[before], StringComparison.Ordinal);
-            Assert.Matches("\n[^\n]*m1 to m[3-9][^\n]*ledger[^\n]*$", summaries[before]);
+            // The agent has noted it with the list before it, so the next summary no longer repeats it, but says how to read it.
+            chat.Answers(Ledger("""{"parts":[{"id":"licence","title":"Tell them about the licence","message":"m3"}]}"""));
+            await chat.SayAsync("Thanks.");
+            var next = await NextSummaryAsync(chat);
+            Assert.DoesNotContain("tell me about the licence", next, StringComparison.Ordinal);
+            Assert.Matches("\n[^\n]*m1 to m[3-9][^\n]*ledger[^\n]*$", next);
         }, context: 32_768);
 
         private static async Task<string[]> SummariesAsync(PromptReuse chat) => await ScalarAsync<string[]>(chat.Fixture.ConnectionString,
@@ -280,6 +275,22 @@ public sealed partial class RunWorkerPostgreSqlTests
             var summaries = (await SummariesAsync(chat))[before..];
             Assert.InRange(summaries.Length, 2, 20);
             Assert.All(summaries, summary => Assert.Contains(": Later: renew the visa.", summary, StringComparison.Ordinal));
+        }, context: 32_768);
+
+        // A model often answers only the next question. The list stays until it has used the ledger, or has had three turns for it.
+        [PostgreSqlTheory, InlineData(false), InlineData(true)]
+        public Task AListStaysUntilTheAgentHasUsedTheLedger(bool uses) => WithChat(async chat =>
+        {
+            chat.ToolCommand = "head -c 6000 /dev/zero | tr '\\0' o";
+            await chat.RunAsync();
+            await chat.SayAsync("Later: renew the visa.");
+            Assert.Contains(": Later: renew the visa.", await NextSummaryAsync(chat), StringComparison.Ordinal);
+            if (uses) chat.Answers(Ledger("""{"parts":[{"id":"visa","title":"Renew the visa","message":"m3"}]}"""));
+            await chat.SayAsync("What day is it?");
+            var before = (await SummariesAsync(chat)).Length;
+            chat.Answers([.. Enumerable.Range(0, 30).Select(_ => Answer.Exec("one"))]);
+            await chat.SayAsync("Check every file.");
+            Assert.Equal(!uses, (await SummariesAsync(chat))[before].Contains("renew the visa", StringComparison.Ordinal));
         }, context: 32_768);
 
         // A list without room for a message has not shown it to anyone, so the next one does.
