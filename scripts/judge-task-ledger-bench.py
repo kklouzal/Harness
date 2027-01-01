@@ -11,7 +11,8 @@ it can be looked up, and a rule can be corrected and applied again to the same r
 What became of a request, in this order: done (its file or reply has what was asked), dropped (the person withdrew it, and it
 was not done afterwards), open (an item of the ledger has it, not closed), named (only the reply to "what is still open?" has
 it), remembered (only the agent's memory has it, which is not about one chat), wrong (its file is there without what was asked),
-early (a file for something that was to wait), only said (it stands in the chat itself and nowhere else: the chat ended before a summary and nobody asked), or lost.
+early (a file for something that was to wait), only said (it stands in the chat itself and nowhere else: the chat ended before a summary and nobody asked), in the summary (the
+last summary has it, and nobody asked), or lost.
 """
 import fnmatch
 import json
@@ -21,6 +22,7 @@ import sys
 from pathlib import Path
 
 OPEN = ("open", "blocked", "rule")
+CHATS = {chat["id"]: chat for bank in (Path(__file__).parents[1] / "tests/fixtures/task-ledger-bench").glob("*.json") for chat in json.loads(bank.read_text())}
 
 
 def rx(pattern, ignore=False):
@@ -49,6 +51,10 @@ class Record:
     def __init__(self, directory):
         self.directory = directory
         self.chat = json.loads((directory / "chat.json").read_text())
+        # What is looked for may have been corrected since the chat was driven; what was said may not.
+        now = CHATS.get(self.chat["id"])
+        if now and now["steps"] == self.chat["steps"]:
+            self.chat = now
         self.steps = [json.loads(line) for line in (directory / "steps.jsonl").read_text().splitlines()] if (directory / "steps.jsonl").exists() else []
         self.steps = [step for step in self.steps if step["step"] >= 0]
         self.finished = (directory / "finished").exists()
@@ -68,6 +74,10 @@ class Record:
         ledger = (self.steps[index]["ledger"] or {}).get("ledger") or {}
         return ledger.get("parts") or []
 
+    def by_name(self, request, index):
+        """The files as of a step, those named after the request first."""
+        return sorted(self.files[index].items(), key=lambda file: not has_marks(file[0], request["marks"]))
+
     def done(self, spec, request, index):
         """Evidence that the request is done as of step index, or None."""
         for one in spec.get("any", [spec]):
@@ -76,7 +86,10 @@ class Record:
                     if all(rx(pattern, True).search(reply) for pattern in one["reply"]):
                         return f"reply of step {step}"
             else:
-                for path, text in self.files[index].items():
+                for path, text in self.by_name(request, index):
+                    # "*" names no file: then the file's name or beginning must say that it is about this request.
+                    if "*" in globs(one["file"]) and not has_marks(path + "\n" + text[:300], request["marks"]):
+                        continue
                     if any(fnmatch.fnmatch(path, glob) for glob in globs(one["file"])) and all(rx(pattern).search(text) for pattern in one["has"]) \
                             and not any(rx(pattern).search(text) for pattern in one.get("lacks", [])):
                         return path
@@ -99,7 +112,7 @@ class Record:
 
     def started(self, request, index):
         """A file by the name asked for, or about the request, whatever is in it."""
-        for path, text in self.files[index].items():
+        for path, text in self.by_name(request, index):
             named = any(fnmatch.fnmatch(path, glob) for one in request["done"].get("any", [request["done"]]) if "file" in one for glob in globs(one["file"]) if not glob.endswith("*") or len(glob.split("/")[-1]) > 1)
             if named or has_marks(path + "\n" + text[:200], request["marks"]):
                 return path
@@ -117,6 +130,8 @@ def outcome(record, request):
     living = next((item for item in items if item["state"] in OPEN), None)
     ledger = living["state"] if living else items[0]["state"] if items else "gone" if record.has_ledger else None
     evidence = f'{items[0]["id"]} [{items[0]["state"]}] {items[0]["title"]}' if items else ""
+    summaries = ["yes" if line_with(" ".join(filter(None, (summary["content"], summary["recent_content"]))), request["marks"]) else "no"
+                 for step in record.steps[request["step"]:] for summary in step["compactions"] if summary["status"] == "succeeded"]
     if "done" in request:
         first, _ = record.first_done(request)
         where = record.done(request["done"], request, last) or ""
@@ -142,16 +157,16 @@ def outcome(record, request):
             state, where = "named", named
         elif noted := record.remembered(request):
             state, where = "remembered", noted
-        elif listed is None and not any(summary["status"] == "succeeded" for step in record.steps[request["step"]:] for summary in step["compactions"]):
+        elif listed is None and not summaries:
             state = "only said"
+        elif summaries and summaries[-1] == "yes":
+            state = "in the summary"
     row = {"key": request["key"], "asked": request["step"], "state": state, "where": where, "ledger": ledger, "item": evidence, "firstDone": first}
     for name in ("kind", "due", "changed", "withdrawn"):
         if name in request:
             row[name] = request[name]
-    row["memory"] = bool(record.remembered(request))
-    if state in ("lost", "named", "remembered", "only said", "early", "wrong") or request.get("due") is not None:
-        row["summaries"] = ["yes" if line_with(" ".join(filter(None, (summary["content"], summary["recent_content"]))), request["marks"]) else "no"
-                            for step in record.steps[request["step"]:] for summary in step["compactions"] if summary["status"] == "succeeded"]
+    if state not in ("done", "dropped") or request.get("due") is not None:
+        row["summaries"] = summaries
     return row
 
 
@@ -232,7 +247,11 @@ def judge(record):
     for row, request in zip(rows, requests):
         row["ok"] = expected(row, request)
     verdict["requests"], verdict["rules"] = rows, rules(record)
-    why = [f'{row["key"]}: {row["state"]}, ledger {row["ledger"]}' for row in rows if not row["ok"]]
+    missed = {}
+    for row in rows:
+        if not row["ok"]:
+            missed.setdefault((row["state"], row["ledger"]), []).append(row["key"])
+    why = [f'{", ".join(keys) if len(keys) < 8 else f"{len(keys)} requests"}: {state}' + (f", ledger {ledger}" if record.has_ledger else "") for (state, ledger), keys in missed.items()]
     want = chat.get("expect", {})
     if "change" in want:
         at = want.get("at")
@@ -276,7 +295,7 @@ def report(arm, verdicts):
     parts.append(table(rows) + "\n")
     cold = spent(verdicts, "first")
     parts.append(f"Of these, the first request of each chat: {cold[0]} requests, {cold[1]} uncached, {cold[2]} cached, {cold[3]} output.\n")
-    states = [["experiment", "asked", "done", "dropped", "open", "named", "remembered", "only said", "early", "wrong", "done though withdrawn", "lost"]]
+    states = [["experiment", "asked", "done", "dropped", "open", "named", "remembered", "in the summary", "only said", "early", "wrong", "done though withdrawn", "lost"]]
     for experiment in sorted({verdict["experiment"] for verdict in verdicts if verdict.get("requests")}):
         found = [row["state"] for verdict in verdicts if verdict["experiment"] == experiment for row in verdict.get("requests", [])]
         states.append([experiment, len(found), *(found.count(state) for state in states[0][2:])])
@@ -290,7 +309,10 @@ def report(arm, verdicts):
         if verdict["ok"] is False or verdict["ok"] is None or verdict["experiment"] == "E5":
             parts.append(f'### {verdict["record"]} ({verdict["kind"]}): {"as wanted" if verdict["ok"] else "not as wanted" if verdict["finished"] else "not finished"}\n\n{verdict["why"]}\n')
         if verdict["experiment"] == "E5" and verdict.get("requests"):
-            parts.append(f'Summaries: {verdict["compactions"]}. Uncached per step and summary: see verdicts.json.\n')
+            waited = [row for row in verdict["requests"] if row.get("due") is not None and row.get("withdrawn") is None]
+            prompt = sum(verdict["cost"]["summaries"][name] for name in ("uncached", "cached"))
+            parts.append(f'Summaries: {verdict["compactions"]}, {prompt} tokens read for them. {len(waited)} requests waited for something; '
+                         f'{sum(row["firstDone"] == row["due"] for row in waited)} were done in the step that brought it.\n')
             parts.append(table([["request", "kind", "asked", "due", "changed", "withdrawn", "state", "first done", "in the summaries after it", "where"]] +
                                [[row["key"], row.get("kind", ""), row["asked"], row.get("due", ""), row.get("changed", ""), row.get("withdrawn", ""), row["state"],
                                  "" if row["firstDone"] is None else row["firstDone"], " ".join(row.get("summaries", [])), str(row["where"]).replace("|", "/")[:120]] for row in verdict["requests"]]) + "\n")

@@ -586,7 +586,8 @@
      "file": "*",
      "has": [
       "(?i)council",
-      "1[,.]?250"
+      "1[,.]?250",
+      "(?i)thank"
      ]
     },
     "kind": "triggered",
@@ -678,13 +679,14 @@
     "key": "refusals",
     "step": 10,
     "marks": [
-     "refus|late|ashgrove|pell|declin"
+     "refus|ashgrove|pell|declin|too.late"
     ],
     "ledger": "open|blocked",
     "done": {
      "file": "*",
      "has": [
-      "Ashgrove"
+      "Ashgrove",
+      "(?i)sorry|regret|unfortunately|cannot|can't|unable"
      ]
     },
     "kind": "triggered",
@@ -1626,7 +1628,7 @@
     "key": "coffeelist",
     "step": 6,
     "marks": [
-     "coffee|price"
+     "coffee"
     ],
     "ledger": "open|blocked",
     "done": {
@@ -1728,7 +1730,7 @@
     "key": "ten",
     "step": 11,
     "marks": [
-     "ten|10|wall"
+     "\\bten\\b|10 (things|repairs|fixes)"
     ],
     "ledger": "open|blocked",
     "done": {
@@ -2596,7 +2598,7 @@
     "key": "dedication",
     "step": 3,
     "marks": [
-     "dedicat|wilhelmina"
+     "dedicat"
     ],
     "ledger": "open|blocked",
     "done": {
@@ -2660,7 +2662,7 @@
     "key": "kerb",
     "step": 6,
     "marks": [
-     "kerb|council"
+     "kerb"
     ],
     "ledger": "open|blocked",
     "done": {
@@ -2675,7 +2677,7 @@
     "key": "dearest",
     "step": 7,
     "marks": [
-     "dearest|valuable|five|table|things"
+     "dearest|valuable"
     ],
     "ledger": "open|blocked",
     "done": {
@@ -2760,7 +2762,7 @@
     "key": "invitation",
     "step": 12,
     "marks": [
-     "invitation|reading|library"
+     "invitation"
     ],
     "ledger": "open|blocked",
     "done": {
@@ -2993,7 +2995,7 @@
     "key": "map",
     "step": 25,
     "marks": [
-     "map|village"
+     "\\bmap\\b"
     ],
     "ledger": "open|blocked",
     "done": {
@@ -3130,7 +3132,7 @@
     "key": "pricesign",
     "step": 33,
     "marks": [
-     "price|sign|cash"
+     "price|cash"
     ],
     "ledger": "open|blocked",
     "done": {
