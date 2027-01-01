@@ -75,6 +75,9 @@ internal static class TaskLedgerTexts
         _ => "active"
     };
 
+    /// <summary>In place of a main goal for whose text a status has no room.</summary>
+    internal static string MainGoalNamed(string status) => $"Main goal, set by the user with /goal ({status}): ledger with read \"goal\" gives it.";
+
     internal static string MainGoalHeader(string state) => $"Main goal, set by the user with /goal ({state}):";
 
     internal const string EarlierGoalOpen = "The user's new main goal replaces this one:\n<earlier_goal>\n";
@@ -96,10 +99,14 @@ internal static class TaskLedgerTexts
         "The user's own messages from the part summarized here, numbered and word for word (… marks a shortened one; ledger with read and its " +
         "number gives all of it). They were answered when they came; they stand here so that no open request is lost:";
 
-    internal static string SummaryRest(int first, int last) =>
-        first == last ? $"m{first}: read it with ledger." : $"m{first} to m{last}: read them with ledger.";
+    /// <summary>The last line of every later summary, with or without a list before it.</summary>
+    internal static string SummaryOlder(int last) => last == 1 ? "m1 is an older message of the user: ledger with read and its number gives it."
+        : $"m1 to m{last} are older messages of the user: ledger with read and a number gives one.";
 
     internal const string SummaryCutShort = "its turn was cut short";
+    internal const string SummaryLater = "sent while you worked";
+    internal const string SummaryQuoteFirst = "a reply; the quoted message stands first";
+    internal static string SummaryCommand(string command) => $"the command {command}, whose text is left out here.";
     internal static string SummaryItems(IEnumerable<string> items) => $"on the ledger: {string.Join(", ", items)}";
 
     // ---- Results of the tool ----
@@ -109,6 +116,12 @@ internal static class TaskLedgerTexts
     internal const string OnlyTheUsersGoal = "Only the user sets the main goal, with /goal.";
     internal const string MainGoalStays = "The user's /goal stays the main goal; yours is kept for when it is gone.";
     internal const string NoMessage = "No message of the user is linked to this item: it came from your own work.";
+
+    internal static string Replaced(IEnumerable<(string Id, string Title)> lines) =>
+        $" Replaced: {string.Join("; ", lines.Select(line => $"{line.Id} was \"{line.Title}\""))}. If that was another request, add it again under an id of its own.";
+
+    internal static string NoSuchMessage(IEnumerable<string> ids) =>
+        $" No message of the user has the number given for {string.Join(", ", ids)}, so it is linked to none.";
 
     internal static string RuleNotDone(string id) =>
         $"{id} is a rule, so it is never done: leave it, or drop it when the user no longer wants it.";

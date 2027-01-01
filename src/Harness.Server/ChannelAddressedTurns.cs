@@ -245,10 +245,8 @@ internal static class ChannelAddressedTurns
             if (await message.ExecuteScalarAsync(cancellationToken) is not string stored) return;
             content = stored;
         }
-        if (!content.StartsWith(Header, StringComparison.Ordinal)) return;
-        var end = content.IndexOf(Footer + "\n\n", StringComparison.Ordinal);
-        if (end < 0) return;
-        var reformed = Compose(await ReadAsync(connection, transaction, carrier, cancellationToken), content[(end + Footer.Length + 2)..]);
+        if (LeadLength(content) is not (> 0 and var lead)) return;
+        var reformed = Compose(await ReadAsync(connection, transaction, carrier, cancellationToken), content[lead..]);
         await using var update = new NpgsqlCommand("UPDATE messages SET content=@content WHERE run_id=@run AND role='user'", connection, transaction);
         update.Parameters.AddWithValue("content", reformed);
         update.Parameters.AddWithValue("run", runId);
@@ -421,12 +419,15 @@ internal static class ChannelAddressedTurns
     internal static string? ContextLead(string message, string addressed)
     {
         if (message.StartsWith(addressed, StringComparison.Ordinal)) return "";
-        if (!message.StartsWith(Header, StringComparison.Ordinal)) return null;
-        var end = message.IndexOf(Footer + "\n\n", StringComparison.Ordinal);
-        if (end < 0) return null;
-        end += Footer.Length + 2;
-        return string.CompareOrdinal(message, end, addressed, 0, addressed.Length) == 0 ? message[..end] : null;
+        return LeadLength(message) is > 0 and var lead && string.CompareOrdinal(message, lead, addressed, 0, addressed.Length) == 0 ? message[..lead] : null;
     }
+
+    /// <summary>A turn's user message without the context block: what its author wrote.</summary>
+    internal static string Addressed(string message) => message[LeadLength(message)..];
+
+    // The context block through its closing line; 0 without one.
+    private static int LeadLength(string message) => message.StartsWith(Header, StringComparison.Ordinal)
+        && message.IndexOf(Footer + "\n\n", StringComparison.Ordinal) is >= 0 and var end ? end + Footer.Length + 2 : 0;
 
     // Only Harness writes the block's two bracket lines: the same words typed in a message lose their bracket.
     private static string Guard(string content) => content

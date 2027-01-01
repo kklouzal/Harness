@@ -467,5 +467,11 @@ internal static class CommandTurnText
     // The first line of every command-produced turn names the command and its source,
     // so the transcript and the model can tell a command's prompt from typed text.
     internal static string Compose(string name, string source, string body) =>
-        $"[Harness command /{name} · {source}]\n{body}";
+        $"{Opening}{name} · {source}]\n{body}";
+
+    private const string Opening = "[Harness command /";
+
+    /// <summary>The command that a turn's text came from, as "/name"; null for typed text.</summary>
+    internal static string? Command(string text) => text.StartsWith(Opening, StringComparison.Ordinal) && text.IndexOf(" · ", StringComparison.Ordinal) is > 0 and var end
+        ? text[(Opening.Length - 1)..end] : null;
 }

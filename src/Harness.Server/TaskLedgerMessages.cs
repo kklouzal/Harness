@@ -13,6 +13,8 @@ internal static class TaskLedgerMessages
 {
     internal const int MaximumReadCharacters = 32_000;
     private const int ReadTailCharacters = 8_000;
+    private const int QuoteCharacters = 160;
+    private const int FileNamesCharacters = 200;
     internal const int MaximumListedCharacters = 600;
     internal const int MaximumListCharacters = 16_000;
     private const int MinimumListedCharacters = 60;
@@ -23,6 +25,15 @@ internal static class TaskLedgerMessages
             AND NOT COALESCE(part.after_sequence>0 AND part.after_sequence>=run.visible_through_sequence, FALSE)
         """;
 
+    // Whether a summary, by its row's alias, stands in place of the messages row m.
+    private static string SummarizedSql(string summary) => $"""
+        COALESCE(m.created_at<{summary}.cutoff_created_at
+            OR m.created_at={summary}.cutoff_created_at AND {summary}.cutoff_kind<>'{ConversationCompactionProjection.ProviderTurnKind}', FALSE)
+        """;
+
+    /// <summary>Whether a run ended before its agent had answered: it failed, was stopped or came to its step limit.</summary>
+    internal static string CutShortSql(string run) => $"COALESCE({run}.status IN ('failed','cancelled') OR {run}.stop_reason IS NOT NULL, FALSE)";
+
     // turn: one row per message, with its number. Requires @scope_run, @conversation_id and @owner_user_id.
     private static readonly string TurnsSql = $"""
         WITH scope AS MATERIALIZED (
@@ -32,9 +43,7 @@ internal static class TaskLedgerMessages
         ), turn AS MATERIALIZED (
             SELECT m.id, COALESCE(m.copied_from_id, m.id) AS root, m.run_id, m.created_at, NOT {RunResponse.WakeSql("run")} AS opens,
                 row_number() OVER (ORDER BY m.created_at, m.id)::integer AS number,
-                COALESCE(m.created_at<scope.cutoff_created_at
-                    OR m.created_at=scope.cutoff_created_at AND scope.cutoff_kind<>'{ConversationCompactionProjection.ProviderTurnKind}', FALSE) AS summarized,
-                COALESCE(run.status IN ('failed','cancelled'), FALSE) AS cut_short
+                {SummarizedSql("scope")} AS summarized, {CutShortSql("run")} AS cut_short
             FROM scope JOIN messages m ON m.execution_scope_id=scope.id LEFT JOIN runs run ON run.id=m.run_id
             WHERE m.conversation_id=@conversation_id AND m.owner_user_id=@owner_user_id AND m.role='user' AND COALESCE(m.run_sequence, 0)=0
               AND {TranscriptVisibility.MessageSql("m")} AND (scope.context_reset_at IS NULL OR m.created_at>scope.context_reset_at)
@@ -104,38 +113,50 @@ internal static class TaskLedgerMessages
         return visible;
     }
 
-    private sealed record Words(Guid Root, int Number, DateTime CreatedAt, bool CutShort, string Text, bool Shortened, string[] Files)
+    // Said: what the person wrote, in the order sent: the message, then what they added while the agent worked on it.
+    private sealed record Words(Guid Root, int Number, DateTime CreatedAt, bool CutShort, IReadOnlyList<Said> Said, string[] Files)
     {
         internal string Name => $"m{Number.ToString(CultureInfo.InvariantCulture)}";
         internal string Time => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(CreatedAt, DateTimeKind.Utc), InstanceTimeZone.Current.Zone)
             .ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
     }
 
-    // The user's words alone: the message without what Harness added to it, then what they sent while the agent worked on it.
+    // Quoted: what the channel message that this one replies to said, as far as Harness still has it.
+    private sealed record Said(string Text, bool Later, string? Quoted);
+
+    // What a channel's message that joined a turn has as its receipt: its event's id (RunSteeringStore).
+    private const string ChannelReceipt = "^channel:[0-9a-f]{32}:";
+
+    // The message without what Harness added to it, then what they sent while the agent worked on it.
     private static async Task<List<Words>> WordsAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation,
-        Guid? run, string column, Array values, int maximum, CancellationToken token)
+        Guid? run, string column, Array values, CancellationToken token)
     {
         await using var command = Command($"""
             SELECT turn.root, turn.number, turn.created_at, turn.cut_short,
-                CASE WHEN turn.opens THEN left({DeliveredMessages.OpeningContentSql("m")}, @maximum + 1) END,
-                ARRAY(SELECT left(substring(m.content FROM part.start_offset + 1 FOR part.end_offset - part.start_offset), @maximum + 1)
-                    FROM {SteeringSql} ORDER BY part.start_offset),
+                CASE WHEN turn.opens THEN {DeliveredMessages.OpeningContentSql("m")} END,
+                -- A branch's run has no event; that of the first original has.
+                (SELECT event.native_reply_content FROM messages original JOIN runs first ON first.id=original.run_id
+                    JOIN channel_inbound_events event ON event.id=first.channel_origin_event_id WHERE original.id=turn.root AND turn.opens),
+                added.texts, added.quotes,
                 ARRAY(SELECT file.original_file_name FROM message_attachments file WHERE file.message_id=m.id ORDER BY file.ordinal)
             FROM turn JOIN messages m ON m.id=turn.id LEFT JOIN runs run ON run.id=m.run_id
+            CROSS JOIN LATERAL (
+                SELECT COALESCE(array_agg(substring(m.content FROM part.start_offset + 1 FOR part.end_offset - part.start_offset) ORDER BY part.start_offset), ARRAY[]::text[]) AS texts,
+                    COALESCE(array_agg(COALESCE((SELECT event.native_reply_content FROM channel_inbound_events event
+                        WHERE event.id=CASE WHEN part.receipt ~ '{ChannelReceipt}' THEN split_part(part.receipt,':',2)::uuid END), '') ORDER BY part.start_offset), ARRAY[]::text[]) AS quotes
+                FROM {SteeringSql}) added
             WHERE turn.{column}=ANY(@values) ORDER BY turn.number;
             """, connection, transaction, owner, conversation, run);
         command.Parameters.AddWithValue("values", values);
-        command.Parameters.AddWithValue("maximum", maximum);
         var words = new List<Words>();
         await using var reader = await command.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token))
         {
-            string[] texts = [.. reader.IsDBNull(4) ? [] : new[] { reader.GetString(4) }, .. reader.GetFieldValue<string[]>(5)];
-            var shortened = texts.Any(text => text.Length > maximum);
-            if (!reader.IsDBNull(4)) texts[0] = ConversationGoals.Typed(texts[0]);
-            words.Add(new(reader.GetGuid(0), reader.GetInt32(1), reader.GetDateTime(2), reader.GetBoolean(3), string.Join("\n\n",
-                texts.Select((text, index) => index == 0 && !reader.IsDBNull(4) ? text : DeliveredMessages.Text("user_steering", text))), shortened,
-                reader.GetFieldValue<string[]>(6)));
+            var said = new List<Said>();
+            if (!reader.IsDBNull(4)) said.Add(new(ConversationGoals.Typed(reader.GetString(4)), false, reader.IsDBNull(5) ? null : reader.GetString(5)));
+            said.AddRange(reader.GetFieldValue<string[]>(6).Zip(reader.GetFieldValue<string[]>(7),
+                (text, quoted) => new Said(DeliveredMessages.Text("user_steering", text), true, quoted.Length == 0 ? null : quoted)));
+            words.Add(new(reader.GetGuid(0), reader.GetInt32(1), reader.GetDateTime(2), reader.GetBoolean(3), said, reader.GetFieldValue<string[]>(8)));
         }
         return words;
     }
@@ -144,55 +165,105 @@ internal static class TaskLedgerMessages
     internal static async Task<string?> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation,
         Guid run, int? number, IReadOnlyList<Guid>? roots, CancellationToken token)
     {
-        // A message holds far less than an item's eight may; the whole is cut below.
-        const int All = 1_000_000;
         var found = number is { } wanted
-            ? await WordsAsync(connection, transaction, owner, conversation, run, "number", new[] { wanted }, All, token)
-            : await WordsAsync(connection, transaction, owner, conversation, run, "root", (roots ?? []).ToArray(), All, token);
-        if (found.Count == 0) return null;
-        var text = string.Join("\n\n", found.Select(words => $"{words.Name} ({words.Time}):\n{words.Text}" +
-            (words.Files.Length == 0 ? "" : $"\nAttached files: {string.Join(", ", words.Files)}")));
-        if (text.Length <= MaximumReadCharacters) return text;
-        const string Mark = "\n\n… (the middle is left out) …\n\n";
-        var tail = text.Length - ReadTailCharacters;
-        if (char.IsLowSurrogate(text[tail])) tail++;
-        return TextBounds.Truncate(text, MaximumReadCharacters - ReadTailCharacters - Mark.Length) + Mark + text[tail..];
+            ? await WordsAsync(connection, transaction, owner, conversation, run, "number", new[] { wanted }, token)
+            : await WordsAsync(connection, transaction, owner, conversation, run, "root", (roots ?? []).ToArray(), token);
+        return found.Count == 0 ? null : Shortened(string.Join("\n\n", found.Select(words => $"{words.Name} ({words.Time}):\n{string.Join("\n\n", words.Said.Select(said => said.Text))}" +
+            (words.Files.Length == 0 ? "" : $"\nAttached files: {string.Join(", ", words.Files)}"))), MaximumReadCharacters, ReadTailCharacters, "\n\n… (the middle is left out) …\n\n");
     }
+
+    // A text within the characters: its start and its end, with a mark in the place of the middle.
+    private static string Shortened(string text, int maximum, int tail, string mark)
+    {
+        if (text.Length <= maximum) return text;
+        var end = text.Length - tail;
+        if (char.IsLowSurrogate(text[end])) end++;
+        return TextBounds.Truncate(text, maximum - tail - mark.Length) + mark + text[end..];
+    }
+
+    // One line; what is asked for often stands at the end, which gets the larger part.
+    private static string Short(string text, int maximum) => Shortened(TaskLedgerTexts.OneLine(text), maximum, maximum * 2 / 3, " … ");
 
     /// <summary>
     /// What Harness writes at the end of a summary: the user's own messages among those it replaces, so that a request nobody
-    /// wrote down can still be found. Each says which item it became, or that its turn was cut short. When they are many, all
-    /// are cut shorter evenly, and after that the oldest are only named. Null without such messages.
+    /// wrote down can still be found, one line each, also for what they sent while the agent worked. Each says which item it
+    /// became, or that its turn was cut short. Those of earlier summaries are listed again until a turn that the user started
+    /// has ended well with them in its context: until then no agent had its chance to write them down. The last line says
+    /// which older messages can still be read by their numbers. Null without any message.
     /// </summary>
     /// <param name="removed">The messages that the summary replaces and that are not also kept.</param>
     internal static async Task<string?> ListAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation, Guid? run,
         IReadOnlyCollection<Guid> removed, int maximum, CancellationToken token)
     {
-        if (TaskLedgerTrial.List == "off" || removed.Count == 0) return null;
-        // Blanks are folded below, so a text may be longer here than it is listed.
-        var words = await WordsAsync(connection, transaction, owner, conversation, run, "id", removed.ToArray(), MaximumListedCharacters * 4, token);
-        if (words.Count == 0) return null;
-        var ledger = (await TaskLedgerStore.ReadAsync(connection, transaction, conversation, token))?.Ledger;
-        return List([.. words.Select(message => (message.Number, Heading(message, ledger), Line(message), message.Shortened))], Math.Min(maximum, MaximumListCharacters));
-
-        static string Line(Words message) => TaskLedgerTexts.OneLine(message.Text +
-            (message.Files.Length == 0 ? "" : $" (attached: {string.Join(", ", message.Files)})"));
+        if (TaskLedgerTrial.List == "off") return null;
+        var (listed, last) = (new List<Guid>(), 0);
+        await using (var command = Command($"""
+            , seen AS (
+                -- The latest summary that such a turn had before it.
+                SELECT summary.cutoff_kind, summary.cutoff_created_at FROM scope JOIN conversation_compactions summary ON summary.conversation_id=@conversation_id
+                    AND summary.owner_user_id=@owner_user_id AND summary.status='succeeded' AND NOT summary.is_context_reset
+                WHERE EXISTS (SELECT 1 FROM runs run WHERE run.execution_scope_id=scope.id AND run.owner_user_id=@owner_user_id AND run.transcript_hidden_by IS NULL
+                    AND run.status='succeeded' AND run.completed_at>summary.completed_at AND NOT {CutShortSql("run")} AND NOT {RunResponse.WakeSql("run")}
+                    AND (run.id=summary.trigger_run_id OR run.started_at>summary.completed_at))
+                ORDER BY summary.cutoff_created_at DESC, summary.completed_at DESC LIMIT 1)
+            SELECT turn.id, turn.number, turn.id=ANY(@removed) OR NOT COALESCE((SELECT {SummarizedSql("seen")} FROM seen), FALSE)
+            FROM turn JOIN messages m ON m.id=turn.id WHERE turn.summarized OR turn.id=ANY(@removed) ORDER BY turn.number;
+            """, connection, transaction, owner, conversation, run))
+        {
+            command.Parameters.AddWithValue("removed", removed.ToArray());
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+            {
+                if (reader.GetBoolean(2)) listed.Add(reader.GetGuid(0));
+                last = reader.GetInt32(1);
+            }
+        }
+        var words = listed.Count == 0 ? [] : await WordsAsync(connection, transaction, owner, conversation, run, "id", listed.ToArray(), token);
+        var ledger = words.Count == 0 ? null : (await TaskLedgerStore.ReadAsync(connection, transaction, conversation, token))?.Ledger;
+        return List([.. words.SelectMany(message => message.Said.Select((said, index) => Line(message, said, index == 0, ledger)))],
+            words.Count == 0 ? last : words[0].Number - 1, Math.Min(maximum, MaximumListCharacters));
     }
 
-    private static string Heading(Words message, TaskLedger? ledger)
+    /// <summary>A line of the list: who the message is, and the person's own words.</summary>
+    internal sealed record Listed(int Number, string Heading, string Text);
+
+    private static Listed Line(Words message, Said said, bool first, TaskLedger? ledger)
     {
-        string[] items = [.. ledger?.Parts.Where(part => part.Messages?.Contains(message.Root) == true).Select(part => $"{part.Id}, {part.State}") ?? []];
-        string[] known = [message.Time, .. items.Length == 0 ? [] : new[] { TaskLedgerTexts.SummaryItems(items.Length <= 6 ? items : [.. items[..6], $"{items.Length - 6} more"]) },
-            .. message.CutShort ? [TaskLedgerTexts.SummaryCutShort] : Array.Empty<string>()];
-        return $"{message.Name} ({string.Join("; ", known)}): ";
+        var (note, text) = Own(said);
+        string[] items = first ? [.. ledger?.Parts.Where(part => part.Messages?.Contains(message.Root) == true).Select(part => $"{part.Id}, {part.State}") ?? []] : [];
+        string?[] known =
+        [
+            first ? message.Time : null, note,
+            first && message.Files.Length > 0 ? "attached: " + TextBounds.Ellipsize(TaskLedgerTexts.OneLine(string.Join(", ", message.Files)), FileNamesCharacters) : null,
+            items.Length == 0 ? null : TaskLedgerTexts.SummaryItems(items.Length <= 6 ? items : [.. items[..6], $"{items.Length - 6} more"]),
+            first && message.CutShort ? TaskLedgerTexts.SummaryCutShort : null
+        ];
+        var words = string.Join("; ", known.OfType<string>());
+        return new(message.Number, message.Name + (said.Later ? ", " + TaskLedgerTexts.SummaryLater : "") + (words.Length == 0 ? "" : $" ({words})") + ": ", TaskLedgerTexts.OneLine(text));
     }
 
-    /// <summary>The list within <paramref name="maximum"/> characters; null when not even the line that names them fits.</summary>
-    internal static string? List(IReadOnlyList<(int Number, string Heading, string Text, bool Shortened)> messages, int maximum)
+    /// <summary>The person's own words of a message, without what others wrote in it: the messages of others that a channel collected
+    /// before it, the one it replies to, the text of a command's template. The note names what was there.</summary>
+    private static (string? Note, string Text) Own(Said said)
     {
-        var room = maximum - TaskLedgerTexts.SummaryHeader.Length - 2;
+        var text = ChannelAddressedTurns.Addressed(said.Text);
+        if (CommandTurnText.Command(text) is { } command) return (null, TaskLedgerTexts.SummaryCommand(command));
+        return ChannelInboundContent.Reply(text, said.Quoted) is not { } reply ? (null, text)
+            : reply.Own is not { } own ? (TaskLedgerTexts.SummaryQuoteFirst, text)
+            : (reply.Quoted is { } quoted ? $"reply to \"{Short(quoted, QuoteCharacters)}\"" : "a reply", own);
+    }
+
+    /// <summary>The list within <paramref name="maximum"/> characters; null when it says nothing or not even one line fits. When the
+    /// messages are many, all are cut shorter evenly, and after that the oldest join the line that only names them.</summary>
+    /// <param name="older">The newest number of those before the first of <paramref name="messages"/>; 0: none.</param>
+    internal static string? List(IReadOnlyList<Listed> messages, int older, int maximum)
+    {
+        // The line that names the older ones takes less than this.
+        const int OlderCharacters = 100;
+        var room = maximum - TaskLedgerTexts.SummaryHeader.Length - 1;
         // The longest text that lets all fit, by halving.
-        int Size(int from, int length) => messages.Skip(from).Sum(message => 1 + message.Heading.Length + Math.Min(length + 1, message.Text.Length + 1));
+        int Size(int from, int length) => messages.Skip(from).Sum(message => 1 + message.Heading.Length + Math.Min(length, message.Text.Length))
+            + (from > 0 || older > 0 ? OlderCharacters : 0);
         var (low, high) = (MinimumListedCharacters, MaximumListedCharacters);
         while (low < high)
         {
@@ -200,16 +271,12 @@ internal static class TaskLedgerMessages
             if (Size(0, middle) <= room) low = middle; else high = middle - 1;
         }
         var first = 0;
-        // The line that names the oldest takes this much.
-        const int RestCharacters = 60;
-        if (Size(0, low) > room)
-            while (first < messages.Count && RestCharacters + Size(first, low) > room) first++;
-        if (first > 0 && room < RestCharacters) return null;
-        var text = new StringBuilder(TaskLedgerTexts.SummaryHeader);
-        if (first > 0) text.Append('\n').Append(TaskLedgerTexts.SummaryRest(messages[0].Number, messages[first - 1].Number));
-        foreach (var message in messages.Skip(first))
-            text.Append('\n').Append(message.Heading).Append(message.Text.Length > low || message.Shortened
-                ? TextBounds.Truncate(message.Text, low) + "…" : message.Text);
-        return text.ToString();
+        // All of a message's lines go together.
+        while (first < messages.Count && Size(first, low) > room)
+            for (var number = messages[first].Number; first < messages.Count && messages[first].Number == number; first++) older = number;
+        var text = new StringBuilder(first < messages.Count ? TaskLedgerTexts.SummaryHeader : "");
+        foreach (var message in messages.Skip(first)) text.Append('\n').Append(message.Heading).Append(Short(message.Text, low));
+        if (older > 0) text.Append(text.Length == 0 ? "" : "\n").Append(TaskLedgerTexts.SummaryOlder(older));
+        return text.Length == 0 || text.Length > maximum ? null : text.ToString();
     }
 }
