@@ -847,7 +847,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       <SettingsShortcuts targets={{
         'runtime-summary': 'Summaries', 'runtime-command': 'Commands and terminals',
         ...(runtimeSettings.deviceCaptureRetentionDays !== undefined && { 'runtime-devices': 'Device captures' }),
-        'runtime-task-ledger': 'Task ledger', 'runtime-goals': 'Goals', 'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
+        'runtime-task-ledger': 'Task Ledger', 'runtime-goals': 'Goals', 'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
         'runtime-skills': 'Dynamic skills', 'subagent-settings-title': 'Subagent limits',
       }} />
       <div onChangeCapture={markRuntimeSettingsDraftChanged} style={{ display: 'contents' }}>
@@ -898,13 +898,13 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small id="settings-device-capture-retention-days-help">Screenshots and recordings an agent takes of a registered computer, and their previews, are deleted after this long. 1–365 days. Default: 7.</small>
       </fieldset>}
       <fieldset className="settings-timeouts">
-        <legend id="runtime-task-ledger">Task ledger</legend>
-        <label><input aria-describedby="settings-task-ledger-help" checked={settingsTaskLedgerEnabled} disabled={settingsSaving} onChange={(event) => { setSettingsTaskLedgerEnabled(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Task ledger</label>
-        <small id="settings-task-ledger-help">In coding conversations, the main agent keeps a list of the task’s parts: what is done, who works on what and what comes next. You see it above the messages.</small>
-        <label htmlFor="settings-task-ledger-continuations">Send the lead on, times in a row</label>
+        <legend id="runtime-task-ledger">Task Ledger</legend>
+        <label><input aria-describedby="settings-task-ledger-help" checked={settingsTaskLedgerEnabled} disabled={settingsSaving} onChange={(event) => { setSettingsTaskLedgerEnabled(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Task Ledger</label>
+        <small id="settings-task-ledger-help">The agent notes what you asked for and have not got yet, and the rules you set, and keeps them when older messages are summarized. You see it above the messages.</small>
+        <label htmlFor="settings-task-ledger-continuations">Let the agent go on by itself, times in a row</label>
         <input aria-describedby={settingsTaskLedgerError ? 'settings-task-ledger-continuations-help settings-task-ledger-continuations-error' : 'settings-task-ledger-continuations-help'} aria-invalid={Boolean(settingsTaskLedgerError)} id="settings-task-ledger-continuations" min="0" max="20" step="1" type="number" value={settingsTaskLedgerContinuations} onChange={(event) => { setSettingsTaskLedgerContinuations(event.target.value); setSettingsError(null); setSettingsStatus(null) }} />
         {settingsTaskLedgerError && <small className="field-error" id="settings-task-ledger-continuations-error">{settingsTaskLedgerError}</small>}
-        <small id="settings-task-ledger-continuations-help">The lead is that main agent. When it stops with parts it could go on with and nobody is working, Harness sends it back to work, at most this many times in a row without progress. This uses tokens without a new message from you. 0 never does it. 0–20. Default: 3.</small>
+        <small id="settings-task-ledger-continuations-help">The main agent of a coding conversation: at most this many times in a row without progress. A chat: only after it finished something on the ledger. This uses tokens without a new message from you. 0 never does it. 0–20. Default: 3.</small>
       </fieldset>
       <fieldset className="settings-timeouts">
         <legend id="runtime-goals">Goals</legend>

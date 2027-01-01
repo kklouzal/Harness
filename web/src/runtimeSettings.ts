@@ -74,7 +74,7 @@ export function validateDeviceCaptureRetentionDays(days: number): string | null 
 
 export function validateTaskLedgerContinuations(times: number): string | null {
   if (!Number.isInteger(times) || times < 0 || times > MAXIMUM_TASK_LEDGER_CONTINUATIONS) {
-    return `Enter how many times in a row to send the lead on, from 0 to ${MAXIMUM_TASK_LEDGER_CONTINUATIONS}.`
+    return `Enter how many times in a row the agent may go on by itself, from 0 to ${MAXIMUM_TASK_LEDGER_CONTINUATIONS}.`
   }
   return null
 }
