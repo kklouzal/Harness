@@ -2037,6 +2037,14 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .tool-group > details[open] > summary::before { transform: rotate(90deg); }
 .tool-group > details[open] > summary { border-bottom: 1px solid var(--color-tool-border); }
 .tool-group.tool-group-composing { border-style: dashed; }
+/* A call being written (LiveToolCallGroup.tsx): one line that keeps its height, whose size stays in view. */
+.tool-call-line { display: flex; min-width: 0; white-space: pre; }
+.tool-call-line > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tool-call-size { flex: none; font-variant-numeric: tabular-nums; }
+.written-chunk, .written-gap { display: block; }
+.written-gap { color: var(--color-muted-strong); font-style: italic; }
+/* As high as "Inspect tool call", which comes here with the recorded row. */
+.tool-bubble .written-count { margin-block: 0; padding-block: 0.4375rem; color: var(--color-muted-strong); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .tool-group.tool-group-error { border-color: var(--color-tool-error-border); }
 .tool-group.tool-group-error > details > summary { color: var(--color-tool-error-text); }
 .tool-group-children { display: grid; gap: var(--space-2); padding: var(--space-2); }
@@ -2047,9 +2055,6 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .tool-bubble summary code { color: var(--color-tool-code); font-size: 0.95em; }
 .tool-bubble details[open] > :not(summary) { margin-inline: var(--space-3); }
 .tool-bubble details[open] > :last-child { margin-bottom: var(--space-3); }
-.messages .tool-group-children article.tool-call-started { padding: var(--space-2) var(--space-3); }
-.tool-call-started p { margin: 0; overflow-wrap: anywhere; color: var(--color-tool-text); font-size: var(--text-xs); }
-.tool-call-started p code { color: var(--color-tool-code); }
 .tool-bubble .tool-phase-note { margin: var(--space-2) 0 0; color: var(--color-muted-strong); font-size: var(--text-xs); }
 .tool-bubble .tool-progress { display: grid; gap: 0.25rem; margin: 0 var(--space-3) var(--space-2); }
 .tool-progress progress { width: 100%; height: 0.375rem; accent-color: var(--color-tool-code); }

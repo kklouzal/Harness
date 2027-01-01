@@ -356,7 +356,8 @@ internal static class NativeWorkerHost
                 context.Response.ContentType = "application/x-ndjson";
                 await using var session = new NativeTurnSession(context.Response.Body, context.RequestAborted, options.Heartbeat,
                     steps: context.Request.Headers.ContainsKey(NativeBridgeLimits.StepsHeader),
-                    kept: context.Request.Headers.ContainsKey(NativeBridgeLimits.KeptHeader));
+                    kept: context.Request.Headers.ContainsKey(NativeBridgeLimits.KeptHeader),
+                    arguments: context.Request.Headers.ContainsKey(NativeBridgeLimits.ArgumentsHeader));
                 // Registered before the server can hear the turn opened, so a cancel it sends next finds it.
                 sessions[operation] = session;
                 try

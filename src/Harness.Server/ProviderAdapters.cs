@@ -464,7 +464,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                 request.ThinkingTokenBudget,
                 ThinkingTokenBudgetFieldName,
                 request.ReasoningEffort,
-                request.ContinueFinalMessage),
+                request.ContinueFinalMessage,
+                request.ToolCallDeltaCallback),
             $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken),
             turn => (ProviderCallTokens.From(turn.Usage), turn.ProviderMetrics), cancellationToken, request.StatisticsWrite);
     }

@@ -727,6 +727,76 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         Assert.Equal(step, seen);
     }
 
+    // The pieces of a call that is being written go to a server that asks for them; an earlier one refuses the frame.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACallsPiecesGoOnlyToAServerThatAsked(bool asked)
+    {
+        var written = new MemoryStream();
+        await using var session = new NativeTurnSession(written, Token, TimeSpan.FromHours(1), arguments: asked);
+        var callback = session.BuildRequest(MinimalStart(Provider(ProviderTypes.ClaudeCode, Guid.NewGuid())), "/managed").ToolCallDeltaCallback;
+        Assert.Equal(asked, callback is not null);
+        if (callback is null) return;
+        await callback(new(0, "call-1", "exec", ""));
+        await callback(new(0, null, null, "{\"command"));
+        await callback(new(0, null, null, "", Dropped: true));
+        var frames = Encoding.UTF8.GetString(written.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => JsonSerializer.Deserialize<NativeFrame>(line, NativeBridgeJson.Options)!).ToArray();
+        Assert.All(frames, frame => Assert.Equal((NativeFrameTypes.ToolArguments, 0L), (frame.Type, frame.Target)));
+        Assert.Equal([("call-1", null, null), (null, "{\"command", null), (null, null, true)], frames.Select(frame => (frame.Call?.CallId, frame.Text, frame.Flag)));
+    }
+
+    [Fact]
+    public async Task ACallsPiecesReachTheRunAndCountNowhere()
+    {
+        var provider = Provider(ProviderTypes.ClaudeCode, Guid.NewGuid());
+        // More than the stream's bound in pieces: they are only shown, and what is kept of them is bounded there.
+        var text = new string('x', 8 * 1024 * 1024);
+        await using var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.ToolArguments, Target: 3, Call: new("call-1", "exec", "")));
+            for (var piece = 0; piece < 9; piece++) await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.ToolArguments, Target: 3, Text: text));
+            await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.ToolArguments, Target: 3, Flag: true));
+            await turn.TerminalAsync(Done);
+        });
+        var pieces = new List<(int, string?, string?, int, bool)>();
+        var request = ToolRequest(provider, (_, _) => throw new InvalidOperationException("No call was made."), "exec") with
+        {
+            ToolCallDeltaCallback = piece => { pieces.Add((piece.Index, piece.CallId, piece.Name, piece.Text.Length, piece.Dropped)); return ValueTask.CompletedTask; }
+        };
+        await worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, request, Token).WaitAsync(TimeSpan.FromSeconds(60), Token);
+        Assert.Equal([(3, "call-1", "exec", 0, false), .. Enumerable.Repeat((3, (string?)null, (string?)null, text.Length, false), 9), (3, null, null, 0, true)], pieces);
+    }
+
+    [Theory]
+    [InlineData("no index")]
+    [InlineData("unadvertised tool")]
+    [InlineData("foreign field")]
+    [InlineData("not asked for")]
+    public async Task AMalformedPieceBreaksTheContract(string fault)
+    {
+        var provider = Provider(ProviderTypes.ClaudeCode, Guid.NewGuid());
+        await using var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            var frame = new NativeFrame(turn.NextSeq(), NativeFrameTypes.ToolArguments, Target: 0, Call: new("call-1", "exec", ""), Text: "{");
+            await turn.WriteAsync(fault switch
+            {
+                "no index" => frame with { Target = null },
+                "unadvertised tool" => frame with { Call = new("call-1", "other", "") },
+                "foreign field" => frame with { Step = "msg_1" },
+                _ => frame
+            });
+            await turn.HoldOpenAsync();
+        });
+        var request = ToolRequest(provider, (_, _) => throw new InvalidOperationException("No call was made."), "exec") with
+        {
+            ToolCallDeltaCallback = fault == "not asked for" ? null : _ => ValueTask.CompletedTask
+        };
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, request, Token).WaitAsync(TimeSpan.FromSeconds(30), Token));
+    }
+
     // A stopped turn that the native side kept says so to a server that reads it, and so does a call the provider refused itself.
     [Fact]
     public async Task AStoppedTurnsKeptThreadReachesTheServer()

@@ -295,6 +295,10 @@ changes, not on every snapshot. A member conversation's own routes (`messages`, 
 `tool-executions`, `reasoning-messages`, `events`) are owner-scoped like any conversation's and read its transcript, also
 after retirement; new turns are refused (`409 subagent_read_only`).
 
+#### A tool call being written
+
+The stream's transient `tool-call-delta` events carry a tool call while the provider [writes it](providers.md#streamed-tool-calls): `{conversationId, runId, call, providerCallId, name, offset, text, ended}`. `call` numbers the conversation's live calls; `providerCallId` is null until the provider names one of its own. `text` is the next part of the arguments, from character `offset` on; a stream that joins late starts at 0, and an `offset` beyond what came before means that the part between is no longer kept (the first 2,048 and at least the last 16,384 characters are). `ended` is null while the call is written, `kept` when it is recorded (the next `conversation-state` has it) and `dropped` when nothing came of it. The arguments are what the model wrote so far, not checked: they are for display only.
+
 #### The task ledger
 
 `taskLedger` in the `conversation-state` snapshot is the [task ledger](coding.md#the-task-ledger) of a coding conversation's lead, or `null` without one and while the setting is off:

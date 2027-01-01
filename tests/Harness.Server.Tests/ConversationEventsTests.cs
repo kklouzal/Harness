@@ -1554,6 +1554,61 @@ public sealed partial class ConversationEventsTests
             }
         }
 
+        // Whoever watches, from the first piece or from the middle, has the call's text so far; a recorded call ends before the state that has it.
+        [PostgreSqlFact]
+        public async Task Stream_EmitsACallWhileItIsWrittenAndItsEndBeforeTheState()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-call-{Guid.NewGuid():N}", "SSE Call User"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var runId = Guid.NewGuid();
+                var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+                Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
+                using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                async Task<StreamReader> OpenAsync()
+                {
+                    var response = await client.GetAsync($"/api/conversations/{conversation.Id}/events", HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+                    var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation.Token));
+                    await ReadStateEvent(reader, cancellation.Token);
+                    return reader;
+                }
+                async Task AssertPieceAsync(StreamReader reader, string? providerCallId, long offset, string text, string? ended = null)
+                {
+                    var frame = await ReadNamedFrame(reader, "tool-call-delta", cancellation.Token);
+                    Assert.Null(frame.Id);
+                    Assert.Equal(JsonSerializer.Serialize(new { conversationId = conversation.Id, runId, call = 1, providerCallId, name = "exec", offset, text, ended }),
+                        JsonSerializer.Serialize(frame.Data));
+                }
+
+                using var first = await OpenAsync();
+                broadcaster.PublishToolCallDelta(user.Id, conversation.Id, runId, new(0, null, "exec", "ab"));
+                await AssertPieceAsync(first, null, 0, "ab");
+                broadcaster.PublishToolCallDelta(user.Id, conversation.Id, runId, new(0, "call-live", null, "cd"));
+                await AssertPieceAsync(first, "call-live", 2, "cd");
+                using var second = await OpenAsync();
+                await AssertPieceAsync(second, "call-live", 0, "abcd");
+
+                await InsertDurableMessage(connectionString, user.Id, conversation.Id);
+                broadcaster.AcknowledgeToolCallStarted(user.Id, conversation.Id, runId, "call-live");
+                broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
+                foreach (var reader in new[] { first, second })
+                {
+                    await AssertPieceAsync(reader, "call-live", 4, "", "kept");
+                    await ReadStateEvent(reader, cancellation.Token);
+                }
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
         [PostgreSqlFact]
         public async Task Stream_ReconnectIgnoresLastEventIdAndEmitsFreshSnapshotAndActiveResetBaselines()
         {

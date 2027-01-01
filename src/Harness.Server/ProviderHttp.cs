@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 
 /// <summary>
 /// The HTTP clients of shared providers (chat, streaming, counting and metadata, health, embeddings, speech, images,
@@ -41,10 +42,37 @@ internal static class ProviderHttp
         foreach (var name in ClientNames)
             services.AddHttpClient(name, client => client.Timeout = Timeout.InfiniteTimeSpan)
                 // Redirects are followed by ProviderCredentialHandler, which knows where the credential may go.
-                .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
+                .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, ConnectCallback = ConnectAsync })
                 .AddHttpMessageHandler<ProviderCredentialHandler>()
                 .RedactLoggedHeaders(_ => true);
         return services;
+    }
+
+    // A provider may work in silence for as long as its timeout allows, up to a day. The timeout therefore cannot tell a
+    // busy server from one that is gone without closing the connection; the kernel's probes can, within about two minutes.
+    // They also keep an idle connection known to the address translation and firewalls on its way.
+    internal const int KeepAliveIdleSeconds = 60;
+    internal const int KeepAliveIntervalSeconds = 15;
+    internal const int KeepAliveProbes = 4;
+
+    private static async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
+    {
+        // As the handler connects by itself, with the probes added.
+        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, KeepAliveIdleSeconds);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, KeepAliveIntervalSeconds);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, KeepAliveProbes);
+            await socket.ConnectAsync(context.DnsEndPoint, cancellationToken);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     internal static HttpRequestMessage Request(Guid providerId, HttpMethod method, Uri uri)

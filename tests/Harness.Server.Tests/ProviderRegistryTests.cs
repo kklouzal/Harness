@@ -258,7 +258,7 @@ public sealed class ProviderRegistryTests
             ("LlamaCpp:BaseUrl", "https://provider-timeout-migration.invalid/root"),
             ("LlamaCpp:Model", "provider-timeout-migration-model"),
             ("LlamaCpp:RequestTimeoutSeconds", "30"));
-        const string currentBound = "timeout_seconds <= 900";
+        const string currentBound = "timeout_seconds <= 86400";
         const string legacyBound = "timeout_seconds <= 600";
 
         await using var administrativeConnection = await OpenAsync(administrativeConnectionString);
@@ -955,7 +955,7 @@ public sealed class ProviderRegistryTests
             Assert.Equal("Secondary", created.Name);
             Assert.Equal("https://example.invalid/api/", created.BaseUrl);
             Assert.Equal("model-b", created.Model);
-            Assert.Equal(900, created.RequestTimeoutSeconds);
+            Assert.Equal(86_400, created.RequestTimeoutSeconds);
             Assert.False(created.Enabled);
             Assert.Equal(0, created.DisplayOrder);
 

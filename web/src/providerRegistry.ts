@@ -5,7 +5,9 @@ import {
 } from './httpCredential.ts'
 import { hasServerText, isOneOf, isRecord, isServerTrimmed } from './jsonValues.ts'
 // Mirrors the server's HarnessProviderLimits.MaxRequestTimeoutSeconds.
-export const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS = 900
+export const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS = 86_400
+/** What a new provider for conversations starts with: a slow local model can be silent for minutes while it reads a long prompt. */
+const DEFAULT_CHAT_TIMEOUT_SECONDS = 900
 export type ProviderRecord = {
   id: string
   name: string
@@ -694,7 +696,7 @@ const emptyProviderCredentialDraft = (): ProviderCredentialDraft => ({
  * Every other type (speech, images, audio) keeps two minutes.
  */
 export const defaultProviderTimeoutSeconds = (plugin: ProviderPluginDescriptor | undefined): string =>
-  plugin?.supportedPurposes.includes('chat') ? String(MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) : '120'
+  plugin?.supportedPurposes.includes('chat') ? String(DEFAULT_CHAT_TIMEOUT_SECONDS) : '120'
 
 export function providerDraft(
   provider: ProviderRecord | undefined,
@@ -830,7 +832,7 @@ export function validateProviderDraft(
   else if (model.length > 500) errors.model = 'Enter at most 500 characters.'
   const timeout = Number(draft.requestTimeoutSeconds)
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) {
-    errors.requestTimeoutSeconds = `Enter a whole number from 1 to ${MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS}.`
+    errors.requestTimeoutSeconds = `Enter a whole number from 1 to ${MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS.toLocaleString()}.`
   }
   if (plugin) {
     const configurationErrors: Record<string, string> = {}

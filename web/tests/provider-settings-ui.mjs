@@ -598,12 +598,12 @@ try {
     const card = page.locator('.provider-auth-card')
     await check('a native configuration can be edited: name, model, timeout and whether it is enabled', async () => {
       const row = card.locator('.provider-list li', { hasText: 'Codex main' })
-      await row.getByText('GPT Codex · timeout 120 s', { exact: false }).waitFor()
+      await row.getByText('GPT Codex · timeout 2 minutes', { exact: false }).waitFor()
       await row.getByRole('button', { name: 'Edit Codex main', exact: true }).click()
       const editor = card.getByRole('form', { name: 'Edit Codex main' })
       await editor.getByLabel('Name', { exact: true }).fill('Codex deep')
       await editor.locator('select').selectOption('gpt-mini')
-      await editor.getByLabel('Timeout (seconds)', { exact: true }).fill('901')
+      await editor.getByLabel('Timeout (seconds)', { exact: true }).fill('86401')
       assert.equal(await editor.getByRole('button', { name: 'Save configuration' }).isDisabled(), true)
       await editor.getByLabel('Timeout (seconds)', { exact: true }).fill('600')
       await editor.getByLabel('Enabled', { exact: true }).uncheck()
@@ -612,7 +612,7 @@ try {
         assert.equal(await editor.getByLabel('Name', { exact: true }).isDisabled(), true)
         assert.equal(await editor.getByRole('button', { name: 'Cancel' }).isDisabled(), true)
       })
-      await card.locator('.provider-list li', { hasText: 'Codex deep' }).getByText('gpt-mini · timeout 600 s · disabled', { exact: false }).waitFor()
+      await card.locator('.provider-list li', { hasText: 'Codex deep' }).getByText('gpt-mini · timeout 10 minutes · disabled', { exact: false }).waitFor()
       assert.deepEqual(state.writes.at(-1), { method: 'PUT', path: `/api/providers/${id(21)}`, body: { name: 'Codex deep', type: 'codex', model: 'gpt-mini',
         requestTimeoutSeconds: 600, enabled: false, displayOrder: 0, configuration: {} } })
     })
