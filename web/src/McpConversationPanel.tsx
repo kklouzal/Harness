@@ -110,13 +110,14 @@ export function McpConversationControl({ active, conversationId, contextTokens, 
   // Named as Account → MCP servers names it: a sign-in for an OAuth server, a credential for a token or headers.
   const ownNoun = needsOwn ? mcpOwnCredentialNoun(needsOwn) : 'sign-in'
   const unsaved = open === null ? switches.error : null
-  const summary = unsaved ? 'Not saved' : selection ? mcpHeaderSummary(selection, switches.wanted) : current.error ? 'Unavailable' : 'Loading…'
+  const summary = unsaved ? { text: 'Not saved', short: '' } : selection ? mcpHeaderSummary(selection, switches.wanted) : { text: current.error ? 'Unavailable' : 'Loading…', short: '' }
   return <>
     <button aria-expanded={open === 'switches'} aria-haspopup="dialog" className="conversation-mcp-button" data-empty={selection?.servers.length === 0 || undefined} data-attention={attention || unsaved ? 'true' : undefined}
       onClick={() => { if (open) close(); else { setOpen('switches'); setOpenings(count => count + 1) } }} ref={button} type="button"
       title={unsaved ?? (ownSignIn ? `An enabled MCP server needs your own ${ownNoun} (Account → MCP servers)` : signIn ? 'An enabled MCP server needs sign-in' : attention ? 'An enabled MCP server needs attention' : 'Switch this conversation’s MCP servers on and off')}>
       <span className="conversation-mcp-label">MCP</span>{' '}
-      <span className="conversation-mcp-value">{summary}</span>
+      <span className="conversation-mcp-value">{summary.text}</span>
+      {summary.short && !signIn && <span aria-hidden="true" className="conversation-mcp-count" data-count={summary.short} />}
       {signIn && <span className="conversation-mcp-signin"> · {ownSignIn ? `Needs your ${ownNoun}` : 'Sign-in required'}</span>}
       {attention && !signIn && <span className="visually-hidden">, an enabled server needs attention</span>}
     </button>

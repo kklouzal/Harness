@@ -1656,6 +1656,9 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .conversation-mcp-button { display: inline-flex; align-items: center; min-width: 0; max-width: 17rem; height: 2rem; min-height: 0; gap: 0.375rem; padding: 0 0.625rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); color: var(--color-text-item); background: var(--color-surface); box-shadow: none; font-size: var(--text-xs); font-weight: 550; }
 .conversation-mcp-label { color: var(--color-muted); font-size: var(--text-2xs); letter-spacing: 0.02em; }
 .conversation-mcp-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The same in short ("2/3"), where a narrow pane has no room for the words. */
+.conversation-mcp-count { display: none; }
+.conversation-mcp-count::before { content: attr(data-count); }
 .conversation-mcp-signin { flex: none; color: var(--color-attention); white-space: nowrap; }
 .conversation-mcp-button[data-attention]::before { content: ""; width: 0.375rem; height: 0.375rem; flex: none; border-radius: 50%; background: var(--color-attention); }
 /* The button that puts the header's controls away keeps the top right corner in every layout; the header leaves it room
@@ -1706,6 +1709,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
   .conversation-settings:not([data-open]) > :is([for="conversation-provider"], [for="conversation-model"], [for="conversation-thinking"]) { display: none; }
   .conversation-selection-field select { max-width: 10rem; }
   .conversation-mcp-button { flex: 0 1 auto; max-width: 11rem; }
+  .conversation-mcp-button:not(:has(> .conversation-mcp-signin)) { flex: none; }
 }
 /* The open inspector, a tablet and a phone: the node goes into the sheet too. */
 @container chat-content (max-width: 52rem) {
@@ -1714,10 +1718,12 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] select { max-width: 7rem; padding-right: 1.5rem; }
   .conversation-settings-toggle > .conversation-settings-thinking { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .workspace-toolbar:has(> .run-button) > .conversation-mcp-button > .conversation-mcp-value { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .workspace-toolbar:has(> .run-button) > .conversation-mcp-button > .conversation-mcp-count { display: inline; }
   /* Put away, the MCP control is its name and the attention dot, before Stop as on wide panes: its words (still read out)
      would take the title's room and run over Stop. */
   .workspace-header[data-collapsed] .conversation-mcp-button { order: 0; }
   .workspace-header[data-collapsed] :is(.conversation-mcp-value, .conversation-mcp-signin) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .workspace-header[data-collapsed] > .workspace-toolbar > .conversation-mcp-button > .conversation-mcp-count { display: none; }
 }
 @container chat-content (max-width: 44rem) {
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -1727,6 +1733,9 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 @container chat-content (max-width: 33rem) {
   .conversation-settings:not([data-open]) > [for="conversation-subagents"] select { max-width: 6rem; }
   .conversation-mcp-button > .conversation-mcp-value { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .conversation-mcp-button > .conversation-mcp-count { display: inline; }
+  /* Beside Stop the model's name needs the room. */
+  .workspace-toolbar:has(> .run-button) > .conversation-mcp-button > .conversation-mcp-count { display: none; }
   .workspace-toolbar:has(.conversation-mcp-signin) > .conversation-settings:not([data-open]) > [for="conversation-subagents"] { display: none; }
   @media (min-width: 721px) {
     .conversation-settings:not([data-open]) > [for="conversation-subagents"] { display: none; }
