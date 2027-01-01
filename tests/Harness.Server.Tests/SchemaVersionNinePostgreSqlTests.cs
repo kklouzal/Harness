@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionNinePostgreSqlTests
 {
-    internal const string RestoreSchemaEightSql = SchemaVersionTenPostgreSqlTests.RestoreSchemaNineSql + """
+    internal static readonly string RestoreSchemaEightSql = SchemaVersionTenPostgreSqlTests.RestoreSchemaNineSql + """
         UPDATE harness_schema_version SET version = 8;
         UPDATE providers
         SET type = 'llama.cpp-reranker', embedding_dimensions = NULL,

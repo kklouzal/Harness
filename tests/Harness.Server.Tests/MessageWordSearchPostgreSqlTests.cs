@@ -174,7 +174,7 @@ public sealed class MessageWordSearchPostgreSqlTests(PrivatePostgresSchema schem
             Assert.Equal((3, 0), (after.Text - before.Text, after.Other - before.Other));
         }
 
-        // Both searches of the application go that way.
+        // The searches of the application go that way.
         await using var scope = await OwnerDb.BeginAsync(schema.RuntimeConnectionString, alice.Id, Token);
         async Task<(int Rows, long Text)> RunAsync(string sql, params (string Name, object Value)[] parameters)
         {
@@ -191,6 +191,7 @@ public sealed class MessageWordSearchPostgreSqlTests(PrivatePostgresSchema schem
         }
         Assert.Equal((1, 2), await RunAsync(MemoryStore.WordSearchSql, ("owner_user_id", alice.Id), ("agent_id", alice.Agent), ("searches", new[] { "orchid*", "orchid*" })));
         Assert.Equal((1, 1), await RunAsync(ConversationMessageSearch.SearchSql, ("owner", alice.Id), ("search", "orchid*"), ("limit", 20)));
+        Assert.Equal((1, 2), await RunAsync(ConversationRelatedMessages.WordsSql, ("owner", alice.Id), ("searches", new[] { "orchid*", "orchid*" }), ("candidates", 40)));
 
         // Times the text index was read, and the table by any other way.
         static async Task<(long Text, long Other)> ScansAsync(OwnerTransaction owned)

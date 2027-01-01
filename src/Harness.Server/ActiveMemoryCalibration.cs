@@ -131,7 +131,8 @@ internal sealed class ActiveMemoryCalibrationWorker(
     DatabaseInitializationReadiness readiness,
     ILogger<ActiveMemoryCalibrationWorker> logger,
     TimeProvider? timeProvider = null,
-    ActiveMemoryCalibrationWakeSignal? wake = null) : BackgroundService
+    ActiveMemoryCalibrationWakeSignal? wake = null,
+    ProviderOutageTracker? outages = null) : BackgroundService
 {
     // A requested calibration that could not start (the judge was busy) is tried again this soon.
     internal static readonly TimeSpan RequestedRetry = TimeSpan.FromMinutes(1);
@@ -142,6 +143,8 @@ internal sealed class ActiveMemoryCalibrationWorker(
     // Collection stops this long into a run, so a run never outlives its lease (a judgement can take its request timeout).
     internal static readonly TimeSpan RunBudget = Lease - TimeSpan.FromMinutes(15);
     internal const int SampleMessages = 100;
+    // A judge without one usable answer on this many messages has none for the rest either.
+    internal const int SilentJudgeMessages = 10;
     private const int JudgeTokens = 4;
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -181,12 +184,25 @@ internal sealed class ActiveMemoryCalibrationWorker(
     {
         var requestWaiting = false;
         foreach (var owner in await AccountDirectory.OwnersWithActiveMemoryAsync(connectionString, cancellationToken))
-            foreach (var (agent, requested) in await DueAgentsAsync(owner, cancellationToken))
+        {
+            var models = await ModelsAsync(owner, cancellationToken);
+            foreach (var (agent, requested) in await DueAgentsAsync(owner, models?.Profile ?? "", cancellationToken))
                 requestWaiting |= await CalibrateAsync(owner, agent, cancellationToken, requested) is "deferred" or "running" && requested;
+        }
         return requestWaiting;
     }
 
-    private async Task<IReadOnlyList<(Guid Agent, bool Requested)>> DueAgentsAsync(Guid owner, CancellationToken cancellationToken)
+    private sealed record Models(ProviderConfig Embedding, OptionalReranking.Reranker? Reranker)
+    {
+        internal string Profile => ActiveMemoryProfile.Key(Embedding, Reranker?.Provider);
+    }
+
+    /// <summary>What the owner's messages are searched with, also while it is down: an outage is no other profile. Null without embeddings.</summary>
+    private async Task<Models?> ModelsAsync(Guid owner, CancellationToken cancellationToken) =>
+        await providerRegistry.GetDefaultEmbeddingAsync(owner, cancellationToken) is { Enabled: true } embedding
+            ? new(embedding, await activeMemory.Reranking.ConfiguredAsync(owner, cancellationToken)) : null;
+
+    private async Task<IReadOnlyList<(Guid Agent, bool Requested)>> DueAgentsAsync(Guid owner, string profile, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
@@ -194,7 +210,7 @@ internal sealed class ActiveMemoryCalibrationWorker(
             UPDATE active_memory_calibrations SET status='failed', completed_at=clock_timestamp(), error='The calibration lease expired.'
             WHERE owner_user_id=@owner AND status='running' AND lease_until<clock_timestamp();
             -- Due: requested by the owner (whatever the schedule, and whether or not active memory is on yet), or on
-            -- somewhere and not calibrated within the interval. Never while a run of the agent is in progress.
+            -- somewhere and not calibrated for the current models within the interval. Never while a run of the agent is in progress.
             SELECT a.id, a.active_memory_calibration_requested_at IS NOT NULL FROM agents a
             WHERE a.owner_user_id=@owner
               AND NOT EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=a.owner_user_id AND c.agent_id=a.id
@@ -205,10 +221,11 @@ internal sealed class ActiveMemoryCalibrationWorker(
                     OR EXISTS (SELECT 1 FROM esphome_voice_devices voice WHERE voice.owner_user_id=a.owner_user_id
                       AND voice.agent_id=a.id AND voice.active_memory AND voice.enabled))
                   AND NOT EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=a.owner_user_id AND c.agent_id=a.id
-                      AND c.started_at > clock_timestamp() - CASE WHEN c.status='failed' THEN @failed ELSE @interval END)))
+                      AND c.profile_key=@profile AND c.started_at > clock_timestamp() - CASE WHEN c.status='failed' THEN @failed ELSE @interval END)))
             ORDER BY a.id;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("profile", profile);
         command.Parameters.AddWithValue("interval", Interval);
         command.Parameters.AddWithValue("failed", FailedRetry);
         var agents = new List<(Guid, bool)>();
@@ -225,17 +242,19 @@ internal sealed class ActiveMemoryCalibrationWorker(
     internal async Task<string> CalibrateAsync(Guid owner, Guid agent, CancellationToken cancellationToken, bool requested = false)
     {
         var judge = await providerRegistry.GetDefaultCompactionAsync(owner, cancellationToken);
-        var embedding = await providerRegistry.GetDefaultEmbeddingAsync(owner, cancellationToken);
-        if (judge is null || !judge.Enabled || !judge.VisibleTo(owner) || embedding is not { Enabled: true }
+        var models = await ModelsAsync(owner, cancellationToken);
+        if (judge is null || !judge.Enabled || !judge.VisibleTo(owner) || models is null
             || !providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(judge.Type, out var completion))
         {
             if (requested) await RefuseRequestAsync(owner, agent, cancellationToken);
             return "unavailable";
         }
+        // Without the embeddings or the scores there is nothing to measure: the run waits while an outage of their providers is
+        // known. A failed rerank opens none, so a provider that only reranks is found out by the run itself (search_unavailable).
+        if (outages?.Get(models.Embedding.Id) is not null || models.Reranker is { } down && outages?.Get(down.Provider.Id) is not null) return "deferred";
         // Idle-time only: a busy or down judge defers the whole run to a later pass.
         if (!await loadGate.TryAdmitAsync(judge, BackgroundProviderWorkload.ActiveMemoryCalibration, cancellationToken)) return "deferred";
-        var reranker = await activeMemory.ResolveRerankerAsync(owner, cancellationToken);
-        var profile = ActiveMemoryProfile.Key(embedding, reranker?.Provider);
+        var profile = models.Profile;
         var id = Guid.NewGuid();
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken))
         {
@@ -266,7 +285,16 @@ internal sealed class ActiveMemoryCalibrationWorker(
         }
         try
         {
-            var (samples, judged, positives) = await CollectAsync(owner, agent, judge, completion!, reranker, cancellationToken);
+            var (samples, judged, positives, unanswered) = await CollectAsync(owner, agent, judge, completion!, models.Reranker, cancellationToken);
+            // Nothing was learned about the agent's messages, so the next attempt is a day away and not a week.
+            if (unanswered is not null)
+            {
+                await FinishAsync(id, owner, "failed", new { sampleSize = samples.Count, judged, positives, reason = unanswered }, null, cancellationToken);
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning("Active memory calibration for agent {AgentId} failed ({Reason}): {Samples} messages, {Judged} judged",
+                        agent, unanswered, samples.Count, judged);
+                return "failed";
+            }
             return await ConcludeAsync(id, owner, agent, profile, samples, judged, positives, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -283,9 +311,12 @@ internal sealed class ActiveMemoryCalibrationWorker(
         }
     }
 
-    private async Task<(List<ActiveMemoryCalibration.Sample> Samples, int Judged, int Positives)> CollectAsync(Guid owner, Guid agent,
-        ProviderConfig judge, IProviderTextCompletionCapability completion, (ProviderConfig Provider, IProviderRerankingCapability Capability)? reranker,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// The samples and how many passages were judged and found relevant. Unanswered: why there are too few because of a
+    /// server (<c>search_unavailable</c>, <c>no_verdicts</c>), null when it was not one.
+    /// </summary>
+    private async Task<(List<ActiveMemoryCalibration.Sample> Samples, int Judged, int Positives, string? Unanswered)> CollectAsync(Guid owner, Guid agent,
+        ProviderConfig judge, IProviderTextCompletionCapability completion, OptionalReranking.Reranker? reranker, CancellationToken cancellationToken)
     {
         var started = clock.GetTimestamp();
         var past = false;
@@ -314,18 +345,20 @@ internal sealed class ActiveMemoryCalibrationWorker(
         var queries = messages.Select(message => (message.Conversation, Query: ActiveMemoryText.Query(message.Content)))
             .Where(message => !ActiveMemoryText.IsTrivial(message.Query)).ToArray();
         var samples = new List<ActiveMemoryCalibration.Sample>();
-        int judged = 0, positives = 0;
+        int judged = 0, positives = 0, unavailable = 0, empty = 0;
         for (var index = 0; index < queries.Length && samples.Count < SampleMessages; index++)
         {
             // Once even every remaining message could not make the minimum, the run is insufficient whatever they hold:
             // no further embedding, reranking or judging is spent on it (an agent with few messages costs no provider call).
             if (samples.Count + queries.Length - index < ActiveMemoryCalibration.MinimumMessages) break;
+            if (judged == 0 && samples.Count >= SilentJudgeMessages) break;
             var (conversation, query) = queries[index];
             var retrieval = await activeMemory.RetrieveAsync(owner, agent, conversation, query, past, reranker,
                 ActiveMemoryService.Deadline.Unbounded(clock), cancellationToken);
             // A message the reranker failed on has cosine scores, not the profile's reranker scores: it cannot calibrate it.
             // One the embedding server did not answer in time is skipped like any other unavailable one.
-            if (retrieval.UnavailableStage is not null || retrieval.Candidates.Count == 0 || retrieval.Reranked != reranker.HasValue) continue;
+            if (retrieval.UnavailableStage is null && retrieval.Candidates.Count == 0) { empty++; continue; }
+            if (retrieval.UnavailableStage is not null || retrieval.Reranked != (reranker is not null)) { unavailable++; continue; }
             var top = retrieval.Candidates.OrderByDescending(candidate => retrieval.Reranked ? candidate.Rerank ?? 0 : candidate.Cosine ?? -1)
                 .Take(ActiveMemoryCalibration.JudgedPerMessage).ToArray();
             var labels = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -347,7 +380,10 @@ internal sealed class ActiveMemoryCalibrationWorker(
             }
             samples.Add(new(retrieval.Candidates, retrieval.Background, retrieval.Reranked, labels));
         }
-        return (samples, judged, positives);
+        return (samples, judged, positives, judged == 0 && samples.Count > 0 ? "no_verdicts"
+            // With all of them answered there could have been enough.
+            : unavailable > 0 && samples.Count < ActiveMemoryCalibration.MinimumMessages && queries.Length - empty >= ActiveMemoryCalibration.MinimumMessages
+                ? "search_unavailable" : null);
     }
 
     internal static IReadOnlyList<HarnessMessage> JudgePrompt(string query, ActiveMemoryCandidate candidate) =>

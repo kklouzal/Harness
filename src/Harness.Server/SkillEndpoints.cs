@@ -144,7 +144,8 @@ internal static class SkillEndpoints
     // last skill of the previous page; its current title is read here, so a cursor needs no other state. A cursor
     // skill deleted since then yields an empty final page. The counts cover the whole library, not the filter.
     // origin narrows to the owner's own skills ("user") or the learned ones, counts included; attachable keeps the
-    // skills a message can carry (active or shadow), for the composer's picker.
+    // skills a message can carry (active or shadow), for the composer's picker. query keeps the skills whose title and
+    // summary have every typed word (TypedWords).
     private static async Task<IResult> ListAsync(Guid? agentId, Guid? after, string? status, string? query, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken ct, string? origin = null, bool attachable = false)
     {
@@ -174,14 +175,14 @@ internal static class SkillEndpoints
                 l.body_bytes,l.validation
             FROM library l
             WHERE (@status::text IS NULL OR l.status=@status) AND (NOT @attachable OR l.status IN ('active','shadow'))
-              AND (@query::text IS NULL OR strpos(lower(l.title || ' ' || l.summary),lower(@query))>0)
+              AND NOT EXISTS (SELECT 1 FROM unnest(@words) word WHERE strpos(lower(l.title || ' ' || l.summary),lower(word))=0)
               AND (@after::uuid IS NULL OR (lower(l.title),l.id)>(SELECT lower(c.title),c.id FROM library c WHERE c.id=@after))
             ORDER BY lower(l.title),l.id LIMIT 51;
             """, connection);
         command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agentId ?? DBNull.Value);
         command.Parameters.AddWithValue("after", NpgsqlDbType.Uuid, (object?)after ?? DBNull.Value);
         command.Parameters.AddWithValue("status", NpgsqlDbType.Text, (object?)status ?? DBNull.Value);
-        command.Parameters.AddWithValue("query", NpgsqlDbType.Text, (object?)query ?? DBNull.Value);
+        command.Parameters.AddWithValue("words", TypedWords.Of(query));
         command.Parameters.AddWithValue("origin", NpgsqlDbType.Text, (object?)origin ?? DBNull.Value);
         command.Parameters.AddWithValue("attachable", attachable);
         await using var reader = await command.ExecuteReaderAsync(ct);

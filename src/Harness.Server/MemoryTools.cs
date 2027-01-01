@@ -715,7 +715,11 @@ internal sealed partial class MemoryStore
         _providerAdapters = providerAdapters;
         _indexWake = indexWake;
         _outages = outages;
+        Reranking = new(providerRegistry, providerAdapters, outages);
     }
+
+    /// <summary>The reranker recall may use beside the embedding provider.</summary>
+    internal OptionalReranking Reranking { get; }
 
     // Set when an index attempt or a query observed a vector width other than the configured one;
     // MemoryIndexWorker consumes it to verify the served embedding space promptly.
@@ -884,33 +888,33 @@ internal sealed partial class MemoryStore
         CancellationToken cancellationToken)
     {
         // The one message the id names, by the unique indexes: the outer joins alone would visit every message of the agent.
-        // A message found by its words is named by its own id: without embeddings it has no index entry.
+        // A message found by its words is named by its own id: without embeddings it has no index entry. One that waits to be
+        // indexed again without an entry keeps the id it had, in its job.
         const string SourceMessageSql = """
             SELECT source_message_id FROM agent_memories WHERE memory_id = @memory_id
             UNION ALL
-            SELECT source_message_id FROM memory_index_retirements WHERE memory_id = @memory_id
+            SELECT source_message_id FROM memory_index_jobs WHERE memory_id = @memory_id
             UNION ALL
             SELECT @memory_id
             """;
         var sql = $"""
-            SELECT COALESCE(am.memory_id, retirement.memory_id, m.id), m.conversation_id,
+            SELECT COALESCE(am.memory_id, waiting.memory_id, m.id), m.conversation_id,
                    m.id, m.role, CASE WHEN am.memory_id IS NULL THEN {DeliveredInput.VisibleContentSql} ELSE {VisibleIndexedContentSql} END, m.created_at,
-                   am.memory_id IS NULL OR retirement.memory_id IS NOT NULL
+                   am.memory_id IS NULL
             FROM messages m
             LEFT JOIN agent_memories am
               ON am.source_message_id = m.id
              AND am.owner_user_id = @owner_user_id
              AND am.agent_id = @agent_id
              AND am.memory_id = @memory_id
-            LEFT JOIN memory_index_retirements retirement
-              ON retirement.source_message_id = m.id
-             AND retirement.owner_user_id = @owner_user_id
-             AND retirement.agent_id = @agent_id
-             AND retirement.memory_id = @memory_id
+            LEFT JOIN memory_index_jobs waiting
+              ON waiting.source_message_id = m.id
+             AND waiting.memory_id = @memory_id
+             AND am.memory_id IS NULL
             WHERE m.id IN ({SourceMessageSql})
               AND {RecallableSql("m")}
-              AND (am.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL OR m.id = @memory_id)
-              AND (am.memory_id IS NULL OR retirement.memory_id IS NOT NULL OR NOT EXISTS (
+              AND (am.memory_id IS NOT NULL OR waiting.memory_id IS NOT NULL OR m.id = @memory_id)
+              AND (am.memory_id IS NULL OR NOT EXISTS (
                   SELECT 1 FROM memory_index_jobs job
                   WHERE job.source_message_id = m.id));
 
@@ -937,15 +941,13 @@ internal sealed partial class MemoryStore
              AND memory.owner_user_id=@owner_user_id
              AND memory.agent_id=@agent_id
              AND memory.memory_id=@memory_id
-            LEFT JOIN memory_index_retirements retirement
-              ON retirement.source_message_id=message.id
-             AND retirement.owner_user_id=@owner_user_id
-             AND retirement.agent_id=@agent_id
-             AND retirement.memory_id=@memory_id
+            LEFT JOIN memory_index_jobs waiting
+              ON waiting.source_message_id=message.id
+             AND waiting.memory_id=@memory_id
             WHERE message.id IN ({SourceMessageSql})
               AND message.owner_user_id=@owner_user_id
               AND {TranscriptVisibility.MessageSql("message")}
-              AND (memory.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL OR message.id=@memory_id)
+              AND (memory.memory_id IS NOT NULL OR waiting.memory_id IS NOT NULL OR message.id=@memory_id)
             ORDER BY a.ordinal, a.id;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
@@ -1021,7 +1023,8 @@ internal sealed partial class MemoryStore
                       FROM agent_memory_recall_suppressions suppression
                       WHERE suppression.owner_user_id = m.owner_user_id
                         AND suppression.agent_id = c.agent_id
-                        AND suppression.memory_id IN (m.id, am.memory_id))
+                        AND suppression.memory_id IN (m.id, am.memory_id,
+                            (SELECT waiting.memory_id FROM memory_index_jobs waiting WHERE waiting.source_message_id = m.id)))
             )
             SELECT suppression_id, conversation_id, role, content, created_at
             FROM scored
@@ -1178,14 +1181,12 @@ internal sealed partial class MemoryStore
                  AND c.owner_user_id = m.owner_user_id
                 JOIN embedding_profiles p ON p.profile_owner=m.owner_user_id
                 LEFT JOIN agent_memories am ON am.source_message_id = m.id
-                LEFT JOIN memory_index_retirements retirement ON retirement.source_message_id = m.id
                 WHERE m.role IN ('user', 'assistant')
                   -- Rewound messages are never recalled, so they are never embedded; nor are an agent's heartbeats, nor a
                   -- branch's copies.
                   AND m.copied_from_id IS NULL
                   AND {TranscriptVisibility.MessageSql("m")}
                   AND NOT {AgentHeartbeat.ConversationSql("m.conversation_id")}
-                  AND retirement.source_message_id IS NULL
                   AND (am.source_message_id IS NULL
                        OR am.owner_user_id <> m.owner_user_id
                        OR am.agent_id <> c.agent_id
@@ -1220,8 +1221,8 @@ internal sealed partial class MemoryStore
         return count;
     }
 
-    // After a ProcessNextIndexJobAsync that found no job: how long until the earliest job in retry backoff becomes
-    // available (null when none waits). Single consumer: MemoryIndexWorker's loop.
+    // After a ProcessNextIndexJobAsync that returned false: how long until the earliest job in retry backoff becomes
+    // available (null when none waits), or until the embedding provider's pause ends. Single consumer: MemoryIndexWorker's loop.
     internal TimeSpan? NextIndexJobDue { get; private set; }
 
     internal async Task<bool> ProcessNextIndexJobAsync(CancellationToken cancellationToken)
@@ -1278,12 +1279,12 @@ internal sealed partial class MemoryStore
             if (EmbeddingPause(provider.ProviderId) is { } paused)
             {
                 await DeferIndexJobAsync(job, paused, workToken);
-                return true;
+                return EndPassUntil(paused);
             }
             using var operation = CancellationTokenSource.CreateLinkedTokenSource(workToken);
             operation.CancelAfter(provider.Provider.RequestTimeout);
             var vectors = await _providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
-                .EmbedChunksAsync(provider.Provider, EmbeddingTaskFormats.Document(provider.Provider, null, source.Content), provider.Dimensions, operation.Token);
+                .EmbedChunksAsync(provider.Provider, source.Content, EmbeddingTaskFormats.DocumentFormat(provider.Provider, null), provider.Dimensions, operation.Token);
             if (vectors.Count is < 1 or > HarnessProviderLimits.MaxEmbeddingChunks)
                 throw new ProviderProtocolException("Embedding chunk count was invalid.");
             foreach (var vectorValue in vectors) ProviderResultContract.ValidateEmbedding(vectorValue, provider.Dimensions);
@@ -1309,11 +1310,20 @@ internal sealed partial class MemoryStore
             if (await PauseEmbeddingAsync(embeddingProvider, job.OwnerUserId, exception, cancellationToken) is { } paused)
             {
                 await DeferIndexJobAsync(job, paused, cancellationToken);
-                return true;
+                return EndPassUntil(paused);
             }
             await RetryIndexJobAsync(job, MemoryIndexFailurePolicy.Classify(exception), cancellationToken);
             return true;
         }
+    }
+
+    // One provider embeds for every account, so its pause holds for all waiting messages: the pass ends instead of claiming
+    // and putting back each of them for as long as the server is away.
+    private bool EndPassUntil(DateTime paused)
+    {
+        var pause = paused - DateTime.UtcNow;
+        NextIndexJobDue = pause > BackgroundProviderLoadGate.RecheckDelay ? pause : BackgroundProviderLoadGate.RecheckDelay;
+        return false;
     }
 
     // How long the embedding work of a provider that also chats waits after its embedding route failed.

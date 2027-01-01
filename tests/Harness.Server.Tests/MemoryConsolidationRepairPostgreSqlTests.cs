@@ -153,6 +153,56 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             await f.AssertCache(targetCorrupted ? f.Candidate.Id : f.Target.Id, present: true);
         }
 
+        // Storing a page's vector is no reason to read the page again: a rewrite and a changed embedding profile make vectors,
+        // not reviews. A page somebody changed and one whose review is older than the assurance interval are still reviewed.
+        [PostgreSqlFact]
+        public async Task ANewVectorDoesNotReopenAReviewThatStillHolds()
+        {
+            await using var f = await VectorRepairFixture.Create();
+            var registered = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await f.Store.RegisterProviderCallAsync(f.Run, f.Token));
+            Assert.True(await f.Store.ApplyConsolidationReviewAsync(registered, [f.Target, f.Candidate], [], [f.Target.Id, f.Candidate.Id], 0, true, f.Token,
+                [new(f.Target.Id, f.Target.Title, "# Target subject\n\nTarget authoritative facts and qualifications.")]));
+            var adapter = new RepairEmbeddingPlugin(f.Provider.Type);
+            var coordinator = new MemoryMaintenanceCoordinator(f.Store, f.Registry, new([adapter]),
+                NullLogger<MemoryMaintenanceCoordinator>.Instance);
+            await using var connection = new NpgsqlConnection(f.ConnectionString);
+            await connection.OpenAsync(f.Token);
+            // Every window that is due runs to its end; the plugin can embed and nothing else, so a review would fail its run.
+            async Task<object?> SettleAsync()
+            {
+                for (var quantum = 0; quantum < 30; quantum++)
+                {
+                    await f.Store.EnsureDueRunsAsync(f.Token);
+                    if (!(await coordinator.ProcessOneAsync(f.Token)).Claimed) break;
+                }
+                return await LockOrderAssertions.ScalarAsync(connection, $"""
+                    SELECT string_agg(DISTINCT status || '|' || attempts || '|' || COALESCE(last_error, ''), ';') || '|' ||
+                        (SELECT count(*) FROM memory_consolidation_page_state state JOIN agent_memory_wiki_pages page ON page.id=state.page_id
+                         WHERE page.agent_id='{f.Agent}' AND state.embedding_revision=page.revision AND state.last_reviewed_revision=page.revision
+                           AND state.last_reviewed_at IS NOT NULL)
+                    FROM memory_maintenance_runs WHERE agent_id='{f.Agent}' AND kind='consolidate'
+                    """);
+            }
+
+            Assert.Equal("succeeded|0||2", await SettleAsync());
+            Assert.Equal((1, 1), (adapter.Calls, adapter.Inputs.Count));
+            await f.Sql("UPDATE providers SET model=model||'-renamed' WHERE id=@provider");
+            Assert.Equal("succeeded|0||2", await SettleAsync());
+            Assert.Equal((2, 3), (adapter.Calls, adapter.Inputs.Count));
+
+            await f.Wiki.UpsertAsync(f.Owner.Id, f.Agent, f.Candidate.Path, f.Candidate.Title, "Independent candidate facts, and one more.", f.Token);
+            await f.Sql("UPDATE memory_consolidation_page_state SET last_reviewed_at=clock_timestamp()-interval '31 days' WHERE page_id=@page", f.Target.Id);
+            await f.Store.EnsureDueRunsAsync(f.Token);
+            while (adapter.Calls < 3) Assert.True((await coordinator.ProcessOneAsync(f.Token)).Claimed);
+            foreach (var due in new[] { f.Candidate.Id, f.Target.Id })
+            {
+                var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await f.Store.ClaimAsync(f.Token));
+                var page = (await f.Store.LoadConsolidationNeighborhoodAsync(run, f.Token))!.Target.Page;
+                Assert.Equal(due, page.Id);
+                Assert.True(await f.Store.ApplyConsolidationReviewAsync(run, [page], [], [page.Id], 0, false, f.Token));
+            }
+        }
+
         // An exact duplicate that another page links to is kept: the review is applied again without the deletion. An edit
         // between the two is a benign race like any other, but the second one's was charged to the window as a failure.
         [PostgreSqlFact]

@@ -2,8 +2,9 @@ using System.Text;
 using Npgsql;
 
 // Search in message text for the owner's own conversations (the rail's search box and the "Go to" palette). This is the
-// account searching what it wrote and was told in the web app: it is not a model memory lookup, reads no memory index
-// and is offered to no agent, so the multi-user memory rule (docs/memory.md) does not apply to it.
+// account searching what it wrote and was told in the web app: it is not a model memory lookup and is offered to no agent, so
+// the multi-user memory rule (docs/memory.md) does not apply to it. This search goes by words alone and reads no memory index;
+// "Find related messages", which a person asks for after it, does (ConversationRelatedMessages).
 //
 // Index: GIN over to_tsvector('simple', left(content, 100000)) (messages_content_search_idx, schema version 21). The kind of index was
 // chosen on 150,000 synthetic messages (average 1,554 characters, 253 MB of table) in the local test PostgreSQL, as the
@@ -92,33 +93,35 @@ internal static class ConversationMessageSearch
         return search.Count == 0 ? null : MessageWordSearch.All(search);
     }
 
-    // A message that no rewind hid.
-    private static string ShownSql(string message) => $"""
-        ({message}.transcript_hidden_by IS NULL
-            AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id={message}.run_id AND r.transcript_hidden_by IS NOT NULL))
-        """;
-
     // A conversation that the rails list.
-    private static string ListedSql(string conversation) => $"""
+    internal static string ListedSql(string conversation) => $"""
         (NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id={conversation})
             AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id={conversation}))
+        """;
+
+    // A message that may be found: no rewind hid it, also none to a step within its run. A branch's copy only when its
+    // original is not found: deleted, rewound, or in a conversation the rails do not list.
+    internal static string FindableSql(string message) => $"""
+        {TranscriptVisibility.MessageSql(message)}
+          AND ({message}.copied_from_id IS NULL OR NOT EXISTS (SELECT 1 FROM messages original
+              WHERE original.id={message}.copied_from_id AND {TranscriptVisibility.MessageSql("original")} AND {ListedSql("original.conversation_id")}))
         """;
 
     // The newest matching messages first, their snippets only for the rows returned. Each hit names its run (null for
     // a message without one), which is the history position a page opens the conversation at (docs/api.md "History
     // windows"). The same conversations the rails list (no cron-job conversations, no subagent children), and nothing
-    // a rewind hid.
+    // a rewind hid: a message counts with the text it still has (DeliveredInput), as its index entry does not.
     internal static readonly string SearchSql = $"""
         WITH query AS MATERIALIZED (SELECT harness_message_query(@search) AS terms),
         found AS (
-            SELECT m.id, m.conversation_id, m.run_id, m.role, m.created_at, m.content
+            SELECT m.id, m.conversation_id, m.run_id, m.role, m.created_at, {DeliveredInput.VisibleContentSql} AS content
             FROM harness_find_messages(ARRAY[@search], ARRAY(SELECT own.id FROM conversations own
                 WHERE own.owner_user_id=@owner AND {ListedSql("own.id")}), {MessageWordSearch.MaximumMessages}) hit
             INNER JOIN messages m ON m.id=hit.message_id AND m.owner_user_id=@owner
-            WHERE {ShownSql("m")}
-              -- A branch's copy only when its original is not found: deleted, rewound, or in a conversation the rails do not list.
-              AND (m.copied_from_id IS NULL OR NOT EXISTS (SELECT 1 FROM messages original
-                  WHERE original.id=m.copied_from_id AND {ShownSql("original")} AND {ListedSql("original.conversation_id")}))
+            CROSS JOIN query
+            WHERE {FindableSql("m")}
+              AND (NOT EXISTS (SELECT 1 FROM runs rewound WHERE rewound.id=m.run_id AND rewound.visible_through_sequence IS NOT NULL)
+                  OR to_tsvector('simple', left({DeliveredInput.VisibleContentSql}, {MaximumIndexedCharacters})) @@ query.terms)
             ORDER BY hit.created_at DESC, hit.message_id
             LIMIT @limit)
         -- A match only in what reached the agent later in the turn names that message (DeliveredMessages).

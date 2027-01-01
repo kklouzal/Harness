@@ -111,7 +111,7 @@ Raw cosine similarity is poorly calibrated (generic messages score high against 
 Two gates: **summarize on** is recall-leaning (up to 4 passages reach the model, which may answer `NONE`); **summarize off**
 is precision-leaning (one passage, stricter thresholds).
 
-Thresholds are stored per embedding and reranker model (so changing either never silently miscalibrates). Defaults come from
+Thresholds are stored per embedding and reranker model (so changing either never silently miscalibrates; the usual names of one model count as one, `docs/memory.md`). Defaults come from
 a calibration harness on the test database (seeded Wiki, labelled realistic messages, targeting about 90 % precision for the
 strict gate; raised to 98 % by the owner on 2026-11-09, preferring fewer false notes to more recall). Each decision logs its scores, never content.
 

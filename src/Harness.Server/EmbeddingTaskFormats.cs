@@ -65,13 +65,19 @@ internal static class EmbeddingTaskFormats
         Configured(provider, QueryKey, DefaultQueryFormat).Replace(TextPlaceholder, text, StringComparison.Ordinal);
 
     /// <summary>The document text; the title is substituted first, so text that happens to contain {title} stays as it is.</summary>
-    internal static string Document(ProviderConfig provider, string? title, string text)
+    internal static string Document(ProviderConfig provider, string? title, string text) => DocumentFormat(provider, title)(text);
+
+    /// <summary>
+    /// <see cref="Document"/> for a text that may have to be split: <see cref="IProviderEmbeddingCapability.EmbedChunksAsync"/>
+    /// gives every part this format, not only the first.
+    /// </summary>
+    internal static Func<string, string> DocumentFormat(ProviderConfig provider, string? title)
     {
         var format = Configured(provider, DocumentKey, DefaultDocumentFormat);
         var at = format.IndexOf(TextPlaceholder, StringComparison.Ordinal);
         var before = format[..at].Replace(TitlePlaceholder, string.IsNullOrWhiteSpace(title) ? NoTitle : title.Trim(), StringComparison.Ordinal);
         var after = format[(at + TextPlaceholder.Length)..].Replace(TitlePlaceholder, string.IsNullOrWhiteSpace(title) ? NoTitle : title.Trim(), StringComparison.Ordinal);
-        return before + text + after;
+        return text => before + text + after;
     }
 
     private static string Configured(ProviderConfig provider, string key, string fallback)

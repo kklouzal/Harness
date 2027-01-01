@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionEightPostgreSqlTests
 {
     // Everything schema 8 added, taken away again.
-    internal const string RestoreSchemaSevenSql = SchemaVersionNinePostgreSqlTests.RestoreSchemaEightSql + """
+    internal static readonly string RestoreSchemaSevenSql = SchemaVersionNinePostgreSqlTests.RestoreSchemaEightSql + """
         UPDATE harness_schema_version SET version = 7;
         DROP TRIGGER IF EXISTS messages_retire_active_memory ON messages;
         DROP FUNCTION IF EXISTS harness_retire_edited_active_memory();

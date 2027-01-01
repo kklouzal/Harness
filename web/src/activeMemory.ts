@@ -169,7 +169,7 @@ export function calibrationInProgress(view: Pick<ActiveMemoryView, 'calibrations
 export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bindingsEnabled' | 'nextCalibrationAt' | 'calibrations' | 'calibrationRequestedAt'>, now: number): string | null {
   if (view.nextCalibrationAt === undefined) return null
   if (view.calibrations[0]?.status === 'running') return 'A calibration is running now. Its result appears below when it finishes.'
-  if (view.calibrationRequestedAt) return 'Calibration requested. It starts as soon as the compaction model is idle, usually within a minute; its result appears below.'
+  if (view.calibrationRequestedAt) return 'Calibration requested. It starts as soon as the compaction model is idle and the embedding and reranking providers are not down, usually within a minute; its result appears below.'
   if (view.nextCalibrationAt === null)
     return 'Calibration runs weekly while active memory is on for this agent, one of its channel bindings or one of its voice devices. It is off everywhere, so none is scheduled.'
   const due = Date.parse(view.nextCalibrationAt)
@@ -270,6 +270,8 @@ const calibrationReasons: Record<string, string | null> = {
   too_few_samples: 'Too few recent messages or relevant matches to refit the thresholds.',
   unavailable: 'No usable compaction or embedding provider, so nothing could be judged. Set them under Connections → Default providers, then calibrate again.',
   override_pinned: 'A manual override is pinned, so nothing was changed; the changes are what calibration would have made.',
+  search_unavailable: 'The embedding or reranking server did not answer for too many messages; it is retried after a day.',
+  no_verdicts: 'The compaction model gave no usable judgement; it is retried after a day.',
   stopped: 'The server stopped during calibration.',
   error: 'Calibration failed; it is retried after a day.',
 }

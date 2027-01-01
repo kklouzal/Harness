@@ -15,8 +15,6 @@ internal sealed record StorageGovernanceStatus(
     long EligibleStagedFileBytes,
     long SemanticIndexCount,
     long SemanticIndexBytes,
-    long EligibleSemanticIndexCount,
-    long RetiredSemanticIndexCount,
     long WikiPageCount,
     long WikiBytes,
     long DreamBacklog,
@@ -51,59 +49,6 @@ internal sealed class StorageGovernanceStore
     internal const int CleanupBatchSize = 100;
     // One predicate governs status and final locked retirement selection. Age
     // does not retire files still participating in active source/run work.
-    // A memory vector whose message the memory review (Dreaming's stage 1) processed on its page and certified by a
-    // complete consolidation after its last Dream candidate and Wiki change. Aliases: memory, message, conversation,
-    // receipt (stage 1) and dream_page. The status count and the retirement selection use exactly this predicate.
-    private const string RetirableSemanticIndexSql = """
-        receipt.outcome='processed'
-        AND receipt.content_hash=memory.content_hash
-        AND receipt.projection_version=@projection_version
-        -- A message the memory review recorded as unprocessable stays indexed (its receipt is not 'processed').
-        AND dream_page.stage_one_completed_at IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
-          WHERE active_candidate.owner_user_id=message.owner_user_id
-            AND active_candidate.agent_id=conversation.agent_id
-            AND active_candidate.origin='dream'
-            AND (active_candidate.dream_page_id=receipt.page_id
-              OR (active_candidate.dream_page_id IS NULL
-                AND active_candidate.evidence_message_ids @> ARRAY[message.id]))
-            AND active_candidate.status IN ('pending', 'processing'))
-        AND NOT EXISTS (SELECT 1 FROM memory_index_retirements retirement
-                        WHERE retirement.source_message_id=message.id)
-        AND NOT EXISTS (SELECT 1 FROM memory_write_candidates candidate
-          WHERE candidate.owner_user_id=message.owner_user_id
-            AND candidate.agent_id=conversation.agent_id
-            AND candidate.origin='dream'
-            AND (candidate.dream_page_id=receipt.page_id
-              OR (candidate.dream_page_id IS NULL
-                AND candidate.evidence_message_ids @> ARRAY[message.id]))
-            AND candidate.status='failed')
-        AND EXISTS (SELECT 1 FROM memory_maintenance_runs consolidation
-          WHERE consolidation.owner_user_id=message.owner_user_id
-            AND consolidation.agent_id=conversation.agent_id
-            AND consolidation.kind='consolidate' AND consolidation.status='succeeded'
-            AND consolidation.consolidation_complete
-            AND consolidation.target_revision IS NOT NULL
-            AND consolidation.skipped_count=0
-            AND NOT EXISTS (
-              SELECT 1 FROM agent_memory_wiki_pages newer_page
-              WHERE newer_page.owner_user_id=consolidation.owner_user_id
-                AND newer_page.agent_id=consolidation.agent_id
-                AND newer_page.revision > consolidation.target_revision)
-            AND consolidation.cutoff_at >= GREATEST(receipt.created_at, COALESCE((
-              SELECT max(candidate.updated_at) FROM memory_write_candidates candidate
-              WHERE candidate.owner_user_id=message.owner_user_id
-                AND candidate.agent_id=conversation.agent_id
-                AND candidate.origin='dream'
-                AND (candidate.dream_page_id=receipt.page_id
-                  OR (candidate.dream_page_id IS NULL
-                    AND candidate.evidence_message_ids @> ARRAY[message.id]))),
-              receipt.created_at),
-              COALESCE((SELECT max(page.updated_at) FROM agent_memory_wiki_pages page
-                WHERE page.owner_user_id=message.owner_user_id
-                  AND page.agent_id=conversation.agent_id), receipt.created_at)))
-        """;
-
     private const string StagedEligibilitySql = """
         attachment.message_id IS NULL AND attachment.created_at<@cutoff
         AND attachment.workspace_relative_path IN (
@@ -170,15 +115,6 @@ internal sealed class StorageGovernanceStore
               (SELECT count(*) FROM message_attachments attachment WHERE owner_user_id=@owner AND {StagedEligibilitySql}),
               (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments attachment WHERE owner_user_id=@owner AND {StagedEligibilitySql}),
               indexed.count, indexed.bytes,
-              (SELECT count(*) FROM agent_memories memory
-                 JOIN messages message ON message.id=memory.source_message_id
-                 JOIN conversations conversation ON conversation.id=message.conversation_id
-                 JOIN memory_dream_receipts receipt ON receipt.source_message_id=message.id
-                    AND receipt.stage=1
-                 JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
-                WHERE memory.owner_user_id=@owner AND message.created_at < @cutoff
-                  AND {RetirableSemanticIndexSql}),
-              (SELECT count(*) FROM memory_index_retirements WHERE owner_user_id=@owner),
               (SELECT count(*) FROM agent_memory_wiki_pages WHERE owner_user_id=@owner),
               (SELECT COALESCE(sum(octet_length(markdown)), 0) FROM agent_memory_wiki_pages WHERE owner_user_id=@owner),
               (SELECT count(*) FROM messages message
@@ -236,8 +172,7 @@ internal sealed class StorageGovernanceStore
             reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6),
             reader.GetInt64(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10),
             reader.GetInt64(11), reader.GetInt64(12), reader.GetInt64(13), reader.GetInt64(14),
-            reader.GetInt64(15), reader.GetInt64(16), reader.GetInt64(17),
-            reader.GetInt64(18), false, reader.GetInt64(19), reader.GetInt64(20), Volatile.Read(ref _housekeeping));
+            reader.GetInt64(15), reader.GetInt64(16), false, reader.GetInt64(17), reader.GetInt64(18), Volatile.Read(ref _housekeeping));
     }
 
     private readonly OwnerRotation _rotation = new();
@@ -258,75 +193,6 @@ internal sealed class StorageGovernanceStore
             total += await operation(owner, cancellationToken);
         }
         return total;
-    }
-
-    internal Task<int> RetireSemanticIndexesAsync(CancellationToken cancellationToken = default) =>
-        ForEachOwnerAsync(RetireSemanticIndexesAsync, cancellationToken);
-
-    private async Task<int> RetireSemanticIndexesAsync(Guid ownerUserId, CancellationToken cancellationToken)
-    {
-        const string selectSql = $"""
-            SELECT message.id, message.owner_user_id, conversation.agent_id, memory.memory_id
-            FROM agent_memories memory
-            JOIN messages message ON message.id=memory.source_message_id
-            JOIN conversations conversation ON conversation.id=message.conversation_id
-            JOIN agents agent ON agent.id=conversation.agent_id
-                AND agent.owner_user_id=conversation.owner_user_id
-            JOIN users owner ON owner.id=message.owner_user_id
-            JOIN memory_dream_receipts receipt ON receipt.source_message_id=message.id
-                AND receipt.stage=1
-            JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
-            WHERE message.owner_user_id=@owner_user_id AND message.created_at < @cutoff
-              AND {RetirableSemanticIndexSql}
-            ORDER BY message.created_at, message.id
-            FOR UPDATE OF dream_page SKIP LOCKED
-            FOR KEY SHARE OF message, conversation, agent, owner SKIP LOCKED
-            LIMIT @limit;
-            """;
-        // Deleters lock user/agent/conversation, then each message, whose BEFORE DELETE
-        // trigger deletes its dream page. This selection takes every row lock the writes
-        // below would otherwise wait on (the retirement FKs' key shares) together with the
-        // page, without waiting: a source already being deleted is skipped, and a deleter
-        // arriving later waits for this short transaction instead of forming a cycle with it.
-        // The index job and vector rows keep the publication order (job, then cache).
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
-        var candidates = new List<(Guid MessageId, Guid OwnerUserId, Guid AgentId, Guid MemoryId)>();
-        await using (var select = new NpgsqlCommand(selectSql, connection, transaction))
-        {
-            select.Parameters.AddWithValue("owner_user_id", ownerUserId);
-            select.Parameters.AddWithValue("cutoff", Cutoff());
-            select.Parameters.AddWithValue("limit", CleanupBatchSize);
-            select.Parameters.AddWithValue(
-                "projection_version", AttachmentIndexProjection.Version);
-            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-                candidates.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
-                    reader.GetGuid(3)));
-        }
-        // The whole batch in one round trip, in the same transaction and order: every receipt, then the index jobs,
-        // then the vectors. Any failure still rolls back every candidate, as a failure of one did when each was sent alone.
-        if (candidates.Count > 0)
-        {
-            await using var command = new NpgsqlCommand("""
-                INSERT INTO memory_index_retirements (
-                    source_message_id, owner_user_id, agent_id, memory_id, reason)
-                SELECT item.message, item.owner, item.agent, item.memory, 'dreamed_and_consolidated'
-                FROM unnest(@messages::uuid[], @owners::uuid[], @agents::uuid[], @memories::uuid[])
-                    AS item(message, owner, agent, memory)
-                ON CONFLICT (source_message_id) DO NOTHING;
-                DELETE FROM memory_index_jobs WHERE source_message_id=ANY(@messages);
-                DELETE FROM agent_memories WHERE source_message_id=ANY(@messages);
-                """, connection, transaction);
-            command.Parameters.AddWithValue("messages", candidates.Select(candidate => candidate.MessageId).ToArray());
-            command.Parameters.AddWithValue("owners", candidates.Select(candidate => candidate.OwnerUserId).ToArray());
-            command.Parameters.AddWithValue("agents", candidates.Select(candidate => candidate.AgentId).ToArray());
-            command.Parameters.AddWithValue("memories", candidates.Select(candidate => candidate.MemoryId).ToArray());
-            await command.ExecuteNonQueryAsync(cancellationToken);
-        }
-        await transaction.CommitAsync(cancellationToken);
-        return candidates.Count;
     }
 
     internal async Task<int> RemoveAbandonedStagedFilesAsync(
@@ -626,9 +492,8 @@ internal sealed class StorageGovernanceStore
     // the Dream evidence) or write candidates (their cleanup provenance) reference (Dream attempt records
     // cascade with their run: DreamSelfTuning reads 7 days of them, well inside this 30-day window); and per
     // (owner, agent, kind, conversation) the newest terminal and the newest succeeded run, which
-    // continuation, scheduling and status read; per agent the newest consolidation that can
-    // certify semantic retirement (RetireSemanticIndexesAsync). Older terminal runs only feed
-    // gates of at most one day, which treat them like no run at all.
+    // continuation, scheduling and status read. Older terminal runs only feed gates of at most one day,
+    // which treat them like no run at all.
     internal Task<int> RemoveTerminalMaintenanceRunsAsync(CancellationToken cancellationToken = default) =>
         ForEachOwnerAsync(RemoveTerminalMaintenanceRunsAsync, cancellationToken);
 
@@ -656,15 +521,6 @@ internal sealed class StorageGovernanceStore
                         AND newer.conversation_id IS NOT DISTINCT FROM candidate.conversation_id
                         AND newer.status='succeeded'
                         AND (newer.created_at, newer.id) > (candidate.created_at, candidate.id)))
-                  AND NOT (candidate.kind='consolidate' AND candidate.status='succeeded'
-                      AND candidate.consolidation_complete AND candidate.target_revision IS NOT NULL
-                      AND candidate.skipped_count=0
-                      AND NOT EXISTS (SELECT 1 FROM memory_maintenance_runs newer
-                          WHERE newer.owner_user_id=candidate.owner_user_id AND newer.agent_id=candidate.agent_id
-                            AND newer.kind='consolidate' AND newer.status='succeeded'
-                            AND newer.consolidation_complete AND newer.target_revision IS NOT NULL
-                            AND newer.skipped_count=0
-                            AND (newer.created_at, newer.id) > (candidate.created_at, candidate.id)))
                 ORDER BY candidate.completed_at, candidate.id
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit);
@@ -793,8 +649,6 @@ internal sealed class StorageGovernanceWorker(
                 if (skillMatches is not null) await RunClassAsync("skill-matches", skillMatches.RunAsync);
                 // The model work the pass found (usage reviews, recurrence and duplicate confirmations), queued for skill learning.
                 if (skillCuration is not null) await RunClassAsync("skill-curation", skillCuration.RunAsync);
-                var retired = await RunClassAsync(
-                    "semantic-index", store.RetireSemanticIndexesAsync);
                 var staged = await RunClassAsync(
                     "staged-file", store.RemoveAbandonedStagedFilesAsync);
                 var channel = await RunClassAsync(
@@ -812,13 +666,13 @@ internal sealed class StorageGovernanceWorker(
                 var heartbeats = await RunClassAsync("heartbeats", store.RemoveOldHeartbeatsAsync);
                 var providerCalls = await RunClassAsync("provider-calls", store.RemoveExpiredProviderCallsAsync);
                 var outputs = await RunClassAsync("saved-outputs", savedOutputs.RunAsync);
-                removed = (long)inactiveSkills + retired + staged + channel + topology + mutations + receipts + maintenanceRuns + wikiHistory
+                removed = (long)inactiveSkills + staged + channel + topology + mutations + receipts + maintenanceRuns + wikiHistory
                     + heartbeats + providerCalls + outputs;
-                if (retired > 0 || staged > 0 || channel > 0 || topology > 0
+                if (staged > 0 || channel > 0 || topology > 0
                     || mutations > 0 || receipts > 0 || maintenanceRuns > 0 || wikiHistory > 0 || heartbeats > 0 || providerCalls > 0 || outputs > 0)
                     if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
-                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, removed {RemovedMaintenanceRuns} terminal memory maintenance runs, removed {RemovedWikiHistory} expired Wiki page versions, removed {RemovedHeartbeats} old heartbeats, removed {RemovedProviderCalls} expired usage call records, and removed the saved output of {RemovedOutputs} commands and MCP calls",
-                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns, wikiHistory, heartbeats, providerCalls, outputs);
+                        "Storage governance removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, removed {RemovedMaintenanceRuns} terminal memory maintenance runs, removed {RemovedWikiHistory} expired Wiki page versions, removed {RemovedHeartbeats} old heartbeats, removed {RemovedProviderCalls} expired usage call records, and removed the saved output of {RemovedOutputs} commands and MCP calls",
+                        staged, channel, topology, mutations, receipts, maintenanceRuns, wikiHistory, heartbeats, providerCalls, outputs);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

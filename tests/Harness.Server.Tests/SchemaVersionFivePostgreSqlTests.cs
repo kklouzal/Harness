@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionFivePostgreSqlTests
 {
     // Everything schema 5 changed, as schema 4 had it.
-    internal const string RestoreSchemaFourSql = SchemaVersionSixPostgreSqlTests.RestoreSchemaFiveSql + """
+    internal static readonly string RestoreSchemaFourSql = SchemaVersionSixPostgreSqlTests.RestoreSchemaFiveSql + """
         UPDATE harness_schema_version SET version = 4;
         ALTER TABLE providers DROP COLUMN credential_kind, DROP COLUMN credential_ciphertext;
         DROP INDEX channel_outbox_source_run_idx, channel_outbox_source_message_idx, conversation_wakes_delivered_run_idx,

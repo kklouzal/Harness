@@ -331,17 +331,21 @@ internal sealed partial class MemoryWikiStore
     internal sealed record DirectoryPage(IReadOnlyList<DirectoryEntry> Pages, bool HasMore, string? NextCursor);
     private sealed record DirectoryCursor(int Version, Guid Agent, string Query, string After);
 
+    /// <summary>The page has every word of @words (<see cref="TypedWords"/>) in its path, title or text; any page without words.</summary>
+    internal const string HasWordsSql = """
+        NOT EXISTS (SELECT 1 FROM unnest(@words) word WHERE strpos(lower(path),lower(word))=0
+            AND strpos(lower(title),lower(word))=0 AND strpos(lower(markdown),lower(word))=0)
+        """;
+
     internal async Task<DirectoryPage> DirectoryAsync(Guid owner, Guid agent, string? query, string? cursor,
         int limit, CancellationToken token)
     {
         if (limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
         var after = DecodeCursor(cursor, agent, query ?? "");
-        const string sql = """
+        const string sql = $"""
             SELECT id,path,title,updated_at,revision,octet_length(markdown),created_at
             FROM agent_memory_wiki_pages
-            WHERE owner_user_id=@owner AND agent_id=@agent
-              AND (@query='' OR strpos(lower(path),lower(@query))>0 OR strpos(lower(title),lower(@query))>0
-                   OR strpos(lower(markdown),lower(@query))>0)
+            WHERE owner_user_id=@owner AND agent_id=@agent AND {HasWordsSql}
               AND (@after::text IS NULL OR path COLLATE "C">@after COLLATE "C")
             ORDER BY path COLLATE "C" LIMIT @limit;
             """;
@@ -349,7 +353,7 @@ internal sealed partial class MemoryWikiStore
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
-        command.Parameters.AddWithValue("query", query ?? ""); command.Parameters.AddWithValue("limit", limit + 1);
+        command.Parameters.AddWithValue("words", TypedWords.Of(query)); command.Parameters.AddWithValue("limit", limit + 1);
         command.Parameters.AddWithValue("after", NpgsqlDbType.Text, (object?)after ?? DBNull.Value);
         var result = new List<DirectoryEntry>();
         await using var reader = await command.ExecuteReaderAsync(token);
@@ -358,6 +362,39 @@ internal sealed partial class MemoryWikiStore
         if (more) result.RemoveAt(result.Count - 1);
         return new(result, more, more ? Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(
             new DirectoryCursor(1, agent, query ?? "", result[^1].Path))) : null);
+    }
+
+    internal const int MaximumRelatedPages = 8;
+
+    /// <summary>
+    /// The pages nearest to a typed search by memory_search's own ranking of Wiki passages (<see cref="MemoryRecallSearch"/>): by
+    /// meaning and by any of the words, by words alone without <paramref name="embedding"/>; the best passage first. Pages with
+    /// every typed word are left out: the directory lists them. Nothing that recall was told to forget is among them.
+    /// </summary>
+    internal async Task<IReadOnlyList<DirectoryEntry>> RelatedPagesAsync(Guid owner, Guid agent, string query,
+        MemoryStore.QueryEmbedding? embedding, CancellationToken token)
+    {
+        var (words, literal) = ActiveMemoryText.SearchWords(query);
+        // Every passage that either list found: several of them may be of one page.
+        var found = await Recall.SearchAsync(owner, agent, words, embedding, new(Transcripts: false, ExcludeConversation: null,
+            ExplicitRemembers: false, WholePageFallback: true, literal, RecallWords.Parse(query)), int.MaxValue, token);
+        var ids = found.Candidates.Select(candidate => candidate.SourceId).Distinct().ToArray();
+        if (ids.Length == 0) return [];
+        const string sql = $"""
+            SELECT id,path,title,updated_at,revision,octet_length(markdown),created_at
+            FROM agent_memory_wiki_pages
+            WHERE owner_user_id=@owner AND agent_id=@agent AND id=ANY(@ids) AND NOT {HasWordsSql}
+            ORDER BY array_position(@ids,id) LIMIT @limit;
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+        command.Parameters.AddWithValue("words", TypedWords.Of(query)); command.Parameters.AddWithValue("ids", ids);
+        command.Parameters.AddWithValue("limit", MaximumRelatedPages);
+        var result = new List<DirectoryEntry>();
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token)) result.Add(ReadDirectory(reader));
+        return result;
     }
 
     internal static string? DecodeCursor(string? cursor, Guid agent, string query)
@@ -388,8 +425,9 @@ internal sealed partial class MemoryWikiStore
         return await command.ExecuteScalarAsync(token) is long revision ? revision : 0;
     }
 
+    // The pages of first lead, in their order; the others follow by the query's words.
     internal async Task<IReadOnlyList<DirectoryEntry>> TopicDirectoryAsync(Guid owner, Guid agent, string query,
-        CancellationToken token)
+        IReadOnlyCollection<Guid> first, CancellationToken token)
     {
         // Metadata is cheap discovery, not authority to overwrite unseen bodies.
         const string sql = """
@@ -397,7 +435,7 @@ internal sealed partial class MemoryWikiStore
                 WHERE char_length(term)>=2 ORDER BY term LIMIT 32)
             SELECT id,path,title,updated_at,revision,octet_length(markdown),created_at
             FROM agent_memory_wiki_pages page WHERE owner_user_id=@owner AND agent_id=@agent
-            ORDER BY (lower(path)=lower(@query) OR lower(title)=lower(@query)) DESC,
+            ORDER BY array_position(@first,id),(lower(path)=lower(@query) OR lower(title)=lower(@query)) DESC,
                 (SELECT count(*) FROM terms WHERE strpos(lower(path||' '||title),term)>0) DESC,
                 updated_at DESC,path COLLATE "C" LIMIT 60;
             """;
@@ -406,6 +444,7 @@ internal sealed partial class MemoryWikiStore
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         command.Parameters.AddWithValue("query", query);
+        command.Parameters.AddWithValue("first", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Uuid, first.ToArray());
         var result = new List<DirectoryEntry>(); var bytes = 2;
         await using var reader = await command.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token))

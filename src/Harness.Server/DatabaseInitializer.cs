@@ -1965,21 +1965,6 @@ internal sealed class DatabaseInitializer(
         LANGUAGE plpgsql
         AS $function$
         BEGIN
-            INSERT INTO memory_index_jobs (source_message_id, memory_id)
-            SELECT item.source_message_id, retirement.memory_id
-            FROM memory_dream_page_messages item
-            JOIN memory_index_retirements retirement
-              ON retirement.source_message_id=item.source_message_id
-            WHERE item.page_id=OLD.id
-            ON CONFLICT (source_message_id) DO UPDATE
-            SET available_at=clock_timestamp(),
-                memory_id=COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
-                locked_at=NULL, lease_id=NULL, last_error=NULL,
-                updated_at=clock_timestamp();
-            DELETE FROM memory_index_retirements retirement
-            USING memory_dream_page_messages item
-            WHERE item.page_id=OLD.id
-              AND retirement.source_message_id=item.source_message_id;
             DELETE FROM memory_write_candidates candidate
             WHERE candidate.dream_page_id=OLD.id
               AND candidate.status IN ('pending', 'processing', 'failed');
@@ -2016,16 +2001,12 @@ internal sealed class DatabaseInitializer(
             WHERE source_message_id = NEW.id;
             IF NEW.role IN ('user', 'assistant') THEN
                 INSERT INTO memory_index_jobs (source_message_id, memory_id)
-                SELECT NEW.id, COALESCE(
-                    (SELECT memory_id FROM agent_memories WHERE source_message_id=NEW.id),
-                    (SELECT memory_id FROM memory_index_retirements WHERE source_message_id=NEW.id))
+                SELECT NEW.id, (SELECT memory_id FROM agent_memories WHERE source_message_id=NEW.id)
                 ON CONFLICT (source_message_id) DO UPDATE
                 SET available_at = clock_timestamp(),
                     memory_id = COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
                     locked_at = NULL, lease_id = NULL, last_error = NULL,
                     updated_at = clock_timestamp();
-                DELETE FROM memory_index_retirements
-                WHERE source_message_id = NEW.id;
             END IF;
             RETURN NEW;
         END
@@ -2053,23 +2034,6 @@ internal sealed class DatabaseInitializer(
         CREATE TRIGGER messages_invalidate_deleted_dream
         BEFORE DELETE ON messages
         FOR EACH ROW EXECUTE FUNCTION harness_invalidate_deleted_message_dream();
-
-        -- A retired vector is a reconstructible cold-tier cache entry, not a
-        -- deletion of its canonical message or curated wiki knowledge.
-        CREATE TABLE IF NOT EXISTS memory_index_retirements (
-            source_message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
-            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-            agent_id uuid NOT NULL,
-            memory_id uuid NOT NULL,
-            retired_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            reason text NOT NULL CHECK (reason IN ('dreamed_and_consolidated')),
-            FOREIGN KEY (agent_id, owner_user_id)
-                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS memory_index_retirements_memory_id_idx
-            ON memory_index_retirements (memory_id);
-        CREATE INDEX IF NOT EXISTS memory_index_retirements_scope_idx
-            ON memory_index_retirements (owner_user_id, agent_id, retired_at, source_message_id);
 
         -- External-channel configuration is deliberately separate from transport
         -- inbox/outbox state. A connection is instance configuration (spec 10.1); its
@@ -3233,17 +3197,13 @@ internal sealed class DatabaseInitializer(
                 DELETE FROM memory_dream_receipts
                 WHERE source_message_id = source_id;
                 INSERT INTO memory_index_jobs (source_message_id, memory_id)
-                SELECT source_id, COALESCE(
-                    (SELECT memory_id FROM agent_memories WHERE source_message_id=source_id),
-                    (SELECT memory_id FROM memory_index_retirements WHERE source_message_id=source_id))
+                SELECT source_id, (SELECT memory_id FROM agent_memories WHERE source_message_id=source_id)
                 WHERE EXISTS (SELECT 1 FROM messages WHERE id = source_id)
                 ON CONFLICT (source_message_id) DO UPDATE
                 SET available_at = clock_timestamp(),
                     memory_id = COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
                     locked_at = NULL, lease_id = NULL,
                     last_error = NULL, updated_at = clock_timestamp();
-                DELETE FROM memory_index_retirements
-                WHERE source_message_id = source_id;
             END IF;
             IF TG_OP = 'UPDATE' AND OLD.message_id IS NOT NULL
                AND OLD.message_id IS DISTINCT FROM NEW.message_id THEN
@@ -3254,17 +3214,13 @@ internal sealed class DatabaseInitializer(
                 DELETE FROM memory_dream_receipts
                 WHERE source_message_id = OLD.message_id;
                 INSERT INTO memory_index_jobs (source_message_id, memory_id)
-                SELECT OLD.message_id, COALESCE(
-                    (SELECT memory_id FROM agent_memories WHERE source_message_id=OLD.message_id),
-                    (SELECT memory_id FROM memory_index_retirements WHERE source_message_id=OLD.message_id))
+                SELECT OLD.message_id, (SELECT memory_id FROM agent_memories WHERE source_message_id=OLD.message_id)
                 WHERE EXISTS (SELECT 1 FROM messages WHERE id = OLD.message_id)
                 ON CONFLICT (source_message_id) DO UPDATE
                 SET available_at = clock_timestamp(),
                     memory_id = COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
                     locked_at = NULL, lease_id = NULL,
                     last_error = NULL, updated_at = clock_timestamp();
-                DELETE FROM memory_index_retirements
-                WHERE source_message_id = OLD.message_id;
             END IF;
             RETURN COALESCE(NEW, OLD);
         END
@@ -3466,7 +3422,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 76;
+    internal const int SchemaVersion = 77;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3943,6 +3899,9 @@ internal sealed class DatabaseInitializer(
         // Schema 76: a person's own order of the chats, the projects and a project's conversations (ListOrder.SchemaSql).
         await using (var listOrder = new NpgsqlCommand(ListOrder.SchemaSql, connection, transaction))
             await listOrder.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 77: message vectors are no longer deleted by age (KeptVectorsSchema.Sql), after the triggers above that no longer use the old table.
+        await using (var keptVectors = new NpgsqlCommand(KeptVectorsSchema.Sql, connection, transaction))
+            await keptVectors.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
@@ -3950,6 +3909,7 @@ internal sealed class DatabaseInitializer(
         await using (var providerPurposes = new NpgsqlCommand(ProviderUsage.SchemaSql, connection, transaction))
             await providerPurposes.ExecuteNonQueryAsync(cancellationToken);
         await ProviderRegistryStore.ImportInstanceConfigurationAsync(connection, transaction, configuration, cancellationToken);
+        await ActiveMemoryThresholdStore.UseUsualNamesAsync(connection, transaction, cancellationToken);
         await using (var version = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS harness_schema_version (
                 singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),

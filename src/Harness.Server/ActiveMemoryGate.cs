@@ -186,17 +186,39 @@ internal sealed record ActiveMemoryThresholds(
 
 /// <summary>
 /// The embedding/reranker profile thresholds belong to: the embedding model with its effective task formats, and the
-/// reranker model or none. Changing either model (or the formats) selects other thresholds, never silently the old ones.
+/// reranker model or none. Changing either model (or the formats) selects other thresholds, never silently the old ones;
+/// another usual name of the same model (<see cref="ModelName"/>) keeps them.
 /// </summary>
-internal static class ActiveMemoryProfile
+internal static partial class ActiveMemoryProfile
 {
     internal const string NoReranker = "none";
+
+    // The two models with built-in thresholds, as servers and files usually call them. Only number formats whose scores stay
+    // the same are named: at 4 bits they do not. A repository or path before the reranker's name counts for a GGUF file alone:
+    // vLLM serves the published model under such a name, and what it answers then depends on a template nobody can see here.
+    [GeneratedRegex(@"^(?:(?:.*[/\\])?(?<embedding>embeddinggemma-?2)|(?:.*[/\\](?=.*gguf))?qwen3-reranker(?:-0\.6b)?)(?:[-.:](?:gguf|latest|fp?16|bf16|fp?32|q8_0))*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex KnownModel();
+
+    /// <summary>The name thresholds are kept under: one for every usual spelling of a known model, else the configured name.</summary>
+    internal static string ModelName(string configured) => KnownModel().Match(configured) is { Success: true } known
+        ? known.Groups["embedding"].Success ? "embeddinggemma2" : "qwen3-reranker" : configured;
+
+    /// <summary>A stored key under the names <see cref="ModelName"/> gives now; anything that is not a key stays as it is.</summary>
+    internal static string UsualKey(string stored)
+    {
+        const string embedding = "embedding:", reranker = "|reranker:";
+        var second = stored.LastIndexOf(reranker, StringComparison.Ordinal);
+        var digest = second < 0 ? -1 : stored.LastIndexOf('#', second);
+        return digest < embedding.Length || !stored.StartsWith(embedding, StringComparison.Ordinal) ? stored
+            : embedding + ModelName(stored[embedding.Length..digest]) + stored[digest..second] + reranker + ModelName(stored[(second + reranker.Length)..]);
+    }
 
     internal static string Key(ProviderConfig embedding, ProviderConfig? reranker)
     {
         var formats = EmbeddingTaskFormats.Query(embedding, "\u0001") + "\u0000" + EmbeddingTaskFormats.Document(embedding, "\u0002", "\u0001");
         var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(formats)))[..12].ToLowerInvariant();
-        return $"embedding:{embedding.Model}#{digest}|reranker:{reranker?.Model ?? NoReranker}";
+        return $"embedding:{ModelName(embedding.Model)}#{digest}|reranker:{(reranker is null ? NoReranker : ModelName(reranker.Model))}";
     }
 
     // The default formats' digest, so built-in calibrations name the profile they were measured on.

@@ -115,15 +115,72 @@ public sealed class ActiveMemoryUnitTests
         Assert.NotEqual(ActiveMemoryProfile.Key(provider, null), ActiveMemoryProfile.Key(custom, null));
         Assert.Contains(ActiveMemoryProfile.Key(provider, null), ActiveMemoryProfile.Calibrated.Keys);
         // The built-ins name the deployed models as their providers are configured: embedding model "embeddinggemma2" with
-        // blank formats, reranker model "qwen3-reranker" (the servers' aliases). Any other name is another, uncalibrated profile.
+        // blank formats, reranker model "qwen3-reranker" (the servers' aliases). A file of the same model is the same profile.
         var reranker = new ProviderConfig(Guid.NewGuid(), null, "Reranker", ProviderTypes.LlamaCpp, new Uri("http://rerank.test"),
             "qwen3-reranker", TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: """{"useFor":"reranking"}""");
         Assert.Contains(ActiveMemoryProfile.Key(provider, reranker), ActiveMemoryProfile.Calibrated.Keys);
         Assert.Contains(ActiveMemoryProfile.Key(Embedding("""{"embeddingQueryFormat":"","embeddingDocumentFormat":""}"""), reranker),
             ActiveMemoryProfile.Calibrated.Keys);
-        Assert.DoesNotContain(ActiveMemoryProfile.Key(provider with { Model = "/models/embeddinggemma2.gguf" }, reranker),
-            ActiveMemoryProfile.Calibrated.Keys);
+        var file = provider with { Model = "/models/embeddinggemma2.gguf" };
+        Assert.Equal(ActiveMemoryProfile.Key(provider, reranker), ActiveMemoryProfile.Key(file, reranker with { Model = "qwen3-reranker-0.6b" }));
+        // Only the thresholds: vectors belong to the name as configured, and other formats are another profile under any name.
+        Assert.NotEqual(Convert.ToHexString(EmbeddingIndexProfile.Fingerprint(provider)), Convert.ToHexString(EmbeddingIndexProfile.Fingerprint(file)));
+        Assert.DoesNotContain(ActiveMemoryProfile.Key(custom with { Model = "embeddinggemma-2" }, reranker), ActiveMemoryProfile.Calibrated.Keys);
+        Assert.DoesNotContain(ActiveMemoryProfile.Key(provider, reranker with { Model = "other-reranker" }), ActiveMemoryProfile.Calibrated.Keys);
     }
+
+    // What vectors are kept under. A changed value here means that every installation embeds everything again.
+    [Theory]
+    [InlineData("embeddinggemma2", "7409B50EE4B1646BAAB9C6F911A01133C60671CFC7B9AE54A20D46B14176984B")]
+    [InlineData("embeddinggemma-2", "BEADE910BBFCE56AA269918B3F71BA2D6C818F3DCF22BD2F5453475313F51264")]
+    public void TheVectorsKeepTheirFingerprint(string model, string expected) =>
+        Assert.Equal(expected, Convert.ToHexString(EmbeddingIndexProfile.Fingerprint(Embedding() with { Id = new("00000000-0000-0000-0000-000000000001"), Model = model })));
+
+    [Theory]
+    [InlineData("embeddinggemma2", "embeddinggemma2")]
+    [InlineData("embeddinggemma-2", "embeddinggemma2")]
+    [InlineData("EmbeddingGemma-2", "embeddinggemma2")]
+    [InlineData("google/embeddinggemma-2", "embeddinggemma2")]
+    [InlineData("/models/embeddinggemma2.gguf", "embeddinggemma2")]
+    [InlineData(@"C:\models\embeddinggemma-2-BF16.gguf", "embeddinggemma2")]
+    [InlineData("embeddinggemma-2:latest", "embeddinggemma2")]
+    [InlineData("example/embeddinggemma-2-GGUF:Q8_0", "embeddinggemma2")]
+    [InlineData("qwen3-reranker", "qwen3-reranker")]
+    [InlineData("qwen3-reranker-0.6b", "qwen3-reranker")]
+    [InlineData("Qwen3-Reranker-0.6B", "qwen3-reranker")]
+    [InlineData("qwen3-reranker-0.6b-fp16", "qwen3-reranker")]
+    [InlineData("Qwen3-Reranker-0.6B-Q8_0.gguf", "qwen3-reranker")]
+    [InlineData("/models/qwen3-reranker-0.6b-f16.gguf", "qwen3-reranker")]
+    [InlineData("example/Qwen3-Reranker-0.6B-Q8_0-GGUF", "qwen3-reranker")]
+    [InlineData("example/Qwen3-Reranker-0.6B-GGUF:Q8_0", "qwen3-reranker")]
+    // Another model, another size, 4 bits, a conversion, or a repository that says nothing about its template.
+    [InlineData("embeddinggemma", null)]
+    [InlineData("embeddinggemma-300m", null)]
+    [InlineData("google/embeddinggemma-300m", null)]
+    [InlineData("embeddinggemma-2b", null)]
+    [InlineData("embeddinggemma-2-Q4_K_M.gguf", null)]
+    [InlineData("my-embeddinggemma-2", null)]
+    [InlineData("Qwen/Qwen3-Reranker-0.6B", null)]
+    [InlineData("/models/Qwen3-Reranker-0.6B", null)]
+    [InlineData("gguf/qwen3-reranker", null)]
+    [InlineData("qwen3-reranker-4b", null)]
+    [InlineData("qwen3-reranker-8b-q8_0.gguf", null)]
+    [InlineData("Qwen3-Reranker-0.6B-Q4_K_M.gguf", null)]
+    [InlineData("example/Qwen3-Reranker-0.6B-seq-cls", null)]
+    [InlineData("qwen3-vl-reranker", null)]
+    [InlineData("bge-reranker-v2-m3", null)]
+    [InlineData("none", null)]
+    public void ThresholdsKnowTheUsualNamesOfTheirModelsAndNoOthers(string configured, string? usual) =>
+        Assert.Equal(usual ?? configured, ActiveMemoryProfile.ModelName(configured));
+
+    [Theory]
+    [InlineData("embedding:embeddinggemma-2#0123456789ab|reranker:qwen3-reranker-0.6b", "embedding:embeddinggemma2#0123456789ab|reranker:qwen3-reranker")]
+    [InlineData("embedding:embeddinggemma-2#0123456789ab|reranker:none", "embedding:embeddinggemma2#0123456789ab|reranker:none")]
+    [InlineData("embedding:other#1#0123456789ab|reranker:qwen3-reranker-0.6b", "embedding:other#1#0123456789ab|reranker:qwen3-reranker")]
+    [InlineData("embedding:embeddinggemma2#0123456789ab|reranker:qwen3-reranker", "embedding:embeddinggemma2#0123456789ab|reranker:qwen3-reranker")]
+    [InlineData("embeddinggemma-2", "embeddinggemma-2")]
+    [InlineData("none", "none")]
+    public void AStoredProfileIsReadUnderTheUsualNames(string stored, string usual) => Assert.Equal(usual, ActiveMemoryProfile.UsualKey(stored));
 
     [Fact]
     public void TheFingerprintPolicyNamesTheTaskFormats() =>

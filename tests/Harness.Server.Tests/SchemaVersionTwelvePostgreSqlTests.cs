@@ -14,7 +14,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionTwelvePostgreSqlTests
 {
     // Everything schema 12 added, taken away again.
-    internal const string RestoreSchemaElevenSql = SchemaVersionThirteenPostgreSqlTests.RestoreSchemaTwelveSql + """
+    internal static readonly string RestoreSchemaElevenSql = SchemaVersionThirteenPostgreSqlTests.RestoreSchemaTwelveSql + """
         UPDATE harness_schema_version SET version = 11;
         UPDATE channel_bindings SET active_memory = FALSE WHERE multi_user AND active_memory;
         ALTER TABLE channel_bindings DROP CONSTRAINT IF EXISTS channel_bindings_active_memory_check;

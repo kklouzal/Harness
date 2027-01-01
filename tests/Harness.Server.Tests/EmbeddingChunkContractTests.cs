@@ -8,6 +8,8 @@ namespace Harness.Server.Tests;
 
 public sealed class EmbeddingChunkContractTests
 {
+    private static readonly Func<string, string> Plain = text => text;
+
     [Fact]
     public void WindowsPreserveAllTokensAndNativeStrictBoundary()
     {
@@ -112,7 +114,7 @@ public sealed class EmbeddingChunkContractTests
 
         // 20 tokens: three parts would do, four leave room.
         var even = string.Join(' ', Enumerable.Repeat("word", 20));
-        var vectors = await transport.EmbedChunksAsync(provider, even, 2, TestContext.Current.CancellationToken);
+        var vectors = await transport.EmbedChunksAsync(provider, even, Plain, 2, TestContext.Current.CancellationToken);
         Assert.Equal([1, 4], requests.Select(texts => texts.Length));
         Assert.Equal(even, string.Concat(requests[1]));
         Assert.Equal(requests[1].Select(text => (float)Tokens(text)), vectors.Select(vector => vector[0]));
@@ -120,21 +122,21 @@ public sealed class EmbeddingChunkContractTests
         // The end holds most of the tokens, so the parts are halved until they fit; the vectors are of one split only.
         requests.Clear();
         var uneven = string.Join(' ', Enumerable.Repeat("wordwordword", 8)) + " " + string.Join(' ', Enumerable.Repeat("a", 40));
-        vectors = await transport.EmbedChunksAsync(provider, uneven, 2, TestContext.Current.CancellationToken);
+        vectors = await transport.EmbedChunksAsync(provider, uneven, Plain, 2, TestContext.Current.CancellationToken);
         Assert.Equal([1, 8, 16], requests.Select(texts => texts.Length));
         Assert.Equal(uneven, string.Concat(requests[^1]));
         Assert.Equal(16, vectors.Count);
 
         // In a batch the texts that fit stay whole.
         requests.Clear();
-        var batch = await transport.EmbedBatchChunksAsync(provider, ["short", even, "also short"], 2, TestContext.Current.CancellationToken);
+        var batch = await transport.EmbedBatchChunksAsync(provider, ["short", even, "also short"], Plain, 2, TestContext.Current.CancellationToken);
         Assert.Equal([1, 4, 1], batch.Select(chunks => chunks.Count));
 
         // Wide vectors need several requests for one split; a refusal in a later one discards the vectors before it.
         requests.Clear();
         dimensions = 3_072;
         var refusedLate = string.Join(' ', Enumerable.Repeat("wordwordwo", 98)) + " " + string.Join(' ', Enumerable.Repeat("after", 13));
-        vectors = await transport.EmbedChunksAsync(provider, refusedLate, dimensions, TestContext.Current.CancellationToken);
+        vectors = await transport.EmbedChunksAsync(provider, refusedLate, Plain, dimensions, TestContext.Current.CancellationToken);
         dimensions = 2;
         Assert.Equal([1, 14, 1, 14, 14, 2], requests.Select(texts => texts.Length));
         Assert.Equal(refusedLate, string.Concat(requests.Skip(3).SelectMany(texts => texts)));
@@ -143,13 +145,64 @@ public sealed class EmbeddingChunkContractTests
         // Thirty-two parts are the most: a text beyond them fails as too long, and for good.
         requests.Clear();
         var refused = await Assert.ThrowsAsync<EmbeddingProviderFailure>(() => transport.EmbedChunksAsync(provider,
-            string.Join(' ', Enumerable.Repeat("word", 600)), 2, TestContext.Current.CancellationToken));
+            string.Join(' ', Enumerable.Repeat("word", 600)), Plain, 2, TestContext.Current.CancellationToken));
         Assert.Equal([1, 32], requests.Select(texts => texts.Length));
         Assert.Equal(600, refused.RequestedTokens);
         Assert.Equal(("permanent", "context_exceeded", false), (MemoryIndexFailurePolicy.Classify(refused).Kind,
             MemoryIndexFailurePolicy.Classify(refused).Code, MemoryIndexFailurePolicy.Classify(refused).Retryable));
 
         static int Tokens(string text) => text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+    }
+
+    // Each part is a document of its own to the model, so each has the whole format, with what stands after {text} too.
+    [Theory]
+    [InlineData("{}", null, "title: none | text: ", "")]
+    [InlineData("""{"embeddingDocumentFormat":"[{title}] {text} [end]"}""", "On {text}", "[On {text}] ", " [end]")]
+    public async Task EveryPartOfASplitTextHasTheDocumentFormat(string configuration, string? title, string before, string after)
+    {
+        var requests = new List<string[]>();
+        var bodies = new List<string>();
+        var transport = new OpenAiEmbeddingTransport(new Factory(async (request, token) =>
+        {
+            bodies.Add(await request.Content!.ReadAsStringAsync(token));
+            using var body = JsonDocument.Parse(bodies[^1]);
+            var input = body.RootElement.GetProperty("input");
+            string[] texts = input.ValueKind == JsonValueKind.String ? [input.GetString()!] : [.. input.EnumerateArray().Select(item => item.GetString()!)];
+            requests.Add(texts);
+            if (texts.Select(Words).FirstOrDefault(count => count > 60) is > 0 and var words)
+                return new(HttpStatusCode.BadRequest) { Content = new StringContent(TooLong($"input has {words}", 60), Encoding.UTF8, "application/json") };
+            return Json($"{{\"data\":[{string.Join(',', texts.Select((_, index) => $"{{\"index\":{index},\"embedding\":[1,0]}}"))}]}}");
+        }));
+        var provider = Provider() with { ConfigurationJson = configuration };
+        var format = EmbeddingTaskFormats.DocumentFormat(provider, title);
+        var text = string.Join(' ', Enumerable.Range(0, 300).Select(word => word % 50 == 7 ? "{text}\n{title}" : $"word{word}"));
+
+        // A text that fits is sent as it always was: one string, formatted.
+        Assert.Single(await transport.EmbedChunksAsync(provider, "short text", format, 2, TestContext.Current.CancellationToken));
+        Assert.Equal([$$"""{"model":"model","input":"{{before}}short text{{after}}"}"""], bodies);
+
+        requests.Clear();
+        var vectors = await transport.EmbedChunksAsync(provider, text, format, 2, TestContext.Current.CancellationToken);
+        Assert.Equal([before + text + after], requests[0]);
+        AssertParts(Assert.Single(requests.Skip(1)));
+        Assert.Equal(requests[1].Length, vectors.Count);
+
+        requests.Clear();
+        var batch = await transport.EmbedBatchChunksAsync(provider, ["short", text, "also short"], format, 2, TestContext.Current.CancellationToken);
+        Assert.Equal([1, vectors.Count, 1], batch.Select(chunks => chunks.Count));
+        Assert.Equal([before + "short" + after, before + text + after, before + "also short" + after], requests[0]);
+        Assert.Equal([before + "short" + after], requests[1]);
+        AssertParts(requests[3]);
+        Assert.Equal([before + "also short" + after], requests[4]);
+
+        void AssertParts(string[] parts)
+        {
+            Assert.InRange(parts.Length, 2, HarnessProviderLimits.MaxEmbeddingChunks);
+            Assert.All(parts, part => { Assert.StartsWith(before, part); Assert.EndsWith(after, part); });
+            Assert.Equal(text, string.Concat(parts.Select(part => part[before.Length..^after.Length])));
+        }
+
+        static int Words(string text) => text.Split([' ', '\n'], StringSplitOptions.RemoveEmptyEntries).Length;
     }
 
     private static string TooLong(string problem, int context = 8_192) => JsonSerializer.Serialize(new
@@ -219,7 +272,7 @@ public sealed class EmbeddingChunkContractTests
                 .Select(index => $"{{\"index\":{index},\"embedding\":[1,0]}}")) + "]}");
         }));
 
-        var vectors = await transport.EmbedChunksAsync(Provider(), "long source", 2, TestContext.Current.CancellationToken);
+        var vectors = await transport.EmbedChunksAsync(Provider(), "long source", Plain, 2, TestContext.Current.CancellationToken);
 
         // The physical batch (3), not the larger slot context (8), bounds every window.
         Assert.Equal(3, vectors.Count);
@@ -245,6 +298,7 @@ public sealed class EmbeddingChunkContractTests
                 Assert.Equal("/prefix/tokenize", request.RequestUri.AbsolutePath); Assert.Equal(HttpMethod.Post, request.Method);
                 tokenPosts++; Assert.True(body.RootElement.GetProperty("add_special").GetBoolean());
                 Assert.True(body.RootElement.GetProperty("parse_special").GetBoolean());
+                Assert.Equal("document: full source", body.RootElement.GetProperty("content").GetString());
                 return Json("{\"tokens\":[101,2,3,4,102]}");
             }
             Assert.Equal("/prefix/v1/embeddings", request.RequestUri.AbsolutePath);
@@ -255,9 +309,9 @@ public sealed class EmbeddingChunkContractTests
             // Provider ordering is not trusted: indices determine final order.
             return Json("{\"data\":[{\"index\":1,\"embedding\":[0,1]},{\"index\":0,\"embedding\":[1,0]}]}");
         }));
-        var vectors = await transport.EmbedChunksAsync(Provider(), "full source", 2, TestContext.Current.CancellationToken);
+        var vectors = await transport.EmbedChunksAsync(Provider(), "full source", text => "document: " + text, 2, TestContext.Current.CancellationToken);
         Assert.Equal([1f, 0f], vectors[0]); Assert.Equal([0f, 1f], vectors[1]);
-        await transport.EmbedChunksAsync(Provider(), "full source", 2, TestContext.Current.CancellationToken);
+        await transport.EmbedChunksAsync(Provider(), "full source", text => "document: " + text, 2, TestContext.Current.CancellationToken);
         Assert.Equal(1, props); Assert.Equal(2, tokenPosts);
         Assert.All(seen, path => Assert.StartsWith("/prefix/", path));
     }
@@ -273,7 +327,7 @@ public sealed class EmbeddingChunkContractTests
         var transport = new OpenAiEmbeddingTransport(new Factory((request, _) => Task.FromResult(
             request.RequestUri!.AbsolutePath.EndsWith("/props", StringComparison.Ordinal) ? Json("{\"default_generation_settings\":{\"n_ctx\":4}}") :
             request.RequestUri.AbsolutePath.EndsWith("/tokenize", StringComparison.Ordinal) ? Json(tokenizerJson) : Context(5, 4))));
-        await Assert.ThrowsAsync<ProviderProtocolException>(() => transport.EmbedChunksAsync(Provider(), "input", 2, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => transport.EmbedChunksAsync(Provider(), "input", Plain, 2, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -292,7 +346,7 @@ public sealed class EmbeddingChunkContractTests
             foreach (var window in body.RootElement.GetProperty("input").EnumerateArray()) chunks.Add(window.EnumerateArray().Select(id => id.GetInt32()).ToArray());
             return Json("{\"data\":[{\"index\":0,\"embedding\":[1,0]},{\"index\":1,\"embedding\":[0,1]},{\"index\":2,\"embedding\":[1,1]}]}");
         }));
-        Assert.Equal(3, (await transport.EmbedChunksAsync(Provider(), "source", 2, TestContext.Current.CancellationToken)).Count);
+        Assert.Equal(3, (await transport.EmbedChunksAsync(Provider(), "source", Plain, 2, TestContext.Current.CancellationToken)).Count);
         Assert.Equal([2, 2, 1], chunks.Select(window => window.Length)); Assert.Equal([1, 2, 3, 4, 5], chunks.SelectMany(window => window));
         Assert.Equal(2, metadata);
     }
@@ -314,10 +368,10 @@ public sealed class EmbeddingChunkContractTests
                 Json("{\"data\":[{\"index\":0,\"embedding\":[1,0]}]}");
         }));
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        var first = transport.EmbedChunksAsync(Provider(), "source", 2, cancel.Token);
+        var first = transport.EmbedChunksAsync(Provider(), "source", Plain, 2, cancel.Token);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         cancel.Cancel(); await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
-        Assert.Single(await transport.EmbedChunksAsync(Provider(), "source", 2, TestContext.Current.CancellationToken));
+        Assert.Single(await transport.EmbedChunksAsync(Provider(), "source", Plain, 2, TestContext.Current.CancellationToken));
         Assert.Equal(2, metadata);
     }
 
@@ -334,11 +388,11 @@ public sealed class EmbeddingChunkContractTests
             return body.RootElement.GetProperty("input").ValueKind == JsonValueKind.String ? Context(5, 4) :
                 Json("{\"data\":[{\"index\":0,\"embedding\":[1,0]}]}");
         }), time);
-        await transport.EmbedChunksAsync(Provider(), "source", 2, TestContext.Current.CancellationToken);
-        await transport.EmbedChunksAsync(Provider(), "source", 2, TestContext.Current.CancellationToken); Assert.Equal(1, metadata);
+        await transport.EmbedChunksAsync(Provider(), "source", Plain, 2, TestContext.Current.CancellationToken);
+        await transport.EmbedChunksAsync(Provider(), "source", Plain, 2, TestContext.Current.CancellationToken); Assert.Equal(1, metadata);
         time.Advance(TimeSpan.FromMinutes(2));
-        await transport.EmbedChunksAsync(Provider(), "source", 2, TestContext.Current.CancellationToken); Assert.Equal(2, metadata);
-        await transport.EmbedChunksAsync(Provider() with { Model = "new model" }, "source", 2, TestContext.Current.CancellationToken); Assert.Equal(3, metadata);
+        await transport.EmbedChunksAsync(Provider(), "source", Plain, 2, TestContext.Current.CancellationToken); Assert.Equal(2, metadata);
+        await transport.EmbedChunksAsync(Provider() with { Model = "new model" }, "source", Plain, 2, TestContext.Current.CancellationToken); Assert.Equal(3, metadata);
     }
 
     private sealed class Clock : TimeProvider
