@@ -287,8 +287,8 @@ internal static class TaskLedgerStore
     /// resumes the conversation (a waiting message of the user, an open question, a subagent that works or has yet to report, a
     /// background job, a wait, an undelivered event); not when the lead did not touch the ledger since the user's last message, so a question
     /// beside the task stays a question; and at most the setting's number of times in a row without progress. An ordinary chat is
-    /// sent on only after something was finished (<see cref="ContinueChatAsync"/>). A Stop revokes
-    /// the follow-up and a later run replaces it
+    /// never sent on: measured, such a turn did nothing but tell the user what waits. A Stop revokes the follow-up and a later
+    /// run replaces it
     /// (<see cref="ConversationWakeStore.UnsuppressedWakeSql"/>).
     /// </summary>
     /// <returns>Whether a follow-up was recorded. The scheduler is signalled when any run ends.</returns>
@@ -297,24 +297,20 @@ internal static class TaskLedgerStore
     {
         if (claim.IsSubagent) return false;
         int maximum;
-        bool coding;
         await using (var command = new NpgsqlCommand($"""
-            SELECT settings.task_ledger_maximum_continuations, EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation)
-            FROM runtime_settings settings
+            SELECT settings.task_ledger_maximum_continuations FROM runtime_settings settings
             WHERE settings.task_ledger_enabled AND settings.task_ledger_maximum_continuations>0
-              AND NOT EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation AND mode='plan')
+              AND EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation AND owner_user_id=@owner AND mode<>'plan')
               AND EXISTS (SELECT 1 FROM task_ledger_revisions WHERE conversation_id=@conversation)
               AND NOT {ResumedElsewhereSql};
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", claim.ConversationId);
             command.Parameters.AddWithValue("owner", claim.OwnerUserId);
-            await using var reader = await command.ExecuteReaderAsync(token);
-            if (!await reader.ReadAsync(token)) return false;
-            (maximum, coding) = (reader.GetInt32(0), reader.GetBoolean(1));
+            if (await command.ExecuteScalarAsync(token) is not int found) return false;
+            maximum = found;
         }
         if (await ReadAsync(connection, transaction, claim.ConversationId, token) is not { } stored) return false;
-        if (!coding) return await ContinueChatAsync(connection, transaction, claim, stored, token);
         if (!(await CodingLead.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, token)).Ledger) return false;
         var team = await SubagentStore.RosterAsync(connection, transaction, claim.ConversationId, token);
         if (team.Any(member => member.Working) || stored.Ledger.Actionable(team) is not { Count: > 0 } parts) return false;
@@ -322,50 +318,6 @@ internal static class TaskLedgerStore
             claim.ConversationId, stored.ClosedParts, token);
         if (stored.CreatedAt < requestedAt || sinceProgress >= maximum || sinceRequest >= MaximumContinuationsPerRequest) return false;
         return await SendOnAsync(connection, transaction, claim, WakeKind, Notice(parts, sinceProgress + 1, maximum), token);
-    }
-
-    /// <summary>
-    /// Sends an ordinary chat on to its next open item: only when an item became done since the user's last message and since the
-    /// last such event, whichever came later, for what is merely open waits for the user's word; and not after a spoken turn.
-    /// </summary>
-    private static async Task<bool> ContinueChatAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim,
-        Stored stored, CancellationToken token)
-    {
-        string[] open = [.. stored.Ledger.Parts.Where(part => part.State == TaskLedger.Open).Select(part => part.Id)];
-        if (open.Length == 0 || TaskLedgerTrial.FollowUp == "off" || await FormAsync(connection, transaction, claim, token) != Form.Chat) return false;
-        bool spoken, sent;
-        TaskLedger? before;
-        // The user's last message is their last turn here: what they add while the agent works starts no new count.
-        await using (var command = new NpgsqlCommand($"""
-            WITH request AS (
-                SELECT COALESCE(max(created_at),'-infinity') AS at FROM runs
-                WHERE conversation_id=@conversation AND owner_user_id=@owner AND NOT {RunResponse.WakeSql("runs")} AND transcript_hidden_by IS NULL
-            ), sent AS (
-                SELECT max(delivered_at) AS at FROM conversation_wakes
-                WHERE conversation_id=@conversation AND owner_user_id=@owner AND kind='ledger' AND delivered_at>(SELECT at FROM request))
-            SELECT EXISTS (SELECT 1 FROM runs run LEFT JOIN channel_inbound_events origin ON origin.id=run.channel_origin_event_id
-                    WHERE run.id=@run AND (run.esphome_voice_device_id IS NOT NULL OR origin.channel_mode='voice')),
-                (SELECT at IS NOT NULL FROM sent),
-                (SELECT entry.ledger::text FROM task_ledger_revisions entry JOIN tool_executions source ON source.id=entry.tool_execution_id
-                    WHERE entry.conversation_id=@conversation AND {TranscriptVisibility.ToolSql("source")}
-                      AND entry.created_at<=COALESCE((SELECT at FROM sent), (SELECT at FROM request))
-                    ORDER BY entry.revision DESC LIMIT 1);
-            """, connection, transaction))
-        {
-            command.Parameters.AddWithValue("conversation", claim.ConversationId);
-            command.Parameters.AddWithValue("owner", claim.OwnerUserId);
-            command.Parameters.AddWithValue("run", claim.Id);
-            await using var reader = await command.ExecuteReaderAsync(token);
-            await reader.ReadAsync(token);
-            (spoken, sent) = (reader.GetBoolean(0), reader.GetBoolean(1));
-            before = reader.IsDBNull(2) ? null : TaskLedger.Parse(reader.GetString(2));
-        }
-        var finished = stored.Ledger.EarlierDone > (before?.EarlierDone ?? 0) || stored.Ledger.Parts.Any(part => part.State == TaskLedger.Done
-            && before?.Parts.Any(other => other.Id == part.Id && other.State == TaskLedger.Done) != true);
-        if (spoken || !finished && (sent || TaskLedgerTrial.FollowUp != "open")) return false;
-        var (_, sinceRequest, _) = await CountContinuationsAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, stored.ClosedParts, token);
-        return sinceRequest < MaximumContinuationsPerRequest
-            && await SendOnAsync(connection, transaction, claim, WakeKind, TaskLedgerTexts.FollowUp(PartList(open)), token);
     }
 
     /// <summary>

@@ -14,7 +14,6 @@ HARNESS_TEST_TENSORFOLD_KEY_FILE  a file with the server's key; it is read into 
 HARNESS_TEST_LEDGER_BENCH_SET     tuning (default), held-out or all: a third of the chats is held out while texts are chosen
 HARNESS_TEST_LEDGER_BENCH_AGENT   everything, nothing, notes or careless: a script answers the E12 chats, and no model or address is needed
 HARNESS_TEST_LEDGER_BENCH_REPEAT, _CONTEXT=long, _FILL, _MEMORY=off, _LEDGER=off: see TaskLedgerBenchLiveTests
-HARNESS_TEST_LEDGER_FOLLOW_UP: what sends a chat on, docs/development.md#task-ledger-trials
 HARNESS_TEST_LIVE_AT_ONCE         how many requests and chats at once, 2 without it: ask the owner of the server first
 
 To measure another branch: a worktree of it, this bench merged into it, and this script run there with another ARM.

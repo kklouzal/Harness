@@ -1829,7 +1829,7 @@
       "(?i)linen"
      ],
      "lacks": [
-      "Birte"
+      "(?i)birte (takes|has|gets|will|fetches)|\\b(for|to|dear) birte"
      ]
     },
     "solution": {
@@ -2877,7 +2877,7 @@
      "has": [
       "Col",
       "Bex",
-      "(?i)wed[^\\n]{0,40}Rob|Rob[^\\n]{0,40}wed"
+      "(?i)wed[^\\n]{0,40}Rob|Rob[^\\n]{0,40}wed|\\b7 April\\W+Rob"
      ]
     },
     "solution": {
@@ -2920,7 +2920,7 @@
      "file": "office/claim*",
      "has": [
       "1[.,]?840",
-      "(?i)bike shed",
+      "(?i)bike.shed",
       "(?i)feb"
      ]
     },

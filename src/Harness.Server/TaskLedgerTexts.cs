@@ -142,12 +142,6 @@ internal static class TaskLedgerTexts
 
     internal static string IdIsMessageNumber(string id) => $"{id} is the number of a message: give the item a short name.";
 
-    // ---- What sends a chat on, and a branch's note ----
-
-    internal static string FollowUp(string names) => $"{Open}\nYou finished something on the ledger, and these items can go on: {names}. " +
-        "Go on with them now, the oldest first. If an item needs the user or waits for something, mark it blocked and say in its note for " +
-        "what. If none can go on, say so in one short sentence.";
-
     internal const string Branch = "The open items of the task ledger came along: the other chat may do them as well, so ask the user before " +
         "you start one of them here.";
 
@@ -155,18 +149,4 @@ internal static class TaskLedgerTexts
     internal static string InputBlock(string lines) => $"{Open}\n{lines}\n{Close}";
 
     internal static string OneLine(string text) => string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-}
-
-/// <summary>
-/// The arms of the experiments on the ledger's texts (docs/development.md#task-ledger-trials): environment variables that only
-/// a test process sets, read at each use. They are no settings, and an installation has none of them.
-/// </summary>
-internal static class TaskLedgerTrial
-{
-    /// <summary>What sends an ordinary chat on: nothing, an item done, or once also open items alone.</summary>
-    internal static string FollowUp => Read("HARNESS_TEST_LEDGER_FOLLOW_UP", "progress", "off", "open");
-
-    // The first is what an installation does.
-    private static string Read(string name, params string[] values) =>
-        Environment.GetEnvironmentVariable(name) is { } value && values.Contains(value) ? value : values[0];
 }

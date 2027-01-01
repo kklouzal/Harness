@@ -774,7 +774,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await chat.SayAsync("Go on.");
                 await chat.SayAsync("Thanks.");
             }),
-            ["the task ledger is changed, and the chat goes on to its next item"] = new(async chat =>
+            ["the task ledger is changed in two turns"] = new(async chat =>
             {
                 static Answer Ledger(string json) => new(null, (TaskLedgerTool.Name, json));
                 chat.Answers(Ledger("""{"parts":[{"id":"hotel","title":"Book the hotel in Porto"},{"id":"visa","title":"Ask for the visa"}]}"""), new("I do both later."));
@@ -782,8 +782,6 @@ public sealed partial class RunWorkerPostgreSqlTests
                 chat.LastRequestHas(TaskLedgerTexts.ChatPrompt);
                 chat.Answers(Ledger("""{"parts":[{"id":"hotel","state":"done"},{"id":"no-nuts","title":"No nuts in any recipe","state":"rule"}]}"""), new("The hotel is booked."));
                 await chat.SayAsync("Book it now.");
-                await chat.WakeRunAsync();
-                chat.LastRequestHas("You finished something on the ledger, and these items can go on: visa.");
                 await chat.SayAsync("Thanks.");
                 chat.LastRequestHas("Task ledger: open: visa; rules: no-nuts. If the next message asks");
                 await chat.SayAsync("Bye.");

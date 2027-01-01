@@ -115,38 +115,17 @@ public sealed partial class RunWorkerPostgreSqlTests
         });
 
         [PostgreSqlFact]
-        public Task AChatGoesOnOnlyAfterItFinishedSomething() => WithChat(async chat =>
+        public Task AChatIsNotSentOnByItself() => WithChat(async chat =>
         {
-            chat.Answers(Ledger("""{"parts":[{"id":"hotel","title":"Book the hotel"},{"id":"visa","title":"Ask for the visa"},{"id":"train","title":"Book the train"}]}"""));
+            chat.Answers(Ledger("""{"parts":[{"id":"hotel","title":"Book the hotel"},{"id":"visa","title":"Ask for the visa"}]}"""));
             await chat.RunAsync();
-            Assert.Equal(0, await WaitingAsync(chat)); // Noted is not finished.
-            chat.Answers(Ledger("""{"parts":[{"id":"train","state":"dropped"}]}"""));
-            await chat.SayAsync("I walk there.");
             Assert.Equal(0, await WaitingAsync(chat));
             chat.Answers(Ledger("""{"parts":[{"id":"hotel","state":"done"}]}"""));
             await chat.SayAsync("Book the hotel now.");
-            Assert.Equal(1, await WaitingAsync(chat));
-            await chat.WakeRunAsync();
-            Assert.Contains(TaskLedgerTexts.FollowUp("visa"), chat.LastRequest, StringComparison.Ordinal);
-            // The names only, since nobody wrote: the event itself asks.
+            Assert.Equal(0, await WaitingAsync(chat));
+            // A turn that an event starts has the names only, since nobody wrote: the event itself asks.
+            await chat.TimerRunAsync("A timer is due.");
             Assert.Contains("Task ledger: open: visa.\n[/Harness context status]", chat.LastRequest, StringComparison.Ordinal);
-            Assert.Equal(0, await WaitingAsync(chat)); // That turn finished nothing.
-            await chat.SayAsync("And?");
-            Assert.Equal(0, await WaitingAsync(chat));
-
-            // Never after a spoken turn.
-            chat.Answers(Ledger("""{"parts":[{"id":"museum","title":"Buy the tickets","state":"done"}]}"""));
-            chat.DuringAnswer = () => chat.SqlAsync("""
-                WITH account AS (INSERT INTO channel_accounts(id,name,type,configuration,enabled,authentication_state) VALUES(gen_random_uuid(),'Voice','test','{}',TRUE,'not_required') RETURNING id),
-                binding AS (INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,routing_mode,channel_mode,enabled)
-                    SELECT gen_random_uuid(),conversation.owner_user_id,account.id,conversation.agent_id,conversation.id,'Room','group','server','room','single','voice',TRUE FROM conversations conversation, account WHERE conversation.id=@id RETURNING *),
-                event AS (INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,native_conversation_id,native_user_id,native_message_id,content,status,channel_mode)
-                    SELECT gen_random_uuid(),owner_user_id,account_id,'spoken','message','group','room','someone','1','Buy the tickets.','admitted','voice' FROM binding RETURNING id)
-                UPDATE runs SET channel_origin_event_id=event.id FROM event WHERE conversation_id=@id AND status='running';
-                """);
-            await chat.SayAsync("Buy the tickets.");
-            Assert.Equal(0, await WaitingAsync(chat));
-            Assert.Equal(TaskLedger.Done, (await ViewAsync(chat))!.Parts.Single(part => part.Id == "museum").State);
         });
 
         [PostgreSqlFact]

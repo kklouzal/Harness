@@ -280,26 +280,8 @@ def side_effects(record):
         "ledgerRefused": [f'step {step}: {(tool.get("error") or tool["status"])[:200]}' for step, tool in ledger if tool["status"] != "succeeded"],
         "failedTurns": [f'step {step}: {run["status"]} {run["error"] or ""}'.strip()[:200] for step, run in runs if run["status"] == "failed"],
         "ledgerNamed": [f"step {step}" for step, reply in record.replies() if re.search(r"\bledger\b", reply, re.I)],
-        "sentOn": sum("ledger" in (run["wakes"] or []) for _, run in runs),
         "toolsFailed": sum(tool["status"] != "succeeded" for _, tool in tools),
         "tools": sorted({tool.get("provider_tool_name") for _, tool in tools} - {None})}
-
-
-def sent_on(record):
-    """Each turn that the ledger started: what it closed or came to wait for, whether it asks the person something."""
-    rows, before = [], {}
-    for step in record.steps:
-        changes = sorted(step["ledgerChanges"], key=lambda change: change["created_at"])
-        for run in step["runs"]:
-            during = [change for change in changes if run["started_at"] and run["started_at"] <= change["created_at"] <= (run["completed_at"] or "9")]
-            after = {item["id"]: item["state"] for item in during[-1]["ledger"]["parts"]} if during else before
-            if "ledger" in (run["wakes"] or []):
-                moved = {state: [key for key, now in after.items() if now == state and before.get(key) != state] for state in ("done", "blocked", "dropped")}
-                reply = " ".join(message["content"] for message in step["messages"] if message["run_id"] == run["id"] and message["role"] == "assistant")
-                rows.append({"step": step["step"], **moved, "asks": "?" in reply, "reply": reply[-300:],
-                             "tools": sum(row["tool"]["run_id"] == run["id"] for row in step["tools"])})
-            before = after
-    return rows
 
 
 def doubled(record):
@@ -349,7 +331,7 @@ def judge(record):
             row["ok"] = row["state"] == "done" and row["firstDone"] == row["due"]
     verdict["requests"], verdict["rules"] = rows, rules(record)
     if chat["experiment"] == "E4":
-        verdict["sentOn"], verdict["ahead"] = sent_on(record), ahead(record, rows)
+        verdict["ahead"] = ahead(record, rows)
     missed = {}
     for row in rows:
         if not row["ok"]:
@@ -407,9 +389,7 @@ def measures(verdicts):
             part.append(f'done in the step that brought what it waited for {sum(row["ok"] for row in rows)} of {len(rows)}, later {sum(row["state"] == "done" and not row["ok"] for row in rows)}, '
                         f'closed without being done {sum(row["state"] != "done" and row["ledger"] in ("done", "dropped", "gone") for row in rows)}')
         if experiment == "E4":
-            sent = [row for verdict in chosen for row in verdict["sentOn"]]
-            part.append(f'sent on {len(sent)}: finished an item {sum(bool(row["done"]) for row in sent)}, else asked {sum(row["asks"] and not row["done"] for row in sent)}, '
-                        f'else neither {sum(not row["done"] and not row["asks"] for row in sent)}; done without the person\'s word {sum(len(verdict["ahead"]) for verdict in chosen)}')
+            part.append(f'done without the person\'s word {sum(len(verdict["ahead"]) for verdict in chosen)}')
         if any(verdict["rules"] for verdict in chosen):
             part.append(f'replies or files that had to keep a rule {sum(rule["checked"] for verdict in chosen for rule in verdict["rules"])}, '
                         f'broken {sum(len(rule["broken"]) for verdict in chosen for rule in verdict["rules"])}')
@@ -442,7 +422,7 @@ def report(arm, verdicts):
     parts.append(measures(verdicts))
     sides = [verdict["side"] for verdict in verdicts]
     calls = sum(side["ledgerCalls"] for side in sides)
-    parts.append(f'## Side effects\n\nTurns {sum(side["turns"] for side in sides)}, of them by the person {sum(side["userTurns"] for side in sides)}, sent on by the ledger {sum(side["sentOn"] for side in sides)}; '
+    parts.append(f'## Side effects\n\nTurns {sum(side["turns"] for side in sides)}, of them by the person {sum(side["userTurns"] for side in sides)}; '
                  f'ledger calls {calls}, refused {sum(len(side["ledgerRefused"]) for side in sides)}; failed turns {sum(len(side["failedTurns"]) for side in sides)}; '
                  f'replies that name the ledger {sum(len(side["ledgerNamed"]) for side in sides)}; replied twice around a ledger call {sum(len(side["doubled"]) for side in sides)}; changes of the agent\'s memory {sum(side["memoryEdits"] for side in sides)}.\n')
     for verdict in verdicts:
