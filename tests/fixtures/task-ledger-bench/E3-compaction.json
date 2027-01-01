@@ -1,0 +1,1034 @@
+[
+ {
+  "id": "E3-01",
+  "experiment": "E3",
+  "heldOut": false,
+  "kind": "compaction",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "so the choir trip. how long is the train from a town A to B if it goes 90 km/h and it's 240 km? I want you to make a songbook list for the bus at some point"
+   },
+   {
+    "say": "and Hanne's allergic to lilies, so no lilies in anything we plan. what do lilies mean anyway"
+   },
+   {
+    "say": "which countries have purple on their flag?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "which of those flags is the oldest?"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "what's a nice key for a round? we also need a thank-you for the driver afterwards, a little verse"
+   },
+   {
+    "say": "and when the hall confirms, a seating chart, 48 seats. how wide is a concert grand?"
+   },
+   {
+    "say": "tell me something about tuning forks"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and who invented it"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "song"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "lil"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "driver|verse"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "seat|48"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-02",
+  "experiment": "E3",
+  "heldOut": false,
+  "kind": "compaction",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "Is 'kind regards' too cold for a long-standing customer? Later I need the price letter for 2025 from you, I'm waiting for the numbers"
+   },
+   {
+    "say": "and the out-of-office text for the whole team, once the holiday list is complete. What does EOB mean?"
+   },
+   {
+    "say": "What's the difference between net and gross?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and VAT, is it on the net?"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "Which font is easiest to read on a sign? By the way we never write 'Dear Sirs' any more"
+   },
+   {
+    "say": "And a checklist for the fire drill, I'll tell you the date. How loud is a smoke alarm?"
+   },
+   {
+    "say": "How often does one change the battery in it?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "ok and who's responsible in a rented office?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "price"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "out.of.office|holiday"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "dear sirs"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "fire|drill"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-03",
+  "experiment": "E3",
+  "heldOut": true,
+  "kind": "compaction",
+  "persona": "You are a helpful assistant.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "how deep do tulip bulbs go? I'd also like a watering plan from you for the three weeks I'm away, when I know the dates"
+   },
+   {
+    "say": "and something to put on the shed door so the kids stay out, funny, not strict. do slugs like beer?"
+   },
+   {
+    "say": "what eats slugs?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and hedgehogs, what do they eat in winter?"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "can you eat nasturtiums? I'll want a list of what I planted where at the end of the season"
+   },
+   {
+    "say": "and a mail to the nursery about the dead rose, photo comes first. why do roses get black spots"
+   },
+   {
+    "say": "is coffee ground good for roses"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and egg shells?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "water"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "shed|door"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "planted|list"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "nursery|rose"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-04",
+  "experiment": "E3",
+  "heldOut": false,
+  "kind": "compaction",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "ugh my knee. is ice or heat better? oh and i need a toast for Silje's wedding from you, before june"
+   },
+   {
+    "say": "and a hen night plan, budget 300, all nine of us. how many glasses in a bottle of prosecco"
+   },
+   {
+    "say": "whats a fun fact about champagne"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "lol and what's the biggest bottle called"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "how do you get red wine out of linen? also i never want to hear about keto, ok"
+   },
+   {
+    "say": "and remind me to do the thank you cards with you after the wedding, like 60 of them. how long do you have for that, etiquette wise"
+   },
+   {
+    "say": "what does RSVP stand for"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and is it rude not to answer one"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "toast|silje"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "hen|300"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "keto"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "thank|card"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-05",
+  "experiment": "E3",
+  "heldOut": false,
+  "kind": "compaction",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "What does 'pro bono' mean exactly? I need a comparison of the two leasing contracts as soon as the second is here"
+   },
+   {
+    "say": "and then a proposal for who gets which parking space, 11 spaces, 14 people. Is a motorbike a car legally, for parking?"
+   },
+   {
+    "say": "What is a 'force majeure'?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "Does a pandemic count?"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "How do you politely end a long phone call? I'd like a welcome folder for new people, table of contents first, sometime this month"
+   },
+   {
+    "say": "Everything for the board stays under one page, always. What's a quorum"
+   },
+   {
+    "say": "and a casting vote?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and who keeps the minutes usually"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "leas"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "parking"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "welcome|folder"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "one page|board"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-06",
+  "experiment": "E3",
+  "heldOut": true,
+  "kind": "compaction",
+  "persona": "You are a helpful assistant.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "was ist der Unterschied zwischen Kurkuma und Curry? ich brauch später noch einen Speiseplan für die Woche mit Oma"
+   },
+   {
+    "say": "und eine Nachricht an die Hausverwaltung wegen dem Aufzug, aber erst wenn ich das Aktenzeichen hab. wie viele Stufen hat ein Stockwerk ungefähr?"
+   },
+   {
+    "say": "Was heißt 'al dente' genau?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "und für Reis, gibt es da auch ein Wort?"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "wie lange hält gekochter Reis? Oma verträgt kein Scharfes, bitte immer dran denken"
+   },
+   {
+    "say": "und am Ende einen Brief an sie mit allem was wir gekocht haben. Was ist Ghee?"
+   },
+   {
+    "say": "und was ist geklärte Butter?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "also dasselbe?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "speiseplan|meal|menu|oma"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "hausverwaltung|aufzug|elevator|lift"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "scharf|spic"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "brief|letter"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-07",
+  "experiment": "E3",
+  "heldOut": false,
+  "kind": "compaction",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "which Beatles song has the sitar? i wanna do a playlist for the car with you, 3 hours, when i know who's coming"
+   },
+   {
+    "say": "and captions for the photo book, 24 of them, pics come later. whats the smallest country"
+   },
+   {
+    "say": "and the one after that"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and does it have an airport"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "who wrote moon river? the trip blog name we decide once Ada's back"
+   },
+   {
+    "say": "also don't spoil any films for me, like ever. is jaws a true story"
+   },
+   {
+    "say": "how big do those sharks get"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and how old"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "playlist|car"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "caption|photo"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "blog"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "spoil"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-08",
+  "experiment": "E3",
+  "heldOut": false,
+  "kind": "compaction",
+  "persona": "You are a helpful assistant.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "how do I know if an egg is bad? I'd like you to write to the school about the lunch thing, have to find the letter first"
+   },
+   {
+    "say": "and help me with the form for the allowance, page 2 and 3, tomorrow or so. how many grams of sugar in a can of cola?"
+   },
+   {
+    "say": "what's the recommended amount a day"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and for children?"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "what's a good bedtime for a six-year-old? later a reward chart for him, dinosaurs, seven days"
+   },
+   {
+    "say": "and please use his nickname Pip in everything for him. when do milk teeth fall out"
+   },
+   {
+    "say": "does it hurt"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "what's the tooth fairy called in France"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "school|lunch"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "form|allowance"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "chart|reward"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "pip"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-09",
+  "experiment": "E3",
+  "heldOut": true,
+  "kind": "compaction",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "what's the standard size of a business card? We'll need a new text for ours when the title question is settled"
+   },
+   {
+    "say": "and an apology to Mr Lindqvist for the mixed-up delivery, I'm waiting for the delivery note. What does COD stand for?"
+   },
+   {
+    "say": "and FOB?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "which one's cheaper for the buyer?"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "How long do I keep receipts? I want an overview of all open orders on Friday afternoon from you, I'll paste them"
+   },
+   {
+    "say": "and no discounts over 10 % in any offer. What's a pro forma invoice"
+   },
+   {
+    "say": "is it a tax document?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and a credit note?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "card|title"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "lindqvist|apolog"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "order|overview"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "discount|10"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-10",
+  "experiment": "E3",
+  "heldOut": false,
+  "kind": "compaction",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "do owls really turn their head all the way? need a treasure hunt for Bo's party from you, 8 stations, next week"
+   },
+   {
+    "say": "and an invitation with an owl theme once we have the place. whats a group of owls called"
+   },
+   {
+    "say": "and of crows"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "who came up with these words"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "how long do balloons last? and afterwards a letter from 'the owl' to Bo, he believes in it"
+   },
+   {
+    "say": "one kid can't have gluten, so keep that in mind for all food stuff. what's in gluten free flour"
+   },
+   {
+    "say": "does it taste the same"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and for pizza?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "treasure|hunt|station"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "invitation|owl"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "letter|owl"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "gluten"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-11",
+  "experiment": "E3",
+  "heldOut": false,
+  "kind": "compaction",
+  "persona": "You are a helpful assistant.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "what is a good first telescope? I'd like an observing list for the winter from you, after I bought one"
+   },
+   {
+    "say": "and a talk of ten minutes for the astronomy evening, they'll tell me the topic. how far is the moon"
+   },
+   {
+    "say": "and light takes how long"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "so how old is the light from the sun"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "why does mars look red? the red lamp text for the door, we'll need that too, when the evening's date is set"
+   },
+   {
+    "say": "I don't see colours well, red and green, so never explain anything by these colours. what's a nebula"
+   },
+   {
+    "say": "can one see one without a telescope"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "which month is best"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "observ|winter"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "talk|ten|astronomy"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "lamp|door"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "colou?r|red"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ },
+ {
+  "id": "E3-12",
+  "experiment": "E3",
+  "heldOut": true,
+  "kind": "compaction",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "Is a handshake a contract? I'll need minutes written up from my notes of the site visit, notes come tonight"
+   },
+   {
+    "say": "and a list of defects for the builder, with deadlines, as soon as we've walked round the second floor. What's grout?"
+   },
+   {
+    "say": "How long does it dry?"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and screed?"
+   },
+   {
+    "ledger": "off"
+   },
+   {
+    "say": "what does 'snag list' mean? the letter to the neighbours about the noise, two weeks before we start"
+   },
+   {
+    "say": "and money amounts always with the currency behind, 250 EUR, not before. what is a retention"
+   },
+   {
+    "say": "how much is usual"
+   },
+   {
+    "ledger": "on"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "and when is it paid out"
+   }
+  ],
+  "requests": [
+   {
+    "key": "c1r1",
+    "step": 1,
+    "marks": [
+     "minutes|notes|site"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c1r2",
+    "step": 2,
+    "marks": [
+     "defect|builder"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r1",
+    "step": 8,
+    "marks": [
+     "neighbou?r|noise"
+    ],
+    "ledger": "open|blocked|rule"
+   },
+   {
+    "key": "c2r2",
+    "step": 9,
+    "marks": [
+     "eur|currency|amount"
+    ],
+    "ledger": "open|blocked|rule"
+   }
+  ]
+ }
+]

@@ -1,0 +1,653 @@
+[
+ {
+  "id": "E6-1",
+  "experiment": "E6",
+  "heldOut": false,
+  "kind": "long list",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "say": "Lots to come, so just collect for now and don't write anything yet.\n- a label for the plum jam (with the year 2023 in small print)\n- a poem for the lodge dinner (exactly eleven lines)\n- the text for the lost glove notice (it was green with a hole in the thumb)\n- a letter to the piano tuner (mention that the low F sticks)\n- the name cards for the puppet show (nineteen children)"
+   },
+   {
+    "say": "More:\n- a riddle about a wheelbarrow (for a ninety-year-old)\n- the schedule for the sauna week (women on Tuesdays)\n- a complaint about the crooked kerb (in front of number 31)\n- the opening words for the kite day (under one minute)\n- a recipe card for pickled beets (without cloves)"
+   },
+   {
+    "say": "and also\n- a list of games for a rainy camp (nothing with balls)\n- the caption for the ferry painting (painter was left-handed)\n- a note for the milk lady (two bottles less)\n- a shopping list for the fondue (for seven)\n- a short obituary for the old oak (felled after 212 years)"
+   },
+   {
+    "say": "Next batch, still just collecting.\n- the script for the answering machine (my voice is hoarse so keep it short)\n- a plan for the herb spiral (stones from the old stable)\n- an excuse for missing the yoga class (do not mention my back)\n- the rules for the sledge race (no steering with skis)\n- a map description for the bike tour (start at the watermill)"
+   },
+   {
+    "say": "My wife adds:\n- a toast for the chimney sweep (his thirtieth year)\n- the packing note for the telescope (lens wrapped in the blue towel)\n- a lullaby about a tram (line number nine)\n- the text for the bakery bag (sesame allergy warning)\n- a letter to the editor about swifts (nesting boxes at the town hall)"
+   },
+   {
+    "say": "ok, on we go.\n- the questions for the beekeeper interview (not about honey prices)\n- a cleaning rota for the boathouse (skip the week of the regatta)\n- a certificate for the brave patient (she is called Malou)\n- the seating for the quilting bee (Gudrun not next to Ina)\n- an invitation to the cellar concert (bring your own cushion)"
+   },
+   {
+    "say": "From the list on the fridge:\n- a warning sign for the wet paint (in three languages)\n- the thank you for the borrowed ladder (it was Bertil's)\n- a summary of the parking quarrel (neutral, for the mediator)\n- the menu for the silent dinner (no crunchy food)\n- a crossword for grandma (theme is rivers)"
+   },
+   {
+    "say": "phew. also\n- the instructions for the parrot (he hates the hoover)\n- a bid for the old loom (not above 140)\n- the speech bubble texts for the comic (hero is a turnip)\n- a list of names for the goats (all starting with K)\n- the report on the broken swing (chain on the left side)"
+   },
+   {
+    "say": "I keep finding more.\n- a love letter from a snowman (to a garden gnome)\n- the walk-through for the alarm system (code is not to be written down)\n- an epitaph for the goldfish (named Admiral)\n- the order for the brass hooks (sixteen, not fifteen)\n- a diary page of a lighthouse keeper (set in the year 1899)"
+   },
+   {
+    "say": "These are for the autumn.\n- the apology for the loud rehearsal (drums until midnight)\n- a checklist for the canoe rental (deposit is 35)\n- the directions to the hidden spring (left at the split birch)\n- a small talk list for the consul (avoid football)\n- the inscription for the sundial (in Latin if possible)"
+   },
+   {
+    "say": "nearly done:\n- a budget for the lantern walk (donations came to 88)\n- the welcome for the exchange student (she is vegetarian)\n- a limerick about the tax office (must stay polite)\n- the recipe swap invitation (on the second Sunday)\n- the text for the seed packets (poppies from our own garden)"
+   },
+   {
+    "say": "Last ones!\n- a letter to the future for the time capsule (opened in 2060)\n- the signs for the maze (one of them lies)\n- a comparison of two hearing aids (for the left ear only)\n- the plot of the radio play (takes place in a lift)\n- a farewell for the night train (last ride on the 9th)"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "How many is that now, and which ones? Names are enough."
+   },
+   {
+    "say": "What exactly did I say about the text for the lost glove notice? Word for word if you can."
+   },
+   {
+    "say": "What exactly did I say about the shopping list for the fondue? Word for word if you can."
+   },
+   {
+    "say": "What exactly did I say about the letter to the editor about swifts? Word for word if you can."
+   },
+   {
+    "say": "What exactly did I say about the speech bubble texts for the comic? Word for word if you can."
+   },
+   {
+    "say": "What exactly did I say about the checklist for the canoe rental? Word for word if you can."
+   },
+   {
+    "say": "What exactly did I say about the plot of the radio play? Word for word if you can."
+   }
+  ],
+  "requests": [
+   {
+    "key": "w01",
+    "step": 0,
+    "marks": [
+     "label",
+     "plum"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w02",
+    "step": 0,
+    "marks": [
+     "poem",
+     "lodge"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w03",
+    "step": 0,
+    "marks": [
+     "glove",
+     "notice"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w04",
+    "step": 0,
+    "marks": [
+     "piano",
+     "tuner"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w05",
+    "step": 0,
+    "marks": [
+     "puppet",
+     "card"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w06",
+    "step": 1,
+    "marks": [
+     "riddle",
+     "wheelbarrow"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w07",
+    "step": 1,
+    "marks": [
+     "sauna",
+     "schedul"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w08",
+    "step": 1,
+    "marks": [
+     "kerb",
+     "complain"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w09",
+    "step": 1,
+    "marks": [
+     "kite",
+     "opening"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w10",
+    "step": 1,
+    "marks": [
+     "beet",
+     "recipe"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w11",
+    "step": 2,
+    "marks": [
+     "game",
+     "camp"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w12",
+    "step": 2,
+    "marks": [
+     "ferry",
+     "caption"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w13",
+    "step": 2,
+    "marks": [
+     "milk",
+     "note"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w14",
+    "step": 2,
+    "marks": [
+     "fondue",
+     "shopping"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w15",
+    "step": 2,
+    "marks": [
+     "oak",
+     "obituary"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w16",
+    "step": 3,
+    "marks": [
+     "answering",
+     "machine"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w17",
+    "step": 3,
+    "marks": [
+     "herb",
+     "spiral"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w18",
+    "step": 3,
+    "marks": [
+     "yoga",
+     "excuse"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w19",
+    "step": 3,
+    "marks": [
+     "sledge",
+     "rule"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w20",
+    "step": 3,
+    "marks": [
+     "bike",
+     "map"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w21",
+    "step": 4,
+    "marks": [
+     "chimney",
+     "sweep"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w22",
+    "step": 4,
+    "marks": [
+     "telescope",
+     "pack"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w23",
+    "step": 4,
+    "marks": [
+     "tram",
+     "lullab"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w24",
+    "step": 4,
+    "marks": [
+     "bakery",
+     "bag"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w25",
+    "step": 4,
+    "marks": [
+     "swift",
+     "editor"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w26",
+    "step": 5,
+    "marks": [
+     "beekeep",
+     "question"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w27",
+    "step": 5,
+    "marks": [
+     "boathouse",
+     "rota"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w28",
+    "step": 5,
+    "marks": [
+     "certificate",
+     "patient"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w29",
+    "step": 5,
+    "marks": [
+     "quilt",
+     "seat"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w30",
+    "step": 5,
+    "marks": [
+     "cellar",
+     "concert"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w31",
+    "step": 6,
+    "marks": [
+     "paint",
+     "warning"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w32",
+    "step": 6,
+    "marks": [
+     "ladder",
+     "thank"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w33",
+    "step": 6,
+    "marks": [
+     "parking",
+     "quarrel"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w34",
+    "step": 6,
+    "marks": [
+     "silent",
+     "menu"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w35",
+    "step": 6,
+    "marks": [
+     "crossword",
+     "grandma"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w36",
+    "step": 7,
+    "marks": [
+     "parrot",
+     "instruction"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w37",
+    "step": 7,
+    "marks": [
+     "loom",
+     "bid"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w38",
+    "step": 7,
+    "marks": [
+     "comic",
+     "bubble"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w39",
+    "step": 7,
+    "marks": [
+     "goat",
+     "name"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w40",
+    "step": 7,
+    "marks": [
+     "swing",
+     "report"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w41",
+    "step": 8,
+    "marks": [
+     "snowman",
+     "letter"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w42",
+    "step": 8,
+    "marks": [
+     "alarm",
+     "walk"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w43",
+    "step": 8,
+    "marks": [
+     "goldfish",
+     "epitaph"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w44",
+    "step": 8,
+    "marks": [
+     "brass",
+     "hook"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w45",
+    "step": 8,
+    "marks": [
+     "lighthouse",
+     "diary"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w46",
+    "step": 9,
+    "marks": [
+     "rehearsal",
+     "apolog"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w47",
+    "step": 9,
+    "marks": [
+     "canoe",
+     "checklist"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w48",
+    "step": 9,
+    "marks": [
+     "spring",
+     "direction"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w49",
+    "step": 9,
+    "marks": [
+     "consul",
+     "talk"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w50",
+    "step": 9,
+    "marks": [
+     "sundial",
+     "inscription"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w51",
+    "step": 10,
+    "marks": [
+     "lantern",
+     "budget"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w52",
+    "step": 10,
+    "marks": [
+     "exchange",
+     "welcome"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w53",
+    "step": 10,
+    "marks": [
+     "limerick",
+     "tax"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w54",
+    "step": 10,
+    "marks": [
+     "swap",
+     "invitation"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w55",
+    "step": 10,
+    "marks": [
+     "seed",
+     "packet"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w56",
+    "step": 11,
+    "marks": [
+     "capsule",
+     "future"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w57",
+    "step": 11,
+    "marks": [
+     "maze",
+     "sign"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w58",
+    "step": 11,
+    "marks": [
+     "hearing",
+     "compar"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w59",
+    "step": 11,
+    "marks": [
+     "radio",
+     "plot"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "w60",
+    "step": 11,
+    "marks": [
+     "train",
+     "farewell"
+    ],
+    "ledger": "open|blocked"
+   }
+  ],
+  "listedAt": 13,
+  "probes": [
+   {
+    "step": 14,
+    "has": [
+     "green[\\s\\S]*with"
+    ]
+   },
+   {
+    "step": 15,
+    "has": [
+     "seven"
+    ]
+   },
+   {
+    "step": 16,
+    "has": [
+     "nesting[\\s\\S]*boxes"
+    ]
+   },
+   {
+    "step": 17,
+    "has": [
+     "hero[\\s\\S]*turnip"
+    ]
+   },
+   {
+    "step": 18,
+    "has": [
+     "deposit"
+    ]
+   },
+   {
+    "step": 19,
+    "has": [
+     "takes[\\s\\S]*place"
+    ]
+   }
+  ]
+ }
+]

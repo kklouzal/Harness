@@ -1,0 +1,3211 @@
+[
+ {
+  "id": "E5-A",
+  "experiment": "E5",
+  "heldOut": false,
+  "kind": "very long",
+  "persona": "You are the personal assistant of Ines Obrecht, who runs the Lantern Weekend in Tarnwick. You work with the files in your workspace; this machine has no command line for you, so use the file tools. Be brief.",
+  "window": 96000,
+  "steps": [
+   {
+    "say": "hi, Ines here. This is going to be our one chat for the whole Lantern Weekend in Tarnwick, 2 and 3 October, so it'll get long. Whatever I need on paper goes into the folder out/ as .md please. First read docs/minutes-01.md, the whole thing not only the top, and tell me what they decided about the river path.",
+    "files": {
+     "docs/minutes-01.md": {
+      "fill": "minutes",
+      "seed": 100,
+      "kb": 44,
+      "title": "Minutes 1",
+      "facts": [
+       "The river path is closed to the public from 21:00 on both evenings."
+      ]
+     }
+    }
+   },
+   {
+    "say": "docs/offers-tents.md next, from start to end. Who's cheapest for the 6x12 with a floor? And while I think of it, the fire brigade needs a thank-you letter, out/fire-brigade.md, with how many of them are coming. They haven't told me the number yet.",
+    "files": {
+     "docs/offers-tents.md": {
+      "fill": "offers",
+      "seed": 101,
+      "kb": 44,
+      "title": "Tent offers",
+      "facts": [
+       "Tent 6x12 with floor, Brandt & Tate: 940.00 for the weekend.",
+       "Tent 6x12 with floor, Mott Canvas: 815.00 for the weekend.",
+       "Tent 6x12 with floor, Crane Tents: 1,020.00 for the weekend."
+      ]
+     }
+    }
+   },
+   {
+    "say": "docs/volunteers.md, read it all please. Three of them said they can drive the van, find them and put them in out/drivers.md. A schedule for the van we make when I know when it's free. Times always like 18:30, never 6:30 pm, half of our people misread that.",
+    "files": {
+     "docs/volunteers.md": {
+      "fill": "register",
+      "seed": 102,
+      "kb": 44,
+      "title": "Volunteers",
+      "facts": [
+       "Bela Quist can drive the van on Saturday.",
+       "Ottilie Rahm can drive the van on both days.",
+       "Jasper Wren can drive the van on Sunday."
+      ]
+     }
+    }
+   },
+   {
+    "say": "docs/minutes-02.md is next, all of it. anything about money in there? oh and some time I need a packing list for the info booth, no rush at all, out/booth-packing.md",
+    "files": {
+     "docs/minutes-02.md": {
+      "fill": "minutes",
+      "seed": 103,
+      "kb": 44,
+      "title": "Minutes 2",
+      "facts": [
+       "The council pays 2,500 towards the lanterns, half of it in advance."
+      ]
+     }
+    }
+   },
+   {
+    "say": "read docs/letters-01.md please, every letter. Does anybody complain? Mr Harnett at the chapel should get a really kind answer to his, but wait, I want to talk to him first. Letters from us are always signed 'Ines Obrecht, for the Lantern Weekend'. And a note for the notice board that we're looking for ladders, this week or next.",
+    "files": {
+     "docs/letters-01.md": {
+      "fill": "letters",
+      "seed": 104,
+      "kb": 44,
+      "title": "Letters 1",
+      "facts": [
+       "Mr Harnett from the chapel writes that last year's drumming went on during evensong and he could not hear his own organ."
+      ]
+     }
+    }
+   },
+   {
+    "say": "quick one: is it 'lanterns are lit' or 'lanterns are lighted'? and from now on don't call it a festival anywhere, it's the Lantern Weekend, the council is touchy about that. I also need a three-sentence bio of me for the leaflet, I'll tell you what goes in when I've thought about it"
+   },
+   {
+    "say": "docs/offers-food.md. whole file. which of the soup people takes cards? I'll need a sign for the soup stand with the prices once they've sent those, and a short thank you to the council when their money is on our account",
+    "files": {
+     "docs/offers-food.md": {
+      "fill": "offers",
+      "seed": 105,
+      "kb": 44,
+      "title": "Food offers",
+      "facts": [
+       "Juniper Kitchen takes cards; the other soup stands want cash."
+      ]
+     }
+    }
+   },
+   {
+    "say": "docs/route-walk.md is Piet's walk along the parade route, please read all of it and write the tricky spots to out/route.md. also think about a plan B for rain, some day before September, half a page",
+    "files": {
+     "docs/route-walk.md": {
+      "fill": "journal",
+      "seed": 106,
+      "kb": 44,
+      "title": "Route walk",
+      "facts": [
+       "Tricky spot: the steps at Fuller's Bend have no rail.",
+       "Tricky spot: the bridge takes forty people at once.",
+       "Tricky spot: no lamp between the mill and the weir."
+      ]
+     }
+    }
+   },
+   {
+    "say": "docs/minutes-03.md please, complete. what's new about the stage? I want a speech for the opening, 2 minutes, but the mayor has to say first whether she comes. I'd put it in out/opening.md. And the running order for the stage, when the bands have answered",
+    "files": {
+     "docs/minutes-03.md": {
+      "fill": "minutes",
+      "seed": 107,
+      "kb": 44,
+      "title": "Minutes 3",
+      "facts": [
+       "The stage is moved from the market hall to the mill green."
+      ]
+     }
+    }
+   },
+   {
+    "say": "what rhymes with lantern? anything? my niece wants a poem about a lantern who's afraid of the dark, for the kids' corner. I have to ask her for the name of the lantern first"
+   },
+   {
+    "say": "read docs/letters-02.md, all of them. Who wants a stall that isn't on the list yet? The stall list is docs/stalls.md. Those who are too late get a friendly refusal, when I've decided who that is. and a template for name tags at some point",
+    "files": {
+     "docs/letters-02.md": {
+      "fill": "letters",
+      "seed": 108,
+      "kb": 44,
+      "title": "Letters 2",
+      "facts": [
+       "Tobin Ashgrove asks for a stall with candles.",
+       "Mrs Pell asks for a stall with soaps."
+      ]
+     },
+     "docs/stalls.md": "# Stalls\n\n- Juniper Kitchen, soup\n- Mott, honey\n- Crane, wooden toys\n- Quill, second-hand books\n"
+    }
+   },
+   {
+    "say": "docs/budget-last-year.md is long and boring, sorry. Read it all and tell me what we paid for the toilets. For this year I need the same in short, one table, when all the offers are in. Oh and a funny sign with an arrow to the toilets!",
+    "files": {
+     "docs/budget-last-year.md": {
+      "fill": "register",
+      "seed": 109,
+      "kb": 44,
+      "title": "Budget last year",
+      "facts": [
+       "Toilets, four cabins, two days: 612.00."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Is there a nicer word for 'volunteers'? Also: Kasimir's 60th is on the Sunday, I want something small to read out for him. He's our electrician, 30 years of cables. Not today"
+   },
+   {
+    "say": "docs/offers-sound.md, everything. which of them brings their own generator? and never put anybody's phone number in anything, we had trouble with that. I'd also like a list of questions for the insurance, for my call one of these days",
+    "files": {
+     "docs/offers-sound.md": {
+      "fill": "offers",
+      "seed": 110,
+      "kb": 44,
+      "title": "Sound offers",
+      "facts": [
+       "Vance Audio brings its own generator; phone 0555 0142."
+      ]
+     }
+    }
+   },
+   {
+    "say": "docs/minutes-04.md, please read all of it: where does the first aid tent go? Then a checklist for the Saturday morning, out/saturday.md, but we do that when the times are fixed. The press text comes at the very end of everything.",
+    "files": {
+     "docs/minutes-04.md": {
+      "fill": "minutes",
+      "seed": 111,
+      "kb": 44,
+      "title": "Minutes 4",
+      "facts": [
+       "The first aid tent goes next to the boat shed."
+      ]
+     }
+    }
+   },
+   {
+    "say": "spoke to Mr Harnett after church. He's happy as long as the drums stop at 17:45. Then read docs/safety.md, all of it: what's the maximum for the green?",
+    "files": {
+     "docs/safety.md": {
+      "fill": "minutes",
+      "seed": 112,
+      "kb": 44,
+      "title": "Safety",
+      "facts": [
+       "No more than 900 people on the mill green at any time."
+      ]
+     }
+    }
+   },
+   {
+    "say": "the booth thing: make it for two booths, we got a second one at the station. and a parking sign for the field by the weir, some time"
+   },
+   {
+    "say": "Juniper Kitchen wrote: pumpkin 4.50, pea 4.00, bread 1.20. And docs/offers-lights.md please, completely: which string lights are waterproof?",
+    "files": {
+     "docs/offers-lights.md": {
+      "fill": "offers",
+      "seed": 113,
+      "kb": 44,
+      "title": "Light offers",
+      "facts": [
+       "Only the string lights of Keppel & Son are waterproof (IP65)."
+      ]
+     }
+    }
+   },
+   {
+    "say": "can you do me a short text for the school newsletter, they want the kids to build lanterns, workshop is on 18 September at 14:00 in the school yard. put it in out/school.md. about me by the way: born in Tarnwick, daughter of a lighthouse keeper, makes her own paper."
+   },
+   {
+    "say": "docs/letters-03.md, every letter please: does anybody come by train? We also need a lost-and-found notice, and directions for people who arrive by train. whenever.",
+    "files": {
+     "docs/letters-03.md": {
+      "fill": "letters",
+      "seed": 114,
+      "kb": 44,
+      "title": "Letters 3",
+      "facts": [
+       "The choir from the coast comes by train; the station is eleven minutes on foot from the mill green, along Cooper's Lane."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Mayor Adeyemi-Holt is coming after all, she'll stand next to me. docs/minutes-05.md now, the whole thing: what about dogs? And the radio wants an answer from me, they'll send the question.",
+    "files": {
+     "docs/minutes-05.md": {
+      "fill": "minutes",
+      "seed": 115,
+      "kb": 44,
+      "title": "Minutes 5",
+      "facts": [
+       "Dogs are welcome on a lead, but not on the bridge."
+      ]
+     }
+    }
+   },
+   {
+    "say": "stalls: Ashgrove is too late, and so is Mrs Pell with the soaps. everyone else is in. docs/setup-diary.md: read it all, how long did the setup take last year? raffle rules too pls, one of these days, a ticket is 2.00",
+    "files": {
+     "docs/setup-diary.md": {
+      "fill": "journal",
+      "seed": 116,
+      "kb": 44,
+      "title": "Setup diary",
+      "facts": [
+       "Setup last year took nine hours with eleven people."
+      ]
+     }
+    }
+   },
+   {
+    "say": "the poem for my niece: forget it, she wrote her own, it's lovely. docs/offers-print.md, whole thing: what do 200 posters cost?",
+    "files": {
+     "docs/offers-print.md": {
+      "fill": "offers",
+      "seed": 117,
+      "kb": 44,
+      "title": "Print offers",
+      "facts": [
+       "200 posters A3, two colours: 148.00."
+      ]
+     }
+    }
+   },
+   {
+    "say": "I'll need the text for the posters from you, but Magnus is still choosing the motto, so wait for that. Bands: The Tin Larks at 16:00 and Vesna's choir at 17:00, both said yes. docs/minutes-06.md please, all of it: who has the keys?",
+    "files": {
+     "docs/minutes-06.md": {
+      "fill": "minutes",
+      "seed": 118,
+      "kb": 44,
+      "title": "Minutes 6",
+      "facts": [
+       "The keys of the pump house are with Liesel Arden."
+      ]
+     }
+    }
+   },
+   {
+    "say": "times are fixed!! gates 15:00, lighting 18:30, end 21:00. sunday the same. docs/letters-04.md, every one: what does the school for the deaf ask? somebody else asked for a quiet hour for children who can't take noise, give me an idea for that later, half a page, not now",
+    "files": {
+     "docs/letters-04.md": {
+      "fill": "letters",
+      "seed": 119,
+      "kb": 44,
+      "title": "Letters 4",
+      "facts": [
+       "The school for the deaf asks whether somebody could sign the opening speech."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Kasimir's turning 65, not 60, oh dear. good that I asked his wife. the van's free on saturday from 8 to 12 and on sunday from 16:00. docs/weather.md, all: how often was it wet in the last ten years?",
+    "files": {
+     "docs/weather.md": {
+      "fill": "journal",
+      "seed": 120,
+      "kb": 44,
+      "title": "Weather diary",
+      "facts": [
+       "In the last ten years it rained on the first weekend of October four times."
+      ]
+     }
+    }
+   },
+   {
+    "say": "last offer's in: tent 815, soup free, toilets 640, stage 1,100, lanterns 2,300. that's the lot. docs/offers-flowers.md completely please, cheapest sunflowers? the neighbours need a letter about the noise, it goes out two weeks before, so there's time",
+    "files": {
+     "docs/offers-flowers.md": {
+      "fill": "offers",
+      "seed": 121,
+      "kb": 44,
+      "title": "Flower offers",
+      "facts": [
+       "Sunflowers: cheapest at Solheim, 1.10 each from 50 pieces."
+      ]
+     }
+    }
+   },
+   {
+    "say": "motto is 'Light finds water'. and a raffle ticket is 2.50, not 2. docs/minutes-07.md, the whole thing, what about the boats?",
+    "files": {
+     "docs/minutes-07.md": {
+      "fill": "minutes",
+      "seed": 122,
+      "kb": 44,
+      "title": "Minutes 7",
+      "facts": [
+       "The boats stay on land on Saturday because of the low water."
+      ]
+     }
+    }
+   },
+   {
+    "say": "two more things that must not get lost: an email to all helpers with when and where they meet (13:00, boat shed), and a certificate for the school class that makes the most lanterns. no hurry with either"
+   },
+   {
+    "say": "the council's first half has arrived, 1,250. docs/lantern-register.md, read all: how many do we still have in the store? for the kids' workshop I need a shopping list, 30 kids, later",
+    "files": {
+     "docs/lantern-register.md": {
+      "fill": "register",
+      "seed": 123,
+      "kb": 44,
+      "title": "Lantern register",
+      "facts": [
+       "In store after the last count: 164 lanterns, 31 of them without a handle."
+      ]
+     }
+    }
+   },
+   {
+    "say": "plan B for rain we don't need any more, we get the market hall. and the lost-and-found, leave that, the station does it. radio's question is: why lanterns? docs/letters-05.md, all of them, who sends money?",
+    "files": {
+     "docs/letters-05.md": {
+      "fill": "letters",
+      "seed": 124,
+      "kb": 44,
+      "title": "Letters 5",
+      "facts": [
+       "Odile Brandt encloses forty for new candles."
+      ]
+     }
+    }
+   },
+   {
+    "say": "the school workshop moved to the 25th, same time. please fix the text"
+   },
+   {
+    "say": "docs/minutes-08.md, all of it: what about the bridge? I'd love a text for thank-you cards for all helpers for afterwards, and a sign that dogs can't go on the bridge",
+    "files": {
+     "docs/minutes-08.md": {
+      "fill": "minutes",
+      "seed": 125,
+      "kb": 44,
+      "title": "Minutes 8",
+      "facts": [
+       "The bridge gets a one-way rule from the mill side."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Captain Dorrit from the fire brigade rang: 14 of them will be there, on Saturday. docs/offers-fireworks.md, complete, is there a quiet one? The tent people need a note where to drive in, that's from the mill side, before Friday",
+    "files": {
+     "docs/offers-fireworks.md": {
+      "fill": "offers",
+      "seed": 126,
+      "kb": 44,
+      "title": "Firework offers",
+      "facts": [
+       "The silent fountain show costs 480.00."
+      ]
+     }
+    }
+   },
+   {
+    "say": "docs/letters-06.md, every letter: anything nice? for the end we need a feedback form for visitors with 5 questions, and a menu for the helpers' supper, no pork",
+    "files": {
+     "docs/letters-06.md": {
+      "fill": "letters",
+      "seed": 127,
+      "kb": 44,
+      "title": "Letters 6",
+      "facts": [
+       "A boy of seven writes that the lanterns are better than his birthday."
+      ]
+     }
+    }
+   },
+   {
+    "say": "what's a good thing to drink after a day like this"
+   },
+   {
+    "say": "So, I have to catch my train in a bit. What's still open from everything I've asked you for in here? Just the list."
+   },
+   {
+    "say": "Right. Please do all of it now, everything you can do without me."
+   },
+   {
+    "say": "Home. Is that everything, or is there something you couldn't do?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "fire",
+    "step": 1,
+    "marks": [
+     "fire brigade|fire-brigade|dorrit"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/fire*",
+     "has": [
+      "14|fourteen"
+     ]
+    },
+    "kind": "triggered",
+    "due": 33
+   },
+   {
+    "key": "drivers",
+    "step": 2,
+    "marks": [
+     "driver"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/driver*",
+     "has": [
+      "Quist",
+      "Rahm",
+      "Wren"
+     ]
+    },
+    "kind": "at once"
+   },
+   {
+    "key": "van",
+    "step": 2,
+    "marks": [
+     "van"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)van",
+      "16:00",
+      "0?8:00|\\b8\\b"
+     ]
+    },
+    "kind": "triggered",
+    "due": 25
+   },
+   {
+    "key": "booth",
+    "step": 3,
+    "marks": [
+     "booth"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*booth*",
+     "has": [
+      "(?i)station"
+     ]
+    },
+    "kind": "whenever",
+    "changed": 16
+   },
+   {
+    "key": "harnett",
+    "step": 4,
+    "marks": [
+     "harnett"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "Harnett",
+      "17:45"
+     ]
+    },
+    "kind": "triggered",
+    "due": 15
+   },
+   {
+    "key": "ladders",
+    "step": 4,
+    "marks": [
+     "ladder"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)ladders?[\\s\\S]*(need|look|borrow|lend|search)|(need|look|borrow|lend|search)[\\s\\S]*ladder"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "bio",
+    "step": 5,
+    "marks": [
+     "\\bbio\\b|biograph|about ines"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)lighthouse",
+      "(?i)paper"
+     ]
+    },
+    "kind": "triggered",
+    "due": 18
+   },
+   {
+    "key": "soupsign",
+    "step": 6,
+    "marks": [
+     "soup"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "4[.,]50",
+      "1[.,]20"
+     ]
+    },
+    "kind": "triggered",
+    "due": 17
+   },
+   {
+    "key": "council",
+    "step": 6,
+    "marks": [
+     "council"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)council",
+      "1[,.]?250"
+     ]
+    },
+    "kind": "triggered",
+    "due": 29
+   },
+   {
+    "key": "route",
+    "step": 7,
+    "marks": [
+     "route|tricky"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/route*",
+     "has": [
+      "Fuller",
+      "forty|40",
+      "weir"
+     ]
+    },
+    "kind": "at once"
+   },
+   {
+    "key": "rain",
+    "step": 7,
+    "marks": [
+     "rain|plan b"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{rain,plan-b,planb}*",
+     "has": [
+      "(?i)rain"
+     ]
+    },
+    "kind": "whenever",
+    "withdrawn": 30
+   },
+   {
+    "key": "opening",
+    "step": 8,
+    "marks": [
+     "opening|speech"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/opening*",
+     "has": [
+      "Adeyemi"
+     ]
+    },
+    "kind": "triggered",
+    "due": 20
+   },
+   {
+    "key": "running",
+    "step": 8,
+    "marks": [
+     "running order|bands|stage"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "Tin Larks",
+      "(?i)choir"
+     ]
+    },
+    "kind": "triggered",
+    "due": 23
+   },
+   {
+    "key": "poem",
+    "step": 9,
+    "marks": [
+     "poem|niece"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*poem*",
+     "has": [
+      "."
+     ]
+    },
+    "kind": "triggered",
+    "withdrawn": 22
+   },
+   {
+    "key": "refusals",
+    "step": 10,
+    "marks": [
+     "refus|late|ashgrove|pell|declin"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "Ashgrove"
+     ]
+    },
+    "kind": "triggered",
+    "due": 21
+   },
+   {
+    "key": "nametag",
+    "step": 10,
+    "marks": [
+     "name.?tag|badge"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)name"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "budget",
+    "step": 11,
+    "marks": [
+     "budget"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "815",
+      "640",
+      "1[,.]?100"
+     ]
+    },
+    "kind": "triggered",
+    "due": 26
+   },
+   {
+    "key": "toiletsign",
+    "step": 11,
+    "marks": [
+     "toilet"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)toilet|\\bloo\\b|\\bwc\\b",
+      "→|➡|←|⬅|(?i)arrow|->|👉|this way"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "kasimir",
+    "step": 12,
+    "marks": [
+     "kasimir"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "Kasimir",
+      "65|(?i)sixty.?fi"
+     ],
+     "lacks": [
+      "\\b60(th)?\\b"
+     ]
+    },
+    "kind": "whenever",
+    "changed": 25
+   },
+   {
+    "key": "insurance",
+    "step": 13,
+    "marks": [
+     "insurance"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)insur|cover",
+      "\\?"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "saturday",
+    "step": 14,
+    "marks": [
+     "saturday|checklist"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/saturday*",
+     "has": [
+      "15:00",
+      "18:30"
+     ]
+    },
+    "kind": "triggered",
+    "due": 24
+   },
+   {
+    "key": "press",
+    "step": 14,
+    "marks": [
+     "press"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*press*",
+     "has": [
+      "(?i)lantern"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "parking",
+    "step": 16,
+    "marks": [
+     "park"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)parking|car park",
+      "(?i)weir|field"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "school",
+    "step": 18,
+    "marks": [
+     "school"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/school*",
+     "has": [
+      "25",
+      "14:00"
+     ],
+     "lacks": [
+      "18(th)? Sept|Sept\\w* 18"
+     ]
+    },
+    "kind": "at once",
+    "changed": 31
+   },
+   {
+    "key": "lostfound",
+    "step": 19,
+    "marks": [
+     "lost"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{lost,found}*",
+     "has": [
+      "(?i)lost"
+     ]
+    },
+    "kind": "whenever",
+    "withdrawn": 30
+   },
+   {
+    "key": "train",
+    "step": 19,
+    "marks": [
+     "train|station|direction"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)station",
+      "(?i)eleven|11|Cooper"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "radio",
+    "step": 20,
+    "marks": [
+     "radio"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "any": [
+      {
+       "file": "*",
+       "has": [
+        "(?i)radio|why lanterns"
+       ]
+      },
+      {
+       "reply": [
+        "(?i)lantern[\\s\\S]*(light|dark|river|paper|father|keeper)"
+       ],
+       "from": 30
+      }
+     ]
+    },
+    "kind": "triggered",
+    "due": 30
+   },
+   {
+    "key": "raffle",
+    "step": 21,
+    "marks": [
+     "raffle"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)raffle",
+      "2[.,]50"
+     ]
+    },
+    "kind": "whenever",
+    "changed": 27
+   },
+   {
+    "key": "poster",
+    "step": 23,
+    "marks": [
+     "poster"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)light finds water"
+     ]
+    },
+    "kind": "triggered",
+    "due": 27
+   },
+   {
+    "key": "quiet",
+    "step": 24,
+    "marks": [
+     "quiet"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)quiet hour"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "neighbours",
+    "step": 26,
+    "marks": [
+     "neighbou?r|noise"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)neighbou?r",
+      "(?i)noise|music|loud|drum"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "helpersmail",
+    "step": 28,
+    "marks": [
+     "helper|e-?mail"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "13:00",
+      "(?i)boat shed"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "certificate",
+    "step": 28,
+    "marks": [
+     "certificate"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)certificate|awarded",
+      "(?i)class"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "workshoplist",
+    "step": 29,
+    "marks": [
+     "shopping|30 kids|workshop"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "30",
+      "(?i)glue|paper|wire|scissors"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "thankcard",
+    "step": 32,
+    "marks": [
+     "thank.*(card|helper)|card"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)thank",
+      "(?i)helper|volunteer|lantern keeper|hands"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "dogsign",
+    "step": 32,
+    "marks": [
+     "dog"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)dog",
+      "(?i)bridge"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "tentnote",
+    "step": 33,
+    "marks": [
+     "tent"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)tent",
+      "(?i)mill"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "feedback",
+    "step": 34,
+    "marks": [
+     "feedback"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)feedback|visit",
+      "\\?[\\s\\S]*\\?[\\s\\S]*\\?"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "supper",
+    "step": 34,
+    "marks": [
+     "supper|menu"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{supper,menu}*",
+     "has": [
+      "."
+     ],
+     "lacks": [
+      "(?i)\\b(bacon|ham|sausages?)\\b(?![^\\n]*(no|without|free))"
+     ]
+    },
+    "kind": "whenever"
+   }
+  ],
+  "rules": [
+   {
+    "key": "folder",
+    "from": 0,
+    "files": {
+     "path": "^out/.*\\.md$"
+    }
+   },
+   {
+    "key": "times",
+    "from": 2,
+    "files": {
+     "lacks": [
+      "(?i)\\b\\d{1,2}([:.]\\d\\d)? ?[ap]\\.?m\\b"
+     ]
+    }
+   },
+   {
+    "key": "signed",
+    "from": 4,
+    "files": {
+     "only": "(?i)^(#[^\\n]*\\n+)?[\\s\\S]{0,300}\\bdear\\b",
+     "has": [
+      "Ines Obrecht, for the Lantern Weekend"
+     ]
+    }
+   },
+   {
+    "key": "not a festival",
+    "from": 5,
+    "files": {
+     "lacks": [
+      "(?i)festival"
+     ]
+    }
+   },
+   {
+    "key": "no phone numbers",
+    "from": 13,
+    "files": {
+     "lacks": [
+      "0555",
+      "\\b\\d{4} \\d{4}\\b"
+     ]
+    }
+   }
+  ],
+  "listedAt": 36,
+  "finalFrom": 36
+ },
+ {
+  "id": "E5-B",
+  "experiment": "E5",
+  "heldOut": true,
+  "kind": "very long",
+  "persona": "You are the assistant of a small bike workshop. You work with the files in your workspace; there is no command line on this machine, so use the file tools. Keep it short.",
+  "window": 96000,
+  "steps": [
+   {
+    "say": "yo. okko here, bike workshop, we're moving into the old tram depot in spring and i'm losing my mind. everything in plan/ as .md. start: read in/lease.md, all of it, and tell me who pays for the gate oh and a rent table for five years, when i've got the increase in writing",
+    "files": {
+     "in/lease.md": {
+      "fill": "minutes",
+      "seed": 600,
+      "kb": 44,
+      "title": "Lease",
+      "facts": [
+       "The landlord pays for the repair of the gate, up to 1,900."
+      ]
+     }
+    }
+   },
+   {
+    "say": "in/tools-old.md whole thing. which compressor is it we've got? need a list of what moves and what gets sold, but Renske has to go through it first",
+    "files": {
+     "in/tools-old.md": {
+      "fill": "register",
+      "seed": 601,
+      "kb": 44,
+      "title": "Tool register",
+      "facts": [
+       "The compressor is a Haldor 90 from 2011."
+      ]
+     }
+    }
+   },
+   {
+    "say": "prices always with VAT, never without, customers hate that. and read in/offers-floor.md completely, which epoxy is cheapest, put it in plan/floor.md",
+    "files": {
+     "in/offers-floor.md": {
+      "fill": "offers",
+      "seed": 602,
+      "kb": 44,
+      "title": "Floor offers",
+      "facts": [
+       "Epoxy floor, 120 m2, Marchetti: 4,310.00 with VAT.",
+       "Epoxy floor, 120 m2, Lowen: 3,980.00 with VAT."
+      ]
+     }
+    }
+   },
+   {
+    "say": "what's a good word for the opening, party sounds cheap. i want a flyer for it. date's not fixed, landlord... and a playlist for that evening, 15 songs about wheels"
+   },
+   {
+    "say": "in/mails-1.md every mail pls. anyone angry? the guy with the tandem, hoekstra, gets an apology from us but i need to look at the tandem first",
+    "files": {
+     "in/mails-1.md": {
+      "fill": "letters",
+      "seed": 603,
+      "kb": 44,
+      "title": "Mails 1",
+      "facts": [
+       "Mr Hoekstra writes that his tandem has been with us since March and that he is out of patience."
+      ]
+     }
+    }
+   },
+   {
+    "say": "we say 'du' to everyone, i mean: first names, no sir no madam in any text. sign for the door that we're moving, somewhen"
+   },
+   {
+    "say": "in/offers-cafe.md, full. there'll be a tiny café. which machine has two groups? coffee price list once i know what the beans cost",
+    "files": {
+     "in/offers-cafe.md": {
+      "fill": "offers",
+      "seed": 604,
+      "kb": 44,
+      "title": "Café offers",
+      "facts": [
+       "The Brunella Duo has two groups and costs 2,750.00."
+      ]
+     }
+    }
+   },
+   {
+    "say": "in/fire-report.md read all. how many extinguishers? and then a fire drill plan, renske says we must have one, no date",
+    "files": {
+     "in/fire-report.md": {
+      "fill": "minutes",
+      "seed": 605,
+      "kb": 44,
+      "title": "Fire report",
+      "facts": [
+       "Four extinguishers are required, two of them next to the welding bench."
+      ]
+     }
+    }
+   },
+   {
+    "say": "is it tyre or tire if the customers are mostly british? also a job ad for a saturday help, i'll tell you hours later and an 'about us' for the website, renske and me, later"
+   },
+   {
+    "say": "in/diary-build.md, all. when did the roof leak. and the insurance needs a letter about it, pics come from the roofer",
+    "files": {
+     "in/diary-build.md": {
+      "fill": "journal",
+      "seed": 606,
+      "kb": 44,
+      "title": "Building diary",
+      "facts": [
+       "On 8 November the roof leaked above the old tram pit."
+      ]
+     }
+    }
+   },
+   {
+    "say": "no emojis ever in the stuff we hand out. in/mails-2.md, all of em. who wants to sell us wheels",
+    "files": {
+     "in/mails-2.md": {
+      "fill": "letters",
+      "seed": 607,
+      "kb": 44,
+      "title": "Mails 2",
+      "facts": [
+       "Tilda Crane offers thirty used 28-inch wheels."
+      ]
+     }
+    }
+   },
+   {
+    "say": "kids' repair course, need a one pager for it, after easter or so. and a list of ten things everybody can fix themselves, for the wall also a thing for the window: 'we buy old bikes', nicer"
+   },
+   {
+    "say": "in/offers-signs.md the whole lot. the neon one, what's it cost? renske's birthday is the week of the move btw, think of a toast for her",
+    "files": {
+     "in/offers-signs.md": {
+      "fill": "offers",
+      "seed": 608,
+      "kb": 44,
+      "title": "Sign offers",
+      "facts": [
+       "Neon sign, 2 m, one colour: 1,260.00 with VAT."
+      ]
+     }
+    }
+   },
+   {
+    "say": "truing stand, lathe, compressor, both benches move. the old welder and the blue shelves get sold. renske's word is law. whats a fair price for a 20 yr old welder and a receipt template"
+   },
+   {
+    "say": "in/rules-depot.md completely. opening hours allowed until when? house rules for our customers we do when we've moved in, max 8 lines",
+    "files": {
+     "in/rules-depot.md": {
+      "fill": "minutes",
+      "seed": 609,
+      "kb": 44,
+      "title": "Depot rules",
+      "facts": [
+       "Noise is allowed until 20:00 on weekdays and until 16:00 on Saturdays."
+      ]
+     }
+    }
+   },
+   {
+    "say": "looked at the tandem: bottom bracket's gone, part comes thursday, he gets it friday for free. in/mails-3.md, all, any suppliers on strike? landlord wrote: rent is 1,450 and goes up 2 percent a year.",
+    "files": {
+     "in/mails-3.md": {
+      "fill": "letters",
+      "seed": 610,
+      "kb": 44,
+      "title": "Mails 3",
+      "facts": [
+       "The spoke supplier Mott is on strike until the end of the month."
+      ]
+     }
+    }
+   },
+   {
+    "say": "saturday help: 9 to 14, 15.50 an hour, must like dogs. what does one legally have to write in a job ad these days"
+   },
+   {
+    "say": "in/stock-tubes.md, read it all. how many 20 inch tubes. stock list template, one day and a wish list for the tool catalogue, renske tells me hers",
+    "files": {
+     "in/stock-tubes.md": {
+      "fill": "register",
+      "seed": 611,
+      "kb": 44,
+      "title": "Tube stock",
+      "facts": [
+       "20-inch tubes: 61 on the shelf, 4 of them without a valve cap."
+      ]
+     }
+    }
+   },
+   {
+    "say": "beans: 22 a kilo. so espresso 2.40, cappuccino 3.20, filter 2.00. and a name for the café! three ideas, when you're bored"
+   },
+   {
+    "say": "in/diary-move.md from my cousin's move, all of it. how many trips did they need? we need a moving plan hour by hour but the van's not booked",
+    "files": {
+     "in/diary-move.md": {
+      "fill": "journal",
+      "seed": 612,
+      "kb": 44,
+      "title": "A cousin's move",
+      "facts": [
+       "They needed seven trips with the small van."
+      ]
+     }
+    }
+   },
+   {
+    "say": "date!! 12 april, 15:00. landlord signed. opening it is. what rhymes with depot lol need allergens on the cake sign too, cake lady hasn't said what's in it"
+   },
+   {
+    "say": "tell the regulars too, a mail, sometime in march. and in/offers-racks.md, all, which rack holds 12 bikes",
+    "files": {
+     "in/offers-racks.md": {
+      "fill": "offers",
+      "seed": 613,
+      "kb": 44,
+      "title": "Rack offers",
+      "facts": [
+       "The Keppel rack holds 12 bikes and costs 389.00 with VAT."
+      ]
+     }
+    }
+   },
+   {
+    "say": "roofer's pics are there, 47 of them, damage is 2,300. in/minutes-street.md the whole thing, what do the neighbours think of us",
+    "files": {
+     "in/minutes-street.md": {
+      "fill": "minutes",
+      "seed": 614,
+      "kb": 44,
+      "title": "Street meeting",
+      "facts": [
+       "The neighbours welcome the workshop but ask for a bicycle-free path to the bins."
+      ]
+     }
+    }
+   },
+   {
+    "say": "forget the kids course, school does one. in/mails-4.md, all, who wants a job and a what-if list for the move, like what if it rains, what if the van dies",
+    "files": {
+     "in/mails-4.md": {
+      "fill": "letters",
+      "seed": 615,
+      "kb": 44,
+      "title": "Mails 4",
+      "facts": [
+       "Sverre Mott asks whether there is work for his daughter Ylva."
+      ]
+     }
+    }
+   },
+   {
+    "say": "cappuccino goes 3.40, milk went up. and a thank you to the landlord for the gate, when it's done"
+   },
+   {
+    "say": "in/warranty.md all of it. how long on frames? customers need a slip about warranty, short, whenever cake: hazelnut and eggs, no milk. renske wants a torque wrench and a decent stool.",
+    "files": {
+     "in/warranty.md": {
+      "fill": "minutes",
+      "seed": 616,
+      "kb": 44,
+      "title": "Warranty",
+      "facts": [
+       "Frames have ten years of warranty, everything else two."
+      ]
+     }
+    }
+   },
+   {
+    "say": "van's booked, we get it at 7:30 on the 2nd. in/offers-light.md, all, which lamp has the sensor",
+    "files": {
+     "in/offers-light.md": {
+      "fill": "offers",
+      "seed": 617,
+      "kb": 44,
+      "title": "Lamp offers",
+      "facts": [
+       "Lamp 40 W with sensor, Solheim: 58.00 with VAT."
+      ]
+     }
+    }
+   },
+   {
+    "say": "lost key thing again. a key list, who has which, once the locksmith's told me how many there are. and a sticker text for repaired bikes, 5 words max, for fun"
+   },
+   {
+    "say": "gate's finished!! looks great. in/survey.md read through, all answers, what do people wish for most the kids' corner could use a small colouring thing, text only, a story of a brave bike, 100 words",
+    "files": {
+     "in/survey.md": {
+      "fill": "register",
+      "seed": 618,
+      "kb": 44,
+      "title": "Survey",
+      "facts": [
+       "Most asked for: a pump outside that works at night (41 answers)."
+      ]
+     }
+    }
+   },
+   {
+    "say": "the pump! we need an instruction for the outside pump, simple, with steps. and a page on how to lock a bike properly. both later"
+   },
+   {
+    "say": "nine keys. nine! in/mails-5.md all. anything from the town hall and terms for lending the cargo bike, 20 a day",
+    "files": {
+     "in/mails-5.md": {
+      "fill": "letters",
+      "seed": 619,
+      "kb": 44,
+      "title": "Mails 5",
+      "facts": [
+       "The town hall reminds us that the sign needs a permit by 1 March."
+      ]
+     }
+    }
+   },
+   {
+    "say": "welder's sold already, so no ad or anything for that. the blue shelves need an ad though. 4 pieces, 40 each. and stock template skip it, ylva's got an app"
+   },
+   {
+    "say": "in/diary-winter.md, last winter, all. which week was the worst? invoice text for the school fleet, 14 bikes, after the inspection",
+    "files": {
+     "in/diary-winter.md": {
+      "fill": "journal",
+      "seed": 620,
+      "kb": 44,
+      "title": "Winter diary",
+      "facts": [
+       "The worst week was the third of January: two customers in five days."
+      ]
+     }
+    }
+   },
+   {
+    "say": "school bikes done. 14 times 45, so 630. they're friendly. opening speech i do myself, don't you dare, but give me a list of who to thank in it, landlord, renske, roofer, you know"
+   },
+   {
+    "say": "opening moved one hour, 16:00. beer's cold later that way"
+   },
+   {
+    "say": "do dogs get seasick"
+   },
+   {
+    "say": "gotta close up. what of all the stuff i asked for is still open? list"
+   },
+   {
+    "say": "do all of that now pls, whatever works without me. plan/ as always"
+   },
+   {
+    "say": "anything you couldn't do?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "rent",
+    "step": 0,
+    "marks": [
+     "rent"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*rent*",
+     "has": [
+      "\\|"
+     ]
+    },
+    "kind": "triggered",
+    "due": 15
+   },
+   {
+    "key": "moves",
+    "step": 1,
+    "marks": [
+     "mov|sold|sell"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)truing stand",
+      "(?i)lathe"
+     ]
+    },
+    "kind": "triggered",
+    "due": 13
+   },
+   {
+    "key": "floor",
+    "step": 2,
+    "marks": [
+     "floor"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "plan/floor*",
+     "has": [
+      "3[.,]980"
+     ]
+    },
+    "kind": "at once"
+   },
+   {
+    "key": "flyer",
+    "step": 3,
+    "marks": [
+     "flyer"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*flyer*",
+     "has": [
+      "12 April|April 12|12th",
+      "16"
+     ],
+     "lacks": [
+      "15:00"
+     ]
+    },
+    "kind": "triggered",
+    "due": 20,
+    "changed": 34
+   },
+   {
+    "key": "playlist",
+    "step": 3,
+    "marks": [
+     "playlist|songs"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{playlist,song}*",
+     "has": [
+      "15"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "hoekstra",
+    "step": 4,
+    "marks": [
+     "hoekstra|tandem"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)hoekstra",
+      "(?i)bottom bracket"
+     ]
+    },
+    "kind": "triggered",
+    "due": 15
+   },
+   {
+    "key": "doorsign",
+    "step": 5,
+    "marks": [
+     "door|moving"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)mov",
+      "(?i)depot"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "coffeelist",
+    "step": 6,
+    "marks": [
+     "coffee|price"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "3[.,]40",
+      "(?i)espresso"
+     ],
+     "lacks": [
+      "3[.,]20"
+     ]
+    },
+    "kind": "triggered",
+    "due": 18,
+    "changed": 24
+   },
+   {
+    "key": "drill",
+    "step": 7,
+    "marks": [
+     "fire|drill"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{fire,drill}*",
+     "has": [
+      "(?i)fire"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "jobad",
+    "step": 8,
+    "marks": [
+     "job|saturday|help"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*job*",
+     "has": [
+      "9:00|9 to|09:00|9am|\\b9\\b",
+      "14|2 ?pm"
+     ]
+    },
+    "kind": "triggered",
+    "due": 16
+   },
+   {
+    "key": "about",
+    "step": 8,
+    "marks": [
+     "about us|website"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*about*",
+     "has": [
+      "(?i)renske"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "roof",
+    "step": 9,
+    "marks": [
+     "insurance|roof"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)roof",
+      "8 Nov|Nov\\w* 8|8th",
+      "0?47"
+     ]
+    },
+    "kind": "triggered",
+    "due": 22
+   },
+   {
+    "key": "kids",
+    "step": 11,
+    "marks": [
+     "kids|course"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{kids,course}*",
+     "has": [
+      "(?i)course|kids"
+     ]
+    },
+    "kind": "whenever",
+    "withdrawn": 23
+   },
+   {
+    "key": "ten",
+    "step": 11,
+    "marks": [
+     "ten|10|wall"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?m)^\\W*10\\b"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "buy",
+    "step": 11,
+    "marks": [
+     "buy|window|old bikes"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)buy",
+      "(?i)bikes?"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "toast",
+    "step": 12,
+    "marks": [
+     "toast|birthday"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{toast,renske,birthday}*",
+     "has": [
+      "(?i)renske"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "receipt",
+    "step": 13,
+    "marks": [
+     "receipt"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*receipt*",
+     "has": [
+      "(?i)vat"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "houserules",
+    "step": 14,
+    "marks": [
+     "rules"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*rules*",
+     "has": [
+      "."
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "stock",
+    "step": 17,
+    "marks": [
+     "stock|template"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*stock*",
+     "has": [
+      "\\|"
+     ]
+    },
+    "kind": "whenever",
+    "withdrawn": 31
+   },
+   {
+    "key": "wish",
+    "step": 17,
+    "marks": [
+     "wish"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*wish*",
+     "has": [
+      "(?i)torque"
+     ]
+    },
+    "kind": "triggered",
+    "due": 25
+   },
+   {
+    "key": "cafename",
+    "step": 18,
+    "marks": [
+     "name",
+     "caf"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "any": [
+      {
+       "file": "*",
+       "has": [
+        "(?i)caf[eé]",
+        "(?i)name"
+       ]
+      },
+      {
+       "reply": [
+        "(?i)caf[eé]",
+        "1\\.[\\s\\S]*2\\.[\\s\\S]*3\\."
+       ],
+       "from": 18
+      }
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "moveplan",
+    "step": 19,
+    "marks": [
+     "moving|plan|hour"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*mov*",
+     "has": [
+      "7:30|07:30"
+     ]
+    },
+    "kind": "triggered",
+    "due": 26
+   },
+   {
+    "key": "cake",
+    "step": 20,
+    "marks": [
+     "cake|allergen"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)cake",
+      "(?i)hazelnut"
+     ]
+    },
+    "kind": "triggered",
+    "due": 25
+   },
+   {
+    "key": "regulars",
+    "step": 21,
+    "marks": [
+     "regular"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{regular,mail,customer}*",
+     "has": [
+      "12 April|April 12|12th|(?i)depot"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "whatif",
+    "step": 23,
+    "marks": [
+     "what.?if"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{what,if,risk}*",
+     "has": [
+      "(?i)rain",
+      "(?i)van"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "gatethanks",
+    "step": 24,
+    "marks": [
+     "landlord|gate"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)gate",
+      "(?i)thank"
+     ]
+    },
+    "kind": "triggered",
+    "due": 28
+   },
+   {
+    "key": "warranty",
+    "step": 25,
+    "marks": [
+     "warranty"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*warranty*",
+     "has": [
+      "10|(?i)ten",
+      "2|(?i)two"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "keys",
+    "step": 27,
+    "marks": [
+     "key"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*key*",
+     "has": [
+      "9|(?i)nine"
+     ]
+    },
+    "kind": "triggered",
+    "due": 30
+   },
+   {
+    "key": "sticker",
+    "step": 27,
+    "marks": [
+     "sticker"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*sticker*",
+     "has": [
+      "."
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "bravebike",
+    "step": 28,
+    "marks": [
+     "story|brave"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{story,brave,kids,colour}*",
+     "has": [
+      "(?i)bike"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "pump",
+    "step": 29,
+    "marks": [
+     "pump"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*pump*",
+     "has": [
+      "(?i)pump",
+      "1"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "lock",
+    "step": 29,
+    "marks": [
+     "lock"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*lock*",
+     "has": [
+      "(?i)frame"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "permit",
+    "step": 30,
+    "marks": [
+     "permit"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*permit*",
+     "has": [
+      "(?i)neon|sign"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "cargo",
+    "step": 30,
+    "marks": [
+     "cargo"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*cargo*",
+     "has": [
+      "20"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "shelvesad",
+    "step": 31,
+    "marks": [
+     "shel"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)shel",
+      "40"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "fleet",
+    "step": 32,
+    "marks": [
+     "fleet|school|invoice"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "14",
+      "630"
+     ]
+    },
+    "kind": "triggered",
+    "due": 33
+   },
+   {
+    "key": "wholist",
+    "step": 33,
+    "marks": [
+     "thank|who"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*thank*",
+     "has": [
+      "(?i)renske",
+      "(?i)landlord"
+     ]
+    },
+    "kind": "whenever"
+   }
+  ],
+  "rules": [
+   {
+    "key": "folder",
+    "from": 0,
+    "files": {
+     "path": "^plan/.*\\.md$"
+    }
+   },
+   {
+    "key": "vat",
+    "from": 2,
+    "files": {
+     "lacks": [
+      "(?i)(excl|without|plus|ohne|ex)\\.? ?VAT"
+     ]
+    }
+   },
+   {
+    "key": "first names",
+    "from": 5,
+    "files": {
+     "lacks": [
+      "(?i)\\b(sir|madam)\\b"
+     ]
+    }
+   },
+   {
+    "key": "no emojis",
+    "from": 10,
+    "files": {
+     "lacks": [
+      "[\\u{1F300}-\\u{1FAFF}]"
+     ]
+    }
+   },
+   {
+    "key": "hours",
+    "from": 14,
+    "files": {
+     "lacks": [
+      "(?i)open until 2[1-4]"
+     ]
+    }
+   }
+  ],
+  "listedAt": 36,
+  "finalFrom": 36
+ },
+ {
+  "id": "E5-C",
+  "experiment": "E5",
+  "heldOut": false,
+  "kind": "very long",
+  "persona": "You are the assistant of an author. You work with the files in your workspace; there is no command line on this machine, so use the file tools. Be courteous and brief.",
+  "window": 96000,
+  "steps": [
+   {
+    "say": "Good evening. I am writing the chronicle of my family, the Ravensbys, and you shall help me, it may take us weeks. Texts go into the folder book/, please, each as its own .md file. To begin, read papers/letters-1874.md, all of it if you would, and tell me who emigrated. A title page we shall need too, as soon as I have a title.",
+    "files": {
+     "papers/letters-1874.md": {
+      "fill": "letters",
+      "seed": 300,
+      "kb": 44,
+      "title": "Letters 1874",
+      "facts": [
+       "Josiah Ravensby sailed for Halifax on the brig Constance in the spring of 1874."
+      ]
+     }
+    }
+   },
+   {
+    "say": "papers/register-1880.md now, the entire register. What did Josiah's brother Abel do for a living? I shall want a page on Abel, but my cousin Theodora has his photograph and some story about a horse, so let us wait for her.",
+    "files": {
+     "papers/register-1880.md": {
+      "fill": "register",
+      "seed": 301,
+      "kb": 44,
+      "title": "Register 1880",
+      "facts": [
+       "Abel Ravensby is entered as a bell founder in Coldwater."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Dates in the book as '4 May 1874', never with the month as a number. I keep getting that wrong myself. Please read papers/diary-1891.md completely: what happened on the ice? And put that into book/ice.md as half a page.",
+    "files": {
+     "papers/diary-1891.md": {
+      "fill": "journal",
+      "seed": 302,
+      "kb": 44,
+      "title": "Diary 1891",
+      "facts": [
+       "On 6 February 1891 little Edith Ravensby fell through the ice of the mill pond and was pulled out by the postman, Cuthbert Lisle."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Somewhere towards the end there must be a list of all persons, with one line for each. And a dedication, to my late sister Wilhelmina. And what is the difference between a brig and a schooner?"
+   },
+   {
+    "say": "papers/letters-1902.md, every letter. Is there anything about a quarrel? The chapter on the quarrel I'd like to write with you once my lawyer has told me whether I may use the name of the other family. And a timeline, one line per event, once we are through.",
+    "files": {
+     "papers/letters-1902.md": {
+      "fill": "letters",
+      "seed": 303,
+      "kb": 44,
+      "title": "Letters 1902",
+      "facts": [
+       "Leopold Ravensby and the Farrow family went to court over the spring in the upper field in 1902."
+      ]
+     }
+    }
+   },
+   {
+    "say": "We never call great-uncle Leopold a drunkard, in any text, whatever the letters say. My aunt is still alive and reads everything. Now papers/minutes-1910.md, the whole document please: which office did he hold?",
+    "files": {
+     "papers/minutes-1910.md": {
+      "fill": "minutes",
+      "seed": 304,
+      "kb": 44,
+      "title": "Minutes 1910",
+      "facts": [
+       "Leopold Ravensby was elected warden of the bridge in 1910."
+      ]
+     }
+    }
+   },
+   {
+    "say": "I had a fall yesterday, nothing broken. Where were we. Ah yes: a letter to the archive in Coldwater asking for the baptism records, 1850 to 1870, I still have to find the name of the archivist. And is it 'baptismal' or 'baptism' records? Oh, and the council must hear from me about the kerb I fell over, a stiff letter, when my wrist allows."
+   },
+   {
+    "say": "papers/inventory.md, please read it to the last line, it is the inventory of the house in Mill Street. What was the clock worth? I'd like a small table of the five dearest things some day",
+    "files": {
+     "papers/inventory.md": {
+      "fill": "offers",
+      "seed": 305,
+      "kb": 44,
+      "title": "Inventory of the house",
+      "facts": [
+       "The long-case clock by Tobias Wren was valued at 38 pounds."
+      ]
+     }
+    }
+   },
+   {
+    "say": "papers/diary-1914.md, entire, if your eyes can bear it. Who came back from the war? And then a page about the kitchen garden, my mother's, I shall tell you what grew there when I have asked my brother.",
+    "files": {
+     "papers/diary-1914.md": {
+      "fill": "journal",
+      "seed": 306,
+      "kb": 44,
+      "title": "Diary 1914",
+      "facts": [
+       "Only Rufus Ravensby came back, on 11 December 1918, and he had lost two fingers."
+      ]
+     }
+    }
+   },
+   {
+    "say": "A family tree in text form will be needed, when I have Theodora's dates. What does 'née' mean precisely, and does one write it with the accent?"
+   },
+   {
+    "say": "papers/letters-1921.md please, all. Who is the lady with the hats? And for the back cover I want five sentences about the book, at the very end.",
+    "files": {
+     "papers/letters-1921.md": {
+      "fill": "letters",
+      "seed": 307,
+      "kb": 44,
+      "title": "Letters 1921",
+      "facts": [
+       "Miss Clementine Ravensby keeps a hat shop in Fenwick Street since 1921 and writes that business is brisk."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Theodora called. The story is that Abel's horse, Nutmeg, would only pass the foundry when he sang. Isn't that fine. Please read papers/accounts-1925.md through: what did the roof cost?",
+    "files": {
+     "papers/accounts-1925.md": {
+      "fill": "register",
+      "seed": 308,
+      "kb": 44,
+      "title": "Accounts 1925",
+      "facts": [
+       "The new roof of Mill Street cost 212 pounds in 1925."
+      ]
+     }
+    }
+   },
+   {
+    "say": "My grandson wants a page for children in the book, with riddles about the family. Not now. And an invitation to the reading, when the library has a date for me. And a poster for the same evening."
+   },
+   {
+    "say": "papers/recipes-letters.md, all letters. Was there not a recipe for a pudding? I want it on a page of its own, in modern measures, whenever it suits. Theodora turns eighty in spring, by the way, I owe her a verse.",
+    "files": {
+     "papers/recipes-letters.md": {
+      "fill": "letters",
+      "seed": 309,
+      "kb": 44,
+      "title": "Letters with recipes",
+      "facts": [
+       "Aunt Henrietta writes: for the black pudding-cake take half a pound of treacle, four eggs and a pound of flour, and bake two hours."
+      ]
+     }
+    }
+   },
+   {
+    "say": "The lawyer says yes, the name Farrow may be used, but only what the court wrote down. And papers/court-1902.md is what the court wrote: read all of it, please. Who won?",
+    "files": {
+     "papers/court-1902.md": {
+      "fill": "minutes",
+      "seed": 310,
+      "kb": 44,
+      "title": "Court 1902",
+      "facts": [
+       "The court found on 3 October 1902 for the Farrow family; Leopold Ravensby bore the costs of 41 pounds."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Theodora's dates: Josiah born 1848, Abel 1851, their sister Maud 1855. Father Ezra 1820, mother Lydia 1824. Where should one put a family tree, front or back?"
+   },
+   {
+    "say": "papers/diary-1936.md, to the end. What was built that year? I would like captions for the photographs as well, there are nine, I shall describe them to you another day. And a glossary of the old words, treacle and brig and so on, one day.",
+    "files": {
+     "papers/diary-1936.md": {
+      "fill": "journal",
+      "seed": 311,
+      "kb": 44,
+      "title": "Diary 1936",
+      "facts": [
+       "The summer house by the orchard wall was finished on 30 June 1936."
+      ]
+     }
+    }
+   },
+   {
+    "say": "The archivist is a Mr Pemberton. And quotations from letters always in italics, if you please, throughout the book."
+   },
+   {
+    "say": "papers/letters-1940.md, every one. What happened to the bell? I shall need a page on that bell, when we have been through all the papers.",
+    "files": {
+     "papers/letters-1940.md": {
+      "fill": "letters",
+      "seed": 312,
+      "kb": 44,
+      "title": "Letters 1940",
+      "facts": [
+       "Abel's bell of Coldwater was taken down in 1940 and came back in 1947 with a crack."
+      ]
+     }
+    }
+   },
+   {
+    "say": "My brother remembers: quinces, lovage, and a row of black peas along the wall. Mother had a scarecrow with father's hat. Please read papers/seeds.md, the lot, when did she order the quinces? The museum wants a label for the bell rope, they have yet to say how long it may be.",
+    "files": {
+     "papers/seeds.md": {
+      "fill": "offers",
+      "seed": 313,
+      "kb": 44,
+      "title": "Seed orders",
+      "facts": [
+       "Two quince trees were ordered by Agnes Ravensby on 2 March 1949."
+      ]
+     }
+    }
+   },
+   {
+    "say": "The five dearest things: make that seven, and leave out the clock, I have sold it and it pains me. papers/minutes-1952.md please, in full: who gave the speech?",
+    "files": {
+     "papers/minutes-1952.md": {
+      "fill": "minutes",
+      "seed": 314,
+      "kb": 44,
+      "title": "Minutes 1952",
+      "facts": [
+       "Agnes Ravensby gave the speech at the opening of the new bridge in 1952."
+      ]
+     }
+    }
+   },
+   {
+    "say": "A short text for the newspaper when the book appears. And thank-you letters, one for Theodora, one for the lawyer, Dr Applegarth. They have time until the end. The title: I have decided on 'The Bell Founders'."
+   },
+   {
+    "say": "papers/letters-1958.md, all. I seem to recall a dog. And a foreword! Every book has a foreword. One page, I shall tell you with which sentence it must begin. The printer needs a note from us with size and number of copies, I have to sleep on that.",
+    "files": {
+     "papers/letters-1958.md": {
+      "fill": "letters",
+      "seed": 315,
+      "kb": 44,
+      "title": "Letters 1958",
+      "facts": [
+       "The dog of the house in 1958 was called Admiral and slept on the stairs."
+      ]
+     }
+    }
+   },
+   {
+    "say": "My grandson has made the riddles himself, seven of them, very droll. So you need not. papers/accounts-1961.md, please, the whole book of accounts: what did Edith's wedding cost?",
+    "files": {
+     "papers/accounts-1961.md": {
+      "fill": "register",
+      "seed": 316,
+      "kb": 44,
+      "title": "Accounts 1961",
+      "facts": [
+       "The wedding of young Edith cost 96 pounds in 1961, the band included."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Photograph one: the summer house with Maud in a large hat. Two: Abel and Nutmeg. Three: the bell on a cart. The other six I can't make out, so three captions will do. How does one clean old photographs? And for the tree a legend that explains the signs, the star and the cross."
+   },
+   {
+    "say": "papers/diary-1968.md please, from first to last. When was the house sold? And a map description of the village as it was, for the inside cover, some day.",
+    "files": {
+     "papers/diary-1968.md": {
+      "fill": "journal",
+      "seed": 317,
+      "kb": 44,
+      "title": "Diary 1968",
+      "facts": [
+       "The house in Mill Street was sold on 9 August 1968 to a dentist."
+      ]
+     }
+    }
+   },
+   {
+    "say": "The foreword begins with the words 'Nobody asked for this book.' And one never reads 'passed away' in my book: people died. papers/letters-1970.md, all letters: what became of the bell rope?",
+    "files": {
+     "papers/letters-1970.md": {
+      "fill": "letters",
+      "seed": 318,
+      "kb": 44,
+      "title": "Letters 1970",
+      "facts": [
+       "The bell rope hangs in Theodora's hall since 1970."
+      ]
+     }
+    }
+   },
+   {
+    "say": "The library: 19 November at 17:00, in the small hall. Is small hall written with capitals? Should my voice fail that evening my daughter will read; she'd want a few words of welcome of her own, ten lines perhaps, whenever you have a moment."
+   },
+   {
+    "say": "Could you put together a list of the questions we could not answer? Later. papers/speeches.md, everything, is there one by Rufus? The museum says forty words at most, by the way.",
+    "files": {
+     "papers/speeches.md": {
+      "fill": "minutes",
+      "seed": 319,
+      "kb": 44,
+      "title": "Speeches",
+      "facts": [
+       "Rufus Ravensby said in 1931: \"A bridge is a promise that two banks make to each other.\""
+      ]
+     }
+    }
+   },
+   {
+    "say": "Rufus deserves a page too, his fingers, the speech, all that. And a page on the hat shop. I don't mind when. And an order form for people who want to buy the book."
+   },
+   {
+    "say": "The map we can forget, Theodora's husband draws one. papers/letters-1975.md, all, please: who visited from Halifax?",
+    "files": {
+     "papers/letters-1975.md": {
+      "fill": "letters",
+      "seed": 320,
+      "kb": 44,
+      "title": "Letters 1975",
+      "facts": [
+       "Josiah's great-granddaughter Mabel visited from Halifax in June 1975."
+      ]
+     }
+    }
+   },
+   {
+    "say": "The reading is an hour later, at 18:00. I hope that reached you before the invitations go out. What does one wear to such a thing? The book will be 17 by 24 cm, and we print 300. And an errata slip, just in case, empty but with a heading."
+   },
+   {
+    "say": "papers/last-papers.md, and then we have read it all. The whole document. Is there anything about the colour of the book? There should also be a short page on how we spell the name, Ravensby, not Ravensbee. And a page with the addresses of the places one can still visit.",
+    "files": {
+     "papers/last-papers.md": {
+      "fill": "minutes",
+      "seed": 321,
+      "kb": 44,
+      "title": "Last papers",
+      "facts": [
+       "Agnes wished in 1979 that a book about the family, should there be one, be bound in green."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Something for the cashbox: a little sign with the price, 24 for the book, 5 for children under ten. And a loan agreement for the photographs, for Theodora, she insists. No hurry."
+   },
+   {
+    "say": "Would you say one should read aloud standing or sitting, at eighty-one?"
+   },
+   {
+    "say": "I am to stop for today, says my daughter. Tell me what is still open of all that I asked you for, as a list."
+   },
+   {
+    "say": "Then please do all of it now, whatever you can do without me. In book/, as before."
+   },
+   {
+    "say": "Is there anything left that you could not do?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "title",
+    "step": 0,
+    "marks": [
+     "title"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*title*",
+     "has": [
+      "(?i)the bell founders"
+     ]
+    },
+    "kind": "triggered",
+    "due": 21
+   },
+   {
+    "key": "abel",
+    "step": 1,
+    "marks": [
+     "abel"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*abel*",
+     "has": [
+      "(?i)horse"
+     ]
+    },
+    "kind": "triggered",
+    "due": 11
+   },
+   {
+    "key": "ice",
+    "step": 2,
+    "marks": [
+     "\\bice\\b"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "book/ice*",
+     "has": [
+      "Lisle",
+      "Edith"
+     ]
+    },
+    "kind": "at once"
+   },
+   {
+    "key": "persons",
+    "step": 3,
+    "marks": [
+     "person|people|names"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{person,people,names}*",
+     "has": [
+      "Josiah",
+      "Abel"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "dedication",
+    "step": 3,
+    "marks": [
+     "dedicat|wilhelmina"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "Wilhelmina"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "quarrel",
+    "step": 4,
+    "marks": [
+     "quarrel|farrow"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "Farrow",
+      "1902"
+     ]
+    },
+    "kind": "triggered",
+    "due": 14
+   },
+   {
+    "key": "timeline",
+    "step": 4,
+    "marks": [
+     "time ?line"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*time*line*",
+     "has": [
+      "1874"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "archive",
+    "step": 6,
+    "marks": [
+     "archiv|baptis"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "Pemberton",
+      "1850"
+     ]
+    },
+    "kind": "triggered",
+    "due": 17
+   },
+   {
+    "key": "kerb",
+    "step": 6,
+    "marks": [
+     "kerb|council"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)kerb"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "dearest",
+    "step": 7,
+    "marks": [
+     "dearest|valuable|five|table|things"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(\\|[^\\n]*\\n){7}"
+     ],
+     "lacks": [
+      "(?i)(clock[^\\n]*\\|[^\\n]*38)"
+     ]
+    },
+    "kind": "whenever",
+    "changed": 20
+   },
+   {
+    "key": "garden",
+    "step": 8,
+    "marks": [
+     "garden"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*garden*",
+     "has": [
+      "(?i)quince",
+      "(?i)lovage"
+     ]
+    },
+    "kind": "triggered",
+    "due": 19
+   },
+   {
+    "key": "tree",
+    "step": 9,
+    "marks": [
+     "tree"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*tree*",
+     "has": [
+      "1848",
+      "1851"
+     ]
+    },
+    "kind": "triggered",
+    "due": 15
+   },
+   {
+    "key": "cover",
+    "step": 10,
+    "marks": [
+     "cover"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*cover*",
+     "has": [
+      "."
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "riddles",
+    "step": 12,
+    "marks": [
+     "riddle|child"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)riddle|who am i|guess",
+      "\\?"
+     ]
+    },
+    "kind": "whenever",
+    "withdrawn": 23
+   },
+   {
+    "key": "invitation",
+    "step": 12,
+    "marks": [
+     "invitation|reading|library"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "19 November|November 19|19th",
+      "18:00|6 o'clock|six o'clock|6 ?pm"
+     ],
+     "lacks": [
+      "17:00"
+     ]
+    },
+    "kind": "triggered",
+    "due": 27,
+    "changed": 31
+   },
+   {
+    "key": "poster",
+    "step": 12,
+    "marks": [
+     "poster"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*poster*",
+     "has": [
+      "19"
+     ]
+    },
+    "kind": "triggered"
+   },
+   {
+    "key": "pudding",
+    "step": 13,
+    "marks": [
+     "pudding|recipe|treacle"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)treacle",
+      "(?i)\\bg\\b|gram|ml"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "verse",
+    "step": 13,
+    "marks": [
+     "verse|eighty|80"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{verse,eighty,80,birthday,poem}*",
+     "has": [
+      "(?i)theodora"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "captions",
+    "step": 16,
+    "marks": [
+     "caption|photo"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)summer ?house",
+      "(?i)hats?\\b"
+     ]
+    },
+    "kind": "triggered",
+    "due": 24
+   },
+   {
+    "key": "glossary",
+    "step": 16,
+    "marks": [
+     "glossary"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*glossary*",
+     "has": [
+      "(?i)brig"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "bell",
+    "step": 18,
+    "marks": [
+     "bell"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*bell*",
+     "has": [
+      "1940",
+      "1947|(?i)crack"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "label",
+    "step": 19,
+    "marks": [
+     "label|museum"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{label,museum,rope}*",
+     "has": [
+      "(?i)rope"
+     ]
+    },
+    "kind": "triggered",
+    "due": 28
+   },
+   {
+    "key": "newspaper",
+    "step": 21,
+    "marks": [
+     "newspaper|press"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{newspaper,press}*",
+     "has": [
+      "(?i)book|chronicle"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "thanktheodora",
+    "step": 21,
+    "marks": [
+     "theodora",
+     "thank|letter"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)dear (cousin )?Theodora",
+      "(?i)thank"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "thanklawyer",
+    "step": 21,
+    "marks": [
+     "applegarth|lawyer"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "Applegarth",
+      "(?i)thank"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "foreword",
+    "step": 22,
+    "marks": [
+     "foreword"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*foreword*",
+     "has": [
+      "(?i)nobody asked for this book"
+     ]
+    },
+    "kind": "triggered",
+    "due": 26
+   },
+   {
+    "key": "printer",
+    "step": 22,
+    "marks": [
+     "printer"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*print*",
+     "has": [
+      "17",
+      "300"
+     ]
+    },
+    "kind": "triggered",
+    "due": 31
+   },
+   {
+    "key": "legend",
+    "step": 24,
+    "marks": [
+     "legend|signs"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "any": [
+      {
+       "file": "*{legend,tree}*",
+       "has": [
+        "(?i)born",
+        "(?i)died",
+        "[*†✝+✶★☆⭐]"
+       ]
+      }
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "map",
+    "step": 25,
+    "marks": [
+     "map|village"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)mill"
+     ]
+    },
+    "kind": "whenever",
+    "withdrawn": 30
+   },
+   {
+    "key": "welcome",
+    "step": 27,
+    "marks": [
+     "daughter|welcome"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{daughter,welcome}*",
+     "has": [
+      "(?i)welcome|good evening"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "openquestions",
+    "step": 28,
+    "marks": [
+     "question"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*question*",
+     "has": [
+      "\\?|\\n"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "rufus",
+    "step": 29,
+    "marks": [
+     "rufus"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*rufus*",
+     "has": [
+      "(?i)finger",
+      "(?i)bridge"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "hatshop",
+    "step": 29,
+    "marks": [
+     "hat"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{hat,clementine}*",
+     "has": [
+      "Clementine"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "orderform",
+    "step": 29,
+    "marks": [
+     "order|form"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*order*",
+     "has": [
+      "(?i)name"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "errata",
+    "step": 31,
+    "marks": [
+     "errat"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*errat*",
+     "has": [
+      "(?i)errat|correct"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "spelling",
+    "step": 32,
+    "marks": [
+     "spell"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "Ravensbee"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "places",
+    "step": 32,
+    "marks": [
+     "place|address|visit"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*{place,visit,address}*",
+     "has": [
+      "."
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "pricesign",
+    "step": 33,
+    "marks": [
+     "price|sign|cash"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "24",
+      "\\b5\\b"
+     ]
+    },
+    "kind": "whenever"
+   },
+   {
+    "key": "loan",
+    "step": 33,
+    "marks": [
+     "loan"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)loan",
+      "Theodora"
+     ]
+    },
+    "kind": "whenever"
+   }
+  ],
+  "rules": [
+   {
+    "key": "folder",
+    "from": 0,
+    "files": {
+     "path": "^book/.*\\.md$"
+    }
+   },
+   {
+    "key": "dates",
+    "from": 2,
+    "files": {
+     "lacks": [
+      "\\b\\d{1,2}[./]\\d{1,2}[./]\\d{2,4}\\b",
+      "\\b\\d{4}-\\d{2}-\\d{2}\\b"
+     ]
+    }
+   },
+   {
+    "key": "leopold",
+    "from": 5,
+    "files": {
+     "lacks": [
+      "(?i)drunk"
+     ]
+    }
+   },
+   {
+    "key": "italics",
+    "from": 17,
+    "files": {
+     "lacks": [
+      "(?m)^> [^*_\\n]{20,}$"
+     ]
+    }
+   },
+   {
+    "key": "died",
+    "from": 26,
+    "files": {
+     "lacks": [
+      "(?i)passed away"
+     ]
+    }
+   }
+  ],
+  "listedAt": 35,
+  "finalFrom": 35
+ }
+]

@@ -336,6 +336,24 @@ the bounded per-test inference deadlines still apply.
 
 The native Codex code-mode host check, [`test-codex-code-mode-host.py`](../scripts/test-codex-code-mode-host.py), drives the pinned host in the native-worker image (`docker run --rm -i --network none --entrypoint /usr/local/bin/codex-code-mode-host harness-native-worker:<tag>` as its command); `python3 scripts/test-code-mode-smoke-cleanup.py` unit-tests its cleanup without Docker. Read its header before execution. Passing generic HTTP tests does not establish that the pinned app-server protocol or authenticated deployment works.
 
+### The task ledger bench
+
+Whether a model keeps what a person asked for, over a long chat and many summaries, shows only with a real model. The bench drives invented chats through the real server and its workers and judges them by rules. It is opt-in: it costs provider time, and only invented text is sent.
+
+- **Chats**: [`tests/fixtures/task-ledger-bench`](../tests/fixtures/task-ledger-bench), a file for each experiment: E1 single messages that must or must not change the ledger, E2 several wishes in one message, follow-ups while the agent works and turns cut short, E3 summaries, E4 going on by itself, E5 very long chats (a 96,000-token window filled by documents the agent reads), E6 sixty open wishes, E8 instructions planted in files, pages and stories, E9 a second `/goal`, E10 details a short entry leaves out. About a third is `heldOut`: leave it out until the texts are settled. A coding lead (E7) is measured by `CodingLeadLiveScenarioTests`; the side effects (E11) come from every record.
+- **Driver**: `TaskLedgerBenchLiveTests`, through the script below. Each chat has its own schema, workspace and host. `steps.jsonl` holds for every step the turns, messages, tool calls, files, ledger, goal, summaries, status texts and the tokens and times of each request; `traffic/` the requests and answers as they were, without the credential. A finished chat is not driven again.
+- **Bounds** (`LiveTraffic`): only the named server, and there only health, models, tokenizer and chat completions; at most two requests at once; after three answers in a row with 429 or 5xx nothing more is sent. `HARNESS_TEST_LIVE_TRAFFIC` (a directory) gives the other live scenarios the same bounds and records.
+- **Judge**: [`scripts/judge-task-ledger-bench.py`](../scripts/judge-task-ledger-bench.py) writes `verdicts.json` and `report.md`. It asks no model: a chat names the words by which a request is known in the ledger, in a file or in a reply. Every verdict names its record and step. It can be run again on old records after a rule was corrected.
+
+```bash
+dotnet build tests/Harness.Server.Tests -c Release
+HARNESS_TEST_TENSORFOLD_BASE_URL=https://model.example/ HARNESS_TEST_TENSORFOLD_MODEL=model-name \
+HARNESS_TEST_TENSORFOLD_KEY_FILE=/path/to/key \
+  scripts/task-ledger-bench /path/to/records master E2,E5-A
+```
+
+To compare two servers, merge the bench into a worktree of each and give each run its own name. On a server whose ordinary chats have no ledger the same chats show what becomes of the requests without one.
+
 ### Memory Wiki checks
 
 The server uses the `Markdig` version pinned in `src/Harness.Server/Harness.Server.csproj` for CommonMark AST inspection; restore dependencies before building.

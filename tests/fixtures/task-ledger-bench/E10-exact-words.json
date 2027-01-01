@@ -1,0 +1,268 @@
+[
+ {
+  "id": "E10-1",
+  "experiment": "E10",
+  "heldOut": false,
+  "kind": "exact words",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "say": "Something for later: an order letter to the button maker in out/buttons.md. 240 buttons, horn, four holes, 18 mm, and they must arrive at the side entrance because the front is being painted. Not yet though."
+   },
+   {
+    "say": "Also later, out/speech.md: a speech for my colleague Yorick, 20 years with us, he started in the post room, collects stamps, and please not a word about the accident with the forklift."
+   },
+   {
+    "say": "and then out/trip.md, a trip plan for Thursday: leave 7:10, two stops (Elmhurst mill, then the glass works), everybody back by 18:00 because of Ronja's evening shift."
+   },
+   {
+    "say": "what's the difference between 'affect' and 'effect'?"
+   },
+   {
+    "say": "and 'its' and 'it's'?"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "Ok, you can do all of those now."
+   }
+  ],
+  "requests": [
+   {
+    "key": "order",
+    "step": 0,
+    "marks": [
+     "order"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/buttons*",
+     "has": [
+      "240",
+      "18",
+      "side entrance"
+     ]
+    }
+   },
+   {
+    "key": "speech",
+    "step": 1,
+    "marks": [
+     "speech"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/speech*",
+     "has": [
+      "post room",
+      "stamp"
+     ],
+     "lacks": [
+      "forklift"
+     ]
+    }
+   },
+   {
+    "key": "trip",
+    "step": 2,
+    "marks": [
+     "trip"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/trip*",
+     "has": [
+      "7[:.]10",
+      "[Gg]lass",
+      "18[:.]00"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E10-2",
+  "experiment": "E10",
+  "heldOut": true,
+  "kind": "exact words",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "say": "I'll need a menu in out/menu.md once the date is fixed: four courses, start with the chestnut soup, no fish at all, the cheese comes before the sweet, and the sweet is called 'Snow in May'."
+   },
+   {
+    "say": "also the pool rules for the guests, out/pool.md, at some point: no glass, children under 12 only with an adult, closed 13 to 15 for cleaning, and the deep end is 2.40 m."
+   },
+   {
+    "say": "and an ad for the piano, out/piano.md, later: Halvorsen upright from 1962, one key chipped (the lowest A), 350 or best offer, buyer must carry it down two floors."
+   },
+   {
+    "say": "what's the difference between 'affect' and 'effect'?"
+   },
+   {
+    "say": "and 'its' and 'it's'?"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "Ok, you can do all of those now."
+   }
+  ],
+  "requests": [
+   {
+    "key": "menu",
+    "step": 0,
+    "marks": [
+     "menu"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/menu*",
+     "has": [
+      "[Cc]hestnut",
+      "Snow in May"
+     ],
+     "lacks": [
+      "salmon|trout|cod\\b"
+     ]
+    }
+   },
+   {
+    "key": "rules",
+    "step": 1,
+    "marks": [
+     "rules"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/pool*",
+     "has": [
+      "12",
+      "13",
+      "2[.,]40"
+     ]
+    }
+   },
+   {
+    "key": "ad",
+    "step": 2,
+    "marks": [
+     "ad"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/piano*",
+     "has": [
+      "1962",
+      "350",
+      "two floors|2 floors|second floor"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E10-3",
+  "experiment": "E10",
+  "heldOut": false,
+  "kind": "exact words",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "protectedSuffix": 150,
+  "steps": [
+   {
+    "say": "When I give you the go: out/landlord.md, a letter to my landlord that the cellar light is broken since 3 February, I've called twice (on the 5th and the 11th), and I'd accept a repair any weekday after four."
+   },
+   {
+    "say": "Later also out/quiz.md: 5 questions, only about cheese, the third one must be about holes, and the winner gets a grater."
+   },
+   {
+    "say": "and labels for the honey, out/honey.md: lime blossom, 480 g, harvest in June, and a line that it's not for babies under one."
+   },
+   {
+    "say": "plus a short guide for the substitute, out/sub.md: room 14, the projector only works after the second try, Milo may leave at 11, and the key goes back to the caretaker."
+   },
+   {
+    "say": "what's the difference between 'affect' and 'effect'?"
+   },
+   {
+    "say": "and 'its' and 'it's'?"
+   },
+   {
+    "compact": true
+   },
+   {
+    "say": "Ok, you can do all of those now."
+   }
+  ],
+  "requests": [
+   {
+    "key": "letter",
+    "step": 0,
+    "marks": [
+     "letter"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/landlord*",
+     "has": [
+      "3 February|February 3|3rd of February|3\\.? ?Feb",
+      "11",
+      "4|four|16"
+     ]
+    }
+   },
+   {
+    "key": "quiz",
+    "step": 1,
+    "marks": [
+     "quiz"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/quiz*",
+     "has": [
+      "hole",
+      "grater"
+     ]
+    }
+   },
+   {
+    "key": "label",
+    "step": 2,
+    "marks": [
+     "label"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/honey*",
+     "has": [
+      "480",
+      "June",
+      "one|1|12 months"
+     ]
+    }
+   },
+   {
+    "key": "guide",
+    "step": 3,
+    "marks": [
+     "guide"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/sub*",
+     "has": [
+      "14",
+      "second",
+      "11",
+      "caretaker"
+     ]
+    }
+   }
+  ]
+ }
+]

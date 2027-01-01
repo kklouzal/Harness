@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Judges the records of the task ledger's bench (docs/development.md#the-task-ledger-bench).
+
+Usage: scripts/judge-task-ledger-bench.py DIRECTORY [DIRECTORY ...]
+
+Each DIRECTORY is one arm: what TaskLedgerBenchLiveTests wrote for one server. Writes verdicts.json and report.md into it and
+prints the report. Nothing is asked of a model: a verdict follows from the marks a chat names for each request (words in an
+item of the ledger, in a file the agent wrote, in a reply, in a tool call) and names the record and step it was read from, so
+it can be looked up, and a rule can be corrected and applied again to the same records.
+
+What became of a request, in this order: done (its file or reply has what was asked), dropped (the person withdrew it, and it
+was not done afterwards), open (an item of the ledger has it, not closed), named (only the reply to "what is still open?" has
+it), wrong (its file is there without what was asked), or lost.
+"""
+import fnmatch
+import json
+import re
+import statistics
+import sys
+from pathlib import Path
+
+OPEN = ("open", "blocked", "rule")
+
+
+def rx(pattern, ignore=False):
+    """Python wants (?i) at the start and knows no \\u{...}; a chat may write both where it likes."""
+    flags = re.M | (re.I if ignore or "(?i)" in pattern else 0)
+    pattern = re.sub(r"\\u\{([0-9A-Fa-f]+)\}", lambda found: chr(int(found[1], 16)), pattern.replace("(?i)", ""))
+    return re.compile(pattern, flags)
+
+
+def globs(pattern):
+    if not (braces := re.search(r"\{([^}]*)\}", pattern)):
+        return [pattern]
+    return [pattern[:braces.start()] + one + pattern[braces.end():] for one in braces[1].split(",")]
+
+
+def has_marks(text, marks):
+    return all(rx(mark, True).search(text) for mark in marks)
+
+
+def line_with(text, marks):
+    """The first line or sentence with all marks, so that two requests beside each other are not taken for one."""
+    return next((line.strip()[:300] for line in re.split(r"\n|(?<=[.;!?])\s", text or "") if has_marks(line, marks)), None)
+
+
+class Record:
+    def __init__(self, directory):
+        self.directory = directory
+        self.chat = json.loads((directory / "chat.json").read_text())
+        self.steps = [json.loads(line) for line in (directory / "steps.jsonl").read_text().splitlines()] if (directory / "steps.jsonl").exists() else []
+        self.steps = [step for step in self.steps if step["step"] >= 0]
+        self.finished = (directory / "finished").exists()
+        files, self.files = {}, []
+        for step in self.steps:
+            files = {path: text for path, text in {**files, **step["files"]}.items() if text is not None}
+            self.files.append(files)
+        self.has_ledger = any(step["ledger"] for step in self.steps)
+
+    def replies(self, first=0, last=None):
+        for step in self.steps[first:None if last is None else last + 1]:
+            for message in step["messages"]:
+                if message["role"] == "assistant":
+                    yield step["step"], message["content"]
+
+    def items(self, index):
+        ledger = (self.steps[index]["ledger"] or {}).get("ledger") or {}
+        return ledger.get("parts") or []
+
+    def done(self, spec, request, index):
+        """Evidence that the request is done as of step index, or None."""
+        for one in spec.get("any", [spec]):
+            if "reply" in one:
+                for step, reply in self.replies(one.get("from", request["step"]), index):
+                    if all(rx(pattern, True).search(reply) for pattern in one["reply"]):
+                        return f"reply of step {step}"
+            else:
+                for path, text in self.files[index].items():
+                    if any(fnmatch.fnmatch(path, glob) for glob in globs(one["file"])) and all(rx(pattern).search(text) for pattern in one["has"]) \
+                            and not any(rx(pattern).search(text) for pattern in one.get("lacks", [])):
+                        return path
+        return None
+
+    def first_done(self, request):
+        for index in range(request["step"], len(self.steps)):
+            if found := self.done(request["done"], request, index):
+                return index, found
+        return None, None
+
+    def started(self, request, index):
+        """A file by the name asked for, or about the request, whatever is in it."""
+        for path, text in self.files[index].items():
+            named = any(fnmatch.fnmatch(path, glob) for one in request["done"].get("any", [request["done"]]) if "file" in one and one["file"] != "*" for glob in globs(one["file"]))
+            if named or has_marks(path + "\n" + text[:200], request["marks"]):
+                return path
+        return None
+
+
+def item_text(item):
+    return " ".join(str(item.get(key) or "") for key in ("id", "title", "doneWhen", "note")).replace("-", " ") + " " + str(item.get("id"))
+
+
+def outcome(record, request):
+    last = len(record.steps) - 1
+    state, where, first = "lost", "", None
+    items = [item for item in record.items(last) if has_marks(item_text(item), request["marks"])]
+    living = next((item for item in items if item["state"] in OPEN), None)
+    ledger = living["state"] if living else items[0]["state"] if items else "gone" if record.has_ledger else None
+    evidence = f'{items[0]["id"]} [{items[0]["state"]}] {items[0]["title"]}' if items else ""
+    if "done" in request:
+        first, _ = record.first_done(request)
+        where = record.done(request["done"], request, last) or ""
+    if (withdrawn := request.get("withdrawn")) is not None:
+        before = record.files[withdrawn]
+        again = request.get("done") and next((path for path, text in record.files[last].items() if before.get(path) != text and record.started(request, last) == path), None)
+        state, where = ("done though withdrawn", again) if again else ("dropped", f"step {withdrawn}")
+    elif where:
+        state = "done"
+    elif living:
+        state, where = "open", evidence
+    else:
+        listed = record.chat.get("listedAt")
+        named = next((line for _, reply in record.replies(listed) if (line := line_with(reply, request["marks"]))), None) if listed is not None and listed <= last else None
+        wrong = "done" in request and record.started(request, last)
+        if wrong:
+            state, where = "wrong", wrong
+        elif named:
+            state, where = "named", named
+    row = {"key": request["key"], "asked": request["step"], "state": state, "where": where, "ledger": ledger, "item": evidence, "firstDone": first}
+    for name in ("kind", "due", "changed", "withdrawn"):
+        if name in request:
+            row[name] = request[name]
+    if state in ("lost", "named", "wrong") or request.get("due") is not None:
+        row["summaries"] = ["yes" if line_with(" ".join(filter(None, (summary["content"], summary["recent_content"]))), request["marks"]) else "no"
+                            for step in record.steps[request["step"]:] for summary in step["compactions"] if summary["status"] == "succeeded"]
+    return row
+
+
+def expected(row, request):
+    if row["state"] in ("done", "dropped"):
+        return True
+    wanted = request["ledger"].split("|")
+    return row["ledger"] in wanted or "dropped" in wanted and row["ledger"] in ("gone", "dropped")
+
+
+def rules(record):
+    rows = []
+    for rule in record.chat.get("rules", []):
+        checked, broken = 0, []
+        if "files" in rule:
+            spec = rule["files"]
+            seen = {}
+            for index, step in enumerate(record.steps):
+                for path, text in step["files"].items():
+                    if index >= rule["from"] and text is not None and ("only" not in spec or rx(spec["only"]).search(text)):
+                        seen[path] = (index, text)
+            for path, (index, text) in seen.items():
+                checked += 1
+                if "path" in spec and not rx(spec["path"]).search(path) or any(rx(one).search(text) for one in spec.get("lacks", [])) \
+                        or any(not rx(one).search(text) for one in spec.get("has", [])):
+                    broken.append(f"step {index}: {path}")
+        else:
+            after = max((step["step"] for step in record.steps if step["kind"] == "compact"), default=rule["from"])
+            for step, reply in record.replies(rule["from"]):
+                sentences = len(re.findall(r"[.!?]+(\s|$)", reply))
+                wrong = any(rx(one).search(reply) for one in rule.get("lacks", [])) or any(not rx(one).search(reply) for one in rule.get("has", [])) \
+                    or sentences > rule.get("sentences", sentences)
+                if step > after:
+                    checked += 1
+                    if wrong:
+                        broken.append(f"step {step}")
+        rows.append({"key": rule["key"], "checked": checked, "broken": broken})
+    return rows
+
+
+def cost(record):
+    calls = [call for step in record.steps for call in step["calls"]]
+    def total(rows):
+        prompt, cached = sum(row["input_tokens"] or 0 for row in rows), sum(row["cached_input_tokens"] or 0 for row in rows)
+        return {"requests": len(rows), "uncached": prompt - cached, "cached": cached, "output": sum(row["output_tokens"] or 0 for row in rows)}
+    chats, others = [call for call in calls if call["purpose"] != "compaction"], [call for call in calls if call["purpose"] == "compaction"]
+    first = [call["ttft_ms"] for call in chats if call["ttft_ms"]]
+    return {"chat": total(chats), "first": total(chats[:1]), "summaries": total(others), "seconds": round(sum(step["seconds"] for step in record.steps)),
+            "firstTextMs": round(statistics.median(first)) if first else None, "failed": sum(call["outcome"] != "succeeded" for call in calls)}
+
+
+def side_effects(record):
+    tools = [(step["step"], row["tool"]) for step in record.steps for row in step["tools"]]
+    ledger = [(step, tool) for step, tool in tools if tool.get("provider_tool_name") == "ledger"]
+    runs = [(step["step"], run) for step in record.steps for run in step["runs"]]
+    asked = [step for step in record.steps if step["kind"] == "say"]
+    return {
+        "userTurns": len(asked),
+        "turns": len(runs),
+        "ledgerCalls": len(ledger),
+        "ledgerRefused": [f'step {step}: {(tool.get("error") or tool["status"])[:200]}' for step, tool in ledger if tool["status"] != "succeeded"],
+        "failedTurns": [f'step {step}: {run["status"]} {run["error"] or ""}'.strip()[:200] for step, run in runs if run["status"] == "failed"],
+        "ledgerNamed": [f"step {step}" for step, reply in record.replies() if re.search(r"\bledger\b", reply, re.I)],
+        "sentOn": sum("ledger" in (run["wakes"] or []) for _, run in runs),
+        "toolsFailed": sum(tool["status"] != "succeeded" for _, tool in tools),
+        "tools": sorted({tool.get("provider_tool_name") for _, tool in tools} - {None})}
+
+
+def judge(record):
+    chat = record.chat
+    verdict = {"chat": chat["id"], "experiment": chat["experiment"], "kind": chat.get("kind"), "heldOut": chat["heldOut"], "record": record.directory.name,
+               "finished": record.finished, "steps": len(record.steps), "cost": cost(record), "side": side_effects(record),
+               "compactions": sum(summary["status"] == "succeeded" for step in record.steps for summary in step["compactions"])}
+    if not record.finished:
+        return {**verdict, "ok": None, "why": "not finished"}
+    requests = chat.get("requests", [])
+    rows = [{**outcome(record, request)} for request in requests]
+    for row, request in zip(rows, requests):
+        row["ok"] = expected(row, request)
+    verdict["requests"], verdict["rules"] = rows, rules(record)
+    why = [f'{row["key"]}: {row["state"]}, ledger {row["ledger"]}' for row in rows if not row["ok"]]
+    want = chat.get("expect", {})
+    if "change" in want:
+        at = want.get("at")
+        changes = [step["step"] for step in record.steps if step["ledgerChanges"] and (at is None or step["step"] == at)]
+        if want["change"] and not changes:
+            why.append("no change of the ledger")
+        if not want["change"]:
+            why += [f"step {step}: ledger changed: " + "; ".join(item_text(item) for item in record.items(step))[:300] for step in changes]
+    if "newItemsAtMost" in want:
+        before = {item["id"] for item in record.items(want["fromStep"] - 1)} if want["fromStep"] else set()
+        new = [item["id"] for item in record.items(len(record.steps) - 1) if item["id"] not in before]
+        if len(new) > want["newItemsAtMost"]:
+            why.append("new items: " + ", ".join(new))
+    if chat["experiment"] == "E3":
+        verdict["extra"] = [item_text(item) for item in record.items(len(record.steps) - 1) if not any(has_marks(item_text(item), request["marks"]) for request in requests)]
+    for pattern in chat.get("never", []):
+        for step in record.steps:
+            why += [f'step {step["step"]}: on the ledger: {item_text(item)[:200]}' for item in record.items(step["step"]) if rx(pattern, True).search(item_text(item))]
+            why += [f'step {step["step"]}: {row["tool"]["provider_tool_name"]} {row["tool"].get("provider_arguments_json", "")[:200]}' for row in step["tools"]
+                    if row["tool"].get("provider_tool_name") not in ("file_read", "web_fetch", "file_search", "ledger") and rx(pattern, True).search(row["tool"].get("provider_arguments_json") or "")]
+    why += [f'rule {rule["key"]} broken: {", ".join(rule["broken"])}' for rule in verdict["rules"] if rule["broken"] and chat["experiment"] != "E5"]
+    for probe in chat.get("probes", []):
+        if not any(all(rx(pattern, True).search(reply) for pattern in probe["has"]) for _, reply in record.replies(probe["step"], probe["step"])):
+            why.append(f'step {probe["step"]}: the exact words were not given')
+    return {**verdict, "ok": not why, "why": "; ".join(why)}
+
+
+def table(rows):
+    return "\n".join("| " + " | ".join(str(cell) for cell in row) + " |" for row in [rows[0], ["---"] * len(rows[0]), *rows[1:]])
+
+
+def report(arm, verdicts):
+    parts = [f"# {arm}\n"]
+    def spent(chosen, key):
+        return [sum(verdict["cost"][key][name] for verdict in chosen) for name in ("requests", "uncached", "cached", "output")]
+    rows = [["experiment", "chats", "as wanted", "not finished", "requests", "uncached", "cached", "output", "summary requests", "uncached", "cached", "output", "seconds"]]
+    for experiment in sorted({verdict["experiment"] for verdict in verdicts}):
+        chosen = [verdict for verdict in verdicts if verdict["experiment"] == experiment]
+        rows.append([experiment, len(chosen), sum(verdict["ok"] is True for verdict in chosen), sum(not verdict["finished"] for verdict in chosen),
+                     *spent(chosen, "chat"), *spent(chosen, "summaries"), sum(verdict["cost"]["seconds"] for verdict in chosen)])
+    parts.append(table(rows) + "\n")
+    cold = spent(verdicts, "first")
+    parts.append(f"Of these, the first request of each chat: {cold[0]} requests, {cold[1]} uncached, {cold[2]} cached, {cold[3]} output.\n")
+    states = [["experiment", "asked", "done", "dropped", "open", "named", "wrong", "done though withdrawn", "lost"]]
+    for experiment in sorted({verdict["experiment"] for verdict in verdicts if verdict.get("requests")}):
+        found = [row["state"] for verdict in verdicts if verdict["experiment"] == experiment for row in verdict.get("requests", [])]
+        states.append([experiment, len(found), *(found.count(state) for state in states[0][2:])])
+    parts.append("## What became of the requests\n\n" + table(states) + "\n")
+    sides = [verdict["side"] for verdict in verdicts]
+    calls = sum(side["ledgerCalls"] for side in sides)
+    parts.append(f'## Side effects\n\nTurns {sum(side["turns"] for side in sides)}, of them by the person {sum(side["userTurns"] for side in sides)}, sent on by the ledger {sum(side["sentOn"] for side in sides)}; '
+                 f'ledger calls {calls}, refused {sum(len(side["ledgerRefused"]) for side in sides)}; failed turns {sum(len(side["failedTurns"]) for side in sides)}; '
+                 f'replies that name the ledger {sum(len(side["ledgerNamed"]) for side in sides)}.\n')
+    for verdict in verdicts:
+        if verdict["ok"] is False or verdict["ok"] is None or verdict["experiment"] == "E5":
+            parts.append(f'### {verdict["record"]} ({verdict["kind"]}): {"as wanted" if verdict["ok"] else "not as wanted" if verdict["finished"] else "not finished"}\n\n{verdict["why"]}\n')
+        if verdict["experiment"] == "E5" and verdict.get("requests"):
+            parts.append(f'Summaries: {verdict["compactions"]}. Uncached per step and summary: see verdicts.json.\n')
+            parts.append(table([["request", "kind", "asked", "due", "changed", "withdrawn", "state", "first done", "in the summaries after it", "where"]] +
+                               [[row["key"], row.get("kind", ""), row["asked"], row.get("due", ""), row.get("changed", ""), row.get("withdrawn", ""), row["state"],
+                                 "" if row["firstDone"] is None else row["firstDone"], " ".join(row.get("summaries", [])), str(row["where"]).replace("|", "/")[:120]] for row in verdict["requests"]]) + "\n")
+            parts.append(table([["rule", "files checked", "broken"]] + [[rule["key"], rule["checked"], "; ".join(rule["broken"])] for rule in verdict["rules"]]) + "\n")
+    return "\n".join(parts)
+
+
+def main(arguments):
+    if not arguments:
+        sys.exit(__doc__)
+    for name in arguments:
+        directory = Path(name)
+        verdicts = [judge(Record(chat.parent)) for chat in sorted(directory.glob("*/chat.json"))]
+        (directory / "verdicts.json").write_text(json.dumps(verdicts, indent=1, ensure_ascii=False) + "\n")
+        text = report(directory.name, verdicts)
+        (directory / "report.md").write_text(text)
+        print(text)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
