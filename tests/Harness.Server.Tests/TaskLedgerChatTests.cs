@@ -5,7 +5,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // The task ledger of an ordinary chat through the real run loop against a scripted server (docs/coding.md#the-task-ledger):
-// what the person asked for stays findable over summaries, rewinds and branches, and sends the chat on only after progress.
+// what the person asked for stays findable over summaries, rewinds and branches, and the chat is not sent on for it.
 public sealed partial class RunWorkerPostgreSqlTests
 {
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
@@ -273,6 +273,24 @@ public sealed partial class RunWorkerPostgreSqlTests
             chat.Answers([.. Enumerable.Range(0, 30).Select(_ => Answer.Exec("one"))]);
             await chat.SayAsync("Check every file.");
             Assert.Equal(!uses, (await SummariesAsync(chat))[before].Contains("renew the visa", StringComparison.Ordinal));
+        }, context: 32_768);
+
+        // What is sent while the agent works in a turn that an event started is a message too: the status names it, and it is not listed for ever.
+        [PostgreSqlFact]
+        public Task AMessageSentInATurnThatAnEventStartedIsListedAndAskedAboutLikeAnyOther() => WithChat(async chat =>
+        {
+            chat.ToolCommand = "head -c 6000 /dev/zero | tr '\\0' o";
+            chat.Answers(Answer.Exec("one"));
+            await chat.RunAsync();
+            chat.Answers(Answer.Exec("two"));
+            chat.DuringTool = async _ => { chat.DuringTool = null; await chat.SteerAsync("Later: renew the visa."); };
+            await chat.TimerRunAsync("A timer is due.");
+            Assert.Matches($"\nm3, {TaskLedgerTexts.SummaryLater} \\([0-9-]+ [0-9:]+\\): Later: renew the visa\\.\n", await NextSummaryAsync(chat));
+            await chat.SayAsync("What day is it?");
+            Assert.Matches(TaskLedgerTexts.AfterSummaryStart + "m1 to m([3-9]|[1-9][0-9])", chat.LastRequest);
+            // One turn is not enough, three are.
+            for (var turn = 0; turn < TaskLedgerMessages.ChancesAfterSummary; turn++) await chat.SayAsync("Thanks.");
+            Assert.DoesNotContain("renew the visa", await NextSummaryAsync(chat), StringComparison.Ordinal);
         }, context: 32_768);
 
         // A list without room for a message has not shown it to anyone, so the next one does.

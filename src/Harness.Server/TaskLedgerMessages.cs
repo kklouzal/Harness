@@ -19,11 +19,16 @@ internal static class TaskLedgerMessages
     internal const int MaximumListCharacters = 16_000;
     internal const int LeastListCharacters = 4_000;
     private const int MinimumListedCharacters = 60;
-    // How many turns may end without a call of the ledger before a list after a summary counts as read.
+    // How many turns may end without a call that names a message before a list after a summary counts as read.
     internal const int ChancesAfterSummary = 3;
     private const int MaximumUnlinkedRanges = 24;
-    /// <summary>In the arguments of a call of the ledger: it names one of the numbered messages, so the agent has gone through them.</summary>
-    internal const string NamesMessage = "\"m[0-9]+\"";
+    /// <summary>In the arguments of a call of the ledger: it names one of the numbered messages, so the agent has gone through them.
+    /// In every form that the tool takes (<see cref="TaskLedgerTool.MessageNumber"/>). .NET and PostgreSQL read it alike.</summary>
+    internal const string NamesMessage = """
+        "(message|read)"\s*:\s*("\s*[mM]?[0-9]+(/[0-9]+)?\s*"|[0-9])
+        """;
+    // After the number in a line of the list: a message sent while the agent worked. In a turn that an event started, the first line has it too.
+    private const string PerhapsLater = $"(?:, {TaskLedgerTexts.SummaryLater})?";
 
     // A part that a rewind took back is not visible; what joined a message before its first request belongs to it.
     private const string SteeringSql = """
@@ -219,8 +224,8 @@ internal static class TaskLedgerMessages
                     UNION ALL
                     SELECT earlier.id, earlier.parent_compaction_id, earlier.completed_at, standing.completed_at
                     FROM standing JOIN conversation_compactions earlier ON earlier.id=standing.parent_compaction_id)
-                SELECT summary.cutoff_kind, summary.cutoff_created_at, summary.recent_content ~ '(^|\n)m[0-9]+ (\(|to m|is )' AS lists, had.turns, had.called,
-                    ARRAY(SELECT left(line[1], 9)::integer FROM regexp_matches(summary.recent_content, '\nm([0-9]+) \(', 'g') line) AS numbers
+                SELECT summary.cutoff_kind, summary.cutoff_created_at, summary.recent_content ~ '(^|\n)m[0-9]+{PerhapsLater} (\(|to m|is )' AS lists, had.turns, had.called,
+                    ARRAY(SELECT left(line[1], 9)::integer FROM regexp_matches(summary.recent_content, '\nm([0-9]+){PerhapsLater} \(', 'g') line) AS numbers
                 FROM scope CROSS JOIN standing JOIN conversation_compactions summary ON summary.id=standing.id AND NOT summary.is_context_reset
                 CROSS JOIN LATERAL (SELECT count(*) AS turns, COALESCE(bool_or(EXISTS (SELECT 1 FROM tool_executions call WHERE call.run_id=run.id
                         AND call.provider_tool_name='{TaskLedgerTool.Name}' AND call.status='succeeded' AND call.completed_at>standing.completed_at
@@ -277,7 +282,7 @@ internal static class TaskLedgerMessages
         var start = summary is null ? -1 : ("\n" + summary).LastIndexOf("\n" + TaskLedgerTexts.SummaryHeader, StringComparison.Ordinal);
         if (start < 0) return null;
         var ranges = new List<(int First, int Last)>();
-        foreach (Match line in Regex.Matches(summary![start..], @"^m(\d+) \([\d: -]+(?!; on the ledger: |[\d: -])", RegexOptions.Multiline | RegexOptions.CultureInvariant))
+        foreach (Match line in Regex.Matches(summary![start..], $@"^m(\d+){PerhapsLater} \([\d: -]+(?!; on the ledger: |[\d: -])", RegexOptions.Multiline | RegexOptions.CultureInvariant))
         {
             var number = int.Parse(line.Groups[1].Value, CultureInfo.InvariantCulture);
             if (ranges.Count > 0 && ranges[^1].Last == number - 1) ranges[^1] = (ranges[^1].First, number);

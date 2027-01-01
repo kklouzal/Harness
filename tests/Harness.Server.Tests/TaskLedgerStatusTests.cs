@@ -129,6 +129,11 @@ public sealed class TaskLedgerStatusTests
         Assert.True(Asks([.. After(lines), Called("web_search", """{"query":"m4"}""")]));
         Assert.False(Asks([.. After(lines), noted]));
         Assert.False(Asks([.. After(lines), Called("ledger", """{"read":"m4"}""")]));
+        // The tool takes a number in these forms too, and refuses one as the id of an item.
+        foreach (var number in new[] { "4", "\"4\"", "\"M4\"", "\" m4 \"" })
+            Assert.False(Asks([.. After(lines), Called("ledger", $$"""{"parts":[{"id":"visa","title":"The visa","message": {{number}}}]}""")]));
+        Assert.False(Asks([.. After(lines), Called("ledger", """{"read":"m4/2"}""")]));
+        Assert.True(Asks([.. After(lines), Called("ledger", """{"parts":[{"id":"m4","title":"The visa"}]}""")]));
         // What the next message asked for says nothing about the older ones, and neither does what stood before the summary.
         Assert.True(Asks([.. After(lines), Called("ledger", """{"parts":[{"id":"hotel","title":"Book the hotel"}]}""")]));
         Assert.True(Asks([noted, .. After(lines)]));
@@ -157,6 +162,13 @@ public sealed class TaskLedgerStatusTests
             m9 (2027-01-01 10:00; reply to "x; on the ledger: y"): and the tickets
             m10 (2027-01-01 10:00): {TaskLedgerTexts.SummaryHeader}
             {TaskLedgerTexts.SummaryOlder(3)}
+            """.ReplaceLineEndings("\n"))));
+        // In a turn that an event started, what the person sent meanwhile is the message itself.
+        Assert.Equal("m4, m7", TaskLedgerMessages.Unlinked(Summary("\n" + $"""
+            m4, {TaskLedgerTexts.SummaryLater} (2027-01-01 10:00): the visa
+            m5, {TaskLedgerTexts.SummaryLater} (2027-01-01 10:00; on the ledger: hotel, open): a hotel
+            m5, {TaskLedgerTexts.SummaryLater} (a reply): and the tickets
+            m7, {TaskLedgerTexts.SummaryLater} (2027-01-01 10:00; its turn was cut short): a letter
             """.ReplaceLineEndings("\n"))));
         Assert.EndsWith(", m47 and others up to m61", TaskLedgerMessages.Unlinked(Summary(string.Concat(Enumerable.Range(0, 31).Select(index => $"\nm{index * 2 + 1} (2027-01-01 10:00): x")))));
     }
