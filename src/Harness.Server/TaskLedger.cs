@@ -521,9 +521,9 @@ internal static partial class TaskLedgerTool
         "The list of your task's parts. It stays when history is summarized. goal: the whole task and when it is done; not while " +
         "the user's /goal stands, which is then the main goal. parts: those to add or change, by id; the others stay as they are. " +
         "after: ids it needs first. state: done once you checked it, blocked when only the user can help (note says with what), " +
-        "dropped when not wanted any more, rule for a rule, limit or decision of the user that holds from now on. Harness adds " +
-        "who works on each part and what is not merged. read: a part's id gives the user's exact words for it. Without " +
-        "arguments: read it all.",
+        "dropped when not wanted any more, rule for a rule, limit or decision of the user that holds from now on, or what they want " +
+        "done each time something comes up. Harness adds who works on each part and what is not merged. read: a part's id gives the " +
+        "user's exact words for it. Without arguments: read it all.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -559,9 +559,9 @@ internal static partial class TaskLedgerTool
     /// <summary>The form of an ordinary chat (HarnessToolCatalog.All); a project's lead gets the other one (HarnessToolCatalog.CodingRootTools).</summary>
     internal static readonly HarnessToolDefinition ChatToolDefinition = new(Name,
         "Your task ledger: what the user asked for and has not got yet, and the rules they set. parts: the items to add or change, " +
-        "by id; the others stay as they are. state: open, blocked (waits for the user or for something to happen), rule (holds " +
-        "until the user changes it), done (finished and checked) or dropped (the user no longer wants it). read: an item's id " +
-        "gives the user's exact words for it. Without arguments: the whole ledger.",
+        "by id; the others stay as they are. state: open, blocked (waits for the user or for something to happen or turn up), rule " +
+        "(holds until the user changes it, or is to be done each time something comes up), done (the user has all of it) or dropped " +
+        "(the user no longer wants it). read: an item's id gives the user's exact words for it. Without arguments: the whole ledger.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
