@@ -33,6 +33,17 @@ public sealed class ConversationBranchPostgreSqlTests
         }
     }
 
+    // A database from before summaries had this column never got it, and then no conversation could be branched.
+    [PostgreSqlFact]
+    public async Task AnUpgradedDatabaseHasEveryCopiedColumn()
+    {
+        await using var fixture = await Fixture.CreateAsync("branch-upgraded");
+        var turn = await fixture.TurnAsync("Plan a trip", "Where to?");
+        await fixture.ExecuteAsync("ALTER TABLE conversation_compactions DROP COLUMN payload_pruned_at;");
+        await DatabaseInitializer.MigrateAsync(PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!, "branch-upgraded", "Branches"), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Created, (await fixture.BranchAsync(fixture.Conversation, turn.Reply)).Status);
+    }
+
     [PostgreSqlFact]
     public async Task ABranchHasWhatCameBeforeItsPointAndTheOriginalStaysAsItIs()
     {

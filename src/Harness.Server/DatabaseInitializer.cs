@@ -1278,6 +1278,8 @@ internal sealed class DatabaseInitializer(
             )
         );
 
+        -- Databases from before this column lacked it, and a branch copies every column (ConversationBranchCopy).
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS payload_pruned_at timestamp with time zone;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_id uuid;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_name text;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_type text;
