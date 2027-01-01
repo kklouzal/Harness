@@ -1284,7 +1284,7 @@ internal sealed partial class MemoryStore
             using var operation = CancellationTokenSource.CreateLinkedTokenSource(workToken);
             operation.CancelAfter(provider.Provider.RequestTimeout);
             var vectors = await _providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
-                .EmbedChunksAsync(provider.Provider, EmbeddingTaskFormats.Document(provider.Provider, null, source.Content), provider.Dimensions, operation.Token);
+                .EmbedChunksAsync(provider.Provider, source.Content, EmbeddingTaskFormats.DocumentFormat(provider.Provider, null), provider.Dimensions, operation.Token);
             if (vectors.Count is < 1 or > HarnessProviderLimits.MaxEmbeddingChunks)
                 throw new ProviderProtocolException("Embedding chunk count was invalid.");
             foreach (var vectorValue in vectors) ProviderResultContract.ValidateEmbedding(vectorValue, provider.Dimensions);

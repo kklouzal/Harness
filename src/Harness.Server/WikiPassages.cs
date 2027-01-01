@@ -364,6 +364,9 @@ internal sealed partial class MemoryStore
                         THEN memory_wiki_passages.embedding_fingerprint END,
                     embedding_dimensions=CASE WHEN memory_wiki_passages.header=EXCLUDED.header AND memory_wiki_passages.content=EXCLUDED.content
                         THEN memory_wiki_passages.embedding_dimensions END
+                -- A waiting page is split again at every attempt; what is already there is not written again.
+                WHERE (memory_wiki_passages.page_revision, memory_wiki_passages.header, memory_wiki_passages.content)
+                    IS DISTINCT FROM (EXCLUDED.page_revision, EXCLUDED.header, EXCLUDED.content)
                 RETURNING 1
             )
             DELETE FROM memory_wiki_passages WHERE page_id=@page AND ordinal>=@count;
