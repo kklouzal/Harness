@@ -658,7 +658,8 @@ internal sealed partial class MemoryStore
                        FROM query_terms qt
                        WHERE lowered.content LIKE ('%' || qt.term || '%')
                    ), 0) AS lexical_score,
-                   exp(-GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - c.created_at)))
+                   -- One time for all rows: equal hits stay equal and stand by the order below, whatever the plan (Nearest).
+                   exp(-GREATEST(0, EXTRACT(EPOCH FROM (statement_timestamp() - c.created_at)))
                        / (365.0 * 86400.0)) AS recency_score,
                    COALESCE(ARRAY(
                        SELECT qt.term

@@ -638,4 +638,30 @@ public sealed class MemoryRecallToolPostgreSqlTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => RawAsync(scene, 4, run.Token));
         Assert.True(ended);
     }
+
+    // PostgreSQL plans each read by its row count, so the two may join their rows in different ways.
+    [PostgreSqlFact]
+    public async Task OfAWiderReadTheNearestAreTheRowsOfASmallerOneInItsOrderAlsoWhereHitsAreEqual()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var conversation = await scene.ConversationAsync("Words");
+        string[] words = ["pump", "garden", "fuse", "lamp", "door"];
+        for (var index = 0; index < 200; index++)
+            await scene.MessageAsync($"{words[index % 5]} {words[index / 5 % 5]}", conversation, at: index % 4 == 0 ? "2026-05-05T12:30:00Z" : "2026-05-04T12:30:00Z");
+        var connection = new NpgsqlConnectionStringBuilder(scene.Cs) { Pooling = false };
+        connection.Options = $"{connection.Options} -c enable_nestloop=off -c enable_hashjoin=off".Trim();
+        var store = scene.Services.Store;
+        foreach (var query in new[] { PumpQuery, "lamp" })
+        {
+            var embedding = await store.EmbedQueryAsync(scene.Owner, query, CancellationToken.None);
+            async Task<List<MemoryStore.MemorySearchResult>> ReadAsync(MemoryStore from, int limit) =>
+                await from.CandidatesAsync(scene.Owner, scene.Agent, query, limit, CancellationToken.None, embedding);
+            foreach (var wide in new[] { await ReadAsync(store, MemoryRecallSearch.ListSize), await ReadAsync(Create(connection.ConnectionString).Store, MemoryRecallSearch.ListSize) })
+            {
+                Assert.Equal(160, wide.Count);
+                foreach (var limit in new[] { 1, 6, MemoryTools.MaxLimit })
+                    Assert.Equal((await ReadAsync(store, limit)).Select(hit => hit.Id), MemoryStore.Nearest(wide, limit).Select(hit => hit.Id));
+            }
+        }
+    }
 }
