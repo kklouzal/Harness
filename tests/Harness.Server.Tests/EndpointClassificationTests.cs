@@ -102,6 +102,7 @@ public sealed class EndpointClassificationTests
         "GET /api/agents/{agentId}/memory-wiki",
         "GET /api/agents/{agentId}/memory-wiki/changes",
         "GET /api/agents/{agentId}/memory-wiki/directory",
+        "GET /api/agents/{agentId}/memory-wiki/related",
         "GET /api/agents/{agentId}/memory-wiki/edits",
         "GET /api/agents/{agentId}/memory-wiki/history",
         "GET /api/agents/{agentId}/memory-wiki/history/{historyId}",
