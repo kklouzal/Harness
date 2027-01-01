@@ -456,6 +456,19 @@ export type RegistryProviderStatus = {
     capability: { status: string; contextMaximum: number | null }
     compatibility: { status: string; detail: string | null }
   } | null
+  /** One tiny real request per purpose besides conversations, when an Administrator asks and the server is reachable. */
+  purposes: ProviderPurposeCheck[]
+}
+
+export type ProviderPurposeCheck = {
+  purpose: 'embedding' | 'reranking'
+  /** The model that was asked. */
+  model: string
+  /** `refused`: the server says it does not do this. `unavailable`: no answer now. */
+  status: 'ready' | 'refused' | 'unavailable'
+  detail: string | null
+  /** Embeddings only: the vector's length, also one found earlier. */
+  dimensions: number | null
 }
 
 export type Turn = { message: Message; run: Run }

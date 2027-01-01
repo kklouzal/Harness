@@ -27,7 +27,7 @@ const plugins = decodeProviderPlugins([{
 const provider = (id: string, order = 0) => ({
   id, name: id === idA ? 'Provider A' : 'Provider B', type: 'codex', baseUrl: null,
   model: 'test-model', requestTimeoutSeconds: 120, enabled: true, displayOrder: order,
-  configuration: {}, embeddingDimensions: null,
+  configuration: {}, embeddingDimensions: null, useFor: null,
   isDefaultChat: false, isDefaultCompaction: false, isDefaultMemoryCurator: false,
   isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
   isDefaultImageGeneration: false, isDefaultSkillLearning: false,
