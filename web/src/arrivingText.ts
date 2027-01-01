@@ -74,7 +74,11 @@ class ArrivingText {
   private changed = false
   private unseen = false
 
-  constructor(element: HTMLElement) { this.element = element }
+  /** `standing`: the text it has now was shown before, in another element. Only what comes after it fades. */
+  constructor(element: HTMLElement, standing: boolean) {
+    this.element = element
+    if (standing) this.text = this.read()
+  }
 
   /** After each commit of the element. The next frame, before it is drawn, looks for new letters: once for all its commits. */
   update() {
@@ -201,22 +205,24 @@ function draw() {
 
 /**
  * Lets the text of `element` fade in as it grows, whatever renders it. Call it in the component that renders the text, so that
- * it runs after each of its commits.
+ * it runs after each of its commits. `standing`: the text it begins with was already shown elsewhere, and does not fade again.
  */
-export function useArrivingText(element: RefObject<HTMLElement | null>) {
+export function useArrivingText(element: RefObject<HTMLElement | null>, standing = false) {
   const text = useRef<ArrivingText | null>(null)
   useLayoutEffect(() => () => {
     if (text.current && texts.delete(text.current)) schedule()
     text.current = null
   }, [])
   useLayoutEffect(() => {
-    if (supported && element.current) (text.current ??= new ArrivingText(element.current)).update()
+    if (supported && element.current) (text.current ??= new ArrivingText(element.current, standing)).update()
   })
 }
 
 /** Plain text that is being written: an element with that text, which fades in as it grows. */
-export function ArrivingPlainText({ as, className, text }: { as: 'p' | 'pre' | 'code' | 'span'; className?: string | undefined; text: string }): ReactNode {
+export function ArrivingPlainText({ as, className, standing, text }: {
+  as: 'p' | 'pre' | 'code' | 'span'; className?: string | undefined; standing?: boolean; text: string
+}): ReactNode {
   const element = useRef<HTMLElement>(null)
-  useArrivingText(element)
+  useArrivingText(element, standing)
   return createElement(as, { className, ref: element }, text)
 }

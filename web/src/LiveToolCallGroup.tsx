@@ -79,6 +79,8 @@ function WrittenArguments({ written }: { written: WrittenText | null }) {
   const end = useRef<HTMLSpanElement>(null)
   const atEnd = useRef(true)
   const shown = written !== null && (written.open !== '' || written.chunks.length > 0)
+  // A recorded row that takes the place of a live one, or a group that is opened, begins with text that was there before.
+  const [stood] = useState(shown)
   useLayoutEffect(() => {
     const box = end.current?.parentElement
     if (box && atEnd.current) box.scrollTop = box.scrollHeight
@@ -90,8 +92,8 @@ function WrittenArguments({ written }: { written: WrittenText | null }) {
       atEnd.current = box.scrollHeight - box.scrollTop - box.clientHeight < 24
     }}>
     {written.chunks.map((chunk, index) => <WrittenChunk key={chunk.id} omitted={index === 0 ? written.omitted : 0} text={chunk.text} />)}
-    {/* Anew for each closed chunk: what stays open then was there before, and does not fade again. */}
-    <span ref={end}><ArrivingPlainText as="span" key={written.chunks.at(-1)?.id ?? -1} text={written.open} /></span>
+    {/* Anew for each closed chunk, as what stays open then was there before. */}
+    <span ref={end}><ArrivingPlainText as="span" key={written.chunks.at(-1)?.id ?? -1} standing={stood || written.chunks.length > 0} text={written.open} /></span>
   </KeyboardScrollable>
 }
 
