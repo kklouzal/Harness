@@ -144,7 +144,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             var embeddings = new OpenAiEmbeddingTransport(factory);
             var catalog = new ProviderAdapterCatalog([
                 new LlamaCppProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory)),
-                new VllmProviderAdapter(context, status, transport, embeddings)]);
+                new VllmProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory))]);
             return new MemoryStore(
                 configuration,
                 new ProviderRegistryStore(configuration),
@@ -417,7 +417,7 @@ public sealed partial class MemoryStorePostgreSqlTests
                 command.Parameters.AddWithValue("conversation", conversationId);
             });
 
-        private async Task ExecuteAsync(string sql, Action<NpgsqlCommand> parameters)
+        public async Task ExecuteAsync(string sql, Action<NpgsqlCommand> parameters)
         {
             await using var connection = new NpgsqlConnection(_connectionString);
             await connection.OpenAsync();
@@ -513,6 +513,45 @@ public sealed partial class MemoryStorePostgreSqlTests
                 await fixture.PrioritizeJobsAsync(sourceId);
                 Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
                 Assert.True(await fixture.MemoryExistsAsync(sourceId));
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        // One provider for conversations and embeddings: a failing embedding route holds the indexing alone and pauses no
+        // conversation, while a server that cannot be reached is down for both.
+        [PostgreSqlFact]
+        public async Task AFailingEmbeddingRouteOfAProviderThatAlsoChatsHoldsOnlyTheIndexing()
+        {
+            var fixture = await Fixture.CreateAsync();
+            await using var tracker = new ProviderOutageTracker(new ProviderOutageTests.ScriptedProbe(), new ProviderOutageTests.RecordingOutageStore(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ProviderOutageTracker>.Instance, new ManualTimeProvider(DateTimeOffset.UtcNow));
+            try
+            {
+                await fixture.ExecuteAsync("""
+                    UPDATE providers p SET configuration=p.configuration || '{"useFor": ["conversations", "embeddings"]}'
+                    FROM provider_defaults d WHERE d.owner_user_id IS NULL AND p.id=d.default_embedding_provider_id
+                    """, _ => { });
+                var handler = new DelegatingStub((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") }));
+                var store = fixture.Store(handler, tracker);
+                var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "remember gamma");
+                for (var attempt = 0; attempt < 10; attempt++)
+                {
+                    await fixture.PrioritizeJobsAsync(sourceId);
+                    Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                }
+                Assert.Empty(tracker.Current());
+                Assert.Equal(1, handler.CallCount);
+                var job = await fixture.ReadJobAsync(sourceId);
+                Assert.Equal((0, false), (job.FailureAttempts, job.Quarantined));
+                Assert.InRange(job.AvailableAt, DateTime.UtcNow, DateTime.UtcNow + MemoryStore.EmbeddingHold);
+
+                var unreachable = fixture.Store(new DelegatingStub((_, _) => throw new HttpRequestException("connection refused")), tracker);
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await unreachable.ProcessNextIndexJobAsync(CancellationToken.None));
+                Assert.Single(tracker.Current());
             }
             finally
             {

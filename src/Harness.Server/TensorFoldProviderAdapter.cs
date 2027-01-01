@@ -2,14 +2,15 @@ internal sealed class TensorFoldProviderAdapter(
     TensorFoldContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
+    OpenAiEmbeddingTransport embeddingTransport,
+    LlamaCppRerankTransport rerankTransport,
     ProviderCallRecorder? callRecorder = null) : OpenAiCompatibleProviderAdapter(
-        contextService.Shared, statusProbe, chatTransport, callRecorder: callRecorder)
+        contextService.Shared, statusProbe, chatTransport, embeddingTransport, rerankTransport, callRecorder)
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.TensorFold, "TensorFold",
-        Capabilities & ~ProviderCapabilities.Embeddings,
-        ConfigurationFields.Where(field => field.Projection is not (ProviderConfigurationProjection.EmbeddingDimensions
-            or ProviderConfigurationProjection.UseFor))
+        Capabilities,
+        ConfigurationFields
             .Select(field => field.Projection == ProviderConfigurationProjection.BaseUrl ? field with { HelpText = TensorFoldBaseUrlHelp } : field)
             .Append(ProviderRequestsAtOnce.TensorFoldField)
             .ToArray());

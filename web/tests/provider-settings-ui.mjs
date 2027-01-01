@@ -15,14 +15,15 @@ const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modul
 const field = (key, label, kind, extra = {}) => ({ key, label, kind, required: false, helpText: null, minimum: null, maximum: null,
   maximumLength: null, projectionName: null, options: null, ...extra })
 const baseUrl = field('baseUrl', 'Base URL', 'httpUrl', { required: true, helpText: 'The server address.', maximumLength: 2000, projectionName: 'baseUrl' })
-const useFor = field('useFor', 'Use for', 'choice', { projectionName: 'useFor', options: [
-  { value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'both', label: 'Both' }] })
+const useFor = field('useFor', 'Use for', 'choices', { projectionName: 'useFor', helpText: 'What Harness may use this provider for.', options: [
+  { value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'reranking', label: 'Reranking' }] })
+const purposeModel = (key, label, purpose) => field(key, label, 'string', { projectionName: key, maximumLength: 500,
+  helpText: `The model this server uses for ${purpose}. Leave empty to use the same as Model.` })
 const chatPurposes = ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'feedbackCuration']
 const plugins = [
-  { type: 'vllm', displayName: 'vLLM', capabilities: 1, capabilityNames: ['chat', 'health', 'modelCatalog'], supportedPurposes: [...chatPurposes, 'embedding'], configurationFields: [
+  { type: 'vllm', displayName: 'vLLM', capabilities: 1, capabilityNames: ['chat', 'health', 'modelCatalog'], supportedPurposes: [...chatPurposes, 'embedding', 'reranking'], configurationFields: [
     baseUrl,
-    field('embeddingDimensions', 'Embedding dimensions', 'integer', { minimum: 1, maximum: 4096, projectionName: 'embeddingDimensions' }),
-    useFor,
+    useFor, purposeModel('embeddingModel', 'Embedding model', 'embeddings'), purposeModel('rerankingModel', 'Reranking model', 'reranking'),
     field('thinkingKeyword', 'Thinking control override', 'string', { helpText: 'Optional override.', maximumLength: 64 }),
     field('thinkingTopLevel', 'Send thinking override at request top level', 'boolean', { helpText: 'Otherwise sent in chat_template_kwargs.' }),
     field('mediaLimitBytes', 'Media size limit (bytes)', 'integer', { minimum: 1, maximum: 1000 }),
@@ -39,8 +40,8 @@ const provider = (n, name, type, model, extra = {}) => ({ id: id(n), name, type,
   isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultMusicGeneration: false, isDefaultSoundEffectGeneration: false,
   isDefaultReranking: false, isDefaultFeedbackCuration: false, leavesNetwork: false, isDefaultSkillLearning: false,
   credential: { configured: false, kind: 'none', username: null }, ...extra })
-const vllm = (n, name, extra = {}) => provider(n, name, 'vllm', 'qwen', { useFor: 'conversations', ...extra,
-  configuration: { baseUrl: `http://192.168.1.50:${8000 + n}`, useFor: 'conversations', thinkingTopLevel: false, ...extra.configuration } })
+const vllm = (n, name, extra = {}) => provider(n, name, 'vllm', 'qwen', { useFor: ['conversations'], ...extra,
+  configuration: { baseUrl: `http://192.168.1.50:${8000 + n}`, useFor: extra.useFor ?? ['conversations'], thinkingTopLevel: false, ...extra.configuration } })
 
 const app = await webAppBuild('harness-provider-settings-')
 let server, browser
@@ -76,7 +77,8 @@ try {
       configurations: [{ id: id(21), name: 'Codex main', model: 'gpt-codex', requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, isPersonalDefaultChat: false }],
     }
     page.on('pageerror', (error) => state.errors.push(error.message))
-    const flags = { 'feedback-curation': 'isDefaultFeedbackCuration', compaction: 'isDefaultCompaction', 'speech-to-text': 'isDefaultSpeechToText', 'text-to-speech': 'isDefaultTextToSpeech', 'skill-learning': 'isDefaultSkillLearning', chat: 'isDefaultChat' }
+    const flags = { 'feedback-curation': 'isDefaultFeedbackCuration', compaction: 'isDefaultCompaction', 'speech-to-text': 'isDefaultSpeechToText', 'text-to-speech': 'isDefaultTextToSpeech', 'skill-learning': 'isDefaultSkillLearning', chat: 'isDefaultChat',
+      embedding: 'isDefaultEmbedding', reranking: 'isDefaultReranking' }
     await page.route('**/*', async (route) => {
       const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method()
       if (url.origin !== origin) { state.errors.push('External request: ' + url.origin); return route.abort() }
@@ -98,6 +100,8 @@ try {
           state.providers[0].name = 'Changed provider'
           return json({ code: 'feedback_destination_changed', error: 'Destination changed.' }, 409)
         }
+        // The server asks before it makes a provider the embedding default.
+        if (role[1] === 'embedding' && state.embeddingRefusal) return json({ error: state.embeddingRefusal }, 409)
         for (const item of state.providers) item[flags[role[1]]] = method === 'PUT' && item.id === role[2]
         state.unavailableDefaultRoles = state.unavailableDefaultRoles.filter((name) => name !== role[1].replaceAll('-', '_'))
         return route.fulfill({ status: 204 })
@@ -127,7 +131,7 @@ try {
         if (shared && (saved?.assigned !== shared.isDefaultFeedbackCuration
             || (saved.assigned && (saved.baseUrl !== shared.baseUrl || saved.model !== shared.model))))
           return json({ code: 'feedback_destination_changed', error: 'Assignment changed.' }, 409)
-        if (shared) Object.assign(shared, { name: body.name, model: body.model, configuration: body.configuration,
+        if (shared) Object.assign(shared, { name: body.name, model: body.model, configuration: body.configuration, useFor: body.configuration.useFor ?? null,
           baseUrl: body.configuration.baseUrl, requestTimeoutSeconds: body.requestTimeoutSeconds })
         const configuration = state.configurations.find((item) => item.id === single[1])
         if (configuration) Object.assign(configuration, { name: body.name, model: body.model, requestTimeoutSeconds: body.requestTimeoutSeconds, enabled: body.enabled })
@@ -138,8 +142,17 @@ try {
       if (path === '/api/provider-plugins') return json(plugins)
       if (/^\/api\/providers\/[^/]+\/status$/.test(path)) {
         const providerId = path.split('/')[3], window = state.windows[providerId]
-        return json({ providerId, ...state.status, ...(window ? { metadata: { ...state.status.metadata, capability: { status: 'available', contextMaximum: window } } } : {}) })
+        // The check of the purposes stores the dimensions it finds, as the server's does.
+        const checked = state.providers.find((item) => item.id === providerId)
+        const purposes = (state.purposes ?? []).filter((item) => checked?.useFor?.includes(item.purpose === 'embedding' ? 'embeddings' : 'reranking'))
+        for (const { dimensions } of purposes) if (dimensions && dimensions !== checked.embeddingDimensions)
+          Object.assign(checked, { embeddingDimensions: dimensions, embeddingPreviousDimensions: checked.embeddingDimensions,
+            embeddingSpaceChangedAt: checked.embeddingDimensions ? '2026-12-31T10:00:00Z' : null })
+        return json({ providerId, ...state.status, purposes, ...(window ? { metadata: { ...state.status.metadata, capability: { status: 'available', contextMaximum: window } } } : {}) })
       }
+      if (path === '/api/providers/model-catalog') return json({ providerId: id(99), providerType: request.postDataJSON().type, availability: 'available', error: null, connectionStatus: 'reachable',
+        models: ['qwen', 'embed-large', 'score-small'].map((model) => ({ id: model, displayName: null, contextMaximum: null, isDefault: null, supportedReasoningEfforts: null, defaultReasoningEffort: null,
+          name: null, description: null, inputModalities: null })) })
       if (path === '/api/provider-outages') return json(state.outages)
       if (path === '/api/settings') {
         if (method === 'PUT') { const { expectedRevision, ...values } = request.postDataJSON(); state.settings = { ...state.settings, ...values, revision: expectedRevision + 1 } }
@@ -200,6 +213,18 @@ try {
   const openSettings = async (page) => {
     await page.getByRole('banner').getByRole('button', { name: 'Settings', exact: true }).click()
     await page.getByRole('heading', { name: 'Default providers' }).waitFor()
+  }
+  // HARNESS_PROVIDER_SETTINGS_SCREENSHOTS=<dir> also keeps how the form looks, in both themes.
+  const shoot = async (page, name) => {
+    if (!process.env.HARNESS_PROVIDER_SETTINGS_SCREENSHOTS) return
+    const size = page.viewportSize()
+    await page.setViewportSize({ width: size.width, height: 1700 })
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate((value) => { document.documentElement.dataset.theme = value }, theme)
+      await page.waitForTimeout(500)
+      await page.screenshot({ path: `${process.env.HARNESS_PROVIDER_SETTINGS_SCREENSHOTS}/${name}-${theme}.png` })
+    }
+    await page.setViewportSize(size)
   }
   const railCard = (page, name) => page.locator('.provider-rail-card', { hasText: name })
 
@@ -381,7 +406,7 @@ try {
       await card.getByLabel('Speech to text', { exact: true }).selectOption('')
       await page.getByRole('status').filter({ hasText: 'Speech to text: no provider.' }).waitFor()
       assert.deepEqual(state.writes.at(-1), { method: 'DELETE', path: '/api/providers/default-speech-to-text', body: null })
-      // The embedding default cannot be cleared, and no provider here can hold it: nothing to choose.
+      // The embedding default cannot be cleared, and no provider here is used for embeddings: nothing to choose.
       assert.equal(await card.getByLabel('Embeddings (memory search)', { exact: true }).isDisabled(), true)
       // The instance Chat default goes through its administrative route.
       await card.getByLabel('New conversations', { exact: true }).selectOption(id(2))
@@ -403,7 +428,7 @@ try {
       assert.equal(await advanced.evaluate((element) => element.open), false)
       assert.match(await advanced.locator('summary').textContent(), /3 optional, none set/)
       assert.equal(await form.getByLabel('Base URL').isVisible(), true)
-      assert.equal(await form.getByLabel('Use for').isVisible(), true)
+      assert.equal(await form.getByRole('group', { name: 'Use for' }).isVisible(), true)
       assert.equal(await form.getByLabel('Thinking control override').isVisible(), false)
       await advanced.locator('summary').click()
       await form.getByLabel('Media size limit (bytes)').fill('5000')
@@ -681,6 +706,92 @@ try {
   }
 
   {
+    // One provider for conversations, embeddings and reranking (providers.md#one-provider-for-several-purposes).
+    const { context, page, state } = await open()
+    const embedding = (extra) => ({ purpose: 'embedding', model: 'embed-large', status: 'ready', detail: null, dimensions: 1024, ...extra })
+    const reranking = (extra) => ({ purpose: 'reranking', model: 'score-small', status: 'ready', detail: null, dimensions: null, ...extra })
+    const shot = (name) => shoot(page, name)
+    await openSettings(page)
+    const form = page.getByRole('form', { name: /(Add|Edit) provider/ })
+    const uses = form.getByRole('group', { name: 'Use for' })
+    const use = (name) => uses.getByRole('checkbox', { name, exact: true })
+    const embeddingModel = form.getByLabel('Embedding model', { exact: true }), rerankingModel = form.getByLabel('Reranking model', { exact: true })
+    await check('a purpose beside another one gets its own model field, by keyboard too, and at least one purpose is required', async () => {
+      await page.getByRole('button', { name: /^Add provider/ }).click()
+      await form.getByLabel('Name', { exact: true }).fill('Everything server')
+      await form.getByLabel('Base URL').fill('http://192.168.1.50:9200')
+      await form.getByLabel('Model', { exact: true }).fill('qwen')
+      assert.deepEqual([await use('Conversations').isChecked(), await use('Embeddings').isChecked(), await use('Reranking').isChecked()], [true, false, false])
+      assert.deepEqual([await embeddingModel.count(), await rerankingModel.count()], [0, 0])
+      await shot('one-purpose')
+      await use('Conversations').press('Space')
+      await form.getByRole('button', { name: 'Save provider' }).click()
+      await uses.getByText('Choose at least one.', { exact: true }).waitFor()
+      await page.waitForFunction(() => document.activeElement?.id === 'provider-configuration-useFor')
+      assert.equal(state.writes.length, 0)
+      await use('Embeddings').check()
+      assert.equal(await embeddingModel.count(), 0)
+      await use('Conversations').check()
+      assert.equal(await embeddingModel.inputValue(), '')
+      await shot('two-purposes')
+      await use('Reranking').check()
+      assert.equal(await rerankingModel.count(), 1)
+    })
+    await check('Discover models fills every model field, and an empty one stays the main model', async () => {
+      await form.getByRole('button', { name: 'Discover models' }).click()
+      await form.getByText('Connection verified.').waitFor()
+      assert.deepEqual(await embeddingModel.locator('option').allTextContents(), ['Same as Model', 'qwen', 'embed-large', 'score-small'])
+      assert.equal(await embeddingModel.inputValue(), '')
+      await embeddingModel.selectOption('embed-large')
+      await rerankingModel.selectOption('score-small')
+      await shot('three-purposes')
+      state.purposes = [embedding(), reranking({ status: 'refused', detail: 'The server has no /v1/rerank route, or does not know the model “score-small” (HTTP 404).' })]
+      await form.getByRole('button', { name: 'Save provider' }).click()
+      await page.getByRole('status').filter({ hasText: 'Provider added.' }).waitFor()
+      assert.deepEqual(state.writes.find((write) => write.path === '/api/providers').body.configuration, { baseUrl: 'http://192.168.1.50:9200',
+        useFor: ['conversations', 'embeddings', 'reranking'], embeddingModel: 'embed-large', rerankingModel: 'score-small', thinkingTopLevel: false })
+    })
+    await check('live status says which purposes work, the dimensions found and why one does not', async () => {
+      const status = page.locator('.provider-live-status')
+      await status.getByText('Embeddings: 1,024 dimensions, found automatically', { exact: true }).waitFor()
+      await status.getByText('Reranking does not work.', { exact: true }).waitFor()
+      await status.getByText(/has no \/v1\/rerank route/).waitFor()
+      await shot('three-purposes-status')
+    })
+    await check('one provider takes the conversation, embedding and reranking roles, and a refused embedding default says why', async () => {
+      state.embeddingRefusal = 'This provider was not made the default for embeddings. The server could not be reached.'
+      await page.getByRole('button', { name: 'Set embedding default', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'The server could not be reached.' }).waitFor()
+      state.embeddingRefusal = null
+      await page.getByRole('button', { name: 'Set embedding default', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Default embedding provider saved.' }).waitFor()
+      await page.getByRole('button', { name: 'Set reranking default', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Default reranking provider saved.' }).waitFor()
+      await form.getByRole('button', { name: 'Cancel', exact: true }).click()
+      const roles = page.getByRole('region', { name: 'Default providers' })
+      const chosen = (label) => roles.getByLabel(label, { exact: true }).locator('option:checked').textContent()
+      assert.equal(await chosen('Embeddings (memory search)'), 'Everything server · embed-large')
+      assert.equal(await chosen('Reranking (active memory)'), 'Everything server · score-small')
+    })
+    await check('saving an edit reports a purpose the server refuses, and another model behind the same name is explained', async () => {
+      const card = railCard(page, 'Everything server')
+      await card.locator('.provider-card-select').click()
+      assert.equal(await embeddingModel.inputValue(), 'embed-large')
+      await rerankingModel.fill('')
+      await form.getByRole('button', { name: 'Save provider' }).click()
+      await page.getByRole('alert').filter({ hasText: '“Everything server” is saved. Reranking does not work. The server has no /v1/rerank route' }).waitFor()
+      assert.equal('rerankingModel' in state.writes.at(-1).body.configuration, false)
+      state.purposes = [embedding({ dimensions: 768 }), reranking()]
+      await card.locator('.provider-card-select').click()
+      await page.locator('.provider-live-status').getByText('Reranking: works', { exact: true }).waitFor()
+      await page.getByRole('note').filter({ hasText: 'Another embedding model answers under the same settings (1,024 dimensions before, 768 now).' }).waitFor()
+      await shot('embedding-model-changed')
+    })
+    assert.deepEqual(state.errors, [])
+    await context.close()
+  }
+
+  {
     // No provider chosen for new conversations: Chat's hint leads to Account → Providers itself, and a default chosen
     // there reaches the system status and the provider pickers without a return to Chat or a reload.
     const { context, page, state } = await open()
@@ -737,6 +848,11 @@ try {
       await railCard(page, 'Tuned chat').locator('.provider-card-select').click()
       await page.getByRole('form', { name: 'Edit provider' }).waitFor()
       assert.equal(await fits(), true)
+      // Three purposes, whose names and models stay readable and in reach of a finger.
+      for (const name of ['Embeddings', 'Reranking']) await page.getByRole('checkbox', { name, exact: true }).check()
+      await page.getByLabel('Reranking model', { exact: true }).waitFor()
+      assert.equal(await fits(), true)
+      await shoot(page, 'phone-three-purposes')
     })
     assert.deepEqual(state.errors, [])
     await context.close()

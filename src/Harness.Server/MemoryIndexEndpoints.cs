@@ -162,7 +162,7 @@ internal sealed partial class MemoryStore
         var ready = new Dictionary<Guid, (Guid Memory, byte[] Fingerprint)>();
         if (readyIds.Length > 0)
         {
-            const string cachesSql = """
+            var cachesSql = $$"""
                 SELECT memory.source_message_id,memory.memory_id,memory.embedding_provider_fingerprint
                 FROM agent_memories memory JOIN messages message ON message.id=memory.source_message_id
                 JOIN conversations conversation ON conversation.id=message.conversation_id
@@ -173,7 +173,7 @@ internal sealed partial class MemoryStore
                 WHERE memory.source_message_id=ANY(@ready) AND message.owner_user_id=@owner AND conversation.agent_id=@agent
                     AND memory.owner_user_id=@owner AND memory.agent_id=@agent AND memory.conversation_id=message.conversation_id
                     AND memory.role=message.role AND memory.index_version=@version
-                    AND memory.embedding_provider=provider.id::text AND memory.embedding_model=provider.model
+                    AND memory.embedding_provider=provider.id::text AND memory.embedding_model={{ProviderUsage.ModelSql("provider", ProviderPurpose.Embedding)}}
                     AND memory.embedding_dimensions=provider.embedding_dimensions
                     AND memory.embedding_provider_fingerprint=harness_embedding_profile_fingerprint(provider)
                     AND NOT EXISTS(SELECT 1 FROM memory_index_retirements retirement WHERE retirement.source_message_id=message.id)

@@ -1460,27 +1460,23 @@ try {
     await context.close()
   })
   sections.add(async () => {
-    // Use for (providers.md#use-for): an embedding server of a type that also chats is offered only where it serves, and a
-    // reranking server (Use for Reranking) only as the reranker.
+    // Use for (providers.md#use-for): a provider is offered only for the roles it is used for, one or several.
     const useForPlugin = { type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: [],
       supportedPurposes: ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'reranking'],
       configurationFields: [
         { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null,
           maximumLength: 2000, projectionName: 'baseUrl', options: null },
-        { key: 'embeddingDimensions', label: 'Embedding dimensions', kind: 'integer', required: false, helpText: null, minimum: 1,
-          maximum: 4096, maximumLength: null, projectionName: 'embeddingDimensions', options: null },
-        { key: 'useFor', label: 'Use for', kind: 'choice', required: false, helpText: 'What Harness may use this provider for.',
+        { key: 'useFor', label: 'Use for', kind: 'choices', required: false, helpText: 'What Harness may use this provider for.',
           minimum: null, maximum: null, maximumLength: null, projectionName: 'useFor',
-          options: [{ value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'both', label: 'Both' },
-            { value: 'reranking', label: 'Reranking' }] },
+          options: [{ value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'reranking', label: 'Reranking' }] },
       ] }
     const useForProvider = (id, name, useFor, dimensions, extra = {}) => ({ ...authenticationProvider(id, name, 'llama.cpp'),
       baseUrl: 'http://fixture.invalid/', embeddingDimensions: dimensions, useFor,
-      configuration: { baseUrl: 'http://fixture.invalid/', ...dimensions === null ? {} : { embeddingDimensions: dimensions }, useFor }, ...extra })
-    const providers = [useForProvider('provider-a', 'Fixture provider', 'both', 768, { isDefaultChat: true }),
-      useForProvider('provider-embed', 'Embedding server', 'embeddings', 768, { displayOrder: 1 }),
-      useForProvider('provider-chat', 'Chat server', 'conversations', null, { displayOrder: 2 }),
-      useForProvider('provider-rerank', 'Rerank server', 'reranking', null, { displayOrder: 3 })]
+      configuration: { baseUrl: 'http://fixture.invalid/', useFor }, ...extra })
+    const providers = [useForProvider('provider-a', 'Fixture provider', ['conversations', 'embeddings'], 768, { isDefaultChat: true }),
+      useForProvider('provider-embed', 'Embedding server', ['embeddings'], 768, { displayOrder: 1 }),
+      useForProvider('provider-chat', 'Chat server', ['conversations'], null, { displayOrder: 2 }),
+      useForProvider('provider-rerank', 'Rerank server', ['reranking'], null, { displayOrder: 3 })]
     const { context, page, state } = await open({ plugins: [useForPlugin], providers })
     await page.goto(origin)
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
@@ -1496,29 +1492,27 @@ try {
       await page.getByRole('button', { name: 'Settings', exact: true }).click()
       await page.locator('.provider-card-select').filter({ hasText: 'Embedding server' }).click()
       await page.getByRole('heading', { name: 'Edit provider', exact: true }).waitFor()
-      const useFor = page.getByRole('combobox', { name: 'Use for', exact: true })
-      assert.equal(await useFor.inputValue(), 'embeddings')
-      assert.deepEqual(await useFor.locator('option').allTextContents(), ['Conversations', 'Embeddings', 'Both', 'Reranking'])
+      const useFor = page.getByRole('group', { name: 'Use for', exact: true })
+      const chosen = async () => { await useFor.waitFor(); return useFor.locator('label', { has: page.locator('input:checked') }).allInnerTexts() }
+      assert.deepEqual((await useFor.locator('label').allInnerTexts()).map((text) => text.trim()), ['Conversations', 'Embeddings', 'Reranking'])
+      assert.deepEqual((await chosen()).map((text) => text.trim()), ['Embeddings'])
       assert.equal(await page.getByRole('button', { name: 'Set embedding default', exact: true }).count(), 1)
       assert.equal(await page.getByRole('button', { name: 'Set chat default', exact: true }).count(), 0)
       assert.equal(await page.getByRole('button', { name: 'Set compaction default', exact: true }).count(), 0)
       assert.equal(await page.getByRole('button', { name: 'Set reranking default', exact: true }).count(), 0)
-      // Reranking is exclusive: only the reranking default is offered.
       await page.locator('.provider-card-select').filter({ hasText: 'Rerank server' }).click()
-      await page.getByRole('combobox', { name: 'Use for', exact: true }).waitFor()
-      assert.equal(await page.getByRole('combobox', { name: 'Use for', exact: true }).inputValue(), 'reranking')
+      await page.waitForFunction((name) => [...document.querySelectorAll('.provider-use-for label')].filter((label) => label.querySelector('input').checked).map((label) => label.textContent.trim()).join() === name, 'Reranking')
       assert.equal(await page.getByRole('button', { name: 'Set reranking default', exact: true }).count(), 1)
       for (const role of ['chat', 'compaction', 'embedding', 'memory curator'])
         assert.equal(await page.getByRole('button', { name: `Set ${role} default`, exact: true }).count(), 0, role)
       await page.locator('.provider-card-select').filter({ hasText: 'Chat server' }).click()
-      await page.getByRole('combobox', { name: 'Use for', exact: true }).waitFor()
-      assert.equal(await page.getByRole('combobox', { name: 'Use for', exact: true }).inputValue(), 'conversations')
+      await page.waitForFunction((name) => [...document.querySelectorAll('.provider-use-for label')].filter((label) => label.querySelector('input').checked).map((label) => label.textContent.trim()).join() === name, 'Conversations')
       assert.equal(await page.getByRole('button', { name: 'Set chat default', exact: true }).count(), 1)
       assert.equal(await page.getByRole('button', { name: 'Set embedding default', exact: true }).count(), 0)
       // A new provider of the type starts on Conversations.
       await page.getByRole('button', { name: /Add provider/ }).first().click()
       await page.getByRole('combobox', { name: 'Type', exact: true }).selectOption('llama.cpp')
-      assert.equal(await page.getByRole('combobox', { name: 'Use for', exact: true }).inputValue(), 'conversations')
+      await page.waitForFunction((name) => [...document.querySelectorAll('.provider-use-for label')].filter((label) => label.querySelector('input').checked).map((label) => label.textContent.trim()).join() === name, 'Conversations')
       assert.deepEqual(state.errors, [])
     })
     await context.close()

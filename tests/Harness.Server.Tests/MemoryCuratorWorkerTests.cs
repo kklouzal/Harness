@@ -60,7 +60,7 @@ public sealed class MemoryCuratorWorkerTests
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var catalog = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings, new LlamaCppRerankTransport(factory)),
-            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings)]);
+            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings, new LlamaCppRerankTransport(factory))]);
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Curator", providerType,
             new Uri("http://curator.invalid/prefix/"), "curator-model",
@@ -549,7 +549,7 @@ public sealed class MemoryCuratorWorkerTests
         var contextService = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var catalog = new ProviderAdapterCatalog([new VllmProviderAdapter(
-            contextService, new ProviderStatusProbe(factory), transport, new OpenAiEmbeddingTransport(factory))]);
+            contextService, new ProviderStatusProbe(factory), transport, new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Curator", ProviderTypes.Vllm,
             new Uri("http://curator.invalid/"), "curator-model", TimeSpan.FromSeconds(30), true, 0,
             ConfigurationJson: ThinkingTestConfiguration.QualifiedVllm());

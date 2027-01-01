@@ -77,25 +77,31 @@ public sealed class LlamaCppRerankingTests
     [Fact]
     public async Task AnOversizedResponseIsRefusedWhetherDeclaredOrStreamed()
     {
-        var padding = new string(' ', LlamaCppRerankTransport.MaxResponseBytes);
-        var valid = """{"results":[{"index":0,"relevance_score":0.5}]}""";
-        var declared = new FakeLlamaCpp(_ =>
+        // A server may repeat the documents (vLLM does), so the bound is the envelope and what the request itself weighed.
+        var document = new string('d', 100_000);
+        var limit = 0;
+        var valid = $$$"""{"results":[{"index":0,"document":{"text":"{{{document}}}"},"relevance_score":0.5}]}""";
+        async Task<int> LimitAsync(HttpRequestMessage request) =>
+            LlamaCppRerankTransport.MaxEnvelopeBytes + (await request.Content!.ReadAsByteArrayAsync()).Length;
+        var declared = new FakeLlamaCpp(request =>
         {
+            limit = LimitAsync(request).GetAwaiter().GetResult();
             var response = Json(valid);
-            response.Content.Headers.ContentLength = LlamaCppRerankTransport.MaxResponseBytes + 1;
+            response.Content.Headers.ContentLength = limit + 1;
             return response;
         });
         var error = await Assert.ThrowsAsync<ProviderProtocolException>(() =>
-            declared.Adapter.RerankAsync(Provider(), "query", ["a"], CancellationToken.None));
-        Assert.Contains("64 KiB", error.Message, StringComparison.Ordinal);
+            declared.Adapter.RerankAsync(Provider(), "query", [document], CancellationToken.None));
+        Assert.Contains("size limit", error.Message, StringComparison.Ordinal);
+        var padding = new string(' ', limit);
         var streamed = new FakeLlamaCpp(_ => new HttpResponseMessage(HttpStatusCode.OK)
         { Content = new StreamContent(new UnknownLengthStream(Encoding.UTF8.GetBytes(valid + padding))) });
         error = await Assert.ThrowsAsync<ProviderProtocolException>(() =>
-            streamed.Adapter.RerankAsync(Provider(), "query", ["a"], CancellationToken.None));
-        Assert.Contains("64 KiB", error.Message, StringComparison.Ordinal);
+            streamed.Adapter.RerankAsync(Provider(), "query", [document], CancellationToken.None));
+        Assert.Contains("size limit", error.Message, StringComparison.Ordinal);
         // Just inside the bound is accepted.
-        var inside = new FakeLlamaCpp(_ => Json(valid + padding[..(LlamaCppRerankTransport.MaxResponseBytes - valid.Length)]));
-        Assert.Equal([0.5], await inside.Adapter.RerankAsync(Provider(), "query", ["a"], CancellationToken.None));
+        var inside = new FakeLlamaCpp(_ => Json(valid + padding[..(limit - valid.Length)]));
+        Assert.Equal([0.5], await inside.Adapter.RerankAsync(Provider(), "query", [document], CancellationToken.None));
     }
 
     [Theory]
@@ -107,8 +113,9 @@ public sealed class LlamaCppRerankingTests
     {
         var server = new FakeLlamaCpp(_ => new HttpResponseMessage(status)
         { Content = new StringContent("""{"error":{"message":"secret-ish provider text"}}""") });
-        var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+        var error = await Assert.ThrowsAsync<ProviderHttpStatusException>(() =>
             server.Adapter.RerankAsync(Provider(), "query", ["a"], CancellationToken.None));
+        Assert.Equal((int)status, error.StatusCode);
         Assert.Equal($"Reranking provider returned HTTP {(int)status} ({status}).", error.Message);
     }
 
@@ -164,38 +171,17 @@ public sealed class LlamaCppRerankingTests
     }
 
     [Fact]
-    public void RerankingIsAUseForOfTheLlamaCppTypeAndExclusive()
+    public void RerankingIsAdvertisedExactlyWhereItIsImplemented()
     {
-        var descriptor = LlamaCppProviderAdapter.PluginDescriptor;
-        Assert.Contains("reranking", descriptor.SupportedPurposes);
-        Assert.Contains("reranking", descriptor.CapabilityNames);
-        Assert.True(descriptor.OffersUseFor);
-        var field = Assert.Single(descriptor.ConfigurationFields, field => field.Projection == ProviderConfigurationProjection.UseFor);
-        Assert.Equal(["conversations", "embeddings", "both", "reranking"], field.Options!.Select(option => option.Value));
-        // Reranking serves only reranking; no other setting includes it.
-        foreach (var purpose in Enum.GetValues<ProviderPurpose>())
+        foreach (var descriptor in new[] { LlamaCppProviderAdapter.PluginDescriptor, VllmProviderAdapter.PluginDescriptor, TensorFoldProviderAdapter.PluginDescriptor })
         {
-            Assert.Equal(purpose == ProviderPurpose.Reranking, descriptor.Supports(purpose, ProviderUseFor.Reranking));
-            foreach (var useFor in new[] { ProviderUseFor.Conversations, ProviderUseFor.Embeddings, ProviderUseFor.Both })
-                if (purpose == ProviderPurpose.Reranking) Assert.False(descriptor.Supports(purpose, useFor));
+            Assert.Contains("reranking", descriptor.SupportedPurposes);
+            Assert.Contains("reranking", descriptor.CapabilityNames);
+            // An update that does not choose keeps the setting.
+            using var unchosen = JsonDocument.Parse("""{"baseUrl":"http://rerank.invalid:18082/"}""");
+            Assert.True(ProviderConfiguration.TryNormalize(descriptor, unchosen.RootElement, out var normalized, out var error, ProviderUseFor.Reranking), error);
+            Assert.Equal(ProviderUseFor.Reranking, normalized!.UseFor);
         }
-        Assert.True(descriptor.Supports(ProviderPurpose.Chat, ProviderUseFor.Both));
-        Assert.True(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Both));
-        using var reranking = JsonDocument.Parse("""{"baseUrl":"http://192.168.1.250:18082/","useFor":"reranking"}""");
-        Assert.True(ProviderConfiguration.TryNormalize(descriptor, reranking.RootElement, out var normalized, out var error), error);
-        Assert.Equal(ProviderUseFor.Reranking, normalized!.UseFor);
-        // An update that does not choose keeps Reranking.
-        using var unchosen = JsonDocument.Parse("""{"baseUrl":"http://192.168.1.250:18082/"}""");
-        Assert.True(ProviderConfiguration.TryNormalize(descriptor, unchosen.RootElement, out normalized, out error, ProviderUseFor.Reranking), error);
-        Assert.Equal(ProviderUseFor.Reranking, normalized!.UseFor);
-
-        // vLLM does not rerank and does not offer the choice.
-        var vllm = VllmProviderAdapter.PluginDescriptor;
-        Assert.DoesNotContain("reranking", vllm.SupportedPurposes);
-        Assert.Equal(["conversations", "embeddings", "both"], vllm.ConfigurationFields
-            .Single(field => field.Projection == ProviderConfigurationProjection.UseFor).Options!.Select(option => option.Value));
-        Assert.False(ProviderConfiguration.TryNormalize(vllm, reranking.RootElement, out _, out _));
-
         Assert.Contains(LlamaCppRerankTransport.HttpClientName, ProviderHttp.ClientNames);
         Assert.Equal(ProviderCapabilities.Reranking, ProviderPluginDescriptor.KnownCapabilities & ProviderCapabilities.Reranking);
         var catalog = new ProviderAdapterCatalog([new FakeLlamaCpp(_ => new HttpResponseMessage(HttpStatusCode.NotFound)).Adapter]);

@@ -131,7 +131,7 @@ public sealed class ProviderAdapterCatalogTests
         var factory = new StubHttpClientFactory();
         var adapter = new TensorFoldProviderAdapter(
             new TensorFoldContextService(new(factory), new(factory)), new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory));
+            new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var catalog = new ProviderAdapterCatalog([CreateVllmAdapter(), adapter]);
 
         Assert.Same(adapter, catalog.ResolvePlugin(ProviderTypes.TensorFold));
@@ -187,7 +187,7 @@ public sealed class ProviderAdapterCatalogTests
             CreateContextService(),
             new ProviderStatusProbe(factory),
             new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
-            new OpenAiEmbeddingTransport(factory));
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
@@ -236,7 +236,7 @@ public sealed class ProviderAdapterCatalogTests
         var contextService = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var adapter = new VllmProviderAdapter(
             contextService, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory),
-            new OpenAiEmbeddingTransport(factory));
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Selected vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/selected/"), "selected-model",
@@ -329,7 +329,7 @@ public sealed class ProviderAdapterCatalogTests
         OpenAiCompatibleProviderAdapter adapter = useVllm
             ? new VllmProviderAdapter(
                 CreateContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory))
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
             : new LlamaCppProviderAdapter(
                 CreateContextService(), new ProviderStatusProbe(factory),
                 new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
@@ -538,7 +538,7 @@ public sealed class ProviderAdapterCatalogTests
             ? new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory), transport,
                 new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory), new LlamaCppRequestSlotResolver(context))
             : new VllmProviderAdapter(context, new ProviderStatusProbe(factory), transport,
-                new OpenAiEmbeddingTransport(factory));
+                new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), providerType, providerType,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
@@ -592,7 +592,7 @@ public sealed class ProviderAdapterCatalogTests
             ? new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory), transport,
                 new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory), new LlamaCppRequestSlotResolver(context))
             : new VllmProviderAdapter(context, new ProviderStatusProbe(factory), transport,
-                new OpenAiEmbeddingTransport(factory));
+                new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), providerType, providerType,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
@@ -639,7 +639,7 @@ public sealed class ProviderAdapterCatalogTests
             CreateContextService(),
             new ProviderStatusProbe(factory),
             new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
-            new OpenAiEmbeddingTransport(factory));
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
@@ -671,7 +671,7 @@ public sealed class ProviderAdapterCatalogTests
                 Encoding.UTF8, "text/event-stream")
         }));
         var adapter = new VllmProviderAdapter(CreateContextService(), new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory));
+            new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         Task<HarnessTurnResult> ExecuteAsync() => adapter.CompleteChatAsync(provider,
@@ -696,7 +696,7 @@ public sealed class ProviderAdapterCatalogTests
     {
         var factory = new StubHttpClientFactory();
         return new(CreateContextService(), new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+            new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
     }
 
     private static HttpResponseMessage Json(string json) => new(HttpStatusCode.OK)

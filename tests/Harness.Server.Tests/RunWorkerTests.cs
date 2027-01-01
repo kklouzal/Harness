@@ -419,7 +419,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var discovery = ThinkingTestConfiguration.UnavailableMetadata();
                 OpenAiCompatibleProviderAdapter adapter = providerType == ProviderTypes.Vllm
                     ? new VllmProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-                        new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory))
+                        new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
                     : new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
                         new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
                 var metrics = new StaticRunProviderAdapter(providerType,
@@ -712,7 +712,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var discovery = ThinkingTestConfiguration.UnavailableMetadata();
         var context = new TensorFoldContextService(new OpenAiCompatibleContextService(factory, discovery), discovery);
         return new TensorFoldProviderAdapter(context, new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory, discovery), recorder);
+            new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory), recorder);
     }
 
     private static async Task ExecuteClaimedRunAsync(
@@ -776,7 +776,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             OpenAiCompatibleProviderAdapter adapter = claim.ProviderType == ProviderTypes.Vllm
                 ? new VllmProviderAdapter(
                     providerContextService, new ProviderStatusProbe(factory),
-                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory))
+                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
                 : new LlamaCppProviderAdapter(
                     providerContextService, new ProviderStatusProbe(factory),
                     new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
@@ -973,7 +973,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             new ProviderRegistryStore(configuration),
             new ProviderAdapterCatalog([
                 new LlamaCppProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory)),
-                new VllmProviderAdapter(context, status, transport, embeddings)]));
+                new VllmProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory))]));
     }
 
     private static string ToolCallsStream(IEnumerable<object> calls) =>

@@ -42,10 +42,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         var adapters = new ProviderAdapterCatalog([
             new VllmProviderAdapter(
                 context, new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory)),
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory)),
             new TensorFoldProviderAdapter(
                 new TensorFoldContextService(context, ThinkingTestConfiguration.UnavailableMetadata()), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()))
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
         ]);
         return new MemoryMaintenanceCoordinator(
             new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared),

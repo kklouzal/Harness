@@ -255,8 +255,8 @@ public sealed class ProviderThinkingWireTests
         IProviderPromptMetricsCapability adapter = providerType switch
         {
             ProviderTypes.LlamaCpp => new LlamaCppProviderAdapter(context, status, transport, new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory)),
-            ProviderTypes.Vllm => new VllmProviderAdapter(context, status, transport, new OpenAiEmbeddingTransport(factory)),
-            _ => new TensorFoldProviderAdapter(new(context, new(factory)), status, transport)
+            ProviderTypes.Vllm => new VllmProviderAdapter(context, status, transport, new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory)),
+            _ => new TensorFoldProviderAdapter(new(context, new(factory)), status, transport, new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
         };
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Synthetic", providerType,
             new Uri("http://fixture.invalid/"), "model", TimeSpan.FromSeconds(10), true, 0);
@@ -301,7 +301,7 @@ public sealed class ProviderThinkingWireTests
         var factory = new WireFactory(handler);
         var discovery = new ThinkingControlDiscovery(factory);
         var context = new OpenAiCompatibleContextService(factory, discovery);
-        var adapter = new TensorFoldProviderAdapter(new(context, discovery), new(factory), new(factory, discovery));
+        var adapter = new TensorFoldProviderAdapter(new(context, discovery), new(factory), new(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Synthetic", ProviderTypes.TensorFold,
             new Uri("http://fixture.invalid/"), "model", TimeSpan.FromSeconds(10), true, 0);
         var options = new HarnessTextCompletionOptions(null, JsonSchema: new("fixture",

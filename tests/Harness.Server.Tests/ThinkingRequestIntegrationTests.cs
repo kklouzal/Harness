@@ -43,7 +43,7 @@ public sealed class ThinkingRequestIntegrationTests
         var context = new OpenAiCompatibleContextService(factory, discovery);
         var transport = new OpenAiChatTransport(factory, discovery);
         OpenAiCompatibleProviderAdapter adapter = type == ProviderTypes.Vllm
-            ? new VllmProviderAdapter(context, new(factory), transport, new(factory))
+            ? new VllmProviderAdapter(context, new(factory), transport, new(factory), new LlamaCppRerankTransport(factory))
             : new LlamaCppProviderAdapter(context, new(factory), transport, new(factory), new LlamaCppRerankTransport(factory));
         HarnessMessage[] messages = [HarnessMessage.User("Continue")];
         var measurementOptions = new HarnessPromptMeasurementOptions("on");

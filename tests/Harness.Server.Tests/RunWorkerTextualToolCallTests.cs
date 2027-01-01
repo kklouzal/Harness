@@ -59,7 +59,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         OpenAiCompatibleProviderAdapter adapter = providerType switch
         {
             ProviderTypes.Vllm => new VllmProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory)),
+                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory)),
             ProviderTypes.TensorFold => CreateTensorFoldTransportAdapter(factory),
             _ => new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
                 new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))

@@ -763,7 +763,7 @@ public sealed class RunProviderPlacesTests
             await scene.ExecuteAsync("""
                 INSERT INTO providers(id,owner_user_id,name,type,base_url,model,request_timeout_seconds,enabled,display_order,configuration) VALUES
                     (@tensorfold,NULL,'Large','tensorfold',@tensorfold_url,'test-model',30,TRUE,80,jsonb_build_object('baseUrl',@tensorfold_url)),
-                    (@llama,NULL,'Small','llama.cpp',@llama_url,'test-model',30,TRUE,81,jsonb_build_object('baseUrl',@llama_url,'useFor','conversations'));
+                    (@llama,NULL,'Small','llama.cpp',@llama_url,'test-model',30,TRUE,81,jsonb_build_object('baseUrl',@llama_url,'useFor',jsonb_build_array('conversations')));
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Places','Prompt');
                 """, ("tensorfold", scene.TensorFold), ("tensorfold_url", TensorFoldUrl), ("llama", scene.LlamaCpp), ("llama_url", LlamaUrl));
             return scene;

@@ -101,16 +101,13 @@ internal sealed record ProviderPluginDescriptor(
     /// <summary>
     /// The one test of whether a configured provider serves a purpose: its type must support the purpose and, where the
     /// type offers the Use for setting, the setting must include the purpose (<see cref="ProviderUsage.Allows"/>). A type
-    /// without the setting reports <see cref="ProviderUseFor.Both"/> and is not narrowed.
+    /// without the setting is not narrowed.
     /// </summary>
     internal bool Supports(ProviderPurpose purpose, ProviderUseFor useFor) =>
         TypeSupports(purpose) && (!OffersUseFor || ProviderUsage.Allows(useFor, purpose));
 
-    /// <summary>
-    /// Whether this type offers the Use for setting: it supports the conversation family and embeddings. Its choices
-    /// include Reranking exactly when the type also reranks (<see cref="ProviderUsage.FieldFor"/>).
-    /// </summary>
-    internal bool OffersUseFor => TypeSupports(ProviderPurpose.Embedding)
+    /// <summary>Whether this type offers the Use for setting: it serves conversations, embeddings and reranking.</summary>
+    internal bool OffersUseFor => TypeSupports(ProviderPurpose.Embedding) && TypeSupports(ProviderPurpose.Reranking)
         && ProviderUsage.ConversationPurposes.Any(TypeSupports);
 
     /// <summary>The provider type's own purposes, before any provider's Use for setting narrows them.</summary>
@@ -154,18 +151,20 @@ internal enum ProviderConfigurationFieldType
     HttpUrl,
     Integer,
     Boolean,
-    Choice
+    // One or more of the field's options, as an array.
+    Choices
 }
 
 internal enum ProviderConfigurationProjection
 {
     None,
     BaseUrl,
-    EmbeddingDimensions,
-    UseFor
+    UseFor,
+    EmbeddingModel,
+    RerankingModel
 }
 
-/// <summary>One allowed value of a <see cref="ProviderConfigurationFieldType.Choice"/> field and its plain label.</summary>
+/// <summary>One allowed value of a <see cref="ProviderConfigurationFieldType.Choices"/> field and its plain label.</summary>
 internal sealed record ProviderConfigurationOption(string Value, string Label);
 
 internal sealed record ProviderConfigurationFieldDescriptor(

@@ -608,7 +608,7 @@ public sealed class ProviderStatusEndpointTests
 
         using (var reachable = JsonDocument.Parse(await client.GetStringAsync($"/api/providers/{id}/status", TestContext.Current.CancellationToken)))
         {
-            Assert.Equal(["detail", "metadata", "providerId", "status"], reachable.RootElement.EnumerateObject().Select(x => x.Name).Order());
+            Assert.Equal(["detail", "metadata", "providerId", "purposes", "status"], reachable.RootElement.EnumerateObject().Select(x => x.Name).Order());
             Assert.Equal("reachable", reachable.RootElement.GetProperty("status").GetString());
             Assert.Equal(JsonValueKind.Null, reachable.RootElement.GetProperty("detail").ValueKind);
             Assert.Equal(JsonValueKind.Null, reachable.RootElement.GetProperty("metadata").ValueKind);

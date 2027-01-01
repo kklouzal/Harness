@@ -65,7 +65,7 @@ internal sealed record RefusedConversationProvider(string Name, bool PersonalDef
     {
         // The same row harness_effective_chat_provider chooses for this owner: a retiring preference no longer counts.
         await using var command = new NpgsqlCommand("""
-            SELECT p.enabled, p.type, p.configuration->>'useFor', p.name
+            SELECT p.enabled, p.type, (p.configuration->'useFor')::text, p.name
             FROM provider_defaults d
             INNER JOIN providers p ON p.id=d.default_chat_provider_id AND p.retiring_at IS NULL
             WHERE d.owner_user_id=@owner_user_id;
@@ -259,7 +259,7 @@ internal sealed class ConversationTurnAdmissionService(
             return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         const string lockSql = """
             SELECT p.enabled, p.type, EXISTS(SELECT 1 FROM team_members WHERE conversation_id=c.id),
-                p.configuration->>'useFor', p.name,
+                (p.configuration->'useFor')::text, p.name,
                 EXISTS(SELECT 1 FROM provider_defaults d WHERE d.owner_user_id=c.owner_user_id AND d.default_chat_provider_id=p.id)
             FROM conversations c
             INNER JOIN providers p

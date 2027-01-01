@@ -701,7 +701,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 chat.Answers(Answer.Exec("one"));
                 await chat.RunAsync();
-                await chat.SqlAsync("UPDATE providers SET configuration=configuration||'{\"useFor\":\"conversations\"}' WHERE id=(SELECT provider_id FROM conversations WHERE id=@id)");
+                await chat.SqlAsync("UPDATE providers SET configuration=configuration||'{\"useFor\":[\"conversations\"]}' WHERE id=(SELECT provider_id FROM conversations WHERE id=@id)");
                 await chat.SayAsync("And now?");
                 await chat.SqlAsync("UPDATE providers SET configuration=configuration||'{\"note\":\"another setting\"}' WHERE id=(SELECT provider_id FROM conversations WHERE id=@id)");
                 await chat.SayAsync("Thanks.");

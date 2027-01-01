@@ -165,7 +165,7 @@ public sealed partial class CronJobStorePostgreSqlTests
                     display_order, embedding_dimensions, configuration)
                 VALUES (@id, NULL, @name, 'llama.cpp', 'https://cron-run-held.invalid/', 'model', 30, TRUE,
                     (SELECT count(*)::integer FROM providers WHERE owner_user_id IS NULL), 8,
-                    '{"baseUrl": "https://cron-run-held.invalid/", "embeddingDimensions": 8, "useFor": "both"}'::jsonb)
+                    '{"baseUrl": "https://cron-run-held.invalid/", "embeddingDimensions": 8, "useFor": ["conversations", "embeddings"]}'::jsonb)
                 """, connection))
             {
                 insert.Parameters.AddWithValue("id", providerId);

@@ -1,9 +1,10 @@
 using System.Text.Json;
 
 /// <summary>
-/// llama.cpp's rerank endpoint (server README, "POST /reranking"; <c>format_response_rerank</c>): the request names the
-/// model, the query, the documents and <c>top_n</c>; the response's <c>results</c> are <c>{index, relevance_score}</c>
-/// sorted by descending score and cut to <c>top_n</c>. Harness asks for every document and maps each score back by its
+/// llama.cpp's rerank endpoint (server README, "POST /reranking"; <c>format_response_rerank</c>), which vLLM and TensorFold
+/// serve too: the request names the model, the query, the documents and <c>top_n</c>; the response's <c>results</c> are
+/// <c>{index, relevance_score}</c> (vLLM's also repeat the document) sorted by descending score and cut to <c>top_n</c>.
+/// Harness asks for every document and maps each score back by its
 /// index, so the result is in input order; a missing, repeated or out-of-range index, a non-finite score or an
 /// oversized response is a protocol failure. The provider's request timeout covers the call.
 /// </summary>
@@ -12,8 +13,9 @@ internal sealed class LlamaCppRerankTransport(IHttpClientFactory httpClientFacto
     internal const string HttpClientName = "llama.cpp.rerank";
     internal const string RelativePath = "v1/rerank";
     internal const int MaxDocuments = 128;
-    // 128 results of {"index":127,"relevance_score":-1.2345678901234567e-300} and the envelope fit many times over.
-    internal const int MaxResponseBytes = 64 * 1024;
+    // 128 results of {"index":127,"relevance_score":-1.2345678901234567e-300} and the envelope fit many times over. The
+    // documents a response repeats come on top, so its limit is this and the request's own size.
+    internal const int MaxEnvelopeBytes = 64 * 1024;
 
     internal async Task<IReadOnlyList<double>> RerankAsync(ProviderConfig provider, string query,
         IReadOnlyList<string> documents, CancellationToken cancellationToken)
@@ -40,11 +42,12 @@ internal sealed class LlamaCppRerankTransport(IHttpClientFactory httpClientFacto
         using var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (!response.IsSuccessStatusCode)
-            throw new ProviderUnavailableException(
-                $"Reranking provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
-        if (response.Content.Headers.ContentLength > MaxResponseBytes) throw TooLarge();
+            throw new ProviderHttpStatusException(
+                $"Reranking provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).", (int)response.StatusCode, retryAfter: null);
+        var limit = MaxEnvelopeBytes + requestBytes.Length;
+        if (response.Content.Headers.ContentLength > limit) throw TooLarge();
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        using var document = await ProviderHttp.ReadBoundedJsonAsync(stream, MaxResponseBytes, TooLarge,
+        using var document = await ProviderHttp.ReadBoundedJsonAsync(stream, limit, TooLarge,
             "Reranking provider returned invalid JSON.", new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
@@ -55,7 +58,7 @@ internal sealed class LlamaCppRerankTransport(IHttpClientFactory httpClientFacto
         return ParseScores(document.RootElement, documents.Count);
     }
 
-    private static ProviderProtocolException TooLarge() => new("Reranking provider response exceeded the 64 KiB limit.");
+    private static ProviderProtocolException TooLarge() => new("Reranking provider response exceeded its size limit.");
 
     /// <summary>One score per document in input order, from results that must name every index exactly once.</summary>
     internal static IReadOnlyList<double> ParseScores(JsonElement root, int documentCount)

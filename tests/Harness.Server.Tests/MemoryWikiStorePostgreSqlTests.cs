@@ -1261,10 +1261,10 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
         var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var tensorFold = new TensorFoldProviderAdapter(new TensorFoldContextService(contextService,
-            ThinkingTestConfiguration.UnavailableMetadata()), statusProbe, transport);
+            ThinkingTestConfiguration.UnavailableMetadata()), statusProbe, transport, new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var adapters = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings, new LlamaCppRerankTransport(factory)),
-            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings),
+            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings, new LlamaCppRerankTransport(factory)),
             decorateTensorFold?.Invoke(tensorFold) ?? tensorFold]);
         var registry = new StaticProviderRegistryReader(provider);
         var maintenanceStore = new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!, MaintenanceTestClock.Shared);

@@ -22,7 +22,7 @@ public sealed class CompactionLiveTests(ITestOutputHelper output)
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Compaction replay",
             ProviderTypes.Vllm, new Uri(endpoint!), model!, TimeSpan.FromSeconds(600), true, 0);
         var factory = new Factory();
-        var adapter = new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory));
+        var adapter = new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory), new LlamaCppRerankTransport(factory));
         var service = new ProviderCompactionService(new(), new Registry(provider),
             new([adapter]));
         var messages = HarnessTranscript.Create("", source.Messages, source.Tools.Select(tool => tool.IsSummary

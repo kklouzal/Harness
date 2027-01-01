@@ -34,7 +34,7 @@
 | `LlamaCpp:Model` | `HARNESS_LLAMACPP_MODEL` | one-time default-chat registry import model |
 | `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | one-time default-chat registry import inactivity timeout, integer 1–86400 |
 | `LlamaCpp:ReservedCompletionTokens` | `HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS` | initial durable reserved context headroom, integer 1–131072 (default 4096); later Settings saves persist in PostgreSQL |
-| `Compaction:BaseUrl` | `HARNESS_COMPACTION_BASE_URL` | optional one-time compaction-default import; absent/equivalent settings reuse chat, while a distinct endpoint/model/timeout creates a second record; a row whose [Use for](providers.md#use-for) excludes conversations (Embeddings, Reranking) is never reused |
+| `Compaction:BaseUrl` | `HARNESS_COMPACTION_BASE_URL` | optional one-time compaction-default import; absent/equivalent settings reuse chat, while a distinct endpoint/model/timeout creates a second record; a row whose [Use for](providers.md#use-for) leaves out conversations is never reused |
 | `Compaction:Model` | `HARNESS_COMPACTION_MODEL` | optional one-time compaction-default import model |
 | `Compaction:RequestTimeoutSeconds` | `HARNESS_COMPACTION_TIMEOUT_SECONDS` | optional one-time compaction-default import timeout, integer 1–86400 |
 | `Compaction:TriggerPercentage` | `HARNESS_COMPACTION_TRIGGER_PERCENTAGE` | tool-pair and whole-conversation maintenance trigger, integer 1–100 (default 70); applied to measured tokens of the provider window, and to the separate UTF-8 transport safety net of the 8 MiB conversation text limit |
@@ -94,7 +94,7 @@ The first reserved-headroom and summary-target values can be seeded from the dep
 
 ## Provider roles
 
-[Providers](providers.md#provider-defaults) lists the actual default-resolution chains. The imported embeddings section becomes a provider whose [Use for](providers.md#use-for) is Embeddings; when it reuses the imported chat or compaction provider instead, that provider's becomes Both. Embedding dimension/model identity must match the endpoint; 768 in Compose is an example default, not a property of every embedding model. Factual indexing uses embeddings; procedural skill retrieval does not.
+[Providers](providers.md#provider-defaults) lists the actual default-resolution chains. The imported embeddings section becomes a provider whose [Use for](providers.md#use-for) is Embeddings; when it reuses the imported chat or compaction provider instead, that provider's becomes Conversations and Embeddings. The imported dimensions are a starting value (768 in Compose is an example, not a property of every embedding model): Harness [finds out](providers.md#embedding-dimensions) the served number and adopts it. Factual indexing uses embeddings; procedural skill retrieval does not.
 
 Image, music and sound-effect generation have no deployment keys: their providers and defaults exist only in the registry (Settings → Providers), and the music and sound-effect defaults are schema 6 columns (`provider_defaults.default_music_generation_provider_id`, `default_sound_effect_generation_provider_id`). Generated audio is encoded with the server image's `ffmpeg`; the server needs HTTP access to the Gradio servers' origins ([Stable Audio](providers.md#stable-audio)). Reranking has none either: its provider and default are registry entries, the default a schema 8 column (`provider_defaults.default_reranking_provider_id`, [Reranking](providers.md#reranking)).
 
