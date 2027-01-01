@@ -107,11 +107,11 @@ internal static class ManagedAttachmentPublication
     private static async Task<bool?> ReadProofAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         AttachmentPublicationIdentity identity, CancellationToken token)
     {
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT a.owner_user_id=@owner AND a.agent_id=@agent AND a.conversation_id=@conversation
                 AND a.original_file_name=@name AND a.kind=@kind AND a.media_type IS NOT DISTINCT FROM @media
-                AND a.byte_length=@length AND a.sha256=@hash AND octet_length(a.content)=@length
-                AND sha256(a.content)=@hash AND a.workspace_relative_path=@path
+                AND a.byte_length=@length AND a.sha256=@hash AND octet_length({AttachmentSql.Content})=@length
+                AND sha256({AttachmentSql.Content})=@hash AND a.workspace_relative_path=@path
                 AND a.source_tool_execution_id IS NOT DISTINCT FROM @tool
                 AND a.source_channel_event_id IS NOT DISTINCT FROM @event
                 AND a.native_source_attachment_id IS NOT DISTINCT FROM @native

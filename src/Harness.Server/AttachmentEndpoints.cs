@@ -149,6 +149,7 @@ internal static class AttachmentEndpoints
         app.MapGet("/api/tool-executions/{toolExecutionId:guid}/video", PreviewGeneratedVideoAsync);
         app.MapGet("/api/tool-executions/{toolExecutionId:guid}/audio", PreviewGeneratedAudioAsync);
         app.MapToolMediaPreviews();
+        app.MapAttachmentCopies();
     }
 
     private static async Task<IResult> ListStagedAsync(
@@ -230,9 +231,15 @@ internal static class AttachmentEndpoints
         await using (var input = file.OpenReadStream())
             if (await input.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false, cancellationToken) != bytes.Length)
                 return Invalid("Uploaded file length changed during transfer.");
+        return await StageAsync(staging, loggerFactory, identity.User.Id, conversationId, fileName, declaredMediaType, bytes, null, cancellationToken);
+    }
+
+    internal static async Task<IResult> StageAsync(AttachmentStaging staging, ILoggerFactory loggerFactory, Guid owner, Guid conversationId,
+        string fileName, string? declaredMediaType, byte[] bytes, Guid? copyOf, CancellationToken cancellationToken)
+    {
         try
         {
-            var staged = await staging.StageAsync(identity.User.Id, conversationId, fileName, declaredMediaType, bytes, cancellationToken);
+            var staged = await staging.StageAsync(owner, conversationId, fileName, declaredMediaType, bytes, cancellationToken, copyOf);
             return staged.Status switch
             {
                 AttachmentStaging.StageStatus.Staged => Results.Created(
@@ -342,7 +349,7 @@ internal static class AttachmentEndpoints
         return null;
     }
 
-    private static IResult MediaBusy(HttpResponse response, MediaMemoryGate memory, long bytes)
+    internal static IResult MediaBusy(HttpResponse response, MediaMemoryGate memory, long bytes)
     {
         response.Headers.RetryAfter = MediaMemoryGate.RetryAfterSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return Results.Json(new { error = memory.BusyMessage(bytes), code = NodeErrors.MediaBusy, retryable = true },
@@ -460,7 +467,7 @@ internal static class AttachmentEndpoints
         statusCode: StatusCodes.Status413PayloadTooLarge);
 
     // Harness never sends these to a model as media, so the raised ceiling does not apply to them.
-    private static IResult FileTooLarge() => Results.Json(
+    internal static IResult FileTooLarge() => Results.Json(
         new
         {
             error = $"A file that is not an image, video or WAV must be no larger than {MediaLimits.Describe(AttachmentLimits.MaxFileBytes)}.",

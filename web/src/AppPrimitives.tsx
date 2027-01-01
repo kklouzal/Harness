@@ -948,7 +948,7 @@ export function AttachmentInlineMedia({ attachment }: { attachment: Attachment }
   if (attachment.kind === 'image' || attachment.kind === 'video') {
     // The preview holds the file itself. Its /content route answers only once the file was sent.
     return <MediaThumbnail onError={() => setFailed(true)}
-      media={{ kind: attachment.kind, name: attachment.fileName, fileName: attachment.fileName, source, download: source }} />
+      media={{ kind: attachment.kind, name: attachment.fileName, fileName: attachment.fileName, source, download: source, file: { attachmentId: attachment.id } }} />
   }
   if (attachment.kind === 'audio') {
     return <audio

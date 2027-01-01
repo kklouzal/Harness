@@ -2380,7 +2380,14 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .staged-attachments span, .message-attachments span { min-width: 0; overflow-wrap: anywhere; }
 .staged-attachments strong, .message-attachments strong { font-weight: 550; }
 .staged-attachments small, .message-attachments small { display: block; margin-top: 0.15rem; color: var(--color-muted); font-size: var(--text-2xs); }
-.message-attachments a { flex: none; font-size: var(--text-xs); font-weight: 550; }
+/* What to do with a shown file: attach it to the next message, download it. What can be dragged into the message box says so. */
+.message-file-actions, .viewed-media-actions { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: var(--space-1) var(--space-3); }
+.message-attachments .message-file-actions { flex: none; max-width: 50%; font-size: var(--text-xs); font-weight: 550; }
+.viewed-media-actions { justify-content: flex-start; margin: var(--space-1) 0 0; font-size: var(--text-xs); font-weight: 550; }
+.attach-clip { display: block; margin: 0 0 var(--space-2); }
+.attach-problem { flex-basis: 100%; color: var(--color-danger); }
+.message-attachments strong[draggable] { cursor: grab; }
+@media (pointer: coarse) { :is(.message-file-actions, .viewed-media-actions) > *, .attach-clip { min-height: 2.5rem; align-content: center; } }
 .attachment-item-main { display: grid; min-width: 0; flex: 1; gap: var(--space-2); }
 .attachment-image, .attachment-video { display: block; width: auto; max-width: min(32rem, 100%); max-height: 24rem; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-inset); object-fit: contain; }
 /* The button around either (mediaThumbnail.ts), limited like them: its width is otherwise what the media would take without that limit. */
@@ -2717,7 +2724,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 /* Media over the page (MediaViewer.tsx): the window but for a margin, on phones all of it. */
 .media-viewer { width: calc(100vw - 2rem); max-width: none; height: calc(100dvh - 2rem); max-height: none; }
 .media-viewer > .app-dialog-body { display: flex; padding: 0; overflow: hidden; }
-.media-viewer > .app-dialog-footer > * { min-height: var(--control-height); padding: 0 var(--space-3); flex: 0 1 auto; }
+.media-viewer > .app-dialog-footer > * { min-height: var(--control-height); padding: 0 var(--space-3); flex: 0 1 auto; font-size: var(--text-xs); }
 .media-viewer button[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text); }
 .media-viewer-stage { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--color-inset); }
 .media-viewer-stage > * { margin: auto; }

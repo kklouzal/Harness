@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { Dialog } from './AppPrimitives.tsx'
-import { MediaViewerContext, type ViewableMedia } from './mediaThumbnail.ts'
+import { AttachToMessage } from './attachableFile.ts'
+import { MediaViewerContext, type ShownMedia } from './mediaThumbnail.ts'
 
 /** Shows the media its thumbnails open, large and over the page. It closes when `view`, what the page shows, changes. */
 export function MediaViewerProvider({ view, children }: { view: string; children: ReactNode }) {
-  const [shown, setShown] = useState<ViewableMedia | null>(null)
+  const [shown, setShown] = useState<ShownMedia | null>(null)
   useEffect(() => setShown(null), [view])
   return <MediaViewerContext value={setShown}>
     {children}
@@ -12,7 +13,7 @@ export function MediaViewerProvider({ view, children }: { view: string; children
   </MediaViewerContext>
 }
 
-function MediaViewer({ media, close }: { media: ViewableMedia; close: () => void }) {
+function MediaViewer({ media, close }: { media: ShownMedia; close: () => void }) {
   const [failed, setFailed] = useState(false)
   // An image first fits the window; one with more pixels than that can be shown at its actual size, which then scrolls.
   const [reduced, setReduced] = useState(false)
@@ -48,6 +49,7 @@ function MediaViewer({ media, close }: { media: ViewableMedia; close: () => void
         point.current = { x: 0.5, y: 0.5 }
         setActual(!actual)
       }} type="button">Actual size</button>}
+      {media.file && media.attaching && <AttachToMessage attaching={media.attaching} file={media.file} />}
       <a className="button-link" href={media.source} rel="noopener noreferrer" target="_blank">Open in new tab</a>
       <a className="button-link" download={media.fileName ?? true} href={media.download}>Download</a>
     </>}>
