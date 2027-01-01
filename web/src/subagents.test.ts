@@ -3,7 +3,7 @@ import test from 'node:test'
 import { isConversationState } from './appState.ts'
 import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
-  MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isLiveSubagent, isSubagentList, teamBudgetLabel, isSubagentTool, mainStatus,
+  MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isLiveSubagent, isSubagentList, isWorkingSubagent, teamBudgetLabel, isSubagentTool, mainStatus,
   subagentBranchLabel, subagentConversationTitle, subagentCounts, subagentEndReason, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
 } from './subagents.ts'
 import { decodeSubagentSettings, subagentSettingsError } from './subagentSettings.ts'
@@ -34,6 +34,8 @@ test('the snapshot subagent list decodes its bounded, newest-first contract', ()
 
   const rejects = (value: unknown, reason: string) => assert.equal(isSubagentList(value, parent), false, reason)
   rejects({ items: [], truncated: false, teamMessagesVersion }, 'an empty list is omitted, not sent')
+  assert.equal(isSubagentList({ ...list, mainStopped: true }, parent), true)
+  rejects({ ...list, mainStopped: 'yes' }, 'whether Main was stopped is yes or no')
   rejects({ items: [subagent()] }, 'truncated is required')
   rejects({ items: [subagent()], truncated: false }, 'the team messages version is required')
   rejects({ items: [subagent()], truncated: false, teamMessagesVersion: '' }, 'an empty version')
@@ -207,6 +209,13 @@ test('Main reports its own run, waits while children work, and is idle before an
   assert.equal(mainStatus(run('succeeded'), null, [subagent({ status: 'finished' })]), 'finished')
   assert.equal(mainStatus(run('failed'), null, [subagent({ status: 'waiting' })]), 'failed')
   assert.equal(mainStatus(run('cancelled'), null, []), 'cancelled')
+  // Stopped, it waits for nobody: no report of a subagent that goes on resumes it.
+  assert.equal(mainStatus(run('cancelled'), null, [subagent()], true), 'cancelled')
+  assert.equal(mainStatus(run('succeeded'), null, [subagent()], true), 'finished')
+  assert.equal(mainStatus(run('running'), run('running'), [subagent()], false), 'running')
+  // One that was stopped is 'running' until its command has ended, and is at work no more.
+  assert.deepEqual([subagent(), subagent({ status: 'running', error: 'Stopped by the user.' }), subagent({ status: 'queued', error: 'Provider returned HTTP 500.' }),
+    subagent({ status: 'waiting' }), subagent({ status: 'cancelled' })].map(isWorkingSubagent), [true, false, true, true, false])
   assert.equal(isActiveSubagent('waiting'), false)
   assert.equal(isActiveSubagent('queued'), true)
 })

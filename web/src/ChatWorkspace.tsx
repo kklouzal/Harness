@@ -225,9 +225,10 @@ import type { CodingInspectorTab } from './CodingInspector.tsx'
 import { LazyView, splitView } from './ViewLoading.tsx'
 import { ConversationSubagentsField, useConversationSubagentNumber } from './SubagentNumberControls.tsx'
 import { SubagentList, SubagentReadOnlyNote, SubagentTranscript } from './SubagentViews.tsx'
+import { useStopAll } from './conversationStop.ts'
 import { PendingWakeNotice } from './PendingWakeNotice.tsx'
 import type { SubagentLinks } from './SubagentLink.tsx'
-import { decodeLinkedSubagents, mainStatus, subagentConversationTitle, type Subagent, type SubagentList as ListedSubagents } from './subagents.ts'
+import { decodeLinkedSubagents, isWorkingSubagent, mainStatus, stillWorkingText, subagentConversationTitle, type Subagent, type SubagentList as ListedSubagents } from './subagents.ts'
 import { Icon } from './icons.tsx'
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
@@ -1008,7 +1009,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     contextEstimate,
     editedQueuedTurn ? 'Edit queued message' : editedTurn ? 'Edit sent message' : 'New user message',
   )
-  const conciseLatestRunStatus = latestRun
+  // The subagents that work, also while the main agent is stopped: only Stop all reaches them.
+  const workingSubagents = listedSubagents?.items.filter(isWorkingSubagent).length ?? 0
+  const mainStopped = listedSubagents?.mainStopped === true
+  const conciseLatestRunStatus = !activeRun && mainStopped && workingSubagents > 0 ? stillWorkingText(workingSubagents) : latestRun
     ? conciseTerminalRunStatus(latestRun.status, latestRun.error)
     : null
   const failedQueuedTurn = localQueuedTurns[0]?.phase === 'failed' ? localQueuedTurns[0] : null
@@ -3910,7 +3914,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   />, [cancellingExecJobId, execJobDetail, execJobDetailLoading, execJobError, shownJobNotice, interactiveSessions, selectedConversationId,
     selectedExecJobId, stableCancelExecJob, stableSettleExecJob, visibleExecJobs])
   // Subagents (docs/execution.md "Subagents"): Main's entry is this conversation's latest run.
-  const mainSubagentStatus = mainStatus(latestRun, activeRun, listedSubagents?.items ?? [])
+  const mainSubagentStatus = mainStatus(latestRun, activeRun, listedSubagents?.items ?? [], mainStopped)
   const mainSubagentRate = latestRun?.providerMetrics?.derivedOutputTokensPerSecond ?? null
   const subagentMain = useMemo(() => ({ status: mainSubagentStatus, rate: mainSubagentRate }), [mainSubagentRate, mainSubagentStatus])
   const teamListShown = Boolean(listedSubagents || shownSubagent || teamViewOpen)
@@ -3995,6 +3999,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setCancellingRunId(null)
     }
   }
+
+  const { stopAll, stoppingAll } = useStopAll(selectedConversationId, (conversationId, reason) => {
+    if (selectedConversationIdRef.current === conversationId)
+      setChannelError('mutation', reason instanceof Error ? reason.message : 'The agents could not be stopped.', { conversationId })
+  })
+  const stopNamesMain = shownSubagent !== null || workingSubagents > 0
 
   useTypeToMessage(active)
   const stopShownSubagent = useRef<(() => void) | null>(null)
@@ -4184,8 +4194,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             {activeRun && <button className="run-button" disabled={cancellingRunId !== null} onClick={cancelRun} type="button"
               aria-describedby={listedQueuedTurns.length > 0 && !shownSubagent ? 'queue-explanation' : undefined}
               aria-keyshortcuts={shownSubagent ? undefined : 'Escape'}
-              title={`Stop ${shownSubagent ? 'the main run' : 'this response (Esc or /stop)'}. The next queued message follows.`}>
-              {cancellingRunId === activeRun.id ? 'Stopping…' : shownSubagent ? 'Stop main' : <>Stop<kbd aria-hidden="true" className="stop-key">Esc</kbd></>}
+              title={`Stop ${stopNamesMain ? 'only the main agent' : 'this response'}${shownSubagent ? '' : ' (Esc or /stop)'}.${workingSubagents > 0 ? ' Its subagents go on working.' : ''} The next queued message follows.`}>
+              {cancellingRunId === activeRun.id ? 'Stopping…' : <>{stopNamesMain ? 'Stop main' : 'Stop'}{!shownSubagent && <kbd aria-hidden="true" className="stop-key">Esc</kbd>}</>}
             </button>}
           </>) : undefined}
         />
@@ -4415,7 +4425,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           uploadingAttachments={uploadingAttachments}
         />}
         {selectedConversation && (listedSubagents || shownSubagent || teamViewOpen) && <SubagentList main={subagentMain}
-          open={showSubagents} setOpen={setShowSubagents} select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
+          open={showSubagents} setOpen={setShowSubagents} select={selectSubagent} stopAll={stopAll} stoppingAll={stoppingAll} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
           setTeamOpen={setTeamOpen} teamConversationId={selectedConversation.id} teamOpen={teamViewOpen} teamRefreshKey={teamMessagesRefreshKey} teamTokens={listedSubagents?.teamTokens ?? null} truncated={listedSubagents?.truncated ?? false} />}
         {pendingUploadView && <section className="attachment-controls" aria-label="Pending file uploads" tabIndex={0}
           style={{ minWidth: 0, maxHeight: '45dvh', overflow: 'auto', flexShrink: 0 }}>
