@@ -114,7 +114,7 @@ import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { createLinkedReadCancellation } from './readCancellation.ts'
 import type { AttentionView } from './ConversationRail.tsx'
-import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
+import { isProviderProgress, workingActivity, type ProviderProgress } from './providerTelemetry.ts'
 import {
   RuntimeInspector,
   RuntimeInspectorBody,
@@ -727,11 +727,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const visibleProviderProgress = providerProgress?.runId === activeRun?.id
     ? providerProgress
     : null
-  const activeToolExecution = activeRun && toolExecutions.some((tool) =>
-    tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
-  const providerActivity = providerActivityText({ activeRun, providerProgress: visibleProviderProgress,
-    otherActivityVisible: visiblePartialReasoning !== null || visiblePartialAssistant !== null || visibleToolCallStarts.length > 0
-      || Boolean(activeToolExecution) || Boolean(pendingCompaction) || pausedRun !== null })
+  const toolsRunning = !activeRun ? 0 : toolExecutions.filter((tool) =>
+    tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running')).length
   // What this tab still holds itself (composerQueue.ts): sent from here, and kept across a reload.
   const localQueuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
@@ -3911,6 +3908,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     selectedExecJobId, stableCancelExecJob, stableSettleExecJob, visibleExecJobs])
   // Subagents (docs/execution.md "Subagents"): Main's entry is this conversation's latest run.
   const mainSubagentStatus = mainStatus(latestRun, activeRun, listedSubagents?.items ?? [])
+  const working = workingActivity({ activeRun, providerProgress: visibleProviderProgress, thinking: visiblePartialReasoning !== null,
+    callsWritten: visibleToolCallStarts.length, toolsRunning,
+    waitsForSubagents: mainSubagentStatus === 'waiting',
+    shownElsewhere: Boolean(pendingCompaction) || pausedRun !== null
+      || (visiblePartialAssistant !== null && visibleToolCallStarts.length === 0 && toolsRunning === 0) })
   const mainSubagentRate = latestRun?.providerMetrics?.derivedOutputTokensPerSecond ?? null
   const subagentMain = useMemo(() => ({ status: mainSubagentStatus, rate: mainSubagentRate }), [mainSubagentRate, mainSubagentStatus])
   const teamListShown = Boolean(listedSubagents || shownSubagent || teamViewOpen)
@@ -4308,7 +4310,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               partialReasoning={visiblePartialReasoning}
               pausedRun={pausedRun}
               pendingCompaction={pendingCompaction}
-              providerActivity={providerActivity}
+              providerActivity={working?.text ?? null}
+              workingScene={working?.scene ?? null}
               sending={shownSentTurn}
               serverClockOffset={serverClockOffset}
               stepwise={stepwiseRun}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { isConversationState } from './appState.ts'
-import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
+import { workingActivity, type ProviderProgress } from './providerTelemetry.ts'
 import {
   MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isLiveSubagent, isSubagentList, teamBudgetLabel, isSubagentTool, mainStatus,
   subagentBranchLabel, subagentConversationTitle, subagentCounts, subagentEndReason, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
@@ -248,14 +248,20 @@ test('the live tail activity text is shown only when nothing more specific is', 
   const progress: ProviderProgress = { conversationId: parent, runId: 'run-1', sequence: 1, reset: false, phase: 'input_processing',
     totalInputTokens: 100, cachedInputTokens: 0, processedInputTokens: 50, elapsedMilliseconds: 0 }
   const running = { id: 'run-1', status: 'running' as const }
-  assert.equal(providerActivityText({ activeRun: null, otherActivityVisible: false, providerProgress: null }), null)
-  assert.equal(providerActivityText({ activeRun: { ...running, status: 'queued' }, otherActivityVisible: false,
-    providerProgress: null }), 'Waiting to start…')
-  assert.equal(providerActivityText({ activeRun: running, otherActivityVisible: true, providerProgress: null }), null)
-  assert.match(providerActivityText({ activeRun: running, otherActivityVisible: false, providerProgress: progress })!,
-    /^Processing input · 50 \/ 100 tokens/)
-  assert.equal(providerActivityText({ activeRun: running, otherActivityVisible: false,
-    providerProgress: { ...progress, runId: 'run-0' } }), 'Waiting for provider output…')
+  const activity = (more: Partial<Parameters<typeof workingActivity>[0]>) => workingActivity({ activeRun: running, shownElsewhere: false,
+    thinking: false, callsWritten: 0, toolsRunning: 0, waitsForSubagents: false, providerProgress: null, ...more })
+  assert.equal(activity({ activeRun: null }), null)
+  assert.equal(activity({ activeRun: { ...running, status: 'queued' } })!.text, 'Waiting to start…')
+  assert.equal(activity({ shownElsewhere: true }), null)
+  const reading = activity({ providerProgress: progress })!
+  assert.match(reading.text, /^Processing input · 50 \/ 100 tokens/)
+  assert.equal(reading.scene, 'reading')
+  assert.equal(activity({ providerProgress: { ...progress, runId: 'run-0' } })!.text, 'Waiting for provider output…')
+  // What is known to go on now names the scene: a call being written, tools at work, thinking, subagents that report later.
+  assert.deepEqual(activity({ thinking: true, callsWritten: 2, toolsRunning: 1 }), { scene: 'writing', text: 'Writing 2 tool calls…' })
+  assert.deepEqual(activity({ thinking: true, toolsRunning: 1 }), { scene: 'tool', text: 'Running a tool…' })
+  assert.deepEqual(activity({ thinking: true }), { scene: 'thinking', text: 'Thinking…' })
+  assert.equal(activity({ activeRun: null, waitsForSubagents: true })!.scene, 'team')
 })
 
 test('transcript links: the lookup decodes any number of members, retired ones too; reports name their handles', () => {
