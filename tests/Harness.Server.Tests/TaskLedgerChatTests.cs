@@ -161,15 +161,18 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await chat.SayAsync("Next: " + new string('n', 4_800));
             Assert.Matches("\nm3 \\([0-9-]+ [0-9:]+; on the ledger: hotel, open\\): Later: a hotel in Porto\\.\nm4 \\([0-9-]+ [0-9:]+\\): And do not forget the visa\\.\nm5 ", chat.LastRequest);
             Assert.DoesNotContain("nnnn".PadRight(700, 'n') + "\nm", chat.LastRequest, StringComparison.Ordinal);
-            // The first status after it, whenever that is, asks once, and gives the whole ledger with the message's number.
-            if (!chat.LastRequest.Contains(TaskLedgerTexts.AfterSummary, StringComparison.Ordinal)) await chat.SayAsync("Hello?");
+            // The first status after it, whenever that is, asks for what has no item, and gives the whole ledger with the message's number.
+            if (!chat.LastRequest.Contains(TaskLedgerTexts.AfterSummaryStart, StringComparison.Ordinal)) await chat.SayAsync("Hello?");
+            Assert.Contains(TaskLedgerTexts.AfterSummaryStart + "m1 to m2, m4 to m", chat.LastRequest, StringComparison.Ordinal);
             Assert.Contains("\n- hotel (m3): Book the hotel\n" + TaskLedgerTexts.NumberedItems, chat.LastRequest, StringComparison.Ordinal);
             await chat.SayAsync("And now?");
-            Assert.Equal(2, chat.LastRequest.Split(TaskLedgerTexts.AfterSummary).Length);
+            Assert.Equal(3, chat.LastRequest.Split(TaskLedgerTexts.AfterSummaryStart).Length);
 
             // What was not written down is added with its number, which then leads to the exact words.
             chat.Answers(Ledger("""{"parts":[{"id":"visa","title":"Ask for the visa","message":"m4"}]}"""), Ledger("""{"read":"visa"}"""));
             await chat.SayAsync("Go on.");
+            await chat.SayAsync("And then?");
+            Assert.Equal(4, chat.LastRequest.Split(TaskLedgerTexts.AfterSummaryStart).Length);
             Assert.EndsWith(":\nAnd do not forget the visa.", (await ResultAsync(chat)).GetProperty("words").GetString());
             Assert.Equal([await MessageAsync(chat, "And do not forget the visa.")], (await ViewAsync(chat))!.Parts.Single(part => part.Id == "visa").Messages);
             chat.Answers(Ledger("""{"read":"m3"}"""), Ledger("""{"read":"m999"}"""));

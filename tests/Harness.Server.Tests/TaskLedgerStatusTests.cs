@@ -117,12 +117,38 @@ public sealed class TaskLedgerStatusTests
     }
 
     [Fact]
-    public void ASummaryWithMessagesIsPointedToOnce()
+    public void MessagesOfASummaryWithoutAnItemAreAskedAboutUntilTheLedgerIsCalledAndAtMostThreeTimes()
     {
-        var status = TaskLedgerStatus.Of(false, null, listed: true);
+        var status = TaskLedgerStatus.Of(false, null, unlinked: "m3 to m5, m9");
         var lines = Lines(status)!;
-        Assert.StartsWith("Older messages were summarized. The user's own messages among them stand at the end of that summary, numbered.", lines);
-        Assert.DoesNotContain(TaskLedgerTexts.AfterSummary, Lines(status, After(lines)), StringComparison.Ordinal);
+        Assert.EndsWith(TaskLedgerTexts.AfterSummary("m3 to m5, m9"), lines);
+        bool Asks(params HarnessMessage[] context) => Lines(status, context)?.Contains(TaskLedgerTexts.AfterSummaryStart, StringComparison.Ordinal) == true;
+        HarnessMessage Called(string tool) => HarnessMessage.Assistant(null, [new("call-1", tool, "{}")]);
+        Assert.True(Asks(After(lines)));
+        Assert.True(Asks([.. After(lines), Called("web_search")]));
+        Assert.False(Asks([.. After(lines), Called("ledger")]));
+        // A call in the turns that the summary kept settles nothing.
+        Assert.True(Asks([Called("ledger"), .. After(lines)]));
+        Assert.False(Asks([.. After(lines), .. After(lines), .. After(lines)]));
+    }
+
+    [Fact]
+    public void TheNumbersWithoutAnItemComeFromTheListOfTheSummary()
+    {
+        static string Summary(string lines) => "m1 (said before): x\n\n" + TaskLedgerTexts.SummaryHeader + lines;
+        Assert.Null(TaskLedgerMessages.Unlinked(null));
+        Assert.Null(TaskLedgerMessages.Unlinked("m1 (2027-01-01 10:00): a summary without the list"));
+        Assert.Null(TaskLedgerMessages.Unlinked(Summary("\nm2 (2027-01-01 10:00; on the ledger: hotel, open; its turn was cut short): a hotel")));
+        Assert.Equal("m1 to m4, m6, m8 to m9", TaskLedgerMessages.Unlinked(Summary("""
+
+            m1 to m3: read them with ledger.
+            m4 (2027-01-01 10:00): ok (; on the ledger: no)
+            m5 (2027-01-01 10:00; on the ledger: hotel, open): a hotel
+            m6 (2027-01-01 10:00; its turn was cut short): the visa
+            m7 (2027-01-01 10:00; on the ledger: no-nuts, rule): no nuts
+            m8 (2027-01-01 10:00): a letter…
+            m9 (2027-01-01 10:00): and the tickets
+            """.ReplaceLineEndings("\n"))));
     }
 
     // A status beyond its bound fails the turn, whatever the other lines left.
@@ -137,7 +163,7 @@ public sealed class TaskLedgerStatusTests
         foreach (var lead in new[] { false, true })
         {
             var status = TaskLedgerStatus.Of(lead, full, full.Parts.ToDictionary(part => part.Id, _ => "m1234567"), (goal, "blocked", new string('r', 1_000)),
-                new string('e', ConversationGoals.MaximumCharacters), cutShort: true, listed: true);
+                new string('e', ConversationGoals.MaximumCharacters), cutShort: true, unlinked: "m1 to m40");
             foreach (var room in Enumerable.Range(0, 84).Select(step => step * 100))
                 Assert.InRange(status.Lines(NewWindow, room)?.Lines.Length ?? 0, 0, room);
             var lines = Lines(status)!;

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -185,6 +186,25 @@ internal static class TaskLedgerMessages
         string[] known = [message.Time, .. items.Length == 0 ? [] : new[] { TaskLedgerTexts.SummaryItems(items.Length <= 6 ? items : [.. items[..6], $"{items.Length - 6} more"]) },
             .. message.CutShort ? [TaskLedgerTexts.SummaryCutShort] : Array.Empty<string>()];
         return $"{message.Name} ({string.Join("; ", known)}): ";
+    }
+
+    /// <summary>The numbers of the messages that a summary's list shows without an item, as in "m3 to m5, m9"; null without any.</summary>
+    internal static string? Unlinked(string? summary)
+    {
+        var start = summary?.LastIndexOf(TaskLedgerTexts.SummaryHeader, StringComparison.Ordinal) ?? -1;
+        if (start < 0) return null;
+        var ranges = new List<(int First, int Last)>();
+        foreach (var line in summary![start..].Split('\n').Skip(1))
+        {
+            // "m3 (time; on the ledger: …): text", or "m1 to m12: read them with ledger."
+            var known = Regex.Match(line, @"^m(\d+)(?: to m(\d+):|:| \((?![^()]*; on the ledger: ))", RegexOptions.CultureInvariant);
+            if (!known.Success) continue;
+            var first = int.Parse(known.Groups[1].Value, CultureInfo.InvariantCulture);
+            var last = known.Groups[2].Success ? int.Parse(known.Groups[2].Value, CultureInfo.InvariantCulture) : first;
+            if (ranges.Count > 0 && ranges[^1].Last == first - 1) ranges[^1] = (ranges[^1].First, last);
+            else ranges.Add((first, last));
+        }
+        return ranges.Count == 0 ? null : string.Join(", ", ranges.Select(range => range.First == range.Last ? $"m{range.First}" : $"m{range.First} to m{range.Last}"));
     }
 
     /// <summary>The list within <paramref name="maximum"/> characters; null when not even the line that names them fits.</summary>

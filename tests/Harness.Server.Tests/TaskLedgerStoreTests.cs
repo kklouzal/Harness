@@ -343,7 +343,7 @@ public sealed partial class SubagentStoreTests
             // With the longest main goal before it, a goal that it replaced, and the last lines.
             HarnessMessage[] context = [HarnessMessage.User("Go on.")];
             var own = TaskLedgerStatus.Of(true, ledger, goal: (new string('m', ConversationGoals.MaximumCharacters), "active", null),
-                replaced: new string('r', ConversationGoals.MaximumCharacters), cutShort: true, listed: true);
+                replaced: new string('r', ConversationGoals.MaximumCharacters), cutShort: true, unlinked: "m1 to m40");
             var goal = own.LeadGoal(context)!;
             lines = (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, true, true, f.Token, shown: own.Shown, reserved: own.Reserved(goal)))!.Lines;
             Assert.Contains("\nTask ledger", lines, StringComparison.Ordinal);
