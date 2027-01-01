@@ -120,7 +120,7 @@ internal sealed partial class MemoryStore
              WHERE suppression.owner_user_id = @owner_user_id AND suppression.agent_id = @agent_id
                AND suppression.memory_id IN ({alias}.id,
                    (SELECT indexed.memory_id FROM agent_memories indexed WHERE indexed.source_message_id = {alias}.id),
-                   (SELECT retired.memory_id FROM memory_index_retirements retired WHERE retired.source_message_id = {alias}.id))))
+                   (SELECT waiting.memory_id FROM memory_index_jobs waiting WHERE waiting.source_message_id = {alias}.id))))
         """;
 
     private static string RecallableConversationSql => $"""

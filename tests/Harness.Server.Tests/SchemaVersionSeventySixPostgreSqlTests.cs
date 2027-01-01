@@ -3,10 +3,10 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-75 catalog from schema 76, which only added the places of a person's own list order.
+// Restores the schema-75 catalog from schema 77: what came after (77), and schema 76, which only added the places of a person's own list order.
 public static class ListOrderSchemaRollback
 {
-    internal const string Sql = """
+    internal const string Sql = KeptVectorsSchemaRollback.Sql + """
         DO $restore75$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 76 THEN RETURN; END IF;
             ALTER TABLE conversations DROP COLUMN list_position;
