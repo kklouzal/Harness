@@ -523,7 +523,7 @@ public sealed class MemoryRecallToolPostgreSqlTests
             new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true), MemoryRecallSearch.ListSize, CancellationToken.None);
         string Notes(int limit) => MemoryRecallSearch.ToolResults(saved.Candidates, limit, RecallWords.Parse(PumpQuery), new HashSet<string>(StringComparer.Ordinal))
             .Single(page => page.Snippet.StartsWith("Page: Notes", StringComparison.Ordinal)).Snippet;
-        Assert.NotEqual(Notes(4), Notes(8));
+        Assert.NotEqual(Notes(4), Notes(MemoryRecallSearch.ListSize));
         Assert.Contains(Notes(4), Shown(four));
 
         await scene.ExecuteAsync("UPDATE provider_defaults SET default_reranking_provider_id=@id WHERE owner_user_id IS NULL", ("id", scene.Providers.Reranker));
