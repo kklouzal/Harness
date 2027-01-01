@@ -115,7 +115,7 @@ function fixture() {
       { kind: 'smb', server: 'files.lan', export: null, share: 'projects', subdirectory: '' }],
     /** Conversation -> its snapshot's subagent list (addSubagents); every child, and each tool row's linked children. */
     subagents: {}, allSubagents: {}, subagentLinks: {},
-    /** Conversation -> its lead's task ledger (the snapshot's `taskLedger`). */
+    /** Conversation -> its Task Ledger (the snapshot's `ledger`). */
     taskLedgers: {},
     goals: {},
     /** Conversation -> its team's messages, oldest first (addTeam; GET .../team/messages in pages of TEAM_PAGE). */
@@ -309,8 +309,8 @@ function addTeam(state, conversationId, agentId) {
 
 // A lead's task ledger with a part in every state. Its subagents are addSubagents' and one that retired long ago.
 const retired = 'schema-notes-1'
-const ledgerPart = (id, title, state, extra = {}) => ({ id, title, doneWhen: null, after: [], note: null, state, agents: [], ...extra })
-const taskLedger = (extra = {}) => ({ revision: 7, continuations: 0, maximumContinuations: 3, updatedAt: stamp(26),
+const ledgerPart = (id, title, state, extra = {}) => ({ id, title, doneWhen: null, after: [], note: null, state, agents: [], messages: [], ...extra })
+const taskLedger = (extra = {}) => ({ revision: 7, kind: 'lead', earlier: 0, continuations: 0, maximumContinuations: 3, updatedAt: stamp(26),
   goal: 'Move the config importer to the streaming parser. Done when the old parser is gone, all tests pass and the notes for users are written.',
   parts: [
     ledgerPart('schema', 'Write down the config format', 'done', { doneWhen: 'Every key has a type and a default', agents: [retired] }),
@@ -373,7 +373,7 @@ const snapshot = (state, conversationId, agentId) => {
   return { conversationId, agentId, messages: transcript?.messages ?? [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
     content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
   toolExecutions: transcript?.toolExecutions ?? [], execJobs: state.execJobs?.[conversationId] ?? [],
-  interactiveSessions: [], compactions: [], taskLedger: state.taskLedgers[conversationId] ?? null,
+  interactiveSessions: [], compactions: [], taskLedger: null, ledger: state.taskLedgers[conversationId] ?? null,
   ...(typeof state.subagentNumbers[conversationId] === 'number' ? { subagentNumber: state.subagentNumbers[conversationId] } : {}),
   ...(state.goals[conversationId] ? { goal: state.goals[conversationId] } : {}), maintenanceFailures: [], ...(coding ? { coding } : {}),
   ...(state.subagents[conversationId] ? { subagents: { ...state.subagents[conversationId],
@@ -4677,8 +4677,11 @@ try {
     })
     await context.close()
   })
-  // The task ledger above the transcript: one line until opened, then the lead's parts; its choice is kept.
-  const partsOf = (page) => page.locator('.task-ledger-body > ol > li')
+  // The Task Ledger above the transcript: one line until opened, then the main goal and the parts by section; its choice is kept.
+  const partsOf = (page) => page.locator('.task-ledger-body ol > li')
+  const sectionsOf = (page) => page.locator('.task-ledger-body h3').allTextContents()
+  const inList = (note) => note.evaluate(element => { const own = element.getBoundingClientRect(), list = element.closest('.task-ledger-body').getBoundingClientRect()
+    return own.top >= list.top - 0.5 && own.bottom <= list.bottom + 0.5 })
   const visibleLine = (page) => page.locator('.task-ledger-line').evaluate(line => {
     const box = line.getBoundingClientRect()
     return [...line.children].filter(item => { const own = item.getBoundingClientRect(); return own.top < box.bottom - 1 && own.right <= box.right + 0.5 })
@@ -4695,26 +4698,27 @@ try {
     await check('task ledger: one line above the transcript says how much is done and what matters, most urgent first', async () => {
       await summary.waitFor()
       assert.equal(await isOpen(), false)
-      assert.match(await summary.textContent(), /^Task ledger/)
+      assert.match(await summary.textContent(), /^Task Ledger/)
       assert.deepEqual(await visibleLine(page), ['1 of 7 done', '1 needs you', '1 working', '1 not merged', '1 to check', '1 ready'])
       assert.ok((await ledger.boundingBox()).height < 45)
+      assert.equal(await ledger.locator('.task-ledger-start').evaluate(element => element.firstElementChild.getBoundingClientRect().top >= element.getBoundingClientRect().bottom - 1), true,
+        'without room for its first words the goal does not start at all')
       assert.ok(await page.evaluate(() => document.querySelector('.task-ledger').getBoundingClientRect().bottom <= document.querySelector('.messages').getBoundingClientRect().top))
       await shot('task-ledger-desktop-closed')
     })
-    await check('task ledger: opened with the keyboard it shows the goal and each part in order, its state in words', async () => {
+    await check('task ledger: opened with the keyboard it shows the goal and each part with its number and its state in words, by section', async () => {
       await summary.focus()
       await page.keyboard.press('Enter')
-      const body = page.getByRole('region', { name: 'Task ledger' })
+      const body = page.getByRole('region', { name: 'Task Ledger' })
       await body.getByText(/^Move the config importer to the streaming parser/).waitFor()
-      assert.deepEqual(await partsOf(page).evaluateAll(items => items.map(item => [item.querySelector('.task-ledger-title').textContent.slice(0, 20),
-        item.querySelector('.task-ledger-state').textContent])), [['Write down the confi', 'Done'], ['Test the lexer', 'Needs checking'],
-        ['Audit the parser for', 'Working'], ['Switch the importer', 'Waiting for parts 2 and 3'], ['Keep the parse cache', 'Dropped'],
-        ['Show the line of a b', 'Not merged'], ['Decide how large a c', 'Needs you'], ['Write the notes for ', 'Ready']])
-      assert.equal(await partsOf(page).nth(7).getByText('Done when: They say what changed and what to do').count(), 1)
+      assert.deepEqual(await sectionsOf(page), ['Goal', 'To do 5', 'Needs you 1', 'Done 1', 'Dropped 1'])
+      assert.deepEqual(await partsOf(page).evaluateAll(items => items.map(item => [item.value, item.querySelector('.task-ledger-title').textContent.slice(0, 20),
+        item.querySelector('.task-ledger-state')?.textContent ?? null])), [[2, 'Test the lexer', 'Needs checking'], [3, 'Audit the parser for', 'Working'],
+        [4, 'Switch the importer', 'Waiting for parts 2 and 3'], [6, 'Show the line of a b', 'Not merged'], [8, 'Write the notes for ', 'Ready'],
+        [7, 'Decide how large a c', null], [1, 'Write down the confi', null], [5, 'Keep the parse cache', null]])
+      assert.equal(await partsOf(page).nth(4).getByText('Done when: They say what changed and what to do').count(), 1)
       assert.equal(await body.getByText(/Harness sent the agent/).count(), 0)
-      const note = body.getByText(/Which limit do you want/)
-      const seen = await note.evaluate(element => { const own = element.getBoundingClientRect(), list = element.closest('.task-ledger-body').getBoundingClientRect(); return own.top >= list.top && own.bottom <= list.bottom })
-      assert.equal(seen, true, 'opening shows what the user must decide')
+      assert.equal(await inList(body.getByText(/Which limit do you want/)), true, 'opening shows what the user must decide')
       await page.keyboard.press('Tab')
       assert.equal(await page.evaluate(() => document.activeElement.className), 'task-ledger-body', 'the list scrolls with the keyboard')
       await shot('task-ledger-desktop-open')
@@ -4730,13 +4734,13 @@ try {
       await ledger.getByText('Harness sent the agent back to work 2 times in a row, of at most 3.', { exact: true }).waitFor()
       const notice = page.locator('article[data-origin="harness"]', { hasText: 'Your turn ended' })
       await notice.waitFor()
-      assert.match(await notice.locator('.message-header').textContent(), /Harness\s*·\s*Task ledger/)
+      assert.match(await notice.locator('.message-header').textContent(), /Harness\s*·\s*Task Ledger/)
       assert.equal(await notice.getByRole('button', { name: /Edit/ }).count(), 0)
       await page.locator('.task-ledger-body').evaluate(element => { element.scrollTop = 0 })
       await shot('task-ledger-desktop-follow-up')
     })
     await check('task ledger: a handle opens its subagent, whose view has no ledger, and a retired one is found too', async () => {
-      await partsOf(page).nth(2).getByRole('button', { name: handles.running, exact: true }).click()
+      await partsOf(page).filter({ hasText: 'Audit the parser' }).getByRole('button', { name: handles.running, exact: true }).click()
       await page.getByRole('region', { name: 'Subagent view' }).waitFor()
       assert.match(await page.getByRole('region', { name: 'Subagent view' }).textContent(), /Parser audit/)
       assert.equal(await ledger.count(), 0)
@@ -4744,7 +4748,7 @@ try {
       await ledger.waitFor()
       assert.equal(await isOpen(), true, 'it is as it was left')
       assert.equal(await ledger.getByRole('button', { name: 'Team messages' }).count(), 0)
-      await partsOf(page).nth(0).getByRole('button', { name: retired, exact: true }).click()
+      await partsOf(page).filter({ hasText: 'Write down the config' }).getByRole('button', { name: retired, exact: true }).click()
       await page.waitForFunction(() => /Config format/.test(document.querySelector('[aria-label="Subagent view"]')?.textContent ?? ''))
       assert.equal(state.requests.some(item => item.path === `/api/conversations/${c1}/subagents` && item.search === `?subagent=${retired}`), true)
       await page.getByRole('button', { name: 'Back to Main' }).click()
@@ -4766,75 +4770,239 @@ try {
     await check('task ledger: no unexpected requests or page errors', () => assert.deepEqual(state.errors.filter(error => !error.includes(uuid(628))), []))
     await context.close()
   })
-  // The goal above the transcript: its buttons send what /goal does.
+  // The main goal is the top of the Task Ledger: its buttons send what /goal does.
   const goalOf = (extra = {}) => ({ text: 'All tests pass and the README explains the new option.\nKeep the old flag working.', status: 'active', reason: null,
     followUps: 3, maximumFollowUps: 50, waiting: false, setAt: stamp(26), ...extra })
   for (const [size, viewport] of [['desktop', { width: 1440, height: 900 }], ['narrow', { width: 320, height: 640 }]]) sections.add(async () => {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport, navigation: coding, setup: s => { s.goals[c1] = goalOf() } })
     await emitState(c1, agentA)
-    const bar = page.getByRole('region', { name: 'Goal', exact: true }), sent = () => state.bodies.filter(item => item.path === `/api/conversations/${c1}/commands`)
+    const ledger = page.locator('.task-ledger'), toggle = ledger.locator('.task-ledger-toggle')
+    const main = page.getByRole('region', { name: 'Main goal', exact: true }), sent = () => state.bodies.filter(item => item.path === `/api/conversations/${c1}/commands`)
       .map(item => [item.body.name, item.body.arguments])
     const press = async name => {
       const before = sent().length
-      await bar.getByRole('button', { name, exact: true }).click()
-      await page.waitForFunction(() => !document.querySelector('.goal-bar-actions button:last-child')?.disabled)
+      await main.getByRole('button', { name, exact: true }).click()
+      await page.waitForFunction(() => !document.querySelector('.ledger-goal-actions button:last-child')?.disabled)
       assert.equal(sent().length, before + 1)
       return sent().at(-1)
     }
-    // On a phone an active goal is one line; its count and buttons come when it is opened.
-    const openBar = async () => { if (size === 'narrow') await bar.getByRole('button', { name: /^Goal/ }).click() }
-    await check(`goal, ${size}: the bar shows it, and pausing, resuming and stopping are /goal`, async () => {
-      await bar.waitFor()
-      assert.match(await bar.textContent(), /Goal\s*Active.*sent on 3 of 50 times/s)
-      assert.equal(await bar.getByRole('button', { name: 'Pause', exact: true }).count(), size === 'narrow' ? 0 : 1)
-      await openBar()
+    await check(`main goal, ${size}: a goal alone is one line that says where it stands; opened, pausing, resuming and stopping are /goal`, async () => {
+      await toggle.waitFor()
+      assert.match(await toggle.textContent(), /^Task Ledger, Goal active: All tests pass and the README/)
+      assert.ok((await ledger.boundingBox()).height < 45)
+      await shot(`goal-${size}-closed`)
+      await toggle.click()
+      await main.getByText('sent on 3 of 50 times').waitFor()
+      assert.equal(await main.locator('p').first().innerText(), goalOf().text, 'the whole text with its lines')
+      assert.deepEqual(await sectionsOf(page), ['Main goal'])
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
-      assert.deepEqual(await bar.evaluate(element => [...element.querySelectorAll('small, button')].filter(child =>
+      assert.deepEqual(await main.evaluate(element => [...element.querySelectorAll('small, button')].filter(child =>
         child.getBoundingClientRect().left < element.getBoundingClientRect().left || child.getBoundingClientRect().right > element.getBoundingClientRect().right)
-        .map(child => child.textContent)), [], 'nothing leaves the bar')
+        .map(child => child.textContent)), [], 'nothing leaves the panel')
       await shot(`goal-${size}`)
       assert.deepEqual(await press('Pause'), ['goal', 'pause'])
       state.goals[c1] = goalOf({ status: 'blocked', reason: 'Which of the two flags should stay?' })
       await emitState(c1, agentA)
-      await bar.getByText('Which of the two flags should stay?').waitFor()
-      assert.match(await bar.textContent(), /Needs you/)
+      await main.getByText('Which of the two flags should stay?').waitFor()
+      assert.match(await toggle.textContent(), /Goal needs you/)
       assert.deepEqual(await press('Resume'), ['goal', 'resume'])
+      await toggle.click()
+      assert.match(await toggle.textContent(), /Goal needs you: Which of the two flags should stay\?/, 'closed, it says what the agent needs')
+      assert.ok((await ledger.boundingBox()).height < 45)
+      await shot(`goal-${size}-blocked-closed`)
       state.goals[c1] = goalOf({ status: 'met', reason: 'The 41 tests pass.' })
       await emitState(c1, agentA)
-      await bar.getByText('The 41 tests pass.').waitFor()
-      assert.equal(await bar.getByRole('button', { name: 'Resume' }).count(), 0)
+      await toggle.click()
+      await main.getByText('The 41 tests pass.').waitFor()
+      assert.equal(await main.getByRole('button', { name: 'Resume' }).count(), 0)
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       assert.deepEqual(await press('Dismiss'), ['goal', 'stop'])
     })
-    await check(`goal, ${size}: it is edited in place, and Escape leaves the edit and the message draft alone`, async () => {
+    await check(`main goal, ${size}: it is edited in place, keeps the text while the panel is closed, and Escape leaves the edit and the message draft alone`, async () => {
       state.goals[c1] = goalOf()
       await emitState(c1, agentA)
       await page.locator('#message').fill('a draft')
-      const edit = bar.getByRole('button', { name: 'Edit', exact: true }), box = bar.getByRole('textbox', { name: 'Goal', exact: true })
+      const edit = main.getByRole('button', { name: 'Edit', exact: true }), box = main.getByRole('textbox', { name: 'Main goal', exact: true })
       await edit.click()
       assert.equal(await box.inputValue(), goalOf().text)
       await page.keyboard.press('Escape')
       await box.waitFor({ state: 'detached' })
+      assert.equal(await edit.evaluate(element => element === document.activeElement), true)
       await edit.click()
       await box.fill('stop')
-      assert.equal(await bar.getByRole('button', { name: 'Set goal', exact: true }).isDisabled(), true, 'a word of /goal is no goal')
+      assert.equal(await main.getByRole('button', { name: 'Set goal', exact: true }).isDisabled(), true, 'a word of /goal is no goal')
       await box.fill('  All tests pass.  ')
+      await toggle.click()
+      await box.waitFor({ state: 'detached' })
+      await toggle.click()
+      assert.equal(await box.inputValue(), '  All tests pass.  ')
       await shot(`goal-${size}-edit`)
       state.commandRefusal = 'The goal could not be set.'
-      await bar.getByRole('button', { name: 'Set goal', exact: true }).click()
+      await main.getByRole('button', { name: 'Set goal', exact: true }).click()
       await page.getByText('The goal could not be set.').waitFor()
       assert.equal(await box.inputValue(), '  All tests pass.  ', 'a refused goal stays in the form')
       state.commandRefusal = null
-      await bar.getByRole('button', { name: 'Set goal', exact: true }).click()
+      await main.getByRole('button', { name: 'Set goal', exact: true }).click()
       await box.waitFor({ state: 'detached' })
-      await page.waitForFunction(() => !document.querySelector('.goal-bar-actions button:last-child')?.disabled)
+      await page.waitForFunction(() => !document.querySelector('.ledger-goal-actions button:last-child')?.disabled)
       assert.deepEqual(sent().at(-1), ['goal', 'All tests pass.'])
       assert.equal(await page.locator('#message').inputValue(), 'a draft')
       delete state.goals[c1]
       await emitState(c1, agentA)
-      await bar.waitFor({ state: 'detached' })
+      await ledger.waitFor({ state: 'detached' })
       assert.deepEqual(state.errors, [])
     })
+    await context.close()
+  })
+  // The ledger of an ordinary chat: what the user asked for and has not got yet, and the rules they set.
+  const chatLedger = (parts, extra = {}) => ({ revision: 3, kind: 'chat', goal: null, updatedAt: stamp(26), continuations: 0, maximumContinuations: 3, earlier: 0, parts, ...extra })
+  const requests = ['Book the hotel in Porto, two nights from Friday', 'Compare three train passes for the coast', 'Write the packing list once the weather is known']
+  const asked = Array.from({ length: 12 }, (_, index) => ({ id: uuid(700 + index), conversationId: plain, runId: null, runSequence: null, role: index % 2 ? 'assistant' : 'user', createdAt: stamp(index),
+    content: index === 0 ? 'Book the hotel in Porto, two nights from Friday, near the river and with breakfast.' : `Message ${index + 1} of the chat. ${'More about the trip. '.repeat(30)}` }))
+  const tripLedger = (extra = {}) => chatLedger([
+    ledgerPart('no-nuts', 'No nuts in any recipe', 'rule', { messages: [asked[2].id] }),
+    ...requests.map((title, index) => ledgerPart(`trip-${index}`, title, 'open', { messages: index === 0 ? [asked[0].id] : index === 1 ? [asked[2].id, asked[4].id] : [] })),
+    ledgerPart('refund', 'Ask for the refund once the order number is there', 'blocked', { messages: [asked[6].id] }),
+    ledgerPart('euros', 'Give every price in euros', 'rule'), ledgerPart('visa', 'Check whether a visa is needed', 'done'),
+    ledgerPart('museum', 'Buy museum tickets', 'dropped')], extra)
+  // 60 open requests; titles of up to 300 characters, one a single word that never breaks by itself.
+  const longChat = () => chatLedger([
+    ...Array.from({ length: 60 }, (_, index) => ledgerPart(`request-${index + 1}`, index === 5 ? 'x'.repeat(300)
+      : index % 9 === 4 ? `Request ${index + 1}: ${'compare the offers, note what each one leaves out, and '.repeat(6)}`.slice(0, 299).trim() : `Request ${index + 1}: plan day ${index + 1} of the tour`, 'open', { messages: [asked[2].id] })),
+    ...Array.from({ length: 5 }, (_, index) => ledgerPart(`rule-${index + 1}`, `Rule ${index + 1}: no more than ${index + 2} changes of train a day`, 'rule')),
+    ...Array.from({ length: 12 }, (_, index) => ledgerPart(`closed-${index + 1}`, `Finished ${index + 1}`, 'done'))], { earlier: 7 })
+  const trip = { view: 'chat', agentId: agentA, conversationId: plain, settingsSection: 'connections', settingsRegistry: 'providers' }
+  const withTrip = s => { s.transcripts[plain] = { messages: asked, runs: [], toolExecutions: [] } }
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: trip, setup: withTrip })
+    const ledger = page.locator('.task-ledger'), toggle = ledger.locator('.task-ledger-toggle'), section = name => page.getByRole('region', { name: new RegExp(`^${name} \\d+$`) })
+    const titles = name => section(name).locator('.task-ledger-title').allTextContents()
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    await check('chat ledger: nothing on it, no panel, and its code is not loaded', async () => {
+      await page.locator('.messages').getByText('Message 12 of the chat.').waitFor()
+      assert.equal(await ledger.count(), 0)
+      state.taskLedgers[plain] = chatLedger([])
+      await emitState(plain, agentA)
+      assert.equal(await ledger.count(), 0)
+      assert.equal(await page.evaluate(() => performance.getEntriesByType('resource').some(entry => entry.name.includes('TaskLedgerBody'))), false)
+      await shot('chat-ledger-none')
+    })
+    await check('chat ledger: closed it counts what is to do, what waits and the rules; opened it lists them by section', async () => {
+      state.taskLedgers[plain] = tripLedger()
+      await emitState(plain, agentA)
+      await toggle.waitFor()
+      assert.deepEqual(await visibleLine(page), ['3 to do', '1 waiting', '2 rules'])
+      assert.ok((await ledger.boundingBox()).height < 45)
+      await shot('chat-ledger-closed')
+      await toggle.focus()
+      await page.keyboard.press('Enter')
+      await section('To do').waitFor()
+      assert.deepEqual(await sectionsOf(page), ['To do 3', 'Waiting 1', 'Rules 2', 'Done 1', 'Dropped 1'])
+      assert.deepEqual(await titles('To do'), requests)
+      assert.deepEqual(await titles('Rules'), ['No nuts in any recipe', 'Give every price in euros'])
+      await ledger.getByText(/^Last changed by the agent: /).waitFor()
+      assert.equal(await toggle.evaluate(element => document.getElementById(element.getAttribute('aria-controls'))?.getAttribute('role')), 'region')
+      await shot('chat-ledger-open')
+    })
+    await check('chat ledger: Show message goes to the message an entry comes from, and the panel stays', async () => {
+      assert.equal(await section('To do').getByRole('button', { name: /^Show message.*packing list/ }).count(), 0, 'an entry without a message offers none')
+      await section('To do').getByRole('button', { name: `Show message: ${requests[0]}`, exact: true }).click()
+      const row = page.locator('[data-found]', { hasText: 'near the river and with breakfast' })
+      await row.waitFor()
+      assert.equal(await row.evaluate(element => element === document.activeElement), true)
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+      await shot('chat-ledger-show-message')
+      await section('To do').getByRole('button', { name: `Show message 2 of 2: ${requests[1]}`, exact: true }).click()
+      await page.locator('[data-found]', { hasText: 'Message 5 of the chat.' }).waitFor()
+    })
+    await check('chat ledger: Correct starts a message about the entry after what is already written, and sends nothing', async () => {
+      const box = page.locator('#message')
+      await box.fill('Thank you.')
+      await section('Waiting').getByRole('button', { name: /^Correct: Ask for the refund/ }).click()
+      const text = 'Thank you.\n\nAbout the task ledger, "Ask for the refund once the order number is there": '
+      await page.waitForFunction(value => document.querySelector('#message').value === value, text)
+      assert.deepEqual(await box.evaluate(element => [element === document.activeElement, element.selectionStart]), [true, text.length], 'the cursor is at its end')
+      await page.keyboard.type('the number is in my mail.')
+      assert.equal(await box.inputValue(), `${text}the number is in my mail.`)
+      assert.equal(state.bodies.some(item => /turns|queue/.test(item.path)), false)
+      await box.fill('')
+    })
+    await check('chat ledger: with a main goal it is one panel, the goal first', async () => {
+      state.goals[plain] = goalOf({ text: 'Plan the trip to Porto and the coast, with every booking done.', followUps: 0 })
+      await emitState(plain, agentA)
+      await page.getByRole('region', { name: 'Main goal', exact: true }).waitFor()
+      assert.deepEqual(await sectionsOf(page), ['Main goal', 'To do 3', 'Waiting 1', 'Rules 2', 'Done 1', 'Dropped 1'])
+      await shot('chat-ledger-goal-open')
+      await toggle.click()
+      assert.match(await toggle.textContent(), /^Task Ledger, Goal active: Plan the trip to Porto.*, 3 to do, 1 waiting, 2 rules$/)
+      assert.deepEqual(await visibleLine(page), ['3 to do', '1 waiting', '2 rules'])
+      await shot('chat-ledger-goal-closed')
+      assert.equal(await ledger.count(), 1)
+      delete state.goals[plain]
+    })
+    await check('chat ledger: everything closed still says so and shows it; a ledger of rules only names them', async () => {
+      state.taskLedgers[plain] = chatLedger([ledgerPart('visa', 'Check whether a visa is needed', 'done')])
+      await emitState(plain, agentA)
+      await page.waitForFunction(() => document.querySelector('.task-ledger-line')?.textContent === ', nothing to do')
+      state.taskLedgers[plain] = chatLedger([ledgerPart('euros', 'Give every price in euros', 'rule')])
+      await emitState(plain, agentA)
+      await page.waitForFunction(() => document.querySelector('.task-ledger-line')?.textContent === ', 1 rule')
+      await shot('chat-ledger-rules-closed')
+      await toggle.click()
+      assert.deepEqual(await sectionsOf(page), ['Rules 1'])
+      await shot('chat-ledger-rules-open')
+    })
+    await check('chat ledger: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  for (const theme of ['dark', 'light']) for (const [size, viewport] of [['phone', { width: 390, height: 844 }], ['narrow', { width: 320, height: 640 }],
+    ['desktop', { width: 1440, height: 900 }]]) sections.add(async () => {
+    const { context, page, state, emitState, shot, overflow } = await open({ viewport, theme, navigation: trip, setup: s => { withTrip(s); s.taskLedgers[plain] = tripLedger(); s.goals[plain] = goalOf() } })
+    const toggle = page.locator('.task-ledger-toggle'), body = page.getByRole('region', { name: 'Task Ledger' })
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    await check(`chat ledger ${size} ${theme}: 3 and 60 open requests, rules, a goal and long words fit, and all 60 are there`, async () => {
+      await toggle.waitFor()
+      assert.equal((await visibleLine(page)).includes('1 waiting'), true, 'what waits is never cut off')
+      assert.ok((await page.locator('.task-ledger').boundingBox()).height < 45)
+      await shot(`chat-ledger-${size}-${theme}-closed`)
+      await toggle.click()
+      await body.getByText(requests[0]).waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`chat-ledger-${size}-${theme}-open`)
+      await toggle.click()
+      delete state.goals[plain]
+      state.taskLedgers[plain] = longChat()
+      await emitState(plain, agentA)
+      await page.waitForFunction(() => document.querySelector('.task-ledger-line')?.textContent === ', 60 to do, 5 rules')
+      await toggle.click()
+      await body.getByText('Request 1: plan day 1 of the tour').waitFor()
+      assert.equal(await body.locator('li[data-state="open"]').count(), 60)
+      assert.equal(await body.evaluate(element => element.scrollTop), 0)
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      assert.ok(await body.evaluate(element => element.scrollWidth - element.clientWidth) <= 0, 'the list does not scroll sideways')
+      const height = await page.locator('.task-ledger').evaluate(element => element.getBoundingClientRect().height)
+      assert.ok(height >= 190 && height <= viewport.height / 2 + 40, `the open ledger is ${height}px high`)
+      assert.ok((await page.locator('.messages').boundingBox()).height >= 79, 'the messages keep a strip')
+      await shot(`chat-ledger-${size}-${theme}-long`)
+      assert.equal(await body.locator('li[data-state="done"]').count(), 10)
+      await body.getByRole('button', { name: 'Show all 12' }).click()
+      assert.equal(await body.locator('li[data-state="done"]').count(), 12)
+      await body.getByText(/7 more were done or dropped earlier\./).scrollIntoViewIfNeeded()
+      await shot(`chat-ledger-${size}-${theme}-long-end`)
+    })
+    if (size !== 'desktop') await check(`chat ledger ${size} ${theme}: what Show message and Correct lead to is not covered by the panel`, async () => {
+      await body.getByRole('button', { name: 'Correct: Request 1: plan day 1 of the tour' }).click()
+      await body.waitFor({ state: 'detached' })
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'message')
+      await toggle.click()
+      await body.getByRole('button', { name: 'Show message: Request 1: plan day 1 of the tour' }).click()
+      await page.locator('[data-found]', { hasText: 'Message 3 of the chat.' }).waitFor()
+      assert.equal(await body.count(), 0)
+      await shot(`chat-ledger-${size}-${theme}-show-message`)
+    })
+    await check(`chat ledger ${size} ${theme}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
   })
   for (const theme of ['dark', 'light']) for (const [size, viewport] of [['phone', { width: 390, height: 844 }], ['narrow', { width: 320, height: 640 }],
@@ -4870,14 +5038,14 @@ try {
       await summary.click()
       state.taskLedgers[c1] = longLedger()
       await emitState(c1, agentA)
-      await page.waitForFunction(() => document.querySelector('.task-ledger-line')?.textContent.startsWith('14 of 40 done'))
+      await page.waitForFunction(() => /14 of 40 done/.test(document.querySelector('.task-ledger-line')?.textContent))
       await shot(`task-ledger-${size}-${theme}-long-closed`)
       await summary.click()
-      await page.waitForFunction(() => document.querySelectorAll('.task-ledger-body > ol > li').length === 40)
+      await page.getByRole('button', { name: 'Show all 14' }).waitFor()
+      assert.equal(await partsOf(page).count(), 36, 'the last ten of 14 finished parts')
       const note = page.getByText(/needs a paid licence key/)
       await page.waitForFunction(() => document.querySelector('.task-ledger-body').scrollTop > 0)
-      assert.equal(await note.evaluate(element => { const own = element.getBoundingClientRect(), list = element.closest('.task-ledger-body').getBoundingClientRect()
-        return own.top >= list.top - 0.5 && own.bottom <= list.bottom + 0.5 }), true)
+      assert.equal(await inList(note), true)
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       const sideways = await page.locator('.task-ledger-body').evaluate(element => element.scrollWidth - element.clientWidth)
       assert.ok(sideways <= 0, `the list scrolls sideways by ${sideways}px`)
@@ -5026,22 +5194,25 @@ try {
     await check(`no unexpected requests or page errors (header of a ${kind} conversation)`, () => assert.deepEqual(state.errors, []))
     await context.close()
   })
-  // The goal and the task ledger are one row above the messages, also on a phone; an opened one takes a row of its own.
+  // The user's goal and a lead's parts are one line above the messages, also on a phone.
   sections.add(async () => {
     for (const viewport of [{ width: 1366, height: 768 }, { width: 390, height: 844 }]) {
-      const { context, page, emitState } = await open({ viewport, navigation: coding, setup: s => { s.goals[c1] = goalOf(); s.taskLedgers[c1] = taskLedger() } })
+      const { context, page, emitState, shot } = await open({ viewport, navigation: coding, setup: s => { s.goals[c1] = goalOf(); s.taskLedgers[c1] = taskLedger({ goal: null,
+        parts: [...taskLedger().parts, ledgerPart('no-force', 'Never force a push', 'rule')] }) } })
       await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
       await emitState(c1, agentA)
-      await check(`the goal and the task ledger share one row above the messages at ${viewport.width} px`, async () => {
-        const goal = page.locator('.goal-bar'), ledger = page.locator('.task-ledger')
-        await goal.waitFor(); await ledger.waitFor(); await page.locator('.branch-chip').waitFor()
-        const boxes = () => page.evaluate(() => ['.goal-bar', '.task-ledger'].map(selector => document.querySelector(selector).getBoundingClientRect().toJSON()))
-        const [goalBox, ledgerBox] = await boxes()
-        assert.ok(Math.abs(goalBox.y - ledgerBox.y) <= 1 && goalBox.height <= 44 && ledgerBox.height <= 44, JSON.stringify([goalBox, ledgerBox]))
-        await ledger.getByRole('button', { name: /Task ledger/ }).click()
-        await page.locator('.task-ledger.open').waitFor()
-        const [closedGoal, openLedger] = await boxes()
-        assert.ok(openLedger.y >= closedGoal.y + closedGoal.height - 1, JSON.stringify([closedGoal, openLedger]))
+      await check(`the main goal and a lead's parts share one line above the messages at ${viewport.width} px`, async () => {
+        const ledger = page.locator('.task-ledger')
+        await ledger.waitFor(); await page.locator('.branch-chip').waitFor()
+        assert.ok((await ledger.boundingBox()).height <= 44)
+        assert.match(await ledger.textContent(), /Goal active/)
+        assert.equal((await visibleLine(page)).includes('1 needs you'), true)
+        await shot(`lead-goal-${viewport.width}-closed`)
+        await ledger.getByRole('button', { name: /^Task Ledger/ }).click()
+        await partsOf(page).first().waitFor()
+        assert.deepEqual(await sectionsOf(page), ['Main goal', 'To do 5', 'Needs you 1', 'Rules 1', 'Done 1', 'Dropped 1'])
+        await page.locator('.task-ledger-body').evaluate(element => { element.scrollTop = 0 })
+        await shot(`lead-goal-${viewport.width}-open`)
       })
       await context.close()
     }

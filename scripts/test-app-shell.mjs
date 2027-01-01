@@ -120,12 +120,12 @@ const maintenance = {
     lastError: 'context_unavailable', completedAt: stamp(1), lastSucceededAt: null, nextDueAt: stamp(3600) },
   consolidation: null,
 }
-const taskLedger = { revision: 2, goal: 'Ship the release', updatedAt: stamp(2), continuations: 0, maximumContinuations: 3, parts: [
-  { id: 'build', title: 'Build the packages', doneWhen: 'All packages are signed', after: [], note: null, state: 'done', agents: ['builder1'] },
-  { id: 'publish', title: 'Publish them', doneWhen: null, after: ['build'], note: 'Which date?', state: 'blocked', agents: [] }] }
+const ledger = { revision: 2, kind: 'lead', earlier: 0, goal: 'Ship the release', updatedAt: stamp(2), continuations: 0, maximumContinuations: 3, parts: [
+  { id: 'build', title: 'Build the packages', doneWhen: 'All packages are signed', after: [], note: null, state: 'done', agents: ['builder1'], messages: [] },
+  { id: 'publish', title: 'Publish them', doneWhen: null, after: ['build'], note: 'Which date?', state: 'blocked', agents: [], messages: [] }] }
 const snapshot = (conversationId, extra = {}) => ({ conversationId, agentId: agentA, messages: messages[conversationId],
   runs: runs[conversationId], reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [],
-  taskLedger: null, maintenanceFailures: [], ...extra })
+  taskLedger: null, ledger: null, maintenanceFailures: [], ...extra })
 
 // The server's message queue of one conversation (POST/PUT/DELETE /queue and the live state's `queuedTurns`), shared by
 // the pages of a section as one server is shared by tabs and devices: every change is published to all of them.
@@ -850,9 +850,9 @@ try {
     })
 
     await check('streaming deltas re-render only the live tail; one markdown parse per delta', async () => {
-      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { taskLedger }) })
-      await page.getByRole('button', { name: /^Task ledger/ }).click()
-      await page.getByRole('region', { name: 'Task ledger' }).getByText('Which date?').waitFor()
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { ledger }) })
+      await page.getByRole('button', { name: /^Task Ledger/ }).click()
+      await page.getByRole('region', { name: 'Task Ledger' }).getByText('Which date?').waitFor()
       await page.waitForTimeout(800) // let the draft's debounced context estimate settle first
       const before = await counts()
       const deltas = 8
@@ -864,7 +864,7 @@ try {
       const rendered = delta(before, await counts())
       assert.equal(rendered.Markdown, deltas, JSON.stringify(rendered))
       assert.ok((before.TaskLedgerPanel ?? 0) > 0, JSON.stringify(before))
-      for (const name of ['App', 'TranscriptMessage', 'ChatTranscript', 'ConversationRail', 'ChatComposer', 'TaskLedgerPanel'])
+      for (const name of ['App', 'TranscriptMessage', 'ChatTranscript', 'ConversationRail', 'ChatComposer', 'TaskLedgerPanel', 'TaskLedgerBody'])
         assert.equal(rendered[name] ?? 0, 0, `${name} rendered while streaming: ${JSON.stringify(rendered)}`)
       await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha) })
       await page.locator('.task-ledger').waitFor({ state: 'detached' })
@@ -3895,9 +3895,9 @@ try {
       await check('a slow context read and a closed task ledger keep space for typing, and More remains reversible', async () => {
         await page.getByText('Loading conversation contexts…').waitFor()
         await page.waitForFunction(id => window.__sources.some(source => source.url.includes(id)), alpha)
-        await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { taskLedger }) })
-        const ledger = page.locator('.task-ledger')
-        await ledger.waitFor()
+        await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { ledger }) })
+        const panel = page.locator('.task-ledger')
+        await panel.waitFor()
         const message = page.locator('#message')
         await message.fill('Draft to keep')
         await page.setViewportSize({ width: 390, height: 323 })
@@ -3906,10 +3906,10 @@ try {
         assert.equal(await submit.isDisabled(), true)
         assert.equal(await submit.evaluate(button => document.getElementById(button.getAttribute('aria-describedby'))?.textContent), 'Loading conversation contexts…')
         assert.ok((await page.locator('.messages').boundingBox()).height >= 180)
-        assert.ok((await ledger.boundingBox()).height <= 2, 'the closed ledger steps aside while typing')
+        assert.ok((await panel.boundingBox()).height <= 2, 'the closed ledger steps aside while typing')
         const more = page.locator('.composer-more')
         await more.click()
-        assert.ok((await ledger.boundingBox()).height > 20)
+        assert.ok((await panel.boundingBox()).height > 20)
         const runtime = await page.locator('.jobs-inspector').boundingBox()
         for (const button of [more, submit]) {
           const box = await button.boundingBox()
