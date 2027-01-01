@@ -6,7 +6,7 @@ import { latestRequestGuard } from './appState.ts'
 const fixture = () => ({ minimumAgeDays: 120, eligibleBefore: '2026-06-01T00:00:00Z',
   databaseBytes: 1, messageCount: 0, messageBytes: 0, attachedFileCount: 0, attachedFileBytes: 0,
   stagedFileCount: 2, stagedFileBytes: 20, eligibleStagedFileCount: 1, eligibleStagedFileBytes: 10,
-  semanticIndexCount: 0, semanticIndexBytes: 0, eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0,
+  semanticIndexCount: 0, semanticIndexBytes: 0,
   wikiPageCount: 0, wikiBytes: 0, dreamBacklog: 0, channelPayloadCount: 0, channelPayloadBytes: 0,
   eligibleChannelPayloadCount: 0, canonicalHistoryAutomaticDeletion: false })
 

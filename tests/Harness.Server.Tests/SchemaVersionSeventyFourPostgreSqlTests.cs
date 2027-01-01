@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-73 catalog from schema 76: what came after (75 and 76), and schema 74, which only raised the largest provider timeout. A longer one becomes the old largest.
+// Restores the schema-73 catalog from schema 77: what came after (75 to 77), and schema 74, which only raised the largest provider timeout. A longer one becomes the old largest.
 public static class ProviderTimeoutSchemaRollback
 {
     internal const string Sql = ProviderPurposesSchemaRollback.Sql + """

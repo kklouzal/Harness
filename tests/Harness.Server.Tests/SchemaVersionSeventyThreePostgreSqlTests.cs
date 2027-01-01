@@ -3,7 +3,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-72 catalog from schema 76: what came after (74 to 76), and schema 73: a person's Stop had no columns of its own, and what stood under a run ended with it.
+// Restores the schema-72 catalog from schema 77: what came after (74 to 77), and schema 73: a person's Stop had no columns of its own, and what stood under a run ended with it.
 public static class ConversationStopSchemaRollback
 {
     internal const string Sql = ProviderTimeoutSchemaRollback.Sql + $"""

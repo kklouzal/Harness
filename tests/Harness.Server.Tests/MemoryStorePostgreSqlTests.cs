@@ -308,17 +308,13 @@ public sealed partial class MemoryStorePostgreSqlTests
             "SELECT memory_id FROM agent_memories WHERE source_message_id = @id",
             command => command.Parameters.AddWithValue("id", sourceId));
 
-        internal Task RetireMemoryAsync(Guid sourceId, Guid memoryId) => ExecuteAsync("""
-            INSERT INTO memory_index_retirements (
-                source_message_id, owner_user_id, agent_id, memory_id, reason)
-            VALUES (@source, @owner, @agent, @memory, 'dreamed_and_consolidated');
-            DELETE FROM memory_index_jobs WHERE source_message_id=@source;
+        // As a repair of a malformed vector leaves it, and the migration to schema 77: no vector, and a job that keeps the id.
+        internal Task LoseVectorAsync(Guid sourceId, Guid memoryId) => ExecuteAsync("""
+            INSERT INTO memory_index_jobs (source_message_id, memory_id) VALUES (@source, @memory);
             DELETE FROM agent_memories WHERE source_message_id=@source;
             """, command =>
         {
             command.Parameters.AddWithValue("source", sourceId);
-            command.Parameters.AddWithValue("owner", OwnerA);
-            command.Parameters.AddWithValue("agent", AgentA);
             command.Parameters.AddWithValue("memory", memoryId);
         });
 
@@ -818,7 +814,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task RetiredVectorKeepsItsNeutralIdAndRebuildsAttachmentProjectionForGet()
+        public async Task AMessageWithoutItsVectorKeepsItsNeutralIdAndRebuildsAttachmentProjectionForGet()
         {
             var fixture = await Fixture.CreateAsync();
             try
@@ -832,7 +828,7 @@ public sealed partial class MemoryStorePostgreSqlTests
                 Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
                 var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
 
-                await fixture.RetireMemoryAsync(sourceId, memoryId);
+                await fixture.LoseVectorAsync(sourceId, memoryId);
 
                 var recalled = await store.GetAsync(
                     fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);
