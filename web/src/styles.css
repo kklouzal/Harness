@@ -2306,6 +2306,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
    from above; every other place of such text sets its --arriving-ink beside its color. */
 [data-arriving] { --arriving-ink: var(--color-text-item); }
 [data-arriving].plain-message-body { --arriving-ink: var(--color-muted-strong); }
+.tool-bubble pre [data-arriving] { --arriving-ink: var(--color-tool-output); }
 [data-arriving] :is(strong, h1, h2, h3, h4, h5, h6) { --arriving-ink: var(--color-text); }
 [data-arriving] blockquote { --arriving-ink: var(--color-text-soft); }
 [data-arriving] a { --arriving-ink: var(--color-accent-soft); }

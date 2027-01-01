@@ -1,5 +1,6 @@
 import { memo, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { LiveToolCallStart } from './appState.ts'
+import { ArrivingPlainText } from './arrivingText.ts'
 import { LiveToolCallContext, useRecordedCallText, useWrittenCall } from './liveToolCalls.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 import type { WrittenText } from './writtenArguments.ts'
@@ -89,7 +90,8 @@ function WrittenArguments({ written }: { written: WrittenText | null }) {
       atEnd.current = box.scrollHeight - box.scrollTop - box.clientHeight < 24
     }}>
     {written.chunks.map((chunk, index) => <WrittenChunk key={chunk.id} omitted={index === 0 ? written.omitted : 0} text={chunk.text} />)}
-    <span ref={end}>{written.open}</span>
+    {/* Anew for each closed chunk: what stays open then was there before, and does not fade again. */}
+    <span ref={end}><ArrivingPlainText as="span" key={written.chunks.at(-1)?.id ?? -1} text={written.open} /></span>
   </KeyboardScrollable>
 }
 

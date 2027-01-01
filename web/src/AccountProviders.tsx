@@ -7,15 +7,13 @@ import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { useSessionDraft } from './DiscardChangesDialog.tsx'
 import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength } from './providerAuth.ts'
-import { decodeProviderPlugins, MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { decodeProviderPlugins, DEFAULT_CHAT_TIMEOUT_SECONDS, MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { secondsInWords, timeoutReading } from './providerTimeout.ts'
 import { useProviderSignIn } from './useProviderSignIn.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
-
-const DEFAULT_NATIVE_TIMEOUT_SECONDS = 120
 
 /** An owner's edit of one native configuration; the type never changes. */
 type ConfigurationDraft = { id: string; name: string; model: string; timeout: string; enabled: boolean; displayOrder: number }
@@ -175,7 +173,7 @@ function NativeKindCard({ active, kind, plugin, reload }: {
     if (!chosen || unavailable || !name.trim()) return
     void act(async () => {
       await api<unknown>('/api/providers', jsonRequest({
-        name: name.trim(), type: kind.kind, model: chosen, requestTimeoutSeconds: DEFAULT_NATIVE_TIMEOUT_SECONDS,
+        name: name.trim(), type: kind.kind, model: chosen, requestTimeoutSeconds: DEFAULT_CHAT_TIMEOUT_SECONDS,
         enabled: true, displayOrder: kind.configurations.length, configuration: {},
       }))
       lastAddedModel.current = chosen

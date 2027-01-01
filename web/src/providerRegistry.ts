@@ -7,7 +7,7 @@ import { hasServerText, isOneOf, isRecord, isServerTrimmed } from './jsonValues.
 // Mirrors the server's HarnessProviderLimits.MaxRequestTimeoutSeconds.
 export const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS = 86_400
 /** What a new provider for conversations starts with: a slow local model can be silent for minutes while it reads a long prompt. */
-const DEFAULT_CHAT_TIMEOUT_SECONDS = 900
+export const DEFAULT_CHAT_TIMEOUT_SECONDS = 900
 export type ProviderRecord = {
   id: string
   name: string
