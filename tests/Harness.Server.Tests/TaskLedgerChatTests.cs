@@ -267,7 +267,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             await chat.RunAsync();
             await chat.SayAsync("Later: renew the visa.");
             Assert.Contains(": Later: renew the visa.", await NextSummaryAsync(chat), StringComparison.Ordinal);
-            if (uses) chat.Answers(Ledger("""{"parts":[{"id":"visa","title":"Renew the visa","message":"m3"}]}"""));
+            // The number without the m counts too.
+            if (uses) chat.Answers(Ledger("""{"parts":[{"id":"visa","title":"Renew the visa","message":3}]}"""));
             await chat.SayAsync("What day is it?");
             var before = (await SummariesAsync(chat)).Length;
             chat.Answers([.. Enumerable.Range(0, 30).Select(_ => Answer.Exec("one"))]);
