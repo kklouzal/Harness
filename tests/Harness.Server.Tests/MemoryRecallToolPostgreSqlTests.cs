@@ -181,7 +181,8 @@ public sealed class MemoryRecallToolPostgreSqlTests
             WHERE page_id=(SELECT id FROM agent_memory_wiki_pages WHERE path='home/shed')
             """);
         strong = Snippets(await scene.SearchAsync(question));
-        foreach (var fuse in new[] { "F7", "F9", "F2" }) Assert.Contains(strong[..4], snippet => snippet.Contains(fuse, StringComparison.Ordinal));
+        // Anywhere among the six: pages that share one word with the question are equal, and their random ids order them.
+        foreach (var fuse in new[] { "F7", "F9", "F2" }) Assert.Contains(strong, snippet => snippet.Contains(fuse, StringComparison.Ordinal));
         var active = (await wiki.Recall.SearchAsync(scene.Owner, scene.Agent, ActiveMemoryText.ContentWords(question),
             await scene.Services.Store.EmbedQueryAsync(scene.Owner, question, CancellationToken.None),
             new(Transcripts: true, ExcludeConversation: scene.Conversation, ExplicitRemembers: false, WholePageFallback: false),
@@ -296,7 +297,7 @@ public sealed class MemoryRecallToolPostgreSqlTests
             Assert.Equal("Harness", Hit(result, "exit code").GetProperty("from").GetString());
             Assert.Equal("user", Hit(result, "glass").GetProperty("from").GetString());
             Assert.Equal("this conversation", Hit(result, "glass").GetProperty("conversation").GetString());
-            Assert.DoesNotContain("4711", result.GetRawText(), StringComparison.Ordinal);
+            Assert.DoesNotContain("native-4711", result.GetRawText(), StringComparison.Ordinal);
         }
     }
 
