@@ -57,9 +57,10 @@ public sealed class MemoryIndexBackfillPostgreSqlTests
                 """);
             // The sweep only enqueues; no provider is called.
             var http = new NoHttp();
-            var store = new MemoryStore(configuration, new ProviderRegistryStore(configuration), new ProviderAdapterCatalog([
+            MemoryStore Started() => new(configuration, new ProviderRegistryStore(configuration), new ProviderAdapterCatalog([
                 new LlamaCppProviderAdapter(new OpenAiCompatibleContextService(http), new ProviderStatusProbe(http),
                     new OpenAiChatTransport(http), new OpenAiEmbeddingTransport(http), new LlamaCppRerankTransport(http))]));
+            var store = Started();
             const int bound = MemoryStore.BackfillBatchSize * MemoryStore.MaxBackfillBatchesPerPass;
             async Task<int> SweepAsync()
             {
@@ -107,6 +108,18 @@ public sealed class MemoryIndexBackfillPostgreSqlTests
             {
                 quarantined.Parameters.AddWithValue("ids", visible);
                 Assert.Equal(3, (int)(await quarantined.ExecuteScalarAsync(token))!);
+
+                // A release with another attempt version tries what the one before gave up once more, at its first
+                // start; what this release gave up itself waits for a person, also after a restart.
+                await ExecuteAsync("""
+                    UPDATE memory_index_jobs SET quarantined_at=clock_timestamp(), failure_kind='permanent', failure_code='http_400',
+                        last_error='quarantined for the test',
+                        provider_fingerprint=CASE WHEN source_message_id=@visible[1] THEN sha256('an earlier release') ELSE provider_fingerprint END
+                    WHERE source_message_id=ANY(@visible);
+                    """);
+                store = Started();
+                await SweepAsync();
+                Assert.Equal(1, (int)(await quarantined.ExecuteScalarAsync(token))!);
             }
         }
         finally

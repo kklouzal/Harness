@@ -33,16 +33,19 @@ public sealed class EmbeddingSpaceGuardTests
         var legacy = SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(legacyFields.Select(field =>
             Encoding.UTF8.GetByteCount(field).ToString(CultureInfo.InvariantCulture) + ":" + field))));
 
-        // The space identity omits the request timeout (it cannot change a vector); the
-        // former formula survives as the attempt identity of index jobs and failures, and
-        // the schema upgrade relabels vectors from it (MemoryEmbeddingSpacePostgreSqlTests).
-        Assert.Equal(legacy, EmbeddingIndexProfile.AttemptFingerprint(provider));
+        // The space identity omits the request timeout (it cannot change a vector). The attempt
+        // identity of index jobs and failures is the former formula and the attempt version, so a
+        // release that indexes more tries what an earlier one gave up, and the vectors stay.
+        string[] attemptFields = [.. legacyFields, EmbeddingIndexProfile.AttemptVersion];
+        Assert.Equal(SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(attemptFields.Select(field =>
+            Encoding.UTF8.GetByteCount(field).ToString(CultureInfo.InvariantCulture) + ":" + field)))), EmbeddingIndexProfile.AttemptFingerprint(provider));
         string[] spaceFields = [.. legacyFields.Where((_, index) => index != 6)];
         var space = SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(spaceFields.Select(field =>
             Encoding.UTF8.GetByteCount(field).ToString(CultureInfo.InvariantCulture) + ":" + field))));
         Assert.Equal(space, EmbeddingIndexProfile.Fingerprint(provider));
         Assert.Equal(space, EmbeddingIndexProfile.Fingerprint(provider with { RequestTimeout = TimeSpan.FromSeconds(30) }));
-        Assert.NotEqual(legacy, EmbeddingIndexProfile.AttemptFingerprint(provider with { RequestTimeout = TimeSpan.FromSeconds(30) }));
+        Assert.NotEqual(EmbeddingIndexProfile.AttemptFingerprint(provider),
+            EmbeddingIndexProfile.AttemptFingerprint(provider with { RequestTimeout = TimeSpan.FromSeconds(30) }));
         var first = EmbeddingIndexProfile.Fingerprint(provider with { EmbeddingSpaceGeneration = 1 });
         var second = EmbeddingIndexProfile.Fingerprint(provider with { EmbeddingSpaceGeneration = 2 });
         Assert.NotEqual(legacy, first);

@@ -82,8 +82,10 @@ internal sealed partial class OpenAiEmbeddingTransport
                     result.AddRange(await SendAsync(provider, batch, dimensions, batch.Length, token));
                 return result;
             }
-            catch (EmbeddingProviderFailure failure) when (failure.SplitAsText && count < HarnessProviderLimits.MaxEmbeddingChunks)
+            catch (EmbeddingProviderFailure failure) when (failure.SplitAsText)
             {
+                // The refusal of the whole text says how long it is; that of a part does not.
+                if (count == HarnessProviderLimits.MaxEmbeddingChunks) throw refusal;
                 count = Math.Min(count * 2, HarnessProviderLimits.MaxEmbeddingChunks);
             }
         }

@@ -94,6 +94,7 @@ public sealed class EmbeddingChunkContractTests
     public async Task ATextThatIsTooLongForProviderOneIsSplitUntilEveryPartFits(string type)
     {
         var requests = new List<string[]>();
+        var dimensions = 2;
         var transport = new OpenAiEmbeddingTransport(new Factory(async (request, token) =>
         {
             Assert.Equal("/prefix/v1/embeddings", request.RequestUri!.AbsolutePath); // Never /props or /tokenize.
@@ -105,7 +106,7 @@ public sealed class EmbeddingChunkContractTests
             for (var index = 0; index < texts.Length; index++)
                 if (Tokens(texts[index]) is > 8 and var count)
                     return new(HttpStatusCode.BadRequest) { Content = new StringContent(TooLong($"input{(single ? "" : $"[{index}]")} has {count}", 8), Encoding.UTF8, "application/json") };
-            return Json($"{{\"data\":[{string.Join(',', texts.Select((text, index) => $"{{\"index\":{index},\"embedding\":[{Tokens(text)},1]}}"))}]}}");
+            return Json($"{{\"data\":[{string.Join(',', texts.Select((text, index) => $"{{\"index\":{index},\"embedding\":[{Tokens(text)}{string.Concat(Enumerable.Repeat(",1", dimensions - 1))}]}}"))}]}}");
         }));
         var provider = Provider() with { Type = type };
 
@@ -129,11 +130,22 @@ public sealed class EmbeddingChunkContractTests
         var batch = await transport.EmbedBatchChunksAsync(provider, ["short", even, "also short"], 2, TestContext.Current.CancellationToken);
         Assert.Equal([1, 4, 1], batch.Select(chunks => chunks.Count));
 
+        // Wide vectors need several requests for one split; a refusal in a later one discards the vectors before it.
+        requests.Clear();
+        dimensions = 3_072;
+        var refusedLate = string.Join(' ', Enumerable.Repeat("wordwordwo", 98)) + " " + string.Join(' ', Enumerable.Repeat("after", 13));
+        vectors = await transport.EmbedChunksAsync(provider, refusedLate, dimensions, TestContext.Current.CancellationToken);
+        dimensions = 2;
+        Assert.Equal([1, 14, 1, 14, 14, 2], requests.Select(texts => texts.Length));
+        Assert.Equal(refusedLate, string.Concat(requests.Skip(3).SelectMany(texts => texts)));
+        Assert.Equal(30, vectors.Count);
+
         // Thirty-two parts are the most: a text beyond them fails as too long, and for good.
         requests.Clear();
         var refused = await Assert.ThrowsAsync<EmbeddingProviderFailure>(() => transport.EmbedChunksAsync(provider,
             string.Join(' ', Enumerable.Repeat("word", 600)), 2, TestContext.Current.CancellationToken));
         Assert.Equal([1, 32], requests.Select(texts => texts.Length));
+        Assert.Equal(600, refused.RequestedTokens);
         Assert.Equal(("permanent", "context_exceeded", false), (MemoryIndexFailurePolicy.Classify(refused).Kind,
             MemoryIndexFailurePolicy.Classify(refused).Code, MemoryIndexFailurePolicy.Classify(refused).Retryable));
 
