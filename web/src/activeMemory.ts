@@ -270,6 +270,8 @@ const calibrationReasons: Record<string, string | null> = {
   too_few_samples: 'Too few recent messages or relevant matches to refit the thresholds.',
   unavailable: 'No usable compaction or embedding provider, so nothing could be judged. Set them under Connections → Default providers, then calibrate again.',
   override_pinned: 'A manual override is pinned, so nothing was changed; the changes are what calibration would have made.',
+  search_unavailable: 'The embedding or reranking server did not answer for too many messages; it is retried after a day.',
+  no_verdicts: 'The compaction model gave no usable judgement; it is retried after a day.',
   stopped: 'The server stopped during calibration.',
   error: 'Calibration failed; it is retried after a day.',
 }

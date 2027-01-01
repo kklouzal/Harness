@@ -384,12 +384,13 @@ internal static class ActiveMemoryEndpoints
                 active_memory_calibration_requested_at,
                 EXISTS (SELECT 1 FROM esphome_voice_devices v WHERE v.owner_user_id=@owner AND v.agent_id=@agent AND v.active_memory AND v.enabled),
                 (SELECT max(c.started_at + CASE WHEN c.status='failed' THEN @failed ELSE @interval END) FROM active_memory_calibrations c
-                 WHERE c.owner_user_id=@owner AND c.agent_id=@agent)
+                 WHERE c.owner_user_id=@owner AND c.agent_id=@agent AND c.profile_key=@profile)
             FROM agents WHERE id=@agent AND owner_user_id=@owner
             """, ownerDb.Connection, ownerDb.Transaction))
         {
             settings.Parameters.AddWithValue("agent", agent);
             settings.Parameters.AddWithValue("owner", owner);
+            settings.Parameters.AddWithValue("profile", profile ?? "");
             settings.Parameters.AddWithValue("failed", ActiveMemoryCalibrationWorker.FailedRetry);
             settings.Parameters.AddWithValue("interval", ActiveMemoryCalibrationWorker.Interval);
             await using var reader = await settings.ExecuteReaderAsync(token);

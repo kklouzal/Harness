@@ -135,10 +135,10 @@ internal sealed partial class ActiveMemoryService(
         // Thresholds first: an uncalibrated profile costs no provider call.
         var embeddingProvider = await providerRegistry.GetDefaultEmbeddingAsync(owner, cancellationToken);
         if (embeddingProvider is not { Enabled: true }) return new(ActiveMemoryOutcomes.Unavailable, null, [], """{"stage":"embedding"}""", mode);
-        var reranker = await ResolveRerankerAsync(owner, cancellationToken);
+        var reranker = await Reranking.FindAsync(owner, cancellationToken);
         var withoutReranker = await ReadThresholdsAsync(owner, eligibility.AgentId, ActiveMemoryProfile.Key(embeddingProvider, null), cancellationToken);
         var thresholds = reranker is null ? null
-            : await ReadThresholdsAsync(owner, eligibility.AgentId, ActiveMemoryProfile.Key(embeddingProvider, reranker.Value.Provider), cancellationToken);
+            : await ReadThresholdsAsync(owner, eligibility.AgentId, ActiveMemoryProfile.Key(embeddingProvider, reranker.Provider), cancellationToken);
         if (thresholds is null) reranker = null;
         thresholds ??= withoutReranker;
         if (thresholds is null) return new(ActiveMemoryOutcomes.Uncalibrated, null, [], "{}", mode);
@@ -172,7 +172,7 @@ internal sealed partial class ActiveMemoryService(
     /// the candidate list). Shared by the per-message decision and weekly calibration, so both measure the same thing.
     /// </summary>
     internal async Task<Retrieval> RetrieveAsync(Guid owner, Guid agent, Guid? excludeConversation, string query, bool pastConversations,
-        (ProviderConfig Provider, IProviderRerankingCapability Capability)? reranker, Deadline deadline, CancellationToken cancellationToken)
+        OptionalReranking.Reranker? reranker, Deadline deadline, CancellationToken cancellationToken)
     {
         MemoryStore.QueryEmbedding embedding;
         try
@@ -198,9 +198,12 @@ internal sealed partial class ActiveMemoryService(
                 return Retrieval.Unavailable("search");
             }
         }
-        if (search.Candidates.Count == 0 || reranker is not { } rerank) return new(search.Candidates, search.VectorBackground, false);
-        var scored = await TryRerankAsync(rerank.Provider, rerank.Capability, query, search.Candidates, deadline, cancellationToken);
-        return scored is null ? new(search.Candidates, search.VectorBackground, false) : new(scored, search.VectorBackground, true);
+        if (search.Candidates.Count == 0 || reranker is null) return new(search.Candidates, search.VectorBackground, false);
+        var top = search.Candidates.Take(RerankDepth).ToArray();
+        var scores = await OptionalReranking.ScoreAsync(reranker, "active memory", query, top.Select(RerankText).ToArray(),
+            deadline.Left(RerankBudget), logger, cancellationToken);
+        return scores is null ? new(search.Candidates, search.VectorBackground, false)
+            : new(top.Select((candidate, index) => candidate with { Rerank = scores[index] }).ToArray(), search.VectorBackground, true);
     }
 
     // Gate, repetition guards, note.
@@ -273,33 +276,7 @@ internal sealed partial class ActiveMemoryService(
 
     internal static string Block(string note) => BlockOpen + "\n" + note + "\n" + BlockClose;
 
-    internal async Task<(ProviderConfig Provider, IProviderRerankingCapability Capability)?> ResolveRerankerAsync(Guid owner, CancellationToken cancellationToken)
-    {
-        var provider = await providerRegistry.GetDefaultRerankingAsync(owner, cancellationToken);
-        if (provider is null || !provider.Enabled || outages?.Get(provider.Id) is not null
-            || !providerAdapters.TryResolveCapability<IProviderRerankingCapability>(provider.Type, out var capability)) return null;
-        return (provider, capability!);
-    }
-
-    private async Task<IReadOnlyList<ActiveMemoryCandidate>?> TryRerankAsync(ProviderConfig provider, IProviderRerankingCapability capability,
-        string query, IReadOnlyList<ActiveMemoryCandidate> candidates, Deadline deadline, CancellationToken cancellationToken)
-    {
-        var top = candidates.Take(RerankDepth).ToArray();
-        using var stage = deadline.Stage(RerankBudget < provider.RequestTimeout ? RerankBudget : provider.RequestTimeout, cancellationToken);
-        try
-        {
-            var scores = await capability.RerankAsync(provider, query, top.Select(RerankText).ToArray(), stage.Token);
-            if (scores.Count != top.Length || scores.Any(score => !double.IsFinite(score)))
-                throw new ProviderProtocolException("The reranker returned an unusable score list.");
-            return top.Select((candidate, index) => candidate with { Rerank = scores[index] }).ToArray();
-        }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
-        {
-            if (logger.IsEnabled(LogLevel.Warning))
-                logger.LogWarning("Active memory reranking failed ({ExceptionType}); the embedding-only gate decides", exception.GetType().Name);
-            return null;
-        }
-    }
+    internal OptionalReranking Reranking => memoryStore.Reranking;
 
     internal static string RerankText(ActiveMemoryCandidate candidate) => candidate.Wiki
         ? WikiPassages.EmbeddingText(candidate.Header, candidate.Content)

@@ -484,9 +484,15 @@ public sealed class ActiveMemoryPostgreSqlTests
         // A failed run ("Calibrate now" without a provider) after a completed one does not bring the weekly run forward.
         await Execute(scene.Cs, """
             INSERT INTO active_memory_calibrations (id, owner_user_id, agent_id, profile_key, status, started_at) VALUES
-                (gen_random_uuid(), @owner, @agent, 'p', 'unchanged', now() - interval '2 days'),
+                (gen_random_uuid(), @owner, @agent, @profile, 'unchanged', now() - interval '2 days'),
                 (gen_random_uuid(), @owner, @agent, 'none', 'failed', now() - interval '1 hour')
-            """, ("owner", scene.Owner), ("agent", scene.Agent));
+            """, ("owner", scene.Owner), ("agent", scene.Agent),
+            ("profile", (await ActiveMemoryEndpoints.CurrentProfileAsync(scene.Services.Registry, scene.Owner, CancellationToken.None))!));
+        Assert.InRange((await NextAsync())!.Value, DateTime.UtcNow.AddDays(4.9), DateTime.UtcNow.AddDays(5.1));
+        // Another reranker has no calibration yet: it is due now, and the old one keeps its date for when it comes back.
+        await Execute(scene.Cs, "UPDATE providers SET model='another-reranker' WHERE id=@id", ("id", scene.Providers.Reranker));
+        Assert.InRange((await NextAsync())!.Value, DateTime.UtcNow.AddMinutes(-5), DateTime.UtcNow.AddMinutes(5));
+        await Execute(scene.Cs, "UPDATE providers SET model='test-reranker' WHERE id=@id", ("id", scene.Providers.Reranker));
         Assert.InRange((await NextAsync())!.Value, DateTime.UtcNow.AddDays(4.9), DateTime.UtcNow.AddDays(5.1));
 
         // Only a voice device has it on: calibration keeps running for it.
@@ -771,16 +777,22 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Contains(outcome, new[] { "applied", "unchanged" });
         Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_calibrations WHERE status='running'"));
 
-        // A message the reranker fails on has cosine scores, so it is no sample of the reranker profile.
+        // A message the reranker fails on has cosine scores, so it is no sample of the reranker profile. The agent has messages
+        // enough, so the run failed (again in a day) and did not find too few (again in a week).
+        Task<string> LastAsync() => Scalar<string>(scene.Cs,
+            "SELECT status || ' ' || (report->>'reason') || ' ' || (report->>'sampleSize') FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1");
         scene.Services.Reranker.Failure = new HttpRequestException("reranker down");
         var reranks = scene.Services.Reranker.Calls;
-        Assert.Equal("insufficient", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
-        Assert.Equal(0, await Scalar<int>(scene.Cs,
-            "SELECT (report->>'sampleSize')::integer FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1"));
+        Assert.Equal("failed", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
+        Assert.Equal("failed search_unavailable 0", await LastAsync());
         // Each skipped message counts against the minimum: of 65 messages, retrieval stops once fewer than 40 remain, so
         // exactly 65 - 40 + 1 are tried (the 26th still could have made 40 with all the rest).
         Assert.Equal(reranks + 65 - ActiveMemoryCalibration.MinimumMessages + 1, scene.Services.Reranker.Calls);
         scene.Services.Reranker.Failure = null;
+        // So it is with a judge that never says yes or no; it is not asked about all the messages.
+        scene.Services.Summarizer.Reply = (_, _) => Task.FromResult("Perhaps.");
+        Assert.Equal("failed", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
+        Assert.Equal($"failed no_verdicts {ActiveMemoryCalibrationWorker.SilentJudgeMessages}", await LastAsync());
         // A run ends within its lease: past its budget it fails, to be retried a day later.
         var clock = new TensorFoldServerStatsTests.ManualClock();
         var bounded = new ActiveMemoryCalibrationWorker(PostgresTestSupport.Configuration(scene.Cs, "unused", "unused"), scene.Services.ActiveMemory,
@@ -796,6 +808,120 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Equal(nameof(TimeoutException), await Scalar<string>(scene.Cs,
             "SELECT error FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1"));
         Assert.Equal(judged + 1, scene.Services.Summarizer.Calls.Count);
+    }
+
+    // Calibration belongs to the models: others are calibrated at once, and a server that is down is no other model.
+    [PostgreSqlFact]
+    public async Task OtherModelsAreCalibratedAtOnceAndAnOutageOnlyPutsCalibrationOff()
+    {
+        await using var tracker = new ProviderOutageTracker(new ProviderOutageTests.ScriptedProbe(), new ProviderOutageTests.RecordingOutageStore(),
+            NullLogger<ProviderOutageTracker>.Instance);
+        await using var scene = await Scene.CreateAsync(outages: tracker);
+        var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(
+            new TensorFoldServerStatsTests.Handler(_ => throw new InvalidOperationException("No statistics are read.")),
+            NullLogger<TensorFoldServerStatsReader>.Instance, new TensorFoldServerStatsTests.ManualClock()), NullLogger<BackgroundProviderLoadGate>.Instance);
+        var worker = new ActiveMemoryCalibrationWorker(PostgresTestSupport.Configuration(scene.Cs, "unused", "unused"), scene.Services.ActiveMemory,
+            scene.Services.Registry, new ProviderAdapterCatalog([scene.Services.Embedding, scene.Services.Reranker, scene.Services.Summarizer]),
+            gate, new DatabaseInitializationReadiness(), NullLogger<ActiveMemoryCalibrationWorker>.Instance, outages: tracker);
+        async Task<List<string>> RunsAsync()
+        {
+            Assert.False(await worker.RunDueAsync(CancellationToken.None));
+            return await Rows(scene.Cs, "SELECT status || ' ' || split_part(profile_key, '|', 2) FROM active_memory_calibrations ORDER BY started_at");
+        }
+        Assert.Equal(["insufficient reranker:test-reranker"], await RunsAsync());
+        Assert.Single(await RunsAsync());
+        await Execute(scene.Cs, "UPDATE providers SET model='another-reranker' WHERE id=@id", ("id", scene.Providers.Reranker));
+        Assert.Equal(["insufficient reranker:test-reranker", "insufficient reranker:another-reranker"], await RunsAsync());
+        // Back to the first one within its week, and another usual name of a model: both are known.
+        await Execute(scene.Cs, "UPDATE providers SET model='test-reranker' WHERE id=@id", ("id", scene.Providers.Reranker));
+        Assert.Equal(2, (await RunsAsync()).Count);
+        await Execute(scene.Cs, "UPDATE providers SET model='qwen3-reranker' WHERE id=@id", ("id", scene.Providers.Reranker));
+        Assert.Equal(3, (await RunsAsync()).Count);
+        await Execute(scene.Cs, "UPDATE providers SET model='Qwen3-Reranker-0.6B-Q8_0.gguf' WHERE id=@id", ("id", scene.Providers.Reranker));
+        Assert.Equal(3, (await RunsAsync()).Count);
+
+        // Due, but the reranker is down: no run, for the embeddings alone neither. A request waits too.
+        await Execute(scene.Cs, "DELETE FROM active_memory_calibrations");
+        var reranker = (await scene.Services.Registry.GetDefaultRerankingAsync(scene.Owner, CancellationToken.None))!;
+        await tracker.ReportAsync(reranker, scene.Owner, new(ProviderTransientRetry.FailureKind.Connection, null, null), CancellationToken.None);
+        Assert.Empty(await RunsAsync());
+        await Execute(scene.Cs, "UPDATE agents SET active_memory_calibration_requested_at=clock_timestamp() WHERE id=@agent", ("agent", scene.Agent));
+        Assert.True(await worker.RunDueAsync(CancellationToken.None));
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_calibrations"));
+        Assert.Equal("deferred", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None, requested: true));
+        // Without the reranker the embeddings are what counts, until their server is down as well.
+        await Execute(scene.Cs, "UPDATE provider_defaults SET default_reranking_provider_id=NULL WHERE owner_user_id IS NULL");
+        Assert.Equal(["insufficient reranker:none"], await RunsAsync());
+        await Execute(scene.Cs, "DELETE FROM active_memory_calibrations");
+        var embedding = (await scene.Services.Registry.GetDefaultEmbeddingAsync(scene.Owner, CancellationToken.None))!;
+        await tracker.ReportAsync(embedding, scene.Owner, new(ProviderTransientRetry.FailureKind.Connection, null, null), CancellationToken.None);
+        Assert.Empty(await RunsAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task ThresholdsOutliveAnotherUsualNameOfTheSameModels()
+    {
+        await using var scene = await Scene.CreateAsync();
+        Task NamesAsync(string embedding, string reranker) => Execute(scene.Cs,
+            "UPDATE providers SET model=CASE WHEN id=@embedding THEN @embedding_model ELSE @reranker_model END WHERE id IN (@embedding, @reranker)",
+            ("embedding", scene.Providers.Embedding), ("reranker", scene.Providers.Reranker), ("embedding_model", embedding), ("reranker_model", reranker));
+        await NamesAsync("embeddinggemma2", "qwen3-reranker");
+        await SetThresholdsAsync(scene.Services, scene.Cs, scene.Owner, scene.Agent, Permissive);
+        await NamesAsync("embeddinggemma-2", "qwen3-reranker-0.6b");
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Neo\nNeo the beagle was born on 2019-04-02.");
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.Equal(ActiveMemoryService.Block("Pets › Neo: Neo the beagle was born on 2019-04-02."), await scene.DeliverAsync("When was Neo the beagle born?"));
+        Assert.Equal(1, scene.Services.Reranker.Calls);
+        var view = (await ActiveMemoryEndpoints.ReadAsync(PostgresTestSupport.Configuration(scene.Cs, "unused", "unused"), scene.Services.Registry, scene.Owner,
+            scene.Agent, CancellationToken.None))!;
+        Assert.Equal(("override", 1, true), (view.Profile!.Source, view.Profile.Version, view.Profile.Pinned));
+
+        // Another model has none of them, and nobody is asked.
+        await NamesAsync("embeddinggemma-2", "qwen3-reranker-4b");
+        await Execute(scene.Cs, "DELETE FROM active_memory_thresholds WHERE profile_key LIKE '%none'");
+        await NamesAsync("embeddinggemma-300m", "qwen3-reranker-4b");
+        var calls = scene.Services.Embedding.Calls;
+        Assert.Null(await scene.DeliverAsync("When was the beagle Neo born?"));
+        Assert.Equal(ActiveMemoryOutcomes.Uncalibrated, await scene.OutcomeAsync());
+        Assert.Equal((calls, 1), (scene.Services.Embedding.Calls, scene.Services.Reranker.Calls));
+    }
+
+    [PostgreSqlFact]
+    public async Task ThresholdsStoredUnderAnotherUsualNameFollowTheUsualOnes()
+    {
+        await using var scene = await Scene.CreateAsync();
+        const string usual = "embedding:embeddinggemma2#0123456789ab|reranker:qwen3-reranker", variant = "embedding:embeddinggemma-2#0123456789ab|reranker:qwen3-reranker-0.6b",
+            file = "embedding:embeddinggemma2.gguf#0123456789ab|reranker:qwen3-reranker", other = "embedding:other#0123456789ab|reranker:bge";
+        await Execute(scene.Cs, "DELETE FROM active_memory_thresholds");
+        async Task AgentAsync(string name, params (string Key, int Version, int Day, bool Pinned)[] rows)
+        {
+            var agent = Guid.NewGuid();
+            await Execute(scene.Cs, "INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, @name, 'Prompt')",
+                ("agent", agent), ("owner", scene.Owner), ("name", name));
+            foreach (var (key, version, day, pinned) in rows)
+                await Execute(scene.Cs, """
+                    INSERT INTO active_memory_thresholds (owner_user_id, agent_id, profile_key, version, source, pinned, thresholds, created_at)
+                    VALUES (@owner, @agent, @key, @version, 'calibration', @pinned, @thresholds::jsonb, make_timestamptz(2026, 12, @day, 12, 0, 0))
+                    """, ("owner", scene.Owner), ("agent", agent), ("key", key), ("version", version), ("pinned", pinned),
+                    ("thresholds", Permissive.ToJson()), ("day", day));
+        }
+        await AgentAsync("variant only", (variant, 1, 1, false), (variant, 2, 2, true), (other, 1, 1, false));
+        await AgentAsync("both", (usual, 1, 1, false), (usual, 2, 3, true), (usual, 3, 5, false), (variant, 1, 4, false), (variant, 2, 6, false), (file, 1, 7, true));
+        await AgentAsync("pinned", (usual, 1, 1, true), (variant, 1, 6, false));
+        await AgentAsync("older", (usual, 1, 9, false), (variant, 1, 6, true));
+        Task<List<string>> StoredAsync() => Rows(scene.Cs, """
+            SELECT a.name || ': ' || CASE t.profile_key WHEN @usual THEN 'usual' WHEN @variant THEN 'variant' WHEN @other THEN 'other' ELSE t.profile_key END
+                || ' ' || string_agg(t.version || '=' || extract(day FROM t.created_at) || CASE WHEN t.pinned THEN '!' ELSE '' END, ' ' ORDER BY t.version)
+            FROM active_memory_thresholds t JOIN agents a ON a.id=t.agent_id GROUP BY a.name, t.profile_key ORDER BY 1
+            """, ("usual", usual), ("variant", variant), ("other", other));
+        string[] expected = ["both: usual 1=1 2=3! 3=5 5=6 6=7!", "both: variant 1=4", "older: usual 1=9", "older: variant 1=6!",
+            "pinned: usual 1=1!", "pinned: variant 1=6", "variant only: other 1=1", "variant only: usual 1=1 2=2!"];
+        for (var start = 0; start < 2; start++)
+        {
+            // Every start of the migration does it; the second one finds nothing to do.
+            await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(scene.Cs, $"active-memory-{Guid.NewGuid():N}", "Another"));
+            Assert.Equal(expected, await StoredAsync());
+        }
     }
 
     // "Calibrate now": a request makes the agent due at once, also while active memory is off; the run that starts

@@ -715,7 +715,11 @@ internal sealed partial class MemoryStore
         _providerAdapters = providerAdapters;
         _indexWake = indexWake;
         _outages = outages;
+        Reranking = new(providerRegistry, providerAdapters, outages);
     }
+
+    /// <summary>The reranker recall may use beside the embedding provider.</summary>
+    internal OptionalReranking Reranking { get; }
 
     // Set when an index attempt or a query observed a vector width other than the configured one;
     // MemoryIndexWorker consumes it to verify the served embedding space promptly.

@@ -48,10 +48,10 @@ internal sealed partial class ActiveMemoryService
         if (ActiveMemoryText.IsTrivial(query)) return Without(ActiveMemoryOutcomes.Trivial);
         var embeddingProvider = await providerRegistry.GetDefaultEmbeddingAsync(owner, cancellationToken);
         if (embeddingProvider is not { Enabled: true }) return Without(ActiveMemoryOutcomes.Unavailable, "embedding");
-        var reranker = await ResolveRerankerAsync(owner, cancellationToken);
+        var reranker = await Reranking.FindAsync(owner, cancellationToken);
         var withoutReranker = await ReadThresholdsAsync(owner, agent, ActiveMemoryProfile.Key(embeddingProvider, null), cancellationToken);
         var thresholds = reranker is null ? null
-            : await ReadThresholdsAsync(owner, agent, ActiveMemoryProfile.Key(embeddingProvider, reranker.Value.Provider), cancellationToken);
+            : await ReadThresholdsAsync(owner, agent, ActiveMemoryProfile.Key(embeddingProvider, reranker.Provider), cancellationToken);
         if (thresholds is null) reranker = null;
         thresholds ??= withoutReranker;
         if (thresholds is null) return Without(ActiveMemoryOutcomes.Uncalibrated);

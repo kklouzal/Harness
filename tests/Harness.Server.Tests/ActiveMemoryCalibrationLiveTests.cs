@@ -94,7 +94,7 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
             .Select(message => (Text: message.GetProperty("text").GetString()!,
                 Relevant: message.GetProperty("relevant").EnumerateArray().Select(item => item.GetString()!).ToHashSet(StringComparer.Ordinal)))
             .ToArray();
-        var reranker = await service.ResolveRerankerAsync(owner, token);
+        var reranker = await service.Reranking.FindAsync(owner, token);
         Assert.NotNull(reranker);
         var withReranker = new List<ActiveMemoryCalibration.Sample>();
         var withoutReranker = new List<ActiveMemoryCalibration.Sample>();

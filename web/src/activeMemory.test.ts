@@ -72,6 +72,8 @@ test('a calibration reason reads as a sentence, never as the weekly job\'s code'
   assert.match(calibrationReasonText('override_pinned') ?? '', /manual override is pinned/)
   assert.match(calibrationReasonText('stopped') ?? '', /server stopped/)
   assert.match(calibrationReasonText('error') ?? '', /retried after a day/)
+  assert.match(calibrationReasonText('search_unavailable') ?? '', /^The embedding or reranking server did not answer .* retried after a day/)
+  assert.match(calibrationReasonText('no_verdicts') ?? '', /^The compaction model gave no usable judgement; it is retried after a day/)
   // The run's status already says these.
   assert.equal(calibrationReasonText('applied'), null)
   assert.equal(calibrationReasonText('unchanged'), null)
