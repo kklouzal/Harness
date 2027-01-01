@@ -148,7 +148,7 @@ While the conversation has an active [goal](commands.md#goals), the goal's follo
 
 **Who has it.** The lead only: not its subagents, not ordinary chats. *Settings → Runtime → Task ledger* turns it off for the instance from each conversation's next turn; the tool, its instructions and the `part` parameter are then absent, and stored ledgers are kept but not shown. A channel binding can switch the `ledger` tool off, and it goes with the `subagent` tool. Native providers (Codex, Claude Code) have the tool, the instructions, the line in a turn that reports start and the follow-up, but no status block; they read the ledger with the tool.
 
-The web shows the ledger above the transcript: one line with what is done and what needs attention, which opens to the goal and the parts ([snapshot field `taskLedger`](api.md#the-task-ledger)).
+The web shows the ledger above the transcript as one panel with the user's main goal ([`TaskLedger.tsx`](../web/src/TaskLedger.tsx), [snapshot field `ledger`](api.md#the-task-ledger)). Closed, it is one line: where the goal stands and how it starts, then the counts. It is absent while there is neither a goal nor an entry. Opened, it shows the main goal with its buttons, then the sections To do, Waiting (*Needs you* for a lead), Rules, and the last ten each of Done and Dropped, with a button for the rest. A lead's parts keep their numbers across the sections, because other parts name them. **Show message** goes to the user's message an entry comes from, also when it has to be read from older history. **Correct** only starts a message to the agent, so the list and what the agent was told never disagree. What the opened panel needs is a file of its own, loaded when the pointer or the focus reaches the line.
 
 ## Plan mode
 
