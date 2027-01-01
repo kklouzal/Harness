@@ -143,7 +143,7 @@ reply. Each event is a thread message (`ready` with the direction, `declined` wi
 The instance default role **Feedback curation** (`provider_defaults.default_feedback_curation_provider_id`, shared providers only,
 like every auxiliary default) **(owner)**. `ProviderPurpose.FeedbackCuration` needs chat with tools whose calls come back to Harness
 (`Chat | Tools | DeferredToolExecution`: llama.cpp, vLLM, TensorFold; native Codex and Claude Code run their own tool loops and are
-not offered) and is a conversation purpose, so Use for Embeddings or Reranking excludes it. Unset by default; unset, nothing runs,
+not offered) and is a conversation purpose, so a provider whose Use for leaves out Conversations is not offered. Unset by default; unset, nothing runs,
 jobs stay queued, and the page says *Curation not configured* with the reason (also for a disabled or unsuitable provider). Messages
 are refused then (`curation_not_configured`), since nothing could answer them; Mark ready and Decline still work.
 

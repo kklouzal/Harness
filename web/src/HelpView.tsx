@@ -418,6 +418,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Set up a new Harness</h4>
             <ol>
               <li>Choose <strong>Add provider</strong> in Settings → Providers. Connections also offers it on a new installation. <strong>Discover models</strong> lists models the server offers.</li>
+              <li>Under <strong>Use for</strong>, tick everything this llama.cpp, vLLM or TensorFold server should do: conversations, embeddings for memory search, and reranking for active memory. A server with several models can use its own model for each. Harness finds out the embedding dimensions itself, and the provider’s live status shows whether the server really does what you ticked.</li>
               <li>Harness uses the first chat-capable provider for new conversations. To change it, open <strong>Connections → Default providers</strong>. You can also assign providers for compaction, memory, embeddings, speech and other tasks.</li>
               <li>Harness runs as many conversations and subagents at once as the provider says it serves. If it does not say, or you may use only part of it, set <strong>Requests at once</strong> on the provider. After a provider limits its rate, Harness sends less until it accepts more.</li>
               <li>Open <strong>Chat</strong> and select <strong>New conversation</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
@@ -457,7 +458,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
 
           <section className={workspaceClasses.surface} id="provider-setup">
             <WorkspaceSurfaceHeader title="Provider setup contract" description="Harness probes capabilities, but server launch policy still controls what is available." />
-            <p>Serve the OpenAI-compatible API at the Base URL configured in Settings. The model catalog, health endpoint, exact tokenizer/template endpoint, chat completions, and any embedding endpoint you select must be reachable from Harness.</p>
+            <p>Serve the OpenAI-compatible API at the Base URL configured in Settings. The model catalog, health endpoint, exact tokenizer/template endpoint, chat completions, and any embedding or reranking endpoint you select must be reachable from Harness.</p>
             <p>Set the runtime context limit to the capacity that the server can actually sustain. Harness uses provider metadata for admission and compaction; a larger advertised value cannot create KV capacity.</p>
             <p>Tool and reasoning parsers are model-specific. An incorrect parser can return HTTP success while producing unusable tool calls or reasoning blocks.</p>
           </section>
