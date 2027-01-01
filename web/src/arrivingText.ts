@@ -155,7 +155,7 @@ class ArrivingText {
     this.changed = this.unseen = false
     this.arrivals = unsettled(this.arrivals, now)
     if (this.arrivals.length === 0) return false
-    // Only a text with letters on their way carries the attribute the highlights' rules ask for.
+    // Only a text that letters have come to carries the attribute the highlights' rules ask for; it stays, as taking it away styles the whole text anew.
     this.element.dataset.arriving = ''
     let to = this.text!.length
     for (let step = 0; step < ARRIVING_STEPS; step++) {
