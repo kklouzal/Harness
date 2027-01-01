@@ -108,7 +108,7 @@ public sealed class ProviderPurposeTests
                 .Select(item => (item.GetProperty("purpose").GetString(), item.GetProperty("status").GetString())));
 
         // A purpose it holds a role for cannot be unticked, and the refusal names the role.
-        foreach (var (left, role) in new[] { (new[] { "conversations", "embeddings" }, "reranking"), (["conversations", "reranking"], "embedding"), (["embeddings", "reranking"], "chat") })
+        foreach (var (left, role) in new[] { (new[] { "conversations", "embeddings" }, "reranking"), (["conversations", "reranking"], "embedding"), (["embeddings", "reranking"], "new conversations") })
         {
             using var refused = await app.PutAsync(id, new { baseUrl = "http://models.invalid/v1", useFor = left });
             Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
