@@ -143,8 +143,8 @@ internal static class CodingEndpoints
 
     // Projects -------------------------------------------------------------------------------------
 
-    // Its conversations' count and newest activity are the project list's: null in an answer about one project.
-    private static object ToResponse(CodingProject project, int? conversationCount = null, DateTime? lastActivityAt = null) => new
+    // Its conversations' count and newest activity and its place are the project list's: null in an answer about one project.
+    private static object ToResponse(CodingProject project, int? conversationCount = null, DateTime? lastActivityAt = null, long? position = null) => new
     {
         project.Id,
         project.Name,
@@ -162,7 +162,8 @@ internal static class CodingEndpoints
         project.UpdatedAt,
         language = new { packs = project.Language?.Packs, formatOnEdit = project.Language?.FormatOnEdit },
         conversationCount,
-        lastActivityAt
+        lastActivityAt,
+        position
     };
 
     // Pack ids this server offers or has installed, or that the project's saved selection already
@@ -245,7 +246,7 @@ internal static class CodingEndpoints
 
     private static async Task<IResult> ListProjectsAsync(CodingService service, CurrentIdentity identity, CancellationToken cancellationToken) =>
         Results.Ok((await service.Store.ListProjectsAsync(identity.User.Id, cancellationToken))
-            .Select(item => ToResponse(item.Project, item.ConversationCount, item.LastActivityAt)));
+            .Select(item => ToResponse(item.Project, item.ConversationCount, item.LastActivityAt, item.Position)));
 
     private static Task<IResult> CreateProjectAsync(CreateProjectRequest request, CodingService service, CurrentIdentity identity,
         LanguagePackManager packs, ProviderPluginDescriptorCatalog providerPlugins, CancellationToken cancellationToken) => GuardAsync(async () =>
@@ -458,11 +459,11 @@ internal static class CodingEndpoints
             }
         }
         var pulls = await upstream.ListPullRequestSummariesAsync(identity.User.Id, projectId, cancellationToken);
-        var activity = await service.Store.ListConversationActivityAsync(identity.User.Id, projectId, cancellationToken);
+        var works = await service.Store.ListConversationWorkAsync(identity.User.Id, projectId, cancellationToken);
         return Results.Ok(branches.Select(branch =>
         {
             var known = counts.TryGetValue($"refs/heads/{branch.BranchName}", out var count);
-            activity.TryGetValue(branch.ConversationId, out var work);
+            var listed = works.TryGetValue(branch.ConversationId, out var work);
             // ToResponse's fields plus the rail's branch details.
             return new
             {
@@ -478,8 +479,10 @@ internal static class CodingEndpoints
                 mode = CodingModes.Name(branch.Mode),
                 branch.ModeRevision,
                 branch.SyncOperation,
-                branch.LastActivityAt,
+                // Its newest turn, as in the other lists; a conversation deleted between the two reads keeps its branch's time.
+                lastActivityAt = listed ? work.LastActivityAt : branch.LastActivityAt,
                 branch.CreatedAt,
+                position = work.Position,
                 ahead = known ? count.Ahead : (int?)null,
                 behind = known ? count.Behind : (int?)null,
                 pullRequest = pulls.TryGetValue(branch.ConversationId, out var pull)

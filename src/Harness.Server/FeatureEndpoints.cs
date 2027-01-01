@@ -22,6 +22,7 @@ internal static class FeatureEndpoints
         app.MapPut("/api/agents/{agentId:guid}", UpdateAgentAsync);
         app.MapDelete("/api/agents/{agentId:guid}", DeleteAgentAsync);
         app.MapConversationList();
+        app.MapListOrder();
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
         app.MapGet("/api/conversations/search", SearchConversationsAsync);
@@ -3815,7 +3816,10 @@ internal static class FeatureEndpoints
         Guid? CronJobId = null,
         // The conversation this one was branched from (ConversationBranchService), while that one exists.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        ConversationOrigin? BranchedFrom = null);
+        ConversationOrigin? BranchedFrom = null,
+        // Where a chat stands when the chats have the person's own order (ListOrder), the highest first; only GET /api/conversations sets it.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        long? Position = null);
 
     /// <summary>Reads the ten conversation columns, in <see cref="ConversationResponse"/> order.</summary>
     internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(

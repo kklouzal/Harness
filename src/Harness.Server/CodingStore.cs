@@ -389,8 +389,14 @@ internal sealed record CodingProject(
     internal bool IsRemote => Storage is not null;
 }
 
-/// <summary>A project as the project list shows it, with what its conversations add up to.</summary>
-internal sealed record CodingProjectListing(CodingProject Project, int ConversationCount, DateTime? LastActivityAt);
+/// <summary>A project as the project list shows it, with what its conversations add up to.
+/// <c>Position</c> is its place when the projects have the person's own order (<see cref="ListOrder"/>), as microseconds since 1970.</summary>
+internal sealed record CodingProjectListing(CodingProject Project, int ConversationCount, DateTime? LastActivityAt, long? Position);
+
+/// <summary>What a project's list says of a conversation beyond its branch: <c>Running</c> (a queued or running run),
+/// <c>NeedsInput</c> (a pending <c>ask_user</c> question: a <c>pending_user_questions</c> row, which the attention list reads,
+/// <see cref="AttentionPages"/>), when it was last active, and its place in the person's own order, as for a project.</summary>
+internal readonly record struct CodingConversationWork(bool Running, bool NeedsInput, DateTime LastActivityAt, long? Position);
 
 /// <summary>
 /// A project's language-pack settings (docs/language-packs.md#project-settings): <c>Packs</c> null =
@@ -784,7 +790,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
-            SELECT {ProjectColumns}, COALESCE(work.conversations, 0), work.last_activity_at
+            SELECT {ProjectColumns}, COALESCE(work.conversations, 0), work.last_activity_at,
+                CASE WHEN {ListOrder.Projects.OwnSql} THEN COALESCE(p.list_position, p.created_at) END
             FROM projects p
             LEFT JOIN (
                 SELECT b.project_id, count(*)::integer AS conversations, max({ConversationDirectory.LastActivitySql}) AS last_activity_at
@@ -799,7 +806,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         var projects = new List<CodingProjectListing>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            projects.Add(new(ReadProject(reader, 0), reader.GetInt32(18), reader.IsDBNull(19) ? null : reader.GetDateTime(19)));
+            projects.Add(new(ReadProject(reader, 0), reader.GetInt32(18), reader.IsDBNull(19) ? null : reader.GetDateTime(19),
+                reader.IsDBNull(20) ? null : ListOrder.Microseconds(reader.GetDateTime(20))));
         return projects;
     }
 
@@ -1125,30 +1133,29 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return branches;
     }
 
-    /// <summary>
-    /// What the Projects section says of its conversations' work, for the whole list in one query: <c>Running</c> (a queued or
-    /// running run) and <c>NeedsInput</c> (a pending <c>ask_user</c> question: a <c>pending_user_questions</c> row, which the
-    /// attention list reads, <see cref="AttentionPages"/>). Only conversations with either are returned.
-    /// </summary>
-    internal async Task<IReadOnlyDictionary<Guid, (bool Running, bool NeedsInput)>> ListConversationActivityAsync(Guid ownerUserId,
+    /// <summary>What the Projects section says of a project's conversations beyond their branches, for its whole list in one query.</summary>
+    internal async Task<IReadOnlyDictionary<Guid, CodingConversationWork>> ListConversationWorkAsync(Guid ownerUserId,
         Guid projectId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT b.conversation_id, work.running, question.pending
-            FROM project_branches b
+        await using var command = new NpgsqlCommand($"""
+            SELECT b.conversation_id, work.running, question.pending, {ListOrder.ProjectConversations.Activity},
+                CASE WHEN {ListOrder.ProjectConversations.OwnSql} THEN COALESCE(b.list_position, b.created_at) END
+            FROM {ListOrder.ProjectConversations.From}
             CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id = b.conversation_id
                 AND r.status IN ('queued', 'running')) AS running) work
             CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM pending_user_questions q WHERE q.conversation_id = b.conversation_id
                 AND q.owner_user_id = b.owner_user_id) AS pending) question
-            WHERE b.project_id = @project AND b.owner_user_id = @owner AND (work.running OR question.pending);
+            WHERE {ListOrder.ProjectConversations.Where};
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("project", projectId);
         command.Parameters.AddWithValue("owner", ownerUserId);
-        var activity = new Dictionary<Guid, (bool, bool)>();
+        var conversations = new Dictionary<Guid, CodingConversationWork>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken)) activity[reader.GetGuid(0)] = (reader.GetBoolean(1), reader.GetBoolean(2));
-        return activity;
+        while (await reader.ReadAsync(cancellationToken))
+            conversations[reader.GetGuid(0)] = new(reader.GetBoolean(1), reader.GetBoolean(2), reader.GetDateTime(3),
+                reader.IsDBNull(4) ? null : ListOrder.Microseconds(reader.GetDateTime(4)));
+        return conversations;
     }
 
     /// <summary>

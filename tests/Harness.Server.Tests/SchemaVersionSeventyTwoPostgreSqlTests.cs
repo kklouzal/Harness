@@ -4,12 +4,13 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-71 catalog from schema 72, which only changed how a changed source finds what was learned from it.
+// Restores the schema-71 catalog from schema 76: the places of list orders (76), and schema 72, which only changed how a changed
+// source finds what was learned from it.
 public static class SkillSourceTriggerSchemaRollback
 {
     private const string Reference = "jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id))";
 
-    internal const string Sql = $"""
+    internal const string Sql = ListOrderSchemaRollback.Sql + $"""
         DO $restore71$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 72 THEN RETURN; END IF;
             CREATE OR REPLACE FUNCTION invalidate_skill_learning_source() RETURNS trigger LANGUAGE plpgsql AS $$

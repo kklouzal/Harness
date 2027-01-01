@@ -3,7 +3,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-// Restores the schema-70 catalog from schema 72: the learning triggers (72), and schema 71, which only added a column.
+// Restores the schema-70 catalog from schema 76: what came after (72 and 76), and schema 71, which only added a column.
 public static class BranchedCheckpointsSchemaRollback
 {
     internal const string Sql = SkillSourceTriggerSchemaRollback.Sql + """
