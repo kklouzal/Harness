@@ -14,7 +14,9 @@ namespace Harness.Server.Tests;
 /// it seeds a realistic Wiki (tests/fixtures/active-memory-calibration.json plus filler pages to a realistic size) on the test
 /// database, embeds and reranks with the real servers, scores every labelled message, fits each gate to its precision target,
 /// estimates precision by two-fold cross-validation, and measures the no-model latency active memory adds and the passage
-/// and message vector rebuild. Results go to HARNESS_TEST_ACTIVE_MEMORY_OUTPUT.
+/// and message vector rebuild. Results go to HARNESS_TEST_ACTIVE_MEMORY_OUTPUT. The servers, their models and key: LiveRecallServer.
+/// HARNESS_TEST_ACTIVE_MEMORY_SCORES_ONLY=1, for a server that is somebody else's, leaves out the latency and rebuild parts with
+/// their thousands of requests, and writes every candidate with its score at several depths to candidates.json instead.
 /// </summary>
 public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
 {
@@ -22,22 +24,22 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
     private const int TranscriptMessages = 20_000;
     private const int RebuildMessages = 1_000;
 
-    private sealed class Factory : IHttpClientFactory
-    {
-        // Transports dispose their client; the shared handler keeps connections pooled across them.
-        private readonly SocketsHttpHandler handler = new();
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false) { Timeout = TimeSpan.FromMinutes(5) };
-    }
+    // What a deeper rerank would do; the service itself reranks ActiveMemoryService.RerankDepth.
+    private static readonly int[] OtherDepths = [8, 20];
 
     [PostgreSqlFact]
     public async Task CalibrateTheGatesAndMeasureLatencyAgainstTheDeployedModels()
     {
-        var embeddingUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_ACTIVE_MEMORY_EMBEDDING_URL");
-        var rerankerUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_ACTIVE_MEMORY_RERANKER_URL");
-        var outputDirectory = Environment.GetEnvironmentVariable("HARNESS_TEST_ACTIVE_MEMORY_OUTPUT");
-        if (string.IsNullOrWhiteSpace(embeddingUrl) || string.IsNullOrWhiteSpace(rerankerUrl) || string.IsNullOrWhiteSpace(outputDirectory))
-            Assert.Skip("Set HARNESS_TEST_ACTIVE_MEMORY_EMBEDDING_URL, _RERANKER_URL and _OUTPUT to run the calibration harness against real servers.");
+        if (LiveRecallServer.Setting("EMBEDDING_URL") is not { } embeddingUrl || LiveRecallServer.Setting("RERANKER_URL") is not { } rerankerUrl
+            || LiveRecallServer.Setting("OUTPUT") is not { } outputDirectory)
+        {
+            Assert.Skip($"Set {LiveRecallServer.Variables} and HARNESS_TEST_ACTIVE_MEMORY_OUTPUT to run the calibration harness against real servers.");
+            return;
+        }
         Directory.CreateDirectory(outputDirectory);
+        var scoresOnly = LiveRecallServer.Setting("SCORES_ONLY") is not null;
+        // Kept answers would falsify the latency part.
+        using var factory = new LiveRecallServer(embeddingUrl, rerankerUrl, scoresOnly ? Path.Combine(outputDirectory, "answers.jsonl") : null);
         var token = TestContext.Current.CancellationToken;
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
@@ -49,16 +51,16 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
         var conversation = Guid.NewGuid();
         await Execute(cs, """
             INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions, configuration)
-            VALUES (@embedding, NULL, 'EmbeddingGemma 2', 'llama.cpp', @embedding_url, 'embeddinggemma2', 120, TRUE, 90, 768, '{"useFor":["embeddings"]}'),
-                   (@reranker, NULL, 'Qwen3 reranker', 'llama.cpp', @reranker_url, 'qwen3-reranker', 30, TRUE, 91, NULL, '{"useFor":["reranking"]}');
+            VALUES (@embedding, NULL, 'EmbeddingGemma 2', 'llama.cpp', @embedding_url, @embedding_model, 120, TRUE, 90, 768, '{"useFor":["embeddings"]}'),
+                   (@reranker, NULL, 'Qwen3 reranker', 'llama.cpp', @reranker_url, @reranker_model, 30, TRUE, 91, NULL, '{"useFor":["reranking"]}');
             INSERT INTO provider_defaults (owner_user_id) VALUES (NULL) ON CONFLICT DO NOTHING;
             UPDATE provider_defaults SET default_embedding_provider_id=@embedding, default_reranking_provider_id=@reranker WHERE owner_user_id IS NULL;
             INSERT INTO agents (id, owner_user_id, name, system_prompt, active_memory, active_memory_summarize)
             VALUES (@agent, @owner, 'Assistant', 'Prompt', TRUE, FALSE);
             INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Calibration');
             """, ("embedding", embeddingId), ("reranker", rerankerId), ("embedding_url", embeddingUrl), ("reranker_url", rerankerUrl),
+            ("embedding_model", factory.EmbeddingModel), ("reranker_model", factory.RerankerModel),
             ("agent", agent), ("owner", owner), ("conversation", conversation));
-        var factory = new Factory();
         var discovery = ThinkingTestConfiguration.UnavailableMetadata();
         var context = new OpenAiCompatibleContextService(factory, discovery);
         var catalog = new ProviderAdapterCatalog([
@@ -75,14 +77,11 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
         using var dataset = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(root, "tests/fixtures/active-memory-calibration.json"), token));
         var wiki = new MemoryWikiStore(cs);
         var pathOf = new Dictionary<Guid, string>();
-        foreach (var page in dataset.RootElement.GetProperty("pages").EnumerateArray())
-        {
-            var stored = await wiki.UpsertAsync(owner, agent, page.GetProperty("path").GetString()!, page.GetProperty("title").GetString()!,
-                page.GetProperty("markdown").GetString()!, token);
-            pathOf[stored.Id] = stored.Path;
-        }
-        foreach (var (path, title, markdown) in FillerPages > 0 ? Filler() : [])
+        (string Path, string Title, string Markdown)[] pages = [.. dataset.RootElement.GetProperty("pages").EnumerateArray()
+            .Select(page => (page.GetProperty("path").GetString()!, page.GetProperty("title").GetString()!, page.GetProperty("markdown").GetString()!)), .. Filler()];
+        foreach (var (path, title, markdown) in pages)
             pathOf[(await wiki.UpsertAsync(owner, agent, path, title, markdown, token)).Id] = path;
+        if (scoresOnly) await factory.WarmAsync((await registry.GetDefaultEmbeddingAsync(owner, token))!, pages.Select(page => (page.Title, page.Markdown)), token);
         var watch = Stopwatch.StartNew();
         var jobs = 0;
         while (await store.ProcessNextWikiPassageJobAsync(token)) jobs++;
@@ -100,6 +99,8 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
         var withoutReranker = new List<ActiveMemoryCalibration.Sample>();
         var retrieveTimes = new List<double>();
         var rerankTimes = new List<double>();
+        var details = new List<object>();
+        var rerankProvider = (await registry.GetDefaultRerankingAsync(owner, token))!;
         foreach (var (text, relevant) in messages)
         {
             var query = ActiveMemoryText.Query(text);
@@ -114,7 +115,28 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
                 candidates.ToDictionary(candidate => candidate.Key, candidate => relevant.Contains(pathOf[candidate.SourceId]), StringComparer.Ordinal);
             withoutReranker.Add(new(plain.Candidates, plain.Background, false, Labels(plain.Candidates)));
             withReranker.Add(new(reranked.Candidates, reranked.Background, true, Labels(reranked.Candidates)));
+            if (!scoresOnly) continue;
+            var depths = new List<object>
+            {
+                new { depth = reranked.Candidates.Count, ms = factory.RerankMilliseconds, scores = reranked.Candidates.Select(candidate => candidate.Rerank) }
+            };
+            foreach (var depth in OtherDepths)
+            {
+                var scores = await new LlamaCppRerankTransport(factory).RerankAsync(rerankProvider, query,
+                    [.. plain.Candidates.Take(depth).Select(ActiveMemoryService.RerankText)], token);
+                depths.Add(new { depth, ms = factory.RerankMilliseconds, scores });
+            }
+            details.Add(new
+            {
+                text,
+                relevant,
+                background = plain.Background,
+                // In the order of the fused list, which the scores follow.
+                candidates = plain.Candidates.Select(candidate => new { path = pathOf[candidate.SourceId], candidate.Key, candidate.Cosine, candidate.LexicalMatch, candidate.Fused }),
+                depths
+            });
         }
+        if (scoresOnly) await File.WriteAllTextAsync(Path.Combine(outputDirectory, "candidates.json"), JsonSerializer.Serialize(details, ActiveMemoryThresholds.Json), token);
         Report($"Messages: {messages.Length} ({messages.Count(message => message.Relevant.Count > 0)} with a relevant page).");
         Report($"Retrieval without reranker (embed + hybrid search), ms: {Percentiles(retrieveTimes)}");
         Report($"Retrieval with reranker (embed + hybrid search + rerank top {ActiveMemoryService.RerankDepth}), ms: {Percentiles(rerankTimes)}");
@@ -138,6 +160,12 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
                     : $"  strict at target {F(target)}: no feasible thresholds");
         }
         await File.WriteAllTextAsync(Path.Combine(outputDirectory, "thresholds.json"), JsonSerializer.Serialize(fitted, ActiveMemoryThresholds.Json), token);
+
+        if (scoresOnly)
+        {
+            await File.WriteAllTextAsync(Path.Combine(outputDirectory, "report.md"), report.ToString(), token);
+            return;
+        }
 
         // The no-model latency active memory adds before the first provider call: the complete delivery (settings, embedding,
         // search, rerank, gate, recording) for each message on its own claimed run, with the fitted thresholds.
