@@ -226,7 +226,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(HttpStatusCode.NotFound, (await CommandAsync(client, Guid.NewGuid(), "status")).StatusCode);
                 var help = (await JsonAsync(await CommandAsync(client, conversation.Id, "help"), HttpStatusCode.OK))
                     .GetProperty("message").GetString()!;
-                Assert.StartsWith("Harness commands\n/new — start a fresh conversation\n/stop or /cancel — stop the active response\n",
+                Assert.StartsWith("Harness commands\n/new — start a fresh conversation\n/stop or /cancel [all] — stop the active response; all also stops its subagents\n",
                     help, StringComparison.Ordinal);
                 Assert.Contains("\n/deploy — Deploy", help, StringComparison.Ordinal);
 
@@ -311,6 +311,70 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var stop = await JsonAsync(await CommandAsync(client, asideConversation.GetProperty("id").GetGuid(), "cancel"), HttpStatusCode.OK);
                 Assert.Equal(("command_run_cancelled", "success"),
                     (stop.GetProperty("disposition").GetString(), stop.GetProperty("tone").GetString()));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+                Directory.Delete(root, recursive: true);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task StopLeavesTheSubagentsAndStopAllStopsThemToo()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"stop-commands-{Guid.NewGuid():N}", "Stop Commands"));
+            var root = Directory.CreateTempSubdirectory("harness-stop-commands-").FullName;
+            try
+            {
+                await using var factory = CommandFactory(connectionString, owner, root);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                async Task<Guid> RunAsync()
+                {
+                    var run = Guid.NewGuid();
+                    await SchemaVersionFivePostgreSqlTests.ExecuteAsync(connectionString, """
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at) VALUES (@run, @owner, @conversation, 'running', clock_timestamp());
+                        """, ("run", run), ("owner", owner.Id), ("conversation", conversation.Id));
+                    return run;
+                }
+                async Task<Guid> SubagentAsync(Guid main, string handle)
+                {
+                    var child = Guid.NewGuid();
+                    await SchemaVersionFivePostgreSqlTests.ExecuteAsync(connectionString, """
+                        INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@child, @owner, @agent, 'Part');
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at) VALUES (@activation, @owner, @child, 'running', clock_timestamp());
+                        INSERT INTO team_members (id, owner_user_id, team_conversation_id, parent_conversation_id, conversation_id, handle, title)
+                            VALUES (@member, @owner, @parent, @parent, @child, @handle, 'Part');
+                        INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id, child_conversation_id, member_id)
+                            SELECT @activation, @owner, @parent, @main, execution_scope_id, @child, @member FROM runs WHERE id=@main;
+                        """, ("child", child), ("owner", owner.Id), ("agent", conversation.AgentId), ("activation", Guid.NewGuid()),
+                        ("member", Guid.NewGuid()), ("parent", conversation.Id), ("handle", handle), ("main", main));
+                    return child;
+                }
+                async Task<string> StopAsync(Guid id, string? arguments = null) =>
+                    (await JsonAsync(await CommandAsync(client, id, "stop", arguments), HttpStatusCode.OK)).GetProperty("message").GetString()!;
+                Task<long> WorkingAsync() => ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM runs WHERE owner_user_id=@id AND status IN ('queued','running')", owner.Id);
+
+                var main = await RunAsync();
+                var first = await SubagentAsync(main, "part-1");
+                await SubagentAsync(main, "part-2");
+                await SubagentAsync(main, "part-3");
+                Assert.Equal(4L, await WorkingAsync());
+                Assert.StartsWith("Nothing was stopped.", await StopAsync(conversation.Id, "everything"), StringComparison.Ordinal);
+                Assert.Equal(4L, await WorkingAsync());
+                Assert.Equal("Stopped the active Harness response. 3 subagents are still working; /stop all stops them too.", await StopAsync(conversation.Id));
+                // In a subagent's own transcript it is that subagent.
+                Assert.Equal("Stopped the active Harness response.", await StopAsync(first));
+                Assert.Equal(2L, await WorkingAsync());
+                Assert.Equal("No Harness response is currently active. Pending autonomous follow-ups were stopped. 2 subagents are still working; /stop all stops them too.",
+                    await StopAsync(conversation.Id));
+                await RunAsync();
+                Assert.Equal("Stopped the active Harness response and 2 subagents.", await StopAsync(conversation.Id, "all"));
+                Assert.Equal(0L, await WorkingAsync());
+                Assert.Equal("No Harness response is currently active. Pending autonomous follow-ups were stopped.", await StopAsync(conversation.Id, "ALL"));
             }
             finally
             {
@@ -520,7 +584,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.StartsWith("""
                     Harness commands
                     /new — start a fresh conversation
-                    /stop or /cancel — stop the active response
+                    /stop or /cancel [all] — stop the active response; all also stops its subagents
                     /model [exact-model-id] — show or select the model
                     /think [level|default] — show or select the thinking level
                     /status — show this conversation's status

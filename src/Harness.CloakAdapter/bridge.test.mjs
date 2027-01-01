@@ -4829,8 +4829,10 @@ test('attachment commands and topology events fail closed on malformed identity'
 // CommandRegistryTests pins the same list on the server side).
 const NATIVE_COMMANDS = [
   { name: 'new', description: 'Start a fresh Harness conversation', kind: 'control', option: null },
-  { name: 'stop', description: 'Stop the active Harness response', kind: 'control', option: null },
-  { name: 'cancel', description: 'Cancel the active Harness response', kind: 'control', option: null },
+  { name: 'stop', description: 'Stop the active Harness response', kind: 'control',
+    option: { name: 'scope', description: 'all also stops the subagents still working' } },
+  { name: 'cancel', description: 'Cancel the active Harness response', kind: 'control',
+    option: { name: 'scope', description: 'all also stops the subagents still working' } },
   { name: 'model', description: 'Show or select the Harness model', kind: 'control',
     option: { name: 'model', description: 'Exact provider model ID; omit to show models' } },
   { name: 'think', description: 'Show or select the thinking level', kind: 'control',
@@ -4846,6 +4848,7 @@ test('channel controls translate Cloak syntax into generic registry commands', (
   const commands = nativeCommandTable(NATIVE_COMMANDS)
   assert.deepEqual(parseDirectControl('/new', commands), { name: 'new', argument: null })
   assert.deepEqual(parseDirectControl('/STOP', commands), { name: 'stop', argument: null })
+  assert.deepEqual(parseDirectControl('/stop all', commands), { name: 'stop', argument: 'all' })
   assert.deepEqual(parseDirectControl('/cancel', commands), { name: 'cancel', argument: null })
   assert.deepEqual(parseDirectControl('/model provider/model name', commands),
     { name: 'model', argument: 'provider/model name' })
@@ -4898,8 +4901,9 @@ test('native registration keeps every current declaration and routes turn comman
   // The pinned SDK validates each declaration; the pre-registry ones are unchanged.
   const declarations = Object.fromEntries(registry.list().map((declaration) => [declaration.name, declaration]))
   assert.deepEqual(declarations.new, { name: 'new', description: 'Start a fresh Harness conversation' })
-  assert.deepEqual(declarations.stop, { name: 'stop', description: 'Stop the active Harness response' })
-  assert.deepEqual(declarations.cancel, { name: 'cancel', description: 'Cancel the active Harness response' })
+  const stopOptions = [{ name: 'scope', description: 'all also stops the subagents still working', type: 'string', required: false }]
+  assert.deepEqual(declarations.stop, { name: 'stop', description: 'Stop the active Harness response', options: stopOptions })
+  assert.deepEqual(declarations.cancel, { name: 'cancel', description: 'Cancel the active Harness response', options: stopOptions })
   assert.deepEqual(declarations.model, { name: 'model', description: 'Show or select the Harness model',
     options: [{ name: 'model', description: 'Exact provider model ID; omit to show models',
       type: 'string', required: false }] })

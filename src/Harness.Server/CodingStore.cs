@@ -1664,7 +1664,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await reader.ReadAsync(cancellationToken);
         if (reader.GetBoolean(0))
             throw new CodingConflictException(
-                $"Cannot {operation} while the conversation has an active or queued turn, a running background command, an open terminal or an unsettled subagent; stop, close or wait for them first.");
+                $"Cannot {operation} while the conversation has an active or queued turn, a running background command, an open terminal or an unsettled subagent; stop (/stop all stops the subagents too), close or wait for them first.");
     }
 
     /// <summary>

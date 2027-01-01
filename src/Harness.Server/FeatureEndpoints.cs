@@ -3335,9 +3335,7 @@ internal static class FeatureEndpoints
         await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        var mutation = await RunCancellationPersistence.CancelInTransactionAsync(
-            connection, transaction, currentIdentity.User.Id, runId, cancellationToken,
-            suppressAutonomousWakes: true);
+        var mutation = await ConversationStop.StopRunAsync(connection, transaction, currentIdentity.User.Id, runId, cancellationToken);
 
         if (mutation is null)
         {
@@ -3358,7 +3356,6 @@ internal static class FeatureEndpoints
             return Results.Conflict(new { error = "This run has already finished, so there is nothing to stop.", code = "run_terminal" });
         }
 
-        await SubagentStore.MarkUserStoppedAsync(connection, transaction, currentIdentity.User.Id, runId, cancellationToken);
         RunResponse response;
         await using (var existing = new NpgsqlCommand(existingSql, connection, transaction))
         {

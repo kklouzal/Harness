@@ -91,7 +91,7 @@ public sealed partial class SubagentStoreTests
     }
 
     [PostgreSqlFact]
-    public async Task AStopBetweenPartsEndsTheDelivery()
+    public async Task ARevocationBetweenPartsEndsTheDelivery()
     {
         await WithStore(async f =>
         {

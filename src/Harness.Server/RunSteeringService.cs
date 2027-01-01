@@ -231,8 +231,9 @@ internal sealed class RunSteeringService(
         }
         if (!canSteer)
         {
+            // The message interrupts this agent only: its subagents go on.
             var cancellation = await RunCancellationPersistence.CancelInTransactionAsync(
-                connection, transaction, ownerUserId, runId, cancellationToken);
+                connection, transaction, ownerUserId, runId, cancellationToken, teamGoesOn: true);
             if (cancellation is null)
                 return new(RunSteeringRequestStatus.Terminal, conversationId);
             if (replayDisposition == "steer")
@@ -506,7 +507,7 @@ internal sealed class RunSteeringService(
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var cancellation = await RunCancellationPersistence.CancelInTransactionAsync(
-            connection, transaction, ownerUserId, runId, cancellationToken);
+            connection, transaction, ownerUserId, runId, cancellationToken, teamGoesOn: true);
         // A queued message that could not be steered goes back to the queue while its run is still this commit's to
         // end: the stopped run's promotion then sends it as the next turn. With the run already ended, the receipt
         // is the restart one and the client sends the message as a new turn.

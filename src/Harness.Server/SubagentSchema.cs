@@ -90,7 +90,7 @@ internal static class SubagentSchema
         CREATE INDEX IF NOT EXISTS team_messages_sender_idx ON team_messages (sender_conversation_id);
 
         -- One recipient of a message. Its id is the source of the recipient's agent_message wake. The authority run is the
-        -- parent-side run whose execution scope decides whether the delivery still stands (a Stop revokes it).
+        -- parent-side run whose execution scope decides whether the delivery still stands (a rewind revokes it).
         CREATE TABLE IF NOT EXISTS team_message_deliveries (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -212,12 +212,21 @@ internal static class SubagentSchema
     /// read position (team_board_reads) is exact. A member records at creation whether it may delegate (its catalogue,
     /// fixed for its life). A wait can be implicit (no tool call: a member's run ended while its own children were still
     /// out) and records whether it waits on children, which keeps the member outstanding for its own parent.
-    /// harness_activation_live follows an activation's authority up to the team's root, so a Stop of the root (or a
-    /// failed or cancelled ancestor run) revokes the whole subtree. Applied after the schema-11 step.
+    /// harness_activation_live follows an activation's authority up to the team's root, so a failed or cancelled
+    /// ancestor run, or a rewind of the root, revokes the whole subtree. Applied after the schema-11 step.
     /// </summary>
     // A successful parent can still authorize its children. Cancellation, a different scope
-    // epoch, or a replaced voice binding revokes all of the work below it.
-    internal static string ActivationAuthoritySql(bool voiceDevices) => $$"""
+    // epoch, or a replaced voice binding revokes all of the work below it. Schema 73 (stops): not a person's Stop of a run above,
+    // nor a message that interrupted it (ConversationStop.SchemaSql).
+    internal static string ActivationAuthoritySql(bool voiceDevices, bool stops = false)
+    {
+        var ended = stops
+            ? """
+                authority.status = 'failed' OR (authority.status = 'cancelled' AND NOT authority.team_goes_on)
+                    OR authority.autonomous_epoch < COALESCE(scope.team_epoch, scope.autonomous_epoch)
+                """
+            : "authority.status IN ('failed','cancelled') OR authority.autonomous_epoch <> scope.autonomous_epoch";
+        return $$"""
         CREATE OR REPLACE FUNCTION harness_activation_live(p_run uuid) RETURNS boolean LANGUAGE sql STABLE AS $body$
             WITH RECURSIVE chain(run_id, depth) AS (
                 SELECT p_run, 0
@@ -228,10 +237,11 @@ internal static class SubagentSchema
                 SELECT 1 FROM chain JOIN subagent_tasks task ON task.id = chain.run_id
                 JOIN runs authority ON authority.id = task.parent_run_id
                 JOIN execution_scopes scope ON scope.id = task.parent_execution_scope_id
-                WHERE authority.status IN ('failed','cancelled') OR authority.autonomous_epoch <> scope.autonomous_epoch
+                WHERE {{ended}}
                 {{(voiceDevices ? $"OR NOT {EsphomeVoiceLineage.RunCurrentSql("authority")}" : "")}})
         $body$;
         """;
+    }
 
     /// <summary>
     /// Schema 64: a member's run that ends while a command of its own runs in the background after a move

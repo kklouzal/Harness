@@ -200,8 +200,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await connection.OpenAsync(TestContext.Current.CancellationToken);
             await using var transaction = await connection.BeginTransactionAsync(TestContext.Current.CancellationToken);
-            Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, fixture.UserId, runId,
-                TestContext.Current.CancellationToken, suppressAutonomousWakes: true));
+            Assert.NotNull(await ConversationStop.StopRunAsync(connection, transaction, fixture.UserId, runId, TestContext.Current.CancellationToken));
             await transaction.CommitAsync(TestContext.Current.CancellationToken);
         }
         await stop.CancelAsync();

@@ -24,7 +24,7 @@ public sealed class CommandRegistryTests : IDisposable
         new(Configuration, modules, new CommandTemplateCatalog(null!, null!, null!));
 
     private static BuiltInCommands BuiltIns() =>
-        new(Configuration, null!, null!, null!, null!, null!, null!, null!, TimeProvider.System);
+        new(Configuration, null!, null!, null!, null!, null!, null!, null!, null!, TimeProvider.System);
 
     private sealed class Module(params CommandDefinition[] commands) : ICommandModule
     {
@@ -42,8 +42,8 @@ public sealed class CommandRegistryTests : IDisposable
         Assert.Equal(
         [
             new("new", "Start a fresh Harness conversation", "control", null, null),
-            new("stop", "Stop the active Harness response", "control", null, null),
-            new("cancel", "Cancel the active Harness response", "control", null, null),
+            new("stop", "Stop the active Harness response", "control", "scope", "all also stops the subagents still working"),
+            new("cancel", "Cancel the active Harness response", "control", "scope", "all also stops the subagents still working"),
             new("model", "Show or select the Harness model", "control", "model", "Exact provider model ID; omit to show models"),
             new("think", "Show or select the thinking level", "control", "level", "Exact thinking level; use default to reset"),
             new("status", "Show the current Harness conversation status", "control", null, null),
@@ -98,7 +98,7 @@ public sealed class CommandRegistryTests : IDisposable
         Assert.Equal("""
             Harness commands
             /new — start a fresh conversation
-            /stop or /cancel — stop the active response
+            /stop or /cancel [all] — stop the active response; all also stops its subagents
             /model [exact-model-id] — show or select the model
             /think [level|default] — show or select the thinking level
             /status — show this conversation's status

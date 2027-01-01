@@ -301,8 +301,7 @@ public sealed class ConversationWakePostgreSqlTests
             await connection.OpenAsync(token);
             await using (var transaction = await connection.BeginTransactionAsync(token))
             {
-                Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
-                    owner.Id, run, token, suppressAutonomousWakes: true));
+                Assert.NotNull(await ConversationStop.StopRunAsync(connection, transaction, owner.Id, run, token));
                 await ConversationWakeStore.EnqueueSubagentCompletionAsync(connection, transaction, child,
                     "Partial work remains available after cancellation.", token);
                 await transaction.CommitAsync(token);
@@ -482,11 +481,15 @@ public sealed class ConversationWakePostgreSqlTests
             }
             else
             {
-                // A Stop of the root revokes the idle member's notice with the activation that started the job.
-                await using var transaction = await connection.BeginTransactionAsync(token);
-                Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
-                    owner.Id, run, token, suppressAutonomousWakes: true));
-                await transaction.CommitAsync(token);
+                // A Stop of the root leaves the idle member's notice; whatever revokes the root's work revokes it too.
+                await using (var transaction = await connection.BeginTransactionAsync(token))
+                {
+                    Assert.NotNull(await ConversationStop.StopRunAsync(connection, transaction, owner.Id, run, token));
+                    await transaction.CommitAsync(token);
+                }
+                Assert.Equal(childConversation, (await store.PeekDueAsync(DateTime.UtcNow, token))?.ConversationId);
+                await SchemaVersionFivePostgreSqlTests.ExecuteAsync(cs,
+                    "UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch+1 WHERE conversation_id=@conversation", ("conversation", conversation));
                 Assert.Null(await store.PeekDueAsync(DateTime.UtcNow, token));
                 await using var conversations = new NpgsqlCommand(
                     "SELECT count(*) FROM conversation_wakes WHERE source_id=@job AND conversation_id=@child_conversation", connection);
@@ -721,8 +724,7 @@ public sealed class ConversationWakePostgreSqlTests
             }
             await using (var transaction = await connection.BeginTransactionAsync(token))
             {
-                Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(
-                    connection, transaction, owner.Id, run, token, suppressAutonomousWakes: true));
+                Assert.NotNull(await ConversationStop.StopRunAsync(connection, transaction, owner.Id, run, token));
                 await transaction.CommitAsync(token);
             }
             // Both job creation and completion notification happen after cancellation.
