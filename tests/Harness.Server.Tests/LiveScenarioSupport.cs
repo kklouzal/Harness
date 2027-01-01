@@ -73,6 +73,9 @@ internal sealed class LiveProvider
         return provider!;
     }
 
+    /// <summary>A provider that an address in this process answers for (<see cref="BenchAgent"/>).</summary>
+    internal static LiveProvider InProcess(string baseUrl, string model) => new(ProviderTypes.TensorFold, baseUrl, model, "unused");
+
     /// <summary>The instance configuration: TensorFold's provider, or an unreachable placeholder the created provider replaces.</summary>
     internal IConfiguration Configuration(string cs, string username) => Registered
         ? PostgresTestSupport.Configuration(cs, username, "Live", "http://provider.invalid/", "unused")

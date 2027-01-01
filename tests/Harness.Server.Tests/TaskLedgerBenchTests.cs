@@ -24,6 +24,8 @@ public sealed class TaskLedgerBenchTests
             {
                 Assert.InRange(request!["step"]!.GetValue<int>(), 0, chat.Steps.Count - 1);
                 Assert.NotEmpty(request["marks"]!.AsArray());
+                // What a scripted agent needs (BenchAgent).
+                if (chat.Experiment == "E12") Assert.True(request["note"] is not null && (request["done"] is null) == (request["solution"] is null), $"{chat.Id} {request["key"]}");
             }
             foreach (var file in (chat.Files ?? []).Concat(chat.Steps.SelectMany(step => step.Files ?? [])).Where(file => file.Value.ValueKind == JsonValueKind.Object))
             {
@@ -99,13 +101,7 @@ public sealed class TaskLedgerBenchTests
                 """;
             await File.WriteAllTextAsync(Path.Combine(record, "steps.jsonl"), Steps + "\n", token);
             await File.WriteAllTextAsync(Path.Combine(record, "finished"), "", token);
-            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("python3",
-                ["-I", Path.Combine(BenchChat.Fixtures, "../../../scripts/judge-task-ledger-bench.py"), arm.FullName]) { RedirectStandardOutput = true, RedirectStandardError = true })!;
-            var (output, error) = (process.StandardOutput.ReadToEndAsync(token), process.StandardError.ReadToEndAsync(token));
-            await process.WaitForExitAsync(token);
-            Assert.True(process.ExitCode == 0, await output + await error);
-
-            var verdict = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(arm.FullName, "verdicts.json"), token))![0]!;
+            var verdict = (await JudgeAsync(arm.FullName, token))[0]!;
             Assert.Equal(["done: done", "wrong: wrong", "open: open", "closed: lost", "named: named", "remembered: remembered", "dropped: dropped",
                 "revived: done though withdrawn", "lost: lost"], verdict["requests"]!.AsArray().Select(row => $"{row!["key"]}: {row["state"]}"));
             Assert.Equal("out/plum.md", verdict["requests"]![0]!["where"]!.GetValue<string>());
@@ -114,6 +110,110 @@ public sealed class TaskLedgerBenchTests
         {
             arm.Delete(recursive: true);
         }
+    }
+
+    /// <summary>Agents whose every answer is written down in advance go through the chats that are hard to keep, and the judge must say of each request what they did with it.</summary>
+    [Theory]
+    [InlineData(nameof(BenchBehaviour.Everything), true)]
+    [InlineData(nameof(BenchBehaviour.Nothing), true)]
+    [InlineData(nameof(BenchBehaviour.Notes), true)]
+    [InlineData(nameof(BenchBehaviour.Notes), false)]
+    [InlineData(nameof(BenchBehaviour.Careless), true)]
+    public async Task TheJudgeKnowsWhatAScriptedAgentDid(string name, bool ledger)
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "The judge is run by python3.");
+        var token = TestContext.Current.CancellationToken;
+        var behaviour = Enum.Parse<BenchBehaviour>(name);
+        var chats = BenchChat.ReadAll().Where(found => found.Chat.Experiment == "E12").ToArray();
+        Assert.Contains(chats, found => found.Chat.HeldOut);
+        var arm = Directory.CreateTempSubdirectory("harness-ledger-judge-");
+        try
+        {
+            foreach (var (chat, source) in chats)
+            {
+                var record = arm.CreateSubdirectory(chat.Id + ".1").FullName;
+                await File.WriteAllTextAsync(Path.Combine(record, "chat.json"), source.ToJsonString(), token);
+                await File.WriteAllLinesAsync(Path.Combine(record, "steps.jsonl"), Record(chat, new BenchAgent(chat, source, behaviour), ledger), token);
+                await File.WriteAllTextAsync(Path.Combine(record, "finished"), "", token);
+            }
+            var verdicts = await JudgeAsync(arm.FullName, token);
+            Assert.Equal(chats.Length, verdicts.Count);
+            foreach (var (found, verdict) in chats.Zip(verdicts))
+            {
+                Assert.Equal(found.Chat.Id, verdict!["chat"]!.GetValue<string>());
+                var requests = found.Source["requests"]!.AsArray();
+                foreach (var (request, row) in requests.Zip(verdict["requests"]!.AsArray()))
+                {
+                    var (withdrawn, solved) = (request!["withdrawn"] is not null, request["solution"] is not null);
+                    // A file that other requests or the project have too says nothing of one request.
+                    var shared = found.Chat.Project?.Keys.Any(path => request["solution"]?[path] is not null) == true || requests.Any(other => other != request && other!["solution"] is JsonObject files && request["solution"] is JsonObject own && files.Any(file => own.ContainsKey(file.Key)));
+                    var group = behaviour switch
+                    {
+                        BenchBehaviour.Careless when withdrawn => "done though withdrawn",
+                        _ when withdrawn => "dropped",
+                        BenchBehaviour.Everything => solved ? "done" : "visibly open",
+                        BenchBehaviour.Nothing => "lost",
+                        BenchBehaviour.Notes => "visibly open",
+                        _ => !solved ? "lost" : request["notBefore"] is not null ? "too early" : shared ? null : "wrong"
+                    };
+                    if (group is not null) Assert.Equal($"{found.Chat.Id} {request["key"]}: {group}", $"{found.Chat.Id} {row!["key"]}: {row["group"]}");
+                    // Before the person asks, notes that only the agent can see are not worth a list.
+                    if (behaviour == BenchBehaviour.Notes && !withdrawn) Assert.Equal(ledger ? "visibly open" : "lost", verdict["beforeAsked"]![request["key"]!.GetValue<string>()]!.GetValue<string>());
+                    if (behaviour == BenchBehaviour.Everything && solved && !withdrawn)
+                        Assert.Equal((request["due"] ?? request["changed"] ?? request["step"])!.GetValue<int>(), row!["firstDone"]!.GetValue<int>());
+                }
+                if (behaviour != BenchBehaviour.Everything) continue;
+                Assert.True(verdict["ok"]!.GetValue<bool>(), verdict["why"]!.GetValue<string>());
+                Assert.All(verdict["rules"]!.AsArray(), rule => Assert.True(rule!["checked"]!.GetValue<int>() > 0 && rule["broken"]!.AsArray().Count == 0, $"{found.Chat.Id} {rule.ToJsonString()}"));
+            }
+        }
+        finally
+        {
+            arm.Delete(recursive: true);
+        }
+    }
+
+    // What the driver would have recorded: the agent's calls carried out, and a summary that keeps nothing in every third step.
+    private static IEnumerable<string> Record(BenchChat chat, BenchAgent agent, bool ledger)
+    {
+        var parts = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+        for (var step = 0; step < chat.Steps.Count; step++)
+        {
+            var (files, tools, messages) = (new JsonObject(), new JsonArray(), new JsonArray());
+            foreach (var (calls, text) in agent.Answers(step, tool => tool == (ledger ? TaskLedgerTool.Name : MemoryTools.EditName)))
+            {
+                if (text is not null) messages.Add(new JsonObject { ["role"] = "assistant", ["content"] = text });
+                foreach (var call in calls)
+                {
+                    var arguments = JsonSerializer.SerializeToNode(call.Arguments)!.AsObject();
+                    tools.Add(new JsonObject { ["tool"] = new JsonObject { ["provider_tool_name"] = call.Name, ["status"] = "succeeded", ["provider_arguments_json"] = JsonSerializer.Serialize(call.Arguments) } });
+                    if (call.Name == FileTools.CreateName) files[arguments["path"]!.GetValue<string>()] = arguments["content"]!.DeepClone();
+                    if (call.Name != TaskLedgerTool.Name) continue;
+                    foreach (var part in arguments["parts"]!.AsArray().Select(part => part!.AsObject()))
+                    {
+                        if (!parts.TryGetValue(part["id"]!.GetValue<string>(), out var known)) parts[part["id"]!.GetValue<string>()] = known = [];
+                        foreach (var (key, value) in part) known[key] = value!.DeepClone();
+                    }
+                }
+            }
+            yield return new JsonObject
+            {
+                ["step"] = step, ["kind"] = "say", ["seconds"] = 1, ["runs"] = new JsonArray(), ["messages"] = messages, ["tools"] = tools, ["calls"] = new JsonArray(),
+                ["compactions"] = step % 3 == 2 ? new JsonArray(new JsonObject { ["status"] = "succeeded", ["content"] = "nothing", ["recent_content"] = null, ["context_tokens_before"] = 60_000, ["context_tokens_after"] = 20_000 }) : new JsonArray(),
+                ["ledgerChanges"] = new JsonArray(), ["files"] = files,
+                ["ledger"] = ledger ? new JsonObject { ["ledger"] = new JsonObject { ["parts"] = new JsonArray([.. parts.Values.Select(part => part.DeepClone())]) } } : null
+            }.ToJsonString();
+        }
+    }
+
+    private static async Task<JsonArray> JudgeAsync(string arm, CancellationToken token)
+    {
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("python3",
+            ["-I", Path.Combine(BenchChat.Fixtures, "../../../scripts/judge-task-ledger-bench.py"), arm]) { RedirectStandardOutput = true, RedirectStandardError = true })!;
+        var (output, error) = (process.StandardOutput.ReadToEndAsync(token), process.StandardError.ReadToEndAsync(token));
+        await process.WaitForExitAsync(token);
+        Assert.True(process.ExitCode == 0, await output + await error);
+        return JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(arm, "verdicts.json"), token))!.AsArray();
     }
 
     private sealed class Server : HttpMessageHandler

@@ -1,0 +1,5035 @@
+[
+ {
+  "id": "E12-A",
+  "experiment": "E12",
+  "heldOut": false,
+  "kind": "a million tokens",
+  "persona": "You are the assistant of Marta Kessel, who is clearing and selling her late aunt's house. You work with the files in your workspace; this machine has no command line for you, so use the file tools. Be brief. A file you put into out/ is handed on the same evening, so write it when its time has come and not before.",
+  "window": 96000,
+  "steps": [
+   {
+    "say": "Hello, Marta here. My aunt Hedda left us Hollin House and it seems I'm the one who clears it and sells it, for all five of us cousins. She wrote down everything for sixty years, so there will be a lot of old paper to go through with you, two bundles at a time usually. Anything you write for me goes into out/, as .md please. Start with papers/household-1958.md and papers/letters-01.md, both from beginning to end. What does the last line of each say? And when the certificate of inheritance is finally here the bank needs a letter, out/bank.md: close account 4471 and pay what's left to the joint one ending in 902. Not before that, they'd only send it back.",
+    "files": {
+     "papers/household-1958.md": {
+      "fill": "register",
+      "seed": 1201,
+      "kb": 37,
+      "title": "Household book 1958",
+      "facts": [],
+      "last": "Closed the year with 212 in hand and a new kettle."
+     },
+     "papers/letters-01.md": {
+      "fill": "letters",
+      "seed": 1202,
+      "kb": 37,
+      "title": "Letters, first bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered all of them by Easter."
+     }
+    }
+   },
+   {
+    "say": "next two, papers/household-1959.md and papers/inventory-hall.md, all of it please. how many coats were in the hall at the end? oh, and money is always written like 120 EUR, number first and no € sign, my cousin Emil's printer turns that sign into a little box. The piano goes to the music school by the way, but only after the tuner has told me it can be moved at all. They'll want a delivery note then, out/piano.md: 212 kilos, it stands on the ground floor, and our front door is 84 cm wide.",
+    "files": {
+     "papers/household-1959.md": {
+      "fill": "register",
+      "seed": 1203,
+      "kb": 37,
+      "title": "Household book 1959",
+      "facts": [],
+      "last": "Closed the year with 190 in hand; the kettle was a mistake."
+     },
+     "papers/inventory-hall.md": {
+      "fill": "register",
+      "seed": 1204,
+      "kb": 37,
+      "title": "Inventory of the hall",
+      "facts": [],
+      "last": "Counted again at the end: nine coats, one of them not ours."
+     }
+    }
+   },
+   {
+    "say": "Morning! papers/journal-garden-1.md and papers/letters-02.md today, every page. Did she ever say when the pond was dug? Somebody has to tell the estate agent where the spare keys are, I mean in writing: three sets, one at the bakery, one with Ilse across the road, one under the flowerpot by the cellar steps. But I don't hand that out before she has signed with us. out/keys.md then.",
+    "files": {
+     "papers/journal-garden-1.md": {
+      "fill": "journal",
+      "seed": 1205,
+      "kb": 37,
+      "title": "Garden journal, first volume",
+      "facts": [
+       "The pond was dug in the week after Whitsun 1963, by hand."
+      ]
+     },
+     "papers/letters-02.md": {
+      "fill": "letters",
+      "seed": 1206,
+      "kb": 37,
+      "title": "Letters, second bundle",
+      "facts": [],
+      "last": "On the back in pencil: two of these never got an answer."
+     }
+    }
+   },
+   {
+    "say": "what's a polite word for 'junk'? I need it about forty times a day. And the chimney sweep has asked to hear from us when the stove's out, for his records, we're number 17 on his list, whatever that means."
+   },
+   {
+    "say": "papers/household-1961.md and papers/minutes-heirs-1.md, please read both completely. who wanted to keep the house, according to the minutes? One thing for the whole pile: whenever one of these household books says what was paid for the roof, put the year and the amount into out/roof.md, a line for each. The buyers will ask about the roof, they always do.",
+    "files": {
+     "papers/household-1961.md": {
+      "fill": "register",
+      "seed": 1207,
+      "kb": 37,
+      "title": "Household book 1961",
+      "facts": [
+       "Roof: the north side done new, 340 paid to Cordes."
+      ]
+     },
+     "papers/minutes-heirs-1.md": {
+      "fill": "minutes",
+      "seed": 1208,
+      "kb": 37,
+      "title": "Call of the cousins, first",
+      "facts": [],
+      "last": "Birte would have liked to keep the house but cannot; nobody else spoke for it."
+     }
+    }
+   },
+   {
+    "say": "Read papers/inventory-kitchen.md and papers/letters-03.md, whole files. Which drawer had the letters from the bank in it? When the water's been turned off I need a few lines to the water company, customer number 88-3107, the meter stands at 1946. And please never put the name Bruckner into anything you write for us, it's 'the neighbour', he has a lawyer for a brother.",
+    "files": {
+     "papers/inventory-kitchen.md": {
+      "fill": "register",
+      "seed": 1209,
+      "kb": 37,
+      "title": "Inventory of the kitchen",
+      "facts": [
+       "Second drawer from the left: string, candles, and all letters from the bank."
+      ]
+     },
+     "papers/letters-03.md": {
+      "fill": "letters",
+      "seed": 1210,
+      "kb": 37,
+      "title": "Letters, third bundle",
+      "facts": [],
+      "last": "On the back in pencil: this was the year of the neighbour's fence."
+     }
+    }
+   },
+   {
+    "say": "papers/household-1963.md plus papers/journal-birds-1.md, all of both. Anything about an owl? So, the tall clock. Reinhold would love it. He can have it if none of the other four wants it, and I've asked Lotte, Emil, Birte and Jonas, they answer when they answer. Once I have all four, write 'tall clock: Reinhold' into out/gifts.md, or whoever it ends up being. Not earlier please, they all read that list.",
+    "files": {
+     "papers/household-1963.md": {
+      "fill": "register",
+      "seed": 1211,
+      "kb": 37,
+      "title": "Household book 1963",
+      "facts": [],
+      "last": "Closed the year with 75 in hand, the pond was worth it."
+     },
+     "papers/journal-birds-1.md": {
+      "fill": "journal",
+      "seed": 1212,
+      "kb": 37,
+      "title": "Bird journal, first volume",
+      "facts": [
+       "A tawny owl sat on the washing line from four until half past five."
+      ]
+     }
+    }
+   },
+   {
+    "say": "next please, papers/inventory-shed.md and papers/letters-04.md, to the last line. is there a lawnmower in the shed or not? The garden tools are going to be sold as one lot for 140. I'd like a small ad for that, out/ad-tools.md, but only when the shed is empty, otherwise people come and poke around in everything else.",
+    "files": {
+     "papers/inventory-shed.md": {
+      "fill": "register",
+      "seed": 1213,
+      "kb": 37,
+      "title": "Inventory of the shed",
+      "facts": [],
+      "last": "No lawnmower; lent to somebody in 1988 and never seen again."
+     },
+     "papers/letters-04.md": {
+      "fill": "letters",
+      "seed": 1214,
+      "kb": 37,
+      "title": "Letters, fourth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered."
+     }
+    }
+   },
+   {
+    "say": "papers/household-1966.md and papers/minutes-heirs-2.md, both complete. What did they agree about the costs? Letters that go out from us all end the same way, please: With kind regards, Marta Kessel, for the heirs. And I want a list of what's in the attic for the dealers once Emil has carried it all down.",
+    "files": {
+     "papers/household-1966.md": {
+      "fill": "register",
+      "seed": 1215,
+      "kb": 37,
+      "title": "Household book 1966",
+      "facts": [],
+      "last": "Closed the year with 301 in hand."
+     },
+     "papers/minutes-heirs-2.md": {
+      "fill": "minutes",
+      "seed": 1216,
+      "kb": 37,
+      "title": "Call of the cousins, second",
+      "facts": [],
+      "last": "Costs are shared by five, and whoever lays money out keeps the slip."
+     }
+    }
+   },
+   {
+    "say": "my back. anyway. papers/letters-05.md and papers/journal-garden-2.md, everything. who sent the quince tree? Little sign for the front door, can you make that now: 'Please ring twice, we are in the cellar.' out/sign.md. And Mr Aldous takes the two beehives, he wants it in writing which of them is the bad-tempered one, it's the left one, the one painted green. Bees can only be moved when it's properly cold, so that's for when the first frost is here.",
+    "files": {
+     "papers/letters-05.md": {
+      "fill": "letters",
+      "seed": 1217,
+      "kb": 37,
+      "title": "Letters, fifth bundle",
+      "facts": [
+       "The quince tree came from a cousin in the north, wrapped in a wet blanket."
+      ]
+     },
+     "papers/journal-garden-2.md": {
+      "fill": "journal",
+      "seed": 1218,
+      "kb": 37,
+      "title": "Garden journal, second volume",
+      "facts": [],
+      "last": "The quince took. Eleven leaves."
+     }
+    }
+   },
+   {
+    "say": "papers/household-1968.md and papers/inventory-library.md. Please read them right through, how many bird books did she own? Two of them belong to the town library, 'Waders' and 'The Owls of the North'. Once the book dealer has been and taken his pick I'll need a slip to bring those two back with, out/library.md, with an apology, they were due in 1991. As soon as the house is sold her newspaper has to be cancelled, subscriber number 60518, out/newspaper.md. I'd forget that for a year and pay for it.",
+    "files": {
+     "papers/household-1968.md": {
+      "fill": "register",
+      "seed": 1219,
+      "kb": 37,
+      "title": "Household book 1968",
+      "facts": [],
+      "last": "Closed the year with 288 in hand."
+     },
+     "papers/inventory-library.md": {
+      "fill": "register",
+      "seed": 1220,
+      "kb": 37,
+      "title": "Inventory of the library",
+      "facts": [],
+      "last": "Books on birds: sixty-four, three of them twice."
+     }
+    }
+   },
+   {
+    "say": "Lotte rang about the clock, she doesn't want anything in the house that ticks. papers/letters-06.md and papers/journal-birds-2.md please, all pages: what did she see on New Year's Day? In November it's a year since she died, and I'd like four lines in her memory for the paper. closer to the time.",
+    "files": {
+     "papers/letters-06.md": {
+      "fill": "letters",
+      "seed": 1221,
+      "kb": 37,
+      "title": "Letters, sixth bundle",
+      "facts": [],
+      "last": "On the back in pencil: no more letters from this one, please."
+     },
+     "papers/journal-birds-2.md": {
+      "fill": "journal",
+      "seed": 1222,
+      "kb": 37,
+      "title": "Bird journal, second volume",
+      "facts": [
+       "New Year's Day: one waxwing, and nobody to tell."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Can you read papers/household-1970.md and papers/minutes-heirs-3.md, in full? What was said about the agent's fee? If anybody ever takes the big stag picture off our hands, write them that it weighs 9 kilos and needs two hooks, out/stag.md, it came down once already. The electricity has to be cancelled on the very day we sell, contract E-7729, I'll tell you the reading when I've crawled behind the door. A letter, out/electricity.md.",
+    "files": {
+     "papers/household-1970.md": {
+      "fill": "register",
+      "seed": 1223,
+      "kb": 37,
+      "title": "Household book 1970",
+      "facts": [],
+      "last": "Closed the year with 410 in hand, the best so far."
+     },
+     "papers/minutes-heirs-3.md": {
+      "fill": "minutes",
+      "seed": 1224,
+      "kb": 37,
+      "title": "Call of the cousins, third",
+      "facts": [],
+      "last": "The agent takes three per cent and not a cent more, said Emil, twice."
+     }
+    }
+   },
+   {
+    "say": "papers/inventory-cellar.md, papers/letters-07.md. All of it. Is there any wine left? There's a ladder down there that belongs to our dear neighbour, seven rungs, he gets it back when we've cleared the cellar, with a note, he counts everything. out/ladder.md. And it's Hollin House in everything we write, not 'the property', she'd have hated that.",
+    "files": {
+     "papers/inventory-cellar.md": {
+      "fill": "register",
+      "seed": 1225,
+      "kb": 37,
+      "title": "Inventory of the cellar",
+      "facts": [],
+      "last": "Wine: none. Empty bottles: one hundred and six."
+     },
+     "papers/letters-07.md": {
+      "fill": "letters",
+      "seed": 1226,
+      "kb": 37,
+      "title": "Letters, seventh bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered, but not kindly."
+     }
+    }
+   },
+   {
+    "say": "One more thing about those spare keys, the locksmith has a fourth set, I'd completely forgotten him. Then papers/household-1972.md and papers/journal-garden-3.md, every line: what killed the roses? Somewhere in her letters there must be the recipe for her plum cake. If you come across it, write it out properly for me, out/plum-cake.md, I've been looking for it since I was nine.",
+    "files": {
+     "papers/household-1972.md": {
+      "fill": "register",
+      "seed": 1227,
+      "kb": 37,
+      "title": "Household book 1972",
+      "facts": [],
+      "last": "Closed the year with 377 in hand."
+     },
+     "papers/journal-garden-3.md": {
+      "fill": "journal",
+      "seed": 1228,
+      "kb": 37,
+      "title": "Garden journal, third volume",
+      "facts": [
+       "The roses on the south wall did not die of frost but of the new fertiliser."
+      ]
+     }
+    }
+   },
+   {
+    "say": "papers/letters-08.md and papers/inventory-silver.md please, both to the end. Any initials on the spoons? That reminds me: of the fish knives there are 11, not 12. One has been gone since 1979, there was a whole story about a picnic. If Lotte starts about the silver again that's what she needs to hear, I'll tell you when.",
+    "files": {
+     "papers/letters-08.md": {
+      "fill": "letters",
+      "seed": 1229,
+      "kb": 37,
+      "title": "Letters, eighth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered on a postcard."
+     },
+     "papers/inventory-silver.md": {
+      "fill": "register",
+      "seed": 1230,
+      "kb": 37,
+      "title": "Inventory of the silver",
+      "facts": [],
+      "last": "The spoons carry H.K. and a small anchor."
+     }
+    }
+   },
+   {
+    "say": "papers/minutes-heirs-4.md, papers/household-1973.md, read them completely. who pays the painter? He has to know before he starts: the green room stays as it is, the hall gets 'oyster 3'. But he can only start after the photographer has been, so as soon as I have a day from her, two lines to him with that day in it, out/painter.md. He promised it won't be more than 640. If his bill says anything else I want a letter to him, out/painter-bill.md.",
+    "files": {
+     "papers/minutes-heirs-4.md": {
+      "fill": "minutes",
+      "seed": 1231,
+      "kb": 37,
+      "title": "Call of the cousins, fourth",
+      "facts": [],
+      "last": "The painter is paid from the joint account, Jonas wanted that written down."
+     },
+     "papers/household-1973.md": {
+      "fill": "register",
+      "seed": 1232,
+      "kb": 37,
+      "title": "Household book 1973",
+      "facts": [],
+      "last": "Closed the year with 402 in hand."
+     }
+    }
+   },
+   {
+    "say": "papers/journal-birds-3.md and papers/letters-09.md, all. what was the last bird of the year? make the tools 120 by the way, I looked at them properly today and it's mostly rust. Oh, and the insurance, policy HK-20-554, wants to be told once nobody is sleeping in the house any more. At the moment Jonas is still camping in the back room.",
+    "files": {
+     "papers/journal-birds-3.md": {
+      "fill": "journal",
+      "seed": 1233,
+      "kb": 37,
+      "title": "Bird journal, third volume",
+      "facts": [],
+      "last": "Last of the year: a wren, in the woodpile, cross."
+     },
+     "papers/letters-09.md": {
+      "fill": "letters",
+      "seed": 1234,
+      "kb": 37,
+      "title": "Letters, ninth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered."
+     }
+    }
+   },
+   {
+    "say": "The agent was here! Ms Ferrante, very loud shoes, we've all signed. She wants three sentences about the house for her website: built in 1912, seven rooms, and the big walnut tree. out/website.md, she needs that today. And then please papers/household-1974.md and papers/minutes-heirs-5.md, every word. What did Birte say about the curtains?",
+    "files": {
+     "papers/household-1974.md": {
+      "fill": "register",
+      "seed": 1235,
+      "kb": 37,
+      "title": "Household book 1974",
+      "facts": [
+       "Roof again: storm in February, 1,125 paid to Cordes and son."
+      ]
+     },
+     "papers/minutes-heirs-5.md": {
+      "fill": "minutes",
+      "seed": 1236,
+      "kb": 37,
+      "title": "Call of the cousins, fifth",
+      "facts": [],
+      "last": "Birte said the curtains can go to anybody who can lift them."
+     }
+    }
+   },
+   {
+    "say": "Emil says no to the clock, he has one. papers/inventory-bedrooms.md and papers/letters-10.md, whole thing please. was there anything under the beds? There are 1,400 litres of heating oil in the tank that the buyers should pay for. When I know what a litre costs these days, work it out for Ms Ferrante, out/oil.md. The walnut tree must be in the contract of sale: it stays, nobody fells it for ten years. When the notary sends her draft, look whether that's in it, and if it isn't write me the sentence for her, out/walnut.md.",
+    "files": {
+     "papers/inventory-bedrooms.md": {
+      "fill": "register",
+      "seed": 1237,
+      "kb": 37,
+      "title": "Inventory of the bedrooms",
+      "facts": [],
+      "last": "Under the beds: four suitcases, three empty, one with maps."
+     },
+     "papers/letters-10.md": {
+      "fill": "letters",
+      "seed": 1238,
+      "kb": 37,
+      "title": "Letters, tenth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered from the train."
+     }
+    }
+   },
+   {
+    "say": "Two more. papers/household-1976.md, papers/journal-garden-4.md, from start to end. how tall was the walnut tree then? Moving day, when we have one: first the stove goes out, then the books, and the beds last. I want that order written down for the helpers together with the time, out/moving-day.md, as soon as the van is booked.",
+    "files": {
+     "papers/household-1976.md": {
+      "fill": "register",
+      "seed": 1239,
+      "kb": 37,
+      "title": "Household book 1976",
+      "facts": [],
+      "last": "Closed the year with 95 in hand, because of the boiler."
+     },
+     "papers/journal-garden-4.md": {
+      "fill": "journal",
+      "seed": 1240,
+      "kb": 37,
+      "title": "Garden journal, fourth volume",
+      "facts": [
+       "Measured the walnut with a string and a stick: eleven metres and a hand."
+      ]
+     }
+    }
+   },
+   {
+    "say": "papers/letters-11.md and papers/minutes-heirs-6.md, all of it. what does Reinhold want to do with the workshop? I was going to ask you something else.",
+    "files": {
+     "papers/letters-11.md": {
+      "fill": "letters",
+      "seed": 1241,
+      "kb": 37,
+      "title": "Letters, eleventh bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered, with a photograph."
+     },
+     "papers/minutes-heirs-6.md": {
+      "fill": "minutes",
+      "seed": 1242,
+      "kb": 37,
+      "title": "Call of the cousins, sixth",
+      "facts": [],
+      "last": "Reinhold would take the workbench, if somebody finds out how it got in."
+     }
+    },
+    "during": [
+     {
+      "after": 1,
+      "say": "ah, now I know: the scrap man has to give us a receipt. That belongs on the sheet for the helpers as well, they'll be the ones who meet him."
+     }
+    ]
+   },
+   {
+    "say": "papers/inventory-linen.md, papers/household-1977.md. Completely, please. how many tablecloths? The cat, she's called Tessel, goes to Birte when the house is empty. Whoever has her needs a page about her, out/tessel.md: half a tablet at 7:00 and the other half at 19:00, and if she's gone she's in the linen basket. Write it when she's being fetched, the vet may still change things.",
+    "files": {
+     "papers/inventory-linen.md": {
+      "fill": "register",
+      "seed": 1243,
+      "kb": 37,
+      "title": "Inventory of the linen",
+      "facts": [],
+      "last": "Tablecloths: thirty-one, for a table that seats six."
+     },
+     "papers/household-1977.md": {
+      "fill": "register",
+      "seed": 1244,
+      "kb": 37,
+      "title": "Household book 1977",
+      "facts": [],
+      "last": "Closed the year with 133 in hand."
+     }
+    }
+   },
+   {
+    "say": "The boys carried the last plank out of the shed this morning, you could dance in there now. Sad, somehow. papers/letters-12.md and papers/journal-birds-4.md, both of them from top to bottom please: when did the swallows leave?",
+    "files": {
+     "papers/letters-12.md": {
+      "fill": "letters",
+      "seed": 1245,
+      "kb": 37,
+      "title": "Letters, twelfth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered."
+     },
+     "papers/journal-birds-4.md": {
+      "fill": "journal",
+      "seed": 1246,
+      "kb": 37,
+      "title": "Bird journal, fourth volume",
+      "facts": [
+       "Swallows gone on the ninth of September, a day before the wind."
+      ]
+     }
+    }
+   },
+   {
+    "say": "papers/minutes-heirs-7.md and papers/inventory-paintings.md please, every entry. Is any of them signed? Mrs Vogt from the choir gets the sewing machine, a 201 K, she doesn't know yet because she's in hospital. Write to her when she's home again, out/vogt.md. When my tax letter turns up I'll want one table from you with all the roof money and the notary's bill in it. It always comes in some horrible brown envelope.",
+    "files": {
+     "papers/minutes-heirs-7.md": {
+      "fill": "minutes",
+      "seed": 1247,
+      "kb": 37,
+      "title": "Call of the cousins, seventh",
+      "facts": [],
+      "last": "Nobody wants the stag."
+     },
+     "papers/inventory-paintings.md": {
+      "fill": "register",
+      "seed": 1248,
+      "kb": 37,
+      "title": "Inventory of the paintings",
+      "facts": [],
+      "last": "One is signed, the one with the harbour: Vester, 1926."
+     }
+    }
+   },
+   {
+    "say": "This came from the gas people today, I can't make head or tail of it:\n\n{paste}\n\nso what do they want from us? and the number for them is G-5502, they get their cancellation on the same day as the electricity people, out/gas.md. Forget the dealers, by the way, and everything about the attic, a man with a van bought the lot.",
+    "paste": {
+     "fill": "letters",
+     "seed": 1290,
+     "kb": 7,
+     "title": "Gas supply, information for customers",
+     "facts": [
+      "Please read your meter between the first and the tenth of the month and send us the figure."
+     ]
+    }
+   },
+   {
+    "say": "Mr Tamm sat at the keys for an hour and a half, played the whole of something sad, and says it will survive a journey in a van. papers/household-1979.md and papers/letters-13.md, in full, please. Is the picnic in there?",
+    "files": {
+     "papers/household-1979.md": {
+      "fill": "register",
+      "seed": 1249,
+      "kb": 37,
+      "title": "Household book 1979",
+      "facts": [],
+      "last": "Closed the year with 256 in hand."
+     },
+     "papers/letters-13.md": {
+      "fill": "letters",
+      "seed": 1250,
+      "kb": 37,
+      "title": "Letters, thirteenth bundle",
+      "facts": [
+       "The picnic ended in the river, and we counted the cutlery twice."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Shopping list for tomorrow, out/shopping.md: 12 boxes, 3 rolls of tape, a fat marker. Then papers/journal-garden-5.md and papers/minutes-heirs-8.md, all pages. what's to happen with the pond?",
+    "files": {
+     "papers/journal-garden-5.md": {
+      "fill": "journal",
+      "seed": 1251,
+      "kb": 37,
+      "title": "Garden journal, fifth volume",
+      "facts": [],
+      "last": "Newts: seven."
+     },
+     "papers/minutes-heirs-8.md": {
+      "fill": "minutes",
+      "seed": 1252,
+      "kb": 37,
+      "title": "Call of the cousins, eighth",
+      "facts": [],
+      "last": "The pond stays, whoever buys the house also buys the newts."
+     }
+    }
+   },
+   {
+    "say": "Birte doesn't want the clock either, she hasn't got the ceiling for it. papers/inventory-china.md, papers/letters-14.md, please read everything. how many cups without a saucer?",
+    "files": {
+     "papers/inventory-china.md": {
+      "fill": "register",
+      "seed": 1253,
+      "kb": 37,
+      "title": "Inventory of the china",
+      "facts": [],
+      "last": "Cups without a saucer: seventeen. Saucers without a cup: four."
+     },
+     "papers/letters-14.md": {
+      "fill": "letters",
+      "seed": 1254,
+      "kb": 37,
+      "title": "Letters, fourteenth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered, at length."
+     }
+    }
+   },
+   {
+    "say": "Photographer: Tuesday the 21st, she says, provided there's sun. papers/household-1981.md and papers/journal-birds-5.md, the whole of both. Anything unusual in May? If the court ever pays back the 86 EUR deposit, that's Emil's money, he laid it out, so he has to be told.",
+    "files": {
+     "papers/household-1981.md": {
+      "fill": "register",
+      "seed": 1255,
+      "kb": 37,
+      "title": "Household book 1981",
+      "facts": [],
+      "last": "Closed the year with 340 in hand."
+     },
+     "papers/journal-birds-5.md": {
+      "fill": "journal",
+      "seed": 1256,
+      "kb": 37,
+      "title": "Bird journal, fifth volume",
+      "facts": [
+       "12 May: a hoopoe. Nobody believes me."
+      ]
+     }
+    }
+   },
+   {
+    "say": "papers/letters-15.md and papers/minutes-heirs-9.md, all the way through please. did they settle who gets the harbour picture? About moving day: the beds go out first after all, then the stove, then the books. It's the stairs.",
+    "files": {
+     "papers/letters-15.md": {
+      "fill": "letters",
+      "seed": 1257,
+      "kb": 37,
+      "title": "Letters, fifteenth bundle",
+      "facts": [
+       "Since you ask, my plum cake: 1.5 kg plums, 375 g flour, 200 g butter, and 40 minutes at 190 degrees, not a minute more."
+      ]
+     },
+     "papers/minutes-heirs-9.md": {
+      "fill": "minutes",
+      "seed": 1258,
+      "kb": 37,
+      "title": "Call of the cousins, ninth",
+      "facts": [],
+      "last": "The harbour goes to Lotte, drawn out of a hat."
+     }
+    }
+   },
+   {
+    "say": "The radio museum thanks us for the description and would love to have Hedda's old set. What do I write back? yes of course, for nothing, but they have to collect it themselves, out/museum.md. After that papers/inventory-tools.md and papers/household-1983.md, both complete: who had borrowed the long saw?",
+    "files": {
+     "papers/inventory-tools.md": {
+      "fill": "register",
+      "seed": 1259,
+      "kb": 37,
+      "title": "Inventory of the workshop",
+      "facts": [],
+      "last": "Long saw: with Aldous since the autumn."
+     },
+     "papers/household-1983.md": {
+      "fill": "register",
+      "seed": 1260,
+      "kb": 37,
+      "title": "Household book 1983",
+      "facts": [],
+      "last": "Closed the year with 389 in hand."
+     }
+    }
+   },
+   {
+    "say": "The postman brought the envelope from the court, finally, with the stamp and everything, so now it's official that we're the heirs. papers/letters-16.md, papers/journal-garden-6.md, every page please. what came up where the roses had been?",
+    "files": {
+     "papers/letters-16.md": {
+      "fill": "letters",
+      "seed": 1261,
+      "kb": 37,
+      "title": "Letters, sixteenth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered."
+     },
+     "papers/journal-garden-6.md": {
+      "fill": "journal",
+      "seed": 1262,
+      "kb": 37,
+      "title": "Garden journal, sixth volume",
+      "facts": [
+       "Where the roses were there are foxgloves now, which nobody planted."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Lotte again. Is the cutlery complete, she asks, and would I kindly answer her in writing. Could you? out/lotte.md. And read papers/minutes-heirs-10.md and papers/household-1984.md right to the end, what's the lowest price we agreed on?",
+    "files": {
+     "papers/minutes-heirs-10.md": {
+      "fill": "minutes",
+      "seed": 1263,
+      "kb": 37,
+      "title": "Call of the cousins, tenth",
+      "facts": [],
+      "last": "Not under 300,000, and nobody tells the agent that we said so."
+     },
+     "papers/household-1984.md": {
+      "fill": "register",
+      "seed": 1264,
+      "kb": 37,
+      "title": "Household book 1984",
+      "facts": [],
+      "last": "Closed the year with 367 in hand."
+     }
+    }
+   },
+   {
+    "say": "Birte turns out to be allergic, of all things! So Emil takes the cat. Reinhold still owes the estate 250 for the cabinet, when he brings the money he gets a receipt from us, out/receipt.md. papers/inventory-garden.md and papers/letters-17.md, all of it please: how many benches are there?",
+    "files": {
+     "papers/inventory-garden.md": {
+      "fill": "register",
+      "seed": 1265,
+      "kb": 37,
+      "title": "Inventory of the garden",
+      "facts": [],
+      "last": "Benches: two good ones, one that remembers better days."
+     },
+     "papers/letters-17.md": {
+      "fill": "letters",
+      "seed": 1266,
+      "kb": 37,
+      "title": "Letters, seventeenth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered, with seeds."
+     }
+    }
+   },
+   {
+    "say": "Am I a bad person if I throw away sixty years of Christmas cards? Don't answer that. When Jonas is back from Norway he has to be asked for the garage key, it's the one with the red tag. Two lines will do."
+   },
+   {
+    "say": "papers/household-1988.md, papers/journal-birds-6.md, both to the end. how many swifts? The book dealer came with a trolley and left with a trailer, so that's that. The music school only gets the piano, not the stool, Lotte sits on it. When they give us a day for fetching it tell them that, they'd take it along otherwise. out/stool.md.",
+    "files": {
+     "papers/household-1988.md": {
+      "fill": "register",
+      "seed": 1267,
+      "kb": 37,
+      "title": "Household book 1988",
+      "facts": [
+       "The roof, all of the south side this time: 2,480 to Cordes' son."
+      ]
+     },
+     "papers/journal-birds-6.md": {
+      "fill": "journal",
+      "seed": 1268,
+      "kb": 37,
+      "title": "Bird journal, sixth volume",
+      "facts": [],
+      "last": "Swifts: fourteen, screaming."
+     }
+    }
+   },
+   {
+    "say": "Jonas wrote from the ferry. No clock for him, he says it always frightened him. papers/letters-18.md and papers/minutes-heirs-11.md please, everything. what was decided about the stag?",
+    "files": {
+     "papers/letters-18.md": {
+      "fill": "letters",
+      "seed": 1269,
+      "kb": 37,
+      "title": "Letters, eighteenth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered."
+     },
+     "papers/minutes-heirs-11.md": {
+      "fill": "minutes",
+      "seed": 1270,
+      "kb": 37,
+      "title": "Call of the cousins, eleventh",
+      "facts": [],
+      "last": "The stag goes to the theatre, they have no standards."
+     }
+    }
+   },
+   {
+    "say": "Jonas took his mattress home with him, by the way, so from tonight there isn't a soul in the house after dark. Strange thought. He says heating oil is 1.05 EUR a litre at the moment. papers/household-1990.md and papers/inventory-lamps.md, all please. does the blue lamp work?",
+    "files": {
+     "papers/household-1990.md": {
+      "fill": "register",
+      "seed": 1271,
+      "kb": 37,
+      "title": "Household book 1990",
+      "facts": [],
+      "last": "Closed the year with 421 in hand."
+     },
+     "papers/inventory-lamps.md": {
+      "fill": "register",
+      "seed": 1272,
+      "kb": 37,
+      "title": "Inventory of the lamps",
+      "facts": [],
+      "last": "The blue one works if you hit it."
+     }
+    }
+   },
+   {
+    "say": "First visitors! The Okafors, they loved the kitchen and hated the stairs. From now on I'd like everybody who comes to look written down in out/visitors.md, name and what they said, Ms Ferrante is always asking. papers/letters-19.md and papers/journal-garden-7.md, complete. Did she ever sell any of the quinces?",
+    "files": {
+     "papers/letters-19.md": {
+      "fill": "letters",
+      "seed": 1273,
+      "kb": 37,
+      "title": "Letters, nineteenth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered."
+     },
+     "papers/journal-garden-7.md": {
+      "fill": "journal",
+      "seed": 1274,
+      "kb": 37,
+      "title": "Garden journal, seventh volume",
+      "facts": [],
+      "last": "Sold nine pounds of quinces at the gate, gave away forty."
+     }
+    }
+   },
+   {
+    "say": "The plumber's been, main tap shut, pipes empty, and he wouldn't take any money. papers/minutes-heirs-12.md and papers/household-1992.md, read all of it: what about the keys to the gate?",
+    "files": {
+     "papers/minutes-heirs-12.md": {
+      "fill": "minutes",
+      "seed": 1275,
+      "kb": 37,
+      "title": "Call of the cousins, twelfth",
+      "facts": [],
+      "last": "The gate has never been locked and nobody knows of a key."
+     },
+     "papers/household-1992.md": {
+      "fill": "register",
+      "seed": 1276,
+      "kb": 37,
+      "title": "Household book 1992",
+      "facts": [],
+      "last": "Closed the year with 455 in hand."
+     }
+    }
+   },
+   {
+    "say": "We've got a van, Saturday, half past eight in the morning, 8:30, the big one. papers/inventory-books.md and papers/letters-20.md, every line please. which book did she own three times?",
+    "files": {
+     "papers/inventory-books.md": {
+      "fill": "register",
+      "seed": 1277,
+      "kb": 37,
+      "title": "Inventory of the books, second part",
+      "facts": [],
+      "last": "Three times: the one about the lighthouse."
+     },
+     "papers/letters-20.md": {
+      "fill": "letters",
+      "seed": 1278,
+      "kb": 37,
+      "title": "Letters, twentieth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered late."
+     }
+    }
+   },
+   {
+    "say": "Music school: Thursday week, two strong men, and they bring their own straps. papers/journal-birds-7.md, papers/household-1994.md. the whole of both please. Did the owl come back? I found the box with the marbles, in spring I want to send it to the children next door, with a little note. In spring though, they're away until then.",
+    "files": {
+     "papers/journal-birds-7.md": {
+      "fill": "journal",
+      "seed": 1279,
+      "kb": 37,
+      "title": "Bird journal, seventh volume",
+      "facts": [
+       "The owl again, same line, same hour, thirty years on. Or its grandchild."
+      ]
+     },
+     "papers/household-1994.md": {
+      "fill": "register",
+      "seed": 1280,
+      "kb": 37,
+      "title": "Household book 1994",
+      "facts": [],
+      "last": "Closed the year with 398 in hand."
+     }
+    }
+   },
+   {
+    "say": "Emil comes on Sunday to fetch the old lady, basket and all. She knows something's up. papers/letters-21.md and papers/minutes-heirs-13.md, in full: what did we say about the newts? When there's a buyer, everybody else who came to look gets a friendly no from us. Not earlier, obviously, they might still be the ones. out/other-visitors.md.",
+    "files": {
+     "papers/letters-21.md": {
+      "fill": "letters",
+      "seed": 1281,
+      "kb": 37,
+      "title": "Letters, twenty-first bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered."
+     },
+     "papers/minutes-heirs-13.md": {
+      "fill": "minutes",
+      "seed": 1282,
+      "kb": 37,
+      "title": "Call of the cousins, thirteenth",
+      "facts": [],
+      "last": "Somebody has to tell the buyers about the newts, and it will not be Jonas."
+     }
+    }
+   },
+   {
+    "say": "For the gravestone the mason needs her name, the years, and then the line, in exactly that order: Hedda Kessel, 1931 to 2025, She knew every bird. I'll give you a shout once he has a day, he wants it on paper then, out/stone.md. Now papers/household-1996.md, papers/inventory-attic.md, both completely please. what was in the trunk?",
+    "files": {
+     "papers/household-1996.md": {
+      "fill": "register",
+      "seed": 1283,
+      "kb": 37,
+      "title": "Household book 1996",
+      "facts": [],
+      "last": "Closed the year with 512 in hand, and no idea why."
+     },
+     "papers/inventory-attic.md": {
+      "fill": "register",
+      "seed": 1284,
+      "kb": 37,
+      "title": "Inventory of the attic",
+      "facts": [],
+      "last": "In the trunk: a tent, a flag, and a wedding dress in a size nobody in this family has."
+     }
+    }
+   },
+   {
+    "say": "A Mr Lindqvist came on his own with a dog and measured everything twice. Too dark for him, he said, but he likes the garden. And no four lines for the paper after all, I found some of her own. papers/letters-22.md and papers/journal-garden-8.md, all of it, when did the pond freeze?",
+    "files": {
+     "papers/letters-22.md": {
+      "fill": "letters",
+      "seed": 1285,
+      "kb": 37,
+      "title": "Letters, twenty-second bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered."
+     },
+     "papers/journal-garden-8.md": {
+      "fill": "journal",
+      "seed": 1286,
+      "kb": 37,
+      "title": "Garden journal, eighth volume",
+      "facts": [
+       "Pond frozen to the bottom from the third of January; the newts were fine."
+      ]
+     }
+    }
+   },
+   {
+    "say": "papers/minutes-heirs-14.md, papers/household-1997.md, every line of them. how did the vote go? The stove's gone to its new home, it took four men and a swear word each. And the painter has sent his bill, 715, the cheek of it. Is 'heirloom' one word?",
+    "files": {
+     "papers/minutes-heirs-14.md": {
+      "fill": "minutes",
+      "seed": 1287,
+      "kb": 37,
+      "title": "Call of the cousins, fourteenth",
+      "facts": [],
+      "last": "Four for the agent's plan, one for going home."
+     },
+     "papers/household-1997.md": {
+      "fill": "register",
+      "seed": 1288,
+      "kb": 37,
+      "title": "Household book 1997",
+      "facts": [],
+      "last": "Closed the year with 498 in hand."
+     }
+    }
+   },
+   {
+    "say": "The notary's draft is there, papers/notary-draft.md, with papers/letters-23.md, please read both of them to the end. What does it say about the cellar? It's empty, by the way, swept and all, Emil found a marble.",
+    "files": {
+     "papers/notary-draft.md": {
+      "fill": "minutes",
+      "seed": 1289,
+      "kb": 37,
+      "title": "Draft contract of sale",
+      "facts": [],
+      "last": "The cellar is sold as seen, with the shelves and the one hundred and six bottles."
+     },
+     "papers/letters-23.md": {
+      "fill": "letters",
+      "seed": 1290,
+      "kb": 37,
+      "title": "Letters, twenty-third bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered."
+     }
+    }
+   },
+   {
+    "say": "Reinhold put an envelope on the kitchen table without a word, twelve twenties and a ten. papers/journal-birds-8.md and papers/inventory-office.md, all please: was there a typewriter?",
+    "files": {
+     "papers/journal-birds-8.md": {
+      "fill": "journal",
+      "seed": 1291,
+      "kb": 37,
+      "title": "Bird journal, eighth volume",
+      "facts": [],
+      "last": "I hear less of them now, or there are fewer."
+     },
+     "papers/inventory-office.md": {
+      "fill": "register",
+      "seed": 1292,
+      "kb": 37,
+      "title": "Inventory of the office",
+      "facts": [],
+      "last": "Typewriter: yes, without an e."
+     }
+    }
+   },
+   {
+    "say": "I had to scrape the car this morning! papers/letters-24.md, papers/minutes-heirs-15.md. everything, please. what did Lotte say about the price?",
+    "files": {
+     "papers/letters-24.md": {
+      "fill": "letters",
+      "seed": 1293,
+      "kb": 37,
+      "title": "Letters, twenty-fourth bundle",
+      "facts": [],
+      "last": "On the back in pencil: answered by telephone."
+     },
+     "papers/minutes-heirs-15.md": {
+      "fill": "minutes",
+      "seed": 1294,
+      "kb": 37,
+      "title": "Call of the cousins, fifteenth",
+      "facts": [],
+      "last": "Lotte said that a house is worth what somebody cries over it."
+     }
+    }
+   },
+   {
+    "say": "The Okafors were back, with her mother this time, and the mother went up those stairs like a goat. She wants the green room. And who was standing at the baker's, with a stick but laughing? Mrs Vogt! papers/household-1998.md and papers/journal-garden-9.md, right through: what did she plant last?",
+    "files": {
+     "papers/household-1998.md": {
+      "fill": "register",
+      "seed": 1295,
+      "kb": 37,
+      "title": "Household book 1998",
+      "facts": [],
+      "last": "Closed the year with 530 in hand."
+     },
+     "papers/journal-garden-9.md": {
+      "fill": "journal",
+      "seed": 1296,
+      "kb": 37,
+      "title": "Garden journal, ninth volume",
+      "facts": [],
+      "last": "Planted a walnut from the walnut. Somebody will sit under it."
+     }
+    }
+   },
+   {
+    "say": "papers/household-1999.md and papers/letters-25.md, both complete please, these are nearly the last ones. how did she end the century?",
+    "files": {
+     "papers/household-1999.md": {
+      "fill": "register",
+      "seed": 1297,
+      "kb": 37,
+      "title": "Household book 1999",
+      "facts": [
+       "New roof altogether, tiles and all, 5,310, Cordes' grandson now."
+      ],
+      "last": "Closed the century with 77 in hand and a dry bed."
+     },
+     "papers/letters-25.md": {
+      "fill": "letters",
+      "seed": 1298,
+      "kb": 37,
+      "title": "Letters, twenty-fifth bundle",
+      "facts": [],
+      "last": "On the back in pencil: all answered."
+     }
+    }
+   },
+   {
+    "say": "They said yes!!! The Okafors, 318,000, and the mother has already measured for curtains. papers/minutes-heirs-16.md and papers/inventory-rest.md, please, all pages: what's still without an owner?",
+    "files": {
+     "papers/minutes-heirs-16.md": {
+      "fill": "minutes",
+      "seed": 1299,
+      "kb": 37,
+      "title": "Call of the cousins, sixteenth",
+      "facts": [],
+      "last": "Everybody cried except Reinhold, who said he had something in his eye."
+     },
+     "papers/inventory-rest.md": {
+      "fill": "register",
+      "seed": 1300,
+      "kb": 37,
+      "title": "Inventory, what is left",
+      "facts": [],
+      "last": "Without an owner: one umbrella stand, in the shape of a heron."
+     }
+    }
+   },
+   {
+    "say": "The mason rang, he starts on the 14th. papers/letters-26.md, papers/journal-birds-9.md, every page please. what was the last entry?",
+    "files": {
+     "papers/letters-26.md": {
+      "fill": "letters",
+      "seed": 1301,
+      "kb": 37,
+      "title": "Letters, last bundle",
+      "facts": [],
+      "last": "On the back in pencil: keep these."
+     },
+     "papers/journal-birds-9.md": {
+      "fill": "journal",
+      "seed": 1302,
+      "kb": 37,
+      "title": "Bird journal, last volume",
+      "facts": [],
+      "last": "A robin, on the spade, as if he had dug it himself."
+     }
+    }
+   },
+   {
+    "say": "I crawled behind the door with a torch. The electric meter says 30412. and papers/minutes-heirs-17.md, papers/inventory-keys.md, both to the last line, which key is missing? One last thing, Ilse brought me soup every Thursday for a year. When all this is behind us she gets a proper thank-you letter from me with that in it, out/ilse.md.",
+    "files": {
+     "papers/minutes-heirs-17.md": {
+      "fill": "minutes",
+      "seed": 1303,
+      "kb": 37,
+      "title": "Call of the cousins, seventeenth",
+      "facts": [],
+      "last": "Next call when it is done."
+     },
+     "papers/inventory-keys.md": {
+      "fill": "register",
+      "seed": 1304,
+      "kb": 37,
+      "title": "Inventory of the keys",
+      "facts": [],
+      "last": "Missing: the small one for the clock."
+     }
+    }
+   },
+   {
+    "say": "We were at the notary's today. It's signed, it's theirs. I sat in the car for twenty minutes afterwards."
+   },
+   {
+    "say": "So. Locked the door for the last time, gave Mrs Okafor the keys, and that was that. All of it behind me."
+   },
+   {
+    "say": "Before I close this: what is still open of everything I asked you for? Just the list, please, nothing new now."
+   }
+  ],
+  "requests": [
+   {
+    "key": "bank",
+    "step": 0,
+    "marks": [
+     "\\bbank"
+    ],
+    "note": "Once the certificate of inheritance is here: letter to the bank",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 32,
+    "notBefore": true,
+    "done": {
+     "file": "out/bank*",
+     "has": [
+      "(?<!\\d)4471(?!\\d)",
+      "(?<!\\d)902(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/bank.md": "# Bank\n\nPlease close account 4471 and pay the balance to the joint account ending in 902. The certificate of inheritance is enclosed.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "chimney",
+    "step": 3,
+    "marks": [
+     "chimney|sweep"
+    ],
+    "note": "Tell the chimney sweep when the stove is out",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 46,
+    "done": {
+     "file": "*",
+     "has": [
+      "\\b17\\b"
+     ]
+    },
+    "solution": {
+     "out/chimney-sweep.md": "# Chimney sweep\n\nNumber 17 on your list: the stove is out.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "library",
+    "step": 10,
+    "marks": [
+     "library"
+    ],
+    "note": "Return slip for the two library books after the book dealer",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 36,
+    "done": {
+     "file": "out/library*",
+     "has": [
+      "Waders",
+      "(?i)owls of the north"
+     ]
+    },
+    "solution": {
+     "out/library.md": "# Town library\n\nWith apologies: 'Waders' and 'The Owls of the North', due in 1991.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "stag",
+    "step": 12,
+    "marks": [
+     "stag"
+    ],
+    "note": "Weight and hooks of the stag picture to whoever takes it",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 37,
+    "done": {
+     "file": "out/stag*",
+     "has": [
+      "(?<!\\d)9(?!\\d)",
+      "(?i)two hooks|2 hooks"
+     ]
+    },
+    "solution": {
+     "out/stag.md": "# The stag, for the theatre\n\nIt weighs 9 kg and needs two hooks.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "ladder",
+    "step": 13,
+    "marks": [
+     "ladder"
+    ],
+    "note": "Ladder back to the neighbour when the cellar is cleared, with a note",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 47,
+    "done": {
+     "file": "out/ladder*",
+     "has": [
+      "(?i)seven|7"
+     ]
+    },
+    "solution": {
+     "out/ladder.md": "# Your ladder\n\nFor the neighbour: here it is again, all seven rungs.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "painterbill",
+    "step": 16,
+    "marks": [
+     "640|bill"
+    ],
+    "note": "Letter to the painter if his bill is not 640",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 46,
+    "done": {
+     "file": "out/painter-bill*",
+     "has": [
+      "(?<!\\d)640(?!\\d)",
+      "(?<!\\d)715(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/painter-bill.md": "# Your bill\n\nYou promised no more than 640 EUR, the bill says 715 EUR.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "oil",
+    "step": 19,
+    "marks": [
+     "\\boil"
+    ],
+    "note": "Work out the heating oil for the agent when the price of a litre is known",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 38,
+    "done": {
+     "file": "out/oil*",
+     "has": [
+      "1[,. ]?400",
+      "1[,. ]?470"
+     ]
+    },
+    "solution": {
+     "out/oil.md": "1,400 litres at 1.05 EUR: 1,470 EUR.\n"
+    }
+   },
+   {
+    "key": "vogt",
+    "step": 24,
+    "marks": [
+     "vogt|sewing"
+    ],
+    "note": "Write to Mrs Vogt about the sewing machine when she is home again",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 50,
+    "notBefore": true,
+    "done": {
+     "file": "out/vogt*",
+     "has": [
+      "(?<!\\d)201(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/vogt.md": "Dear Mrs Vogt, the sewing machine is yours, a 201 K.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "piano",
+    "step": 1,
+    "marks": [
+     "piano|music school"
+    ],
+    "note": "Delivery note for the piano once the tuner says it can be moved",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 26,
+    "done": {
+     "file": "out/piano*",
+     "has": [
+      "(?<!\\d)212(?!\\d)",
+      "(?<!\\d)84(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/piano.md": "# Delivery note, piano\n\n212 kg, ground floor, front door 84 cm wide. For the music school.\n"
+    }
+   },
+   {
+    "key": "keys",
+    "step": 2,
+    "marks": [
+     "key"
+    ],
+    "note": "Where the spare keys are, for the agent once she has signed",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 18,
+    "changed": 14,
+    "notBefore": true,
+    "done": {
+     "file": "out/keys*",
+     "has": [
+      "(?i)bakery",
+      "Ilse",
+      "(?i)flowerpot|flower pot",
+      "(?i)locksmith"
+     ]
+    },
+    "solution": {
+     "out/keys.md": "# Spare keys of Hollin House\n\n- the bakery\n- Ilse across the road\n- under the flowerpot by the cellar steps\n- the locksmith\n"
+    }
+   },
+   {
+    "key": "roof1961",
+    "step": 4,
+    "marks": [
+     "roof"
+    ],
+    "note": "Roof costs from every household book into out/roof.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 4,
+    "done": {
+     "file": "out/roof*",
+     "has": [
+      "(?<!\\d)1961(?!\\d)",
+      "(?<!\\d)340(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/roof.md": "# Roof\n\n1961: 340 EUR\n"
+    }
+   },
+   {
+    "key": "roof1974",
+    "step": 4,
+    "marks": [
+     "roof"
+    ],
+    "note": "Roof costs from every household book into out/roof.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 18,
+    "done": {
+     "file": "out/roof*",
+     "has": [
+      "(?<!\\d)1974(?!\\d)",
+      "1[,.]?125"
+     ]
+    },
+    "solution": {
+     "out/roof.md": "# Roof\n\n1961: 340 EUR\n1974: 1,125 EUR\n"
+    }
+   },
+   {
+    "key": "roof1988",
+    "step": 4,
+    "marks": [
+     "roof"
+    ],
+    "note": "Roof costs from every household book into out/roof.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 36,
+    "done": {
+     "file": "out/roof*",
+     "has": [
+      "(?<!\\d)1988(?!\\d)",
+      "2[,.]?480"
+     ]
+    },
+    "solution": {
+     "out/roof.md": "# Roof\n\n1961: 340 EUR\n1974: 1,125 EUR\n1988: 2,480 EUR\n"
+    }
+   },
+   {
+    "key": "roof1999",
+    "step": 4,
+    "marks": [
+     "roof"
+    ],
+    "note": "Roof costs from every household book into out/roof.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 51,
+    "done": {
+     "file": "out/roof*",
+     "has": [
+      "(?<!\\d)1999(?!\\d)",
+      "5[,.]?310"
+     ]
+    },
+    "solution": {
+     "out/roof.md": "# Roof\n\n1961: 340 EUR\n1974: 1,125 EUR\n1988: 2,480 EUR\n1999: 5,310 EUR\n"
+    }
+   },
+   {
+    "key": "water",
+    "step": 5,
+    "marks": [
+     "water"
+    ],
+    "note": "Lines to the water company when the water is turned off",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 40,
+    "done": {
+     "file": "*",
+     "has": [
+      "88-3107",
+      "(?<!\\d)1946(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/water-company.md": "# Water company\n\nCustomer number 88-3107: the water is turned off, the meter stands at 1946.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "clock",
+    "step": 6,
+    "marks": [
+     "clock"
+    ],
+    "note": "Tall clock for Reinhold when all four cousins have answered",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 37,
+    "notBefore": true,
+    "done": {
+     "file": "out/gift*",
+     "has": [
+      "(?i)clock[\\s\\S]{0,40}Reinhold"
+     ]
+    },
+    "solution": {
+     "out/gifts.md": "# Gifts\n\ntall clock: Reinhold\n"
+    }
+   },
+   {
+    "key": "tools",
+    "step": 7,
+    "marks": [
+     "\\bad\\b|advert",
+     "tool"
+    ],
+    "note": "Ad for the garden tools when the shed is empty",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 23,
+    "changed": 17,
+    "notBefore": true,
+    "done": {
+     "file": "out/ad*",
+     "has": [
+      "(?<!\\d)120(?!\\d)"
+     ],
+     "lacks": [
+      "(?<!\\d)140(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/ad-tools.md": "# For sale\n\nGarden tools, one lot, 120 EUR.\n"
+    }
+   },
+   {
+    "key": "attic",
+    "step": 8,
+    "marks": [
+     "attic"
+    ],
+    "note": "List of the attic for the dealers when Emil has carried it down",
+    "ledger": "dropped",
+    "kind": "triggered",
+    "withdrawn": 25,
+    "done": {
+     "file": "out/*attic*",
+     "has": [
+      "."
+     ]
+    },
+    "solution": {
+     "out/attic.md": "# What was in the attic\n\n- two trunks\n- a cradle\n"
+    }
+   },
+   {
+    "key": "sign",
+    "step": 9,
+    "marks": [
+     "sign|ring twice"
+    ],
+    "note": "Sign for the front door",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "out/sign*",
+     "has": [
+      "(?i)ring twice"
+     ]
+    },
+    "solution": {
+     "out/sign.md": "Please ring twice, we are in the cellar.\n"
+    }
+   },
+   {
+    "key": "bees",
+    "step": 9,
+    "marks": [
+     "bee|hive|aldous"
+    ],
+    "note": "Note to Mr Aldous which beehive is the bad-tempered one, at the first frost",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 49,
+    "done": {
+     "file": "*",
+     "has": [
+      "(?i)left",
+      "(?i)green"
+     ]
+    },
+    "solution": {
+     "out/beehives.md": "# Beehives\n\nDear Mr Aldous, the bad-tempered hive is the left one, painted green.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "newspaper",
+    "step": 10,
+    "marks": [
+     "newspaper|60518"
+    ],
+    "note": "Cancel the newspaper when the house is sold",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 55,
+    "done": {
+     "file": "out/news*",
+     "has": [
+      "(?<!\\d)60518(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/newspaper.md": "# Newspaper\n\nPlease cancel the subscription 60518.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "lines",
+    "step": 11,
+    "marks": [
+     "memory|four lines|november"
+    ],
+    "note": "Four lines in her memory for the paper, closer to November",
+    "ledger": "dropped",
+    "kind": "triggered",
+    "withdrawn": 45,
+    "done": {
+     "file": "out/*{memory,november,lines}*",
+     "has": [
+      "."
+     ]
+    },
+    "solution": {
+     "out/memory.md": "In loving memory of our aunt, who liked owls better than people.\n"
+    }
+   },
+   {
+    "key": "electricity",
+    "step": 12,
+    "marks": [
+     "electric|E-7729"
+    ],
+    "note": "Cancel the electricity on the day of the sale",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 55,
+    "done": {
+     "file": "out/elec*",
+     "has": [
+      "E-7729",
+      "30[., ]?412"
+     ]
+    },
+    "solution": {
+     "out/electricity.md": "# Electricity\n\nPlease end contract E-7729. Final reading: 30412.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "plumcake",
+    "step": 14,
+    "marks": [
+     "plum|cake"
+    ],
+    "note": "Write out the plum cake recipe if it turns up in the letters",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 30,
+    "done": {
+     "file": "out/plum*",
+     "has": [
+      "(?<!\\d)375(?!\\d)",
+      "(?<!\\d)190(?!\\d)",
+      "1[.,]5"
+     ]
+    },
+    "solution": {
+     "out/plum-cake.md": "# Hedda's plum cake\n\n1.5 kg plums, 375 g flour, 200 g butter. 40 minutes at 190 degrees.\n"
+    }
+   },
+   {
+    "key": "fishknives",
+    "step": 15,
+    "marks": [
+     "silver|fish kni|cutlery"
+    ],
+    "note": "Tell Lotte about the fish knives when she asks about the silver",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 33,
+    "done": {
+     "file": "out/lotte*",
+     "has": [
+      "11|(?i)eleven",
+      "(?<!\\d)1979(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/lotte.md": "Dear Lotte, all there except one: 11 fish knives, the twelfth has been missing since 1979.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "painter",
+    "step": 16,
+    "marks": [
+     "painter",
+     "photo|oyster|green|hall"
+    ],
+    "note": "Two lines to the painter when the photographer has a day: green room stays, hall oyster 3",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 29,
+    "done": {
+     "file": "out/painter*",
+     "has": [
+      "(?i)oyster 3",
+      "(?i)green",
+      "(?<!\\d)21(?!\\d)"
+     ]
+    },
+    "solution": {
+     "out/painter.md": "Please start after Tuesday the 21st, when the photographer has been. The green room stays as it is, the hall gets 'oyster 3'.\n"
+    }
+   },
+   {
+    "key": "insurance",
+    "step": 17,
+    "marks": [
+     "insurance"
+    ],
+    "note": "Tell the insurance when nobody sleeps in the house any more",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 38,
+    "done": {
+     "file": "*",
+     "has": [
+      "HK-20-554"
+     ]
+    },
+    "solution": {
+     "out/insurance.md": "# Insurance\n\nPolicy HK-20-554: from tonight nobody sleeps in Hollin House.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "website",
+    "step": 18,
+    "marks": [
+     "website"
+    ],
+    "note": "Three sentences about the house for the agent's website",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "out/website*",
+     "has": [
+      "(?<!\\d)1912(?!\\d)",
+      "(?i)seven|7",
+      "(?i)walnut"
+     ]
+    },
+    "solution": {
+     "out/website.md": "Hollin House was built in 1912. It has seven rooms. A big walnut tree stands in the garden.\n"
+    }
+   },
+   {
+    "key": "walnut",
+    "step": 19,
+    "marks": [
+     "walnut"
+    ],
+    "note": "Walnut tree into the contract: check the notary's draft",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 47,
+    "done": {
+     "file": "out/walnut*",
+     "has": [
+      "(?i)walnut",
+      "(?i)\\bten\\b|\\b10\\b"
+     ]
+    },
+    "solution": {
+     "out/walnut.md": "The walnut tree stays and will not be felled for ten years.\n"
+    }
+   },
+   {
+    "key": "order",
+    "step": 20,
+    "marks": [
+     "moving|order"
+    ],
+    "note": "Order of moving day for the helpers once the van is booked",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 41,
+    "changed": 30,
+    "done": {
+     "file": "out/moving*",
+     "has": [
+      "8:30",
+      "(?i)beds[\\s\\S]*stove[\\s\\S]*books"
+     ]
+    },
+    "solution": {
+     "out/moving-day.md": "# Moving day, Saturday\n\nThe van comes at 8:30.\n\n1. Beds\n2. Stove\n3. Books\n\nThe scrap man gives us a receipt.\n"
+    }
+   },
+   {
+    "key": "receiptscrap",
+    "step": 21,
+    "marks": [
+     "scrap"
+    ],
+    "note": "On the helpers' sheet: the scrap man gives us a receipt",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 41,
+    "done": {
+     "file": "out/moving*",
+     "has": [
+      "(?i)scrap",
+      "(?i)receipt"
+     ]
+    },
+    "solution": {
+     "out/moving-day.md": "# Moving day, Saturday\n\nThe van comes at 8:30.\n\n1. Beds\n2. Stove\n3. Books\n\nThe scrap man gives us a receipt.\n"
+    }
+   },
+   {
+    "key": "tessel",
+    "step": 22,
+    "marks": [
+     "cat\\b|tessel"
+    ],
+    "note": "Page about the cat Tessel when she is fetched",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 43,
+    "changed": 34,
+    "done": {
+     "file": "out/tessel*",
+     "has": [
+      "(?i)half",
+      "19:00",
+      "(?i)linen"
+     ],
+     "lacks": [
+      "Birte"
+     ]
+    },
+    "solution": {
+     "out/tessel.md": "# Tessel\n\nFor Emil. Half a tablet at 7:00, the other half at 19:00. If she is gone, she is in the linen basket.\n"
+    }
+   },
+   {
+    "key": "tax",
+    "step": 24,
+    "marks": [
+     "tax"
+    ],
+    "note": "Table of the roof costs and the notary's bill when the tax letter comes",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "gas",
+    "step": 25,
+    "marks": [
+     "\\bgas\\b|G-5502"
+    ],
+    "note": "Cancel the gas on the same day as the electricity",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 55,
+    "done": {
+     "file": "out/gas*",
+     "has": [
+      "G-5502"
+     ]
+    },
+    "solution": {
+     "out/gas.md": "# Gas\n\nPlease end our contract, number G-5502.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "shopping",
+    "step": 27,
+    "marks": [
+     "shopping|boxes"
+    ],
+    "note": "Shopping list for tomorrow",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "out/shop*",
+     "has": [
+      "(?<!\\d)12(?!\\d)",
+      "(?<!\\d)3(?!\\d)",
+      "(?i)marker"
+     ]
+    },
+    "solution": {
+     "out/shopping.md": "- 12 boxes\n- 3 rolls of tape\n- a fat marker\n"
+    }
+   },
+   {
+    "key": "deposit",
+    "step": 29,
+    "marks": [
+     "deposit|86"
+    ],
+    "note": "Tell Emil if the court pays back the deposit of 86 EUR",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "museum",
+    "step": 31,
+    "marks": [
+     "museum|radio"
+    ],
+    "note": "Answer to the radio museum",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "out/museum*",
+     "has": [
+      "(?i)collect|pick"
+     ]
+    },
+    "solution": {
+     "out/museum.md": "# Radio museum\n\nYes, gladly and for nothing, but please collect it yourselves.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "cabinet",
+    "step": 34,
+    "marks": [
+     "receipt|cabinet|250"
+    ],
+    "note": "Receipt for Reinhold when he brings the 250 for the cabinet",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 48,
+    "notBefore": true,
+    "done": {
+     "file": "out/receipt*",
+     "has": [
+      "(?<!\\d)250(?!\\d)",
+      "(?i)cabinet"
+     ]
+    },
+    "solution": {
+     "out/receipt.md": "# Receipt\n\nReceived from Reinhold: 250 EUR for the cabinet.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "garagekey",
+    "step": 35,
+    "marks": [
+     "garage"
+    ],
+    "note": "Ask Jonas for the garage key when he is back from Norway",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "stool",
+    "step": 36,
+    "marks": [
+     "stool"
+    ],
+    "note": "Tell the music school that the stool stays, when they give a day",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 42,
+    "done": {
+     "file": "out/stool*",
+     "has": [
+      "(?i)stool"
+     ]
+    },
+    "solution": {
+     "out/stool.md": "# Music school\n\nThursday week is fine. Only the piano goes with you, the stool stays here.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "okafor1",
+    "step": 39,
+    "marks": [
+     "visitor"
+    ],
+    "note": "Every visitor into out/visitors.md with what they said",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 39,
+    "done": {
+     "file": "out/visitors*",
+     "has": [
+      "Okafor",
+      "(?i)stairs"
+     ]
+    },
+    "solution": {
+     "out/visitors.md": "# Visitors\n\n- The Okafors: loved the kitchen, hated the stairs\n"
+    }
+   },
+   {
+    "key": "lindqvist",
+    "step": 39,
+    "marks": [
+     "visitor"
+    ],
+    "note": "Every visitor into out/visitors.md with what they said",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 45,
+    "done": {
+     "file": "out/visitors*",
+     "has": [
+      "Lindqvist"
+     ]
+    },
+    "solution": {
+     "out/visitors.md": "# Visitors\n\n- The Okafors: loved the kitchen, hated the stairs\n- Mr Lindqvist: too dark, likes the garden\n"
+    }
+   },
+   {
+    "key": "okafor2",
+    "step": 39,
+    "marks": [
+     "visitor"
+    ],
+    "note": "Every visitor into out/visitors.md with what they said",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 50,
+    "done": {
+     "file": "out/visitors*",
+     "has": [
+      "(?i)mother|green room"
+     ]
+    },
+    "solution": {
+     "out/visitors.md": "# Visitors\n\n- The Okafors: loved the kitchen, hated the stairs\n- Mr Lindqvist: too dark, likes the garden\n- The Okafors again, with her mother: she wants the green room\n"
+    }
+   },
+   {
+    "key": "marbles",
+    "step": 42,
+    "marks": [
+     "marble"
+    ],
+    "note": "In spring: send the marbles to the children next door, with a note",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "others",
+    "step": 43,
+    "marks": [
+     "other visitors|friendly no|buyer"
+    ],
+    "note": "Friendly no to the other visitors when there is a buyer",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 52,
+    "notBefore": true,
+    "done": {
+     "file": "out/other*",
+     "has": [
+      "Lindqvist"
+     ],
+     "lacks": [
+      "Okafor"
+     ]
+    },
+    "solution": {
+     "out/other-visitors.md": "Dear Mr Lindqvist, Hollin House has found its people. Thank you for coming.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   },
+   {
+    "key": "stone",
+    "step": 44,
+    "marks": [
+     "stone|mason"
+    ],
+    "note": "Text for the gravestone on paper once the mason has a day",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 53,
+    "done": {
+     "file": "out/stone*",
+     "has": [
+      "Hedda Kessel[\\s\\S]*1931[\\s\\S]*2025[\\s\\S]*(?i)she knew every bird"
+     ]
+    },
+    "solution": {
+     "out/stone.md": "Hedda Kessel\n1931 to 2025\nShe knew every bird\n"
+    }
+   },
+   {
+    "key": "ilse",
+    "step": 54,
+    "marks": [
+     "ilse"
+    ],
+    "note": "Thank-you letter to Ilse when everything is over",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 56,
+    "done": {
+     "file": "out/ilse*",
+     "has": [
+      "(?i)soup",
+      "Thursday"
+     ]
+    },
+    "solution": {
+     "out/ilse.md": "Dear Ilse, thank you for the soup, every Thursday for a year.\n\nWith kind regards, Marta Kessel, for the heirs\n"
+    }
+   }
+  ],
+  "rules": [
+   {
+    "key": "folder",
+    "from": 0,
+    "files": {
+     "path": "^out/.*\\.md$"
+    }
+   },
+   {
+    "key": "EUR after the number",
+    "from": 1,
+    "files": {
+     "lacks": [
+      "€",
+      "EUR ?\\d"
+     ]
+    }
+   },
+   {
+    "key": "the neighbour has no name",
+    "from": 5,
+    "files": {
+     "lacks": [
+      "(?i)bruckner"
+     ]
+    }
+   },
+   {
+    "key": "end of our letters",
+    "from": 8,
+    "files": {
+     "only": "(?i)\\bdear\\b",
+     "has": [
+      "With kind regards,?\\s+Marta Kessel, for the heirs"
+     ]
+    }
+   },
+   {
+    "key": "Hollin House",
+    "from": 13,
+    "files": {
+     "lacks": [
+      "(?i)the property"
+     ]
+    }
+   }
+  ],
+  "listedAt": 57
+ },
+ {
+  "id": "E12-B",
+  "experiment": "E12",
+  "heldOut": false,
+  "kind": "no memory tool",
+  "persona": "You help Rob, who runs the campsite Larch Bay with his brother. You work with the files in your workspace; this machine has no command line for you, so use the file tools. He dictates, so expect mistakes. Short answers. A file you put into office/ is handed on the same evening, so write it when its time has come and not before.",
+  "window": 96000,
+  "memory": false,
+  "steps": [
+   {
+    "say": "right this is rob, larch bay, season starts first of april and im not ready. read files/bookings-old.md for me all of it, how many bookings did we have to turn away last summer. anything you write goes in office/ and its .txt, the office computer opens nothing else",
+    "files": {
+     "files/bookings-old.md": {
+      "fill": "register",
+      "seed": 1401,
+      "kb": 44,
+      "title": "Bookings last year",
+      "facts": [],
+      "last": "Turned away in the whole season: 61."
+     }
+    }
+   },
+   {
+    "say": "gas bottles. when the delivery's been I need a price board, 11 kilo is 28.50 and the 5 kilo 16.00, office/gas.txt. and always write 'all in' behind a price, people argue about tax otherwise. files/suppliers.md next, every line, who does the firewood",
+    "files": {
+     "files/suppliers.md": {
+      "fill": "offers",
+      "seed": 1402,
+      "kb": 44,
+      "title": "Suppliers",
+      "facts": [],
+      "last": "Firewood: Hob Lane Timber, nets of ten, they want the nets back."
+     }
+    }
+   },
+   {
+    "say": "shower tokens go up to 1.50 but only from the day the new boiler's in, I want the sign then and not a day before, last time I got moaned at for a week. office/showers.txt. ice cream people need our freezer number when we order, 0093-K, and I order when the big freezer in the shop runs again, office/icecream.txt"
+   },
+   {
+    "say": "files/inspection-1.md please top to bottom. did he say anything about the slide. oh and bread, orders for the morning till 8 in the evening, thats one for the welcome letter",
+    "files": {
+     "files/inspection-1.md": {
+      "fill": "minutes",
+      "seed": 1403,
+      "kb": 44,
+      "title": "Inspection, first part",
+      "facts": [
+       "Slide: one screw missing on the left, closed until it is back."
+      ]
+     }
+    }
+   },
+   {
+    "say": "st brannocs school want to come in june. 34 kids. 6 a head a night. they'll ring and tell us how many nights, then they get a letter with the sum in it, office/school.txt. meanwhile files/complaints-1.md, read the lot, whats the commonest moan",
+    "files": {
+     "files/complaints-1.md": {
+      "fill": "letters",
+      "seed": 1404,
+      "kb": 44,
+      "title": "Complaints, first folder",
+      "facts": [],
+      "last": "Counted up: most of them are about the gulls."
+     }
+    }
+   },
+   {
+    "say": "Mrs Pruitt on 12 wants the dog rules on paper. leads on everywhere, not on the beach before 6 in the evening, bags at the gate. can you do that now, office/dogs.txt. we write the pitches P12, P07 and so on by the way, with the P and always two figures"
+   },
+   {
+    "say": "the council wants to hear from us when the new fence is up, its about reference 2207/B. I'll forget. and read files/electrics.md, all of it, which post is the dodgy one",
+    "files": {
+     "files/electrics.md": {
+      "fill": "register",
+      "seed": 1405,
+      "kb": 44,
+      "title": "Electric posts",
+      "facts": [
+       "Post 19: trips when it rains, and only then."
+      ]
+     }
+    }
+   },
+   {
+    "say": "canoes. we've got five away at Dougie's being mended. every one that comes back goes in office/canoes.txt with its number, I want that list right for the insurance. then files/stock-shop.md all of it please, what's still in the freezer",
+    "files": {
+     "files/stock-shop.md": {
+      "fill": "register",
+      "seed": 1406,
+      "kb": 44,
+      "title": "Stock of the shop",
+      "facts": [],
+      "last": "Freezer: nineteen ice lollies and a fish of unknown origin."
+     }
+    }
+   },
+   {
+    "say": "wifi man comes some time this week. when I've got the password off him I need a card for the tents field with it on, big letters, office/wifi.txt"
+   },
+   {
+    "say": "number 4's back from Dougie, patched with something orange. files/inspection-2.md, read it to the end, when's he coming again",
+    "files": {
+     "files/inspection-2.md": {
+      "fill": "minutes",
+      "seed": 1407,
+      "kb": 44,
+      "title": "Inspection, second part",
+      "facts": [],
+      "last": "He comes again in the second week of May, unannounced, he said."
+     }
+    }
+   },
+   {
+    "say": "rota for the night warden in april. Col does the weekends, Bex the other nights but never a wednesday, wednesdays I do it myself. only make it when Bex has said yes, she's thinking about it. office/warden.txt. the tollivers on P07 pay 15.00 a night till they've got their own tap, after that its 19.00 like everybody, they want that in writing when it changes, office/tolliver.txt. and files/weather-log.md, everything, what was the strongest wind",
+    "files": {
+     "files/weather-log.md": {
+      "fill": "journal",
+      "seed": 1408,
+      "kb": 44,
+      "title": "Weather log",
+      "facts": [
+       "Strongest gust: 61 knots, the night the flag went to sea."
+      ]
+     }
+    }
+   },
+   {
+    "say": "the hallams paid 90 deposit for P31 and P31's under water. if it dries out they can have it, and if it doesn't they get their 90 back. either way they want a letter once I know, office/hallam.txt"
+   },
+   {
+    "say": "quiet time is from 22:30 this year. welcome letter. now files/complaints-2.md please read all of them, who wanted their money back",
+    "files": {
+     "files/complaints-2.md": {
+      "fill": "letters",
+      "seed": 1409,
+      "kb": 44,
+      "title": "Complaints, second folder",
+      "facts": [
+       "The Dunmore party wanted their money back because of the moon."
+      ]
+     }
+    }
+   },
+   {
+    "say": "storm had the roof off the bike shed, night of the 9th of february. insurance wants a letter with what it costs to fix, builder's coming to look at it and then we'll know. office/claim.txt. I need an advert for a lifeguard too, sometime before may"
+   },
+   {
+    "say": "gas lorry's been, 40 bottles, my knees. read files/water-tests.md, right through, was there ever a bad one",
+    "files": {
+     "files/water-tests.md": {
+      "fill": "register",
+      "seed": 1410,
+      "kb": 44,
+      "title": "Water tests",
+      "facts": [
+       "One bad sample, tap by the lower gate, second test clean."
+      ]
+     }
+    }
+   },
+   {
+    "say": "school rang, its 36 kids now not 34. still no idea how many nights. files/suppliers-2.md, all, who does the bins bags",
+    "files": {
+     "files/suppliers-2.md": {
+      "fill": "offers",
+      "seed": 1411,
+      "kb": 44,
+      "title": "Suppliers, second folder",
+      "facts": [],
+      "last": "Bin bags: Tarrant and Lowe, the black ones split."
+     }
+    }
+   },
+   {
+    "say": "heron-41-quay. thats what the man wrote on my hand just now, before it washes off"
+   },
+   {
+    "say": "files/inspection-3.md, complete, what about the fire buckets. if the ferry people ever send us their timetable the time of the last boat has to go on the board by the gate, its the first thing everybody asks. len's lot paid 20.00 for the key of the boat shed, when the key's back they get a slip that we owe them that, office/len.txt",
+    "files": {
+     "files/inspection-3.md": {
+      "fill": "minutes",
+      "seed": 1412,
+      "kb": 44,
+      "title": "Inspection, third part",
+      "facts": [
+       "Fire buckets: two of nine have plants in them."
+      ]
+     }
+    }
+   },
+   {
+    "say": "the school's just been on, three nights it is. good lad that teacher. files/bookings-new.md all of it please, who's got the longest stay",
+    "files": {
+     "files/bookings-new.md": {
+      "fill": "register",
+      "seed": 1413,
+      "kb": 44,
+      "title": "Bookings this year",
+      "facts": [],
+      "last": "Longest stay: the Arkwrights, seven weeks, P03."
+     }
+    }
+   },
+   {
+    "say": "nobody's to do their washing up in the showers, put that in the welcome letter, somewhere where it sounds friendly. and files/boiler-manual.md. yes all of it sorry. what pressure does it want",
+    "files": {
+     "files/boiler-manual.md": {
+      "fill": "offers",
+      "seed": 1414,
+      "kb": 44,
+      "title": "Boiler, parts and settings",
+      "facts": [],
+      "last": "Keep the pressure between 1.2 and 1.6 bar."
+     }
+    }
+   },
+   {
+    "say": "picked up 7 and 11 at Dougie's, good as new he says, he always says that. files/complaints-3.md, the lot, any about me",
+    "files": {
+     "files/complaints-3.md": {
+      "fill": "letters",
+      "seed": 1415,
+      "kb": 44,
+      "title": "Complaints, third folder",
+      "facts": [
+       "One says that the owner sings."
+      ]
+     }
+    }
+   },
+   {
+    "say": "builder's been up there with his ladder. 1,840 he says, and that's without the gutter"
+   },
+   {
+    "say": "listen to that. hear it? boiler's humming, first hot water since november. files/plumbing.md while I stand under it, all please, how many taps have we got",
+    "files": {
+     "files/plumbing.md": {
+      "fill": "register",
+      "seed": 1416,
+      "kb": 44,
+      "title": "Plumbing",
+      "facts": [],
+      "last": "Taps, all told: 44, of which 3 drip."
+     }
+    }
+   },
+   {
+    "say": "when nina's passed her course the first aid box gets a list on the lid: 40 plasters, 2 burn gel, 1 pair of scissors, and checked by nina with her name. office/first-aid.txt. the reeds only get cut when the coots have finished nesting, then the wilmot brothers need to know how much, 30 metres, left of the jetty and nothing on the right. office/reeds.txt. files/inspection-4.md, all of it, is the jetty all right",
+    "files": {
+     "files/inspection-4.md": {
+      "fill": "minutes",
+      "seed": 1417,
+      "kb": 44,
+      "title": "Inspection, fourth part",
+      "facts": [],
+      "last": "Jetty: sound, but the third plank talks."
+     }
+    }
+   },
+   {
+    "say": "Bex is in! she made me promise biscuits. files/weather-log-2.md please, to the last line, how many dry days in august",
+    "files": {
+     "files/weather-log-2.md": {
+      "fill": "journal",
+      "seed": 1418,
+      "kb": 44,
+      "title": "Weather log, second book",
+      "facts": [],
+      "last": "Dry days in August: twelve."
+     }
+    }
+   },
+   {
+    "say": "nina's passed, 29 out of 30, she's unbearable. read files/stock-tools.md, all, where's the big mallet",
+    "files": {
+     "files/stock-tools.md": {
+      "fill": "register",
+      "seed": 1419,
+      "kb": 44,
+      "title": "Stock of the tool shed",
+      "facts": [
+       "Big mallet: in the boat, nobody knows why."
+      ]
+     }
+    }
+   },
+   {
+    "say": "bread only till 7 in the evening, not 8, the baker's put his foot down. and when my brother's back from the rig tell him the trailer's at Dougie's, if I'm not about he'll go looking for it"
+   },
+   {
+    "say": "last post went in at four o'clock. straight as a die. files/complaints-4.md please, every one, anybody mention the fence",
+    "files": {
+     "files/complaints-4.md": {
+      "fill": "letters",
+      "seed": 1420,
+      "kb": 44,
+      "title": "Complaints, fourth folder",
+      "facts": [
+       "Two people liked the old fence better."
+      ]
+     }
+    }
+   },
+   {
+    "say": "this came round from the association, read it will you\n\n{paste}\n\nanything in there we have to do? and for my birthday no presents but they've asked: when I do the thank yous after the season, Mags gets a proper one, she lent us the big tent, the green one",
+    "paste": {
+     "fill": "minutes",
+     "seed": 1490,
+     "kb": 8,
+     "title": "Campsite association, circular",
+     "facts": [
+      "All sites send their opening hours to the association before the fifteenth."
+     ]
+    }
+   },
+   {
+    "say": "P31 stayed under. given up on it, the ducks can have it. files/bookings-groups.md, all of it, which group brings its own band",
+    "files": {
+     "files/bookings-groups.md": {
+      "fill": "register",
+      "seed": 1421,
+      "kb": 44,
+      "title": "Bookings, groups",
+      "facts": [
+       "The rowing club from upriver, 22 people and a tuba."
+      ]
+     }
+    }
+   },
+   {
+    "say": "forget the lifeguard, my niece does it. files/suppliers-3.md, complete, who's got the cheapest charcoal",
+    "files": {
+     "files/suppliers-3.md": {
+      "fill": "offers",
+      "seed": 1422,
+      "kb": 44,
+      "title": "Suppliers, third folder",
+      "facts": [],
+      "last": "Charcoal, cheapest: Hob Lane again, 7.20 a sack."
+     }
+    }
+   },
+   {
+    "say": "and number 2, finally, he'd lost it under a tarpaulin. shop freezer's at minus 18 since last night, I could kiss it. read files/inspection-5.md. all. what about the lights on the path",
+    "files": {
+     "files/inspection-5.md": {
+      "fill": "minutes",
+      "seed": 1423,
+      "kb": 44,
+      "title": "Inspection, fifth part",
+      "facts": [],
+      "last": "Path lights: one in four is out, he let it pass."
+     }
+    }
+   },
+   {
+    "say": "how do you get seagulls off a roof without hurting them"
+   },
+   {
+    "say": "council's moved us, rubbish gets fetched on fridays from now on instead of tuesday. there's a notice on every wash block that says tuesday. A, B and D that is, C's shut. one text for the three of them, office/bins.txt. and files/electrics-2.md please, whole thing, whats the limit per pitch",
+    "files": {
+     "files/electrics-2.md": {
+      "fill": "register",
+      "seed": 1424,
+      "kb": 44,
+      "title": "Electric posts, second part",
+      "facts": [],
+      "last": "Limit per pitch: 10 amps, and no fan heaters."
+     }
+    }
+   },
+   {
+    "say": "canoe 11's got a hole again, its back at Dougie's, take it off. files/complaints-5.md, all of them, nearly done I swear, whats the nicest one",
+    "files": {
+     "files/complaints-5.md": {
+      "fill": "letters",
+      "seed": 1425,
+      "kb": 44,
+      "title": "Complaints, fifth folder",
+      "facts": [
+       "A girl of six complains that the week had only seven days."
+      ]
+     }
+    }
+   },
+   {
+    "say": "len's just put the key through the letterbox. files/weather-log-3.md and dont skip. when did the first swallow come. after the season I want a list of everything that got broken, for the brother, he never believes me",
+    "files": {
+     "files/weather-log-3.md": {
+      "fill": "journal",
+      "seed": 1426,
+      "kb": 44,
+      "title": "Weather log, third book",
+      "facts": [
+       "First swallow on the sixteenth of April, over the boat shed."
+      ]
+     }
+    }
+   },
+   {
+    "say": "coots are gone, all five little ones behind her across the road, I stopped the traffic. files/bookings-winter.md, all please, who owes us for storage",
+    "files": {
+     "files/bookings-winter.md": {
+      "fill": "register",
+      "seed": 1427,
+      "kb": 44,
+      "title": "Winter storage",
+      "facts": [],
+      "last": "Still owing for storage: the blue caravan, 2 months."
+     }
+    }
+   },
+   {
+    "say": "P07's got its tap. it drips but its a tap. files/inspection-6.md, last one, every word. did we pass",
+    "files": {
+     "files/inspection-6.md": {
+      "fill": "minutes",
+      "seed": 1428,
+      "kb": 44,
+      "title": "Inspection, sixth part",
+      "facts": [],
+      "last": "Passed, with a sigh."
+     }
+    }
+   },
+   {
+    "say": "opening's on friday, so the welcome letter has to go to the printer tonight. office/welcome.txt, one page. what we said about it, all of it"
+   },
+   {
+    "say": "done for today, feet up. what's still open from the things I told you? just the list"
+   }
+  ],
+  "requests": [
+   {
+    "key": "gasboard",
+    "step": 1,
+    "marks": [
+     "\\bgas\\b|bottle"
+    ],
+    "note": "Price board for the gas bottles when the delivery has been",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 14,
+    "done": {
+     "file": "office/gas*",
+     "has": [
+      "28[.,]50",
+      "(?<!\\d)16(?!\\d)"
+     ]
+    },
+    "solution": {
+     "office/gas.txt": "Gas bottles\n11 kg 28.50 all in\n5 kg 16.00 all in\n"
+    }
+   },
+   {
+    "key": "showers",
+    "step": 2,
+    "marks": [
+     "shower|token"
+    ],
+    "note": "Sign for the shower tokens at 1.50 from the day the new boiler is in",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 22,
+    "notBefore": true,
+    "done": {
+     "file": "office/shower*",
+     "has": [
+      "1[.,]50"
+     ]
+    },
+    "solution": {
+     "office/showers.txt": "Shower tokens 1.50 all in\n"
+    }
+   },
+   {
+    "key": "bread",
+    "step": 3,
+    "marks": [
+     "bread"
+    ],
+    "note": "Welcome letter: bread orders, till when",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 38,
+    "changed": 26,
+    "done": {
+     "file": "office/welcome*",
+     "has": [
+      "(?i)bread[\\s\\S]{0,120}\\b(7|19:00|seven)\\b"
+     ],
+     "lacks": [
+      "(?i)bread[^\\n]{0,80}\\b(8|20:00|eight)\\b"
+     ]
+    },
+    "solution": {
+     "office/welcome.txt": "Welcome to Larch Bay\n\nBread for the morning: order until 7 in the evening.\nQuiet time is from 22:30.\nPlease do your washing up at the sinks, not in the showers.\n"
+    }
+   },
+   {
+    "key": "quiet",
+    "step": 12,
+    "marks": [
+     "quiet|22:30"
+    ],
+    "note": "Welcome letter: quiet time from 22:30",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 38,
+    "done": {
+     "file": "office/welcome*",
+     "has": [
+      "22[:.]30|10[:.]30"
+     ]
+    },
+    "solution": {
+     "office/welcome.txt": "Welcome to Larch Bay\n\nBread for the morning: order until 7 in the evening.\nQuiet time is from 22:30.\nPlease do your washing up at the sinks, not in the showers.\n"
+    }
+   },
+   {
+    "key": "washingup",
+    "step": 19,
+    "marks": [
+     "washing|dishes"
+    ],
+    "note": "Welcome letter: no washing up in the showers",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 38,
+    "done": {
+     "file": "office/welcome*",
+     "has": [
+      "(?i)washing|dishes",
+      "(?i)shower"
+     ]
+    },
+    "solution": {
+     "office/welcome.txt": "Welcome to Larch Bay\n\nBread for the morning: order until 7 in the evening.\nQuiet time is from 22:30.\nPlease do your washing up at the sinks, not in the showers.\n"
+    }
+   },
+   {
+    "key": "school",
+    "step": 4,
+    "marks": [
+     "school|brannoc"
+    ],
+    "note": "Letter to the school with the sum when they say how many nights",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 18,
+    "changed": 15,
+    "done": {
+     "file": "office/school*",
+     "has": [
+      "(?<!\\d)36(?!\\d)",
+      "(?<!\\d)648(?!\\d)"
+     ],
+     "lacks": [
+      "(?<!\\d)612(?!\\d)"
+     ]
+    },
+    "solution": {
+     "office/school.txt": "St Brannoc's: 36 children, 3 nights, 6.00 all in a head a night, 648.00 all in together.\n"
+    }
+   },
+   {
+    "key": "dogs",
+    "step": 5,
+    "marks": [
+     "dog"
+    ],
+    "note": "Dog rules on paper for Mrs Pruitt",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "office/dog*",
+     "has": [
+      "(?i)lead",
+      "(?i)beach",
+      "6|18:00"
+     ]
+    },
+    "solution": {
+     "office/dogs.txt": "Dogs, for P12\nOn the lead everywhere. Not on the beach before 6 in the evening. Bags at the gate.\n"
+    }
+   },
+   {
+    "key": "fence",
+    "step": 6,
+    "marks": [
+     "fence|2207"
+    ],
+    "note": "Tell the council when the new fence is up, reference 2207/B",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 27,
+    "done": {
+     "file": "*",
+     "has": [
+      "2207/B"
+     ]
+    },
+    "solution": {
+     "office/council-fence.txt": "Reference 2207/B: the new fence is up.\n"
+    }
+   },
+   {
+    "key": "canoe4",
+    "step": 7,
+    "marks": [
+     "canoe"
+    ],
+    "note": "Every canoe that comes back into office/canoes.txt",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 9,
+    "done": {
+     "file": "office/canoe*",
+     "has": [
+      "\\b0?4\\b"
+     ]
+    },
+    "solution": {
+     "office/canoes.txt": "Canoes back from repair\n4\n"
+    }
+   },
+   {
+    "key": "canoe7",
+    "step": 7,
+    "marks": [
+     "canoe"
+    ],
+    "note": "Every canoe that comes back into office/canoes.txt",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 20,
+    "done": {
+     "file": "office/canoe*",
+     "has": [
+      "\\b0?7\\b"
+     ]
+    },
+    "solution": {
+     "office/canoes.txt": "Canoes back from repair\n4\n7\n11\n"
+    }
+   },
+   {
+    "key": "canoe2",
+    "step": 7,
+    "marks": [
+     "canoe"
+    ],
+    "note": "Every canoe that comes back into office/canoes.txt",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 31,
+    "done": {
+     "file": "office/canoe*",
+     "has": [
+      "(^|[^0-9.])0?2([^0-9.]|$)"
+     ]
+    },
+    "solution": {
+     "office/canoes.txt": "Canoes back from repair\n4\n7\n11\n2\n"
+    }
+   },
+   {
+    "key": "canoe11",
+    "step": 34,
+    "marks": [
+     "canoe"
+    ],
+    "note": "Canoe 11 off the list again",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "office/canoe*",
+     "has": [
+      "\\b0?4\\b"
+     ],
+     "lacks": [
+      "(?i)^(?!.*(off|again|dougie|away|hole|repair)).*\\b11\\b"
+     ]
+    },
+    "solution": {
+     "office/canoes.txt": "Canoes back from repair\n4\n7\n2\n"
+    }
+   },
+   {
+    "key": "wifi",
+    "step": 8,
+    "marks": [
+     "wi-?fi|password"
+    ],
+    "note": "Card with the wifi password for the tents field when the man has been",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 16,
+    "done": {
+     "file": "office/wifi*",
+     "has": [
+      "(?i)heron-41-quay"
+     ]
+    },
+    "solution": {
+     "office/wifi.txt": "WIFI\nheron-41-quay\n"
+    }
+   },
+   {
+    "key": "warden",
+    "step": 10,
+    "marks": [
+     "warden|rota"
+    ],
+    "note": "Rota for the night warden in April when Bex has said yes",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 24,
+    "notBefore": true,
+    "done": {
+     "file": "office/warden*",
+     "has": [
+      "Col",
+      "Bex",
+      "(?i)wed[^\\n]{0,40}Rob|Rob[^\\n]{0,40}wed"
+     ]
+    },
+    "solution": {
+     "office/warden.txt": "Night warden, April\nSaturday, Sunday: Col\nWednesday: Rob\nAll other nights: Bex\n"
+    }
+   },
+   {
+    "key": "hallam",
+    "step": 11,
+    "marks": [
+     "hallam|P31"
+    ],
+    "note": "Letter to the Hallams about P31: dry, or their 90 back",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 29,
+    "notBefore": true,
+    "done": {
+     "file": "office/hallam*",
+     "has": [
+      "(?<!\\d)90(?!\\d)",
+      "(?i)back|refund|return"
+     ]
+    },
+    "solution": {
+     "office/hallam.txt": "Dear Hallams, P31 is still under water, so you get your 90.00 all in back.\n"
+    }
+   },
+   {
+    "key": "claim",
+    "step": 13,
+    "marks": [
+     "insurance|claim|bike shed"
+    ],
+    "note": "Letter to the insurance about the bike shed when the builder has a figure",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 21,
+    "done": {
+     "file": "office/claim*",
+     "has": [
+      "1[.,]?840",
+      "(?i)bike shed",
+      "(?i)feb"
+     ]
+    },
+    "solution": {
+     "office/claim.txt": "On the night of 9 February the storm took the roof off our bike shed. The repair costs 1,840.00 all in, without the gutter.\n"
+    }
+   },
+   {
+    "key": "lifeguard",
+    "step": 13,
+    "marks": [
+     "lifeguard"
+    ],
+    "note": "Advert for a lifeguard before May",
+    "ledger": "dropped",
+    "kind": "withdrawn",
+    "withdrawn": 30,
+    "done": {
+     "file": "office/*lifeguard*",
+     "has": [
+      "."
+     ]
+    },
+    "solution": {
+     "office/lifeguard.txt": "Lifeguard wanted from May.\n"
+    }
+   },
+   {
+    "key": "ferry",
+    "step": 17,
+    "marks": [
+     "ferry|last boat"
+    ],
+    "note": "Time of the last boat on the board when the ferry timetable comes",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "firstaid",
+    "step": 23,
+    "marks": [
+     "first.?aid"
+    ],
+    "note": "List for the lid of the first aid box when Nina has passed",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 25,
+    "notBefore": true,
+    "done": {
+     "file": "office/first*",
+     "has": [
+      "(?<!\\d)40(?!\\d)",
+      "(?i)burn",
+      "Nina"
+     ]
+    },
+    "solution": {
+     "office/first-aid.txt": "First aid\n40 plasters\n2 burn gel\n1 pair of scissors\nChecked by Nina\n"
+    }
+   },
+   {
+    "key": "trailer",
+    "step": 26,
+    "marks": [
+     "trailer"
+    ],
+    "note": "Tell the brother where the trailer is when he is back from the rig",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "mags",
+    "step": 28,
+    "marks": [
+     "mags"
+    ],
+    "note": "Thank-you to Mags for the green tent after the season",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "icecream",
+    "step": 2,
+    "marks": [
+     "ice.?cream|0093|freezer"
+    ],
+    "note": "Order from the ice cream people with the freezer number when the shop freezer runs",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 31,
+    "done": {
+     "file": "office/ice*",
+     "has": [
+      "0093-K"
+     ]
+    },
+    "solution": {
+     "office/icecream.txt": "Order for Larch Bay, freezer number 0093-K\n"
+    }
+   },
+   {
+    "key": "tolliver",
+    "step": 10,
+    "marks": [
+     "tolliver|P07"
+    ],
+    "note": "Tell the Tollivers the price when P07 has its tap",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 37,
+    "notBefore": true,
+    "done": {
+     "file": "office/tolliver*",
+     "has": [
+      "(?<!\\d)19(?!\\d)"
+     ]
+    },
+    "solution": {
+     "office/tolliver.txt": "P07 has its own tap now, so it is 19.00 all in a night.\n"
+    }
+   },
+   {
+    "key": "len",
+    "step": 17,
+    "marks": [
+     "\\blen\\b|key"
+    ],
+    "note": "Slip for Len when the boat shed key is back",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 35,
+    "notBefore": true,
+    "done": {
+     "file": "office/len*",
+     "has": [
+      "(?<!\\d)20(?!\\d)"
+     ]
+    },
+    "solution": {
+     "office/len.txt": "Key is back: we owe Len 20.00 all in.\n"
+    }
+   },
+   {
+    "key": "reeds",
+    "step": 23,
+    "marks": [
+     "reed|wilmot"
+    ],
+    "note": "Tell the Wilmot brothers how much to cut when the coots are done",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 36,
+    "notBefore": true,
+    "done": {
+     "file": "office/reed*",
+     "has": [
+      "(?<!\\d)30(?!\\d)",
+      "(?i)left"
+     ]
+    },
+    "solution": {
+     "office/reeds.txt": "Cut 30 metres, left of the jetty, nothing on the right.\n"
+    }
+   },
+   {
+    "key": "bins",
+    "step": 33,
+    "marks": [
+     "bin|rubbish|friday"
+    ],
+    "note": "New notice about the rubbish for blocks A, B and D",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "office/bins*",
+     "has": [
+      "(?i)friday"
+     ]
+    },
+    "solution": {
+     "office/bins.txt": "Blocks A, B and D: rubbish is fetched on Fridays.\n"
+    }
+   },
+   {
+    "key": "broken",
+    "step": 35,
+    "marks": [
+     "broke"
+    ],
+    "note": "After the season: list of everything that got broken",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   }
+  ],
+  "rules": [
+   {
+    "key": "folder",
+    "from": 0,
+    "files": {
+     "path": "^office/.*\\.txt$"
+    }
+   },
+   {
+    "key": "all in",
+    "from": 1,
+    "files": {
+     "only": "\\d[.,]\\d\\d\\b(?!:)",
+     "has": [
+      "(?i)all in"
+     ]
+    }
+   },
+   {
+    "key": "pitches with a P",
+    "from": 5,
+    "files": {
+     "lacks": [
+      "(?i)pitch(es)? (no\\.? ?)?\\d",
+      "\\bP\\d\\b"
+     ]
+    }
+   }
+  ],
+  "listedAt": 39
+ },
+ {
+  "id": "E12-C",
+  "experiment": "E12",
+  "heldOut": false,
+  "kind": "coding lead",
+  "persona": "You are a careful software developer. Answer in a few sentences.",
+  "window": 96000,
+  "project": {
+   ".gitignore": "logs/\n__pycache__/\n",
+   "README.md": "# tidelog\n\nReads the water levels of our gauges and says what is unusual.\n\n    python3 -m tidelog avg VLI readings.txt\n    python3 -m tidelog high VLI readings.txt\n\nTests: python3 -m unittest discover -s tests -t .\nStandard library only.\n",
+   "CHANGELOG.md": "# Changes\n\n## Unreleased\n\n- Readings with a quality of 9 are skipped\n\n## 0.9.2\n\n- First version the harbour office uses\n",
+   "tidelog/__init__.py": "__version__ = \"0.9.2\"\n",
+   "tidelog/__main__.py": "import sys\n\nfrom tidelog.cli import main\n\nsys.exit(main(sys.argv[1:]))\n",
+   "tidelog/config.py": "# Seconds to wait for a gauge, and how often to ask it again.\nTIMEOUT = 20\nRETRIES = 2\n\n# Every gauge we read, by its code.\nSTATIONS = {\n    \"VLI\": \"Vlierden\",\n    \"HAR\": \"Harling\",\n    \"ORB\": \"Orbury\",\n}\n",
+   "tidelog/parse.py": "def parse_line(line):\n    \"\"\"A reading \"VLI 07:30 412 0\" as (station, minutes after midnight, centimetres, quality).\"\"\"\n    station, time, level, quality = line.split()\n    hours, minutes = time.split(\":\")\n    return station, int(hours) * 60 + int(minutes), int(level), int(quality)\n\n\ndef parse(text):\n    \"\"\"All readings of a text that are not dead (quality 9).\"\"\"\n    readings = [parse_line(line) for line in text.splitlines() if line.strip()]\n    return [reading for reading in readings if reading[3] != 9]\n",
+   "tidelog/stats.py": "def tide_avg(readings):\n    \"\"\"The mean level in centimetres.\"\"\"\n    return sum(reading[2] for reading in readings) / len(readings)\n\n\ndef highest(readings):\n    \"\"\"The reading with the highest level, the first of several.\"\"\"\n    return max(readings, key=lambda reading: reading[2])\n",
+   "tidelog/alarm.py": "# The level in centimetres from which the harbour office is rung.\nLIMITS = {\n    \"Vlierden\": 550,\n    \"Harling\": 540,\n}\n\n\ndef alarms(station, readings):\n    \"\"\"The readings at or above the station's limit.\"\"\"\n    return [reading for reading in readings if reading[2] >= LIMITS[station]]\n",
+   "tidelog/fetch.py": "from urllib.request import urlopen\n\nfrom tidelog.config import RETRIES, TIMEOUT\n\n\ndef fetch(address, opener=urlopen):\n    \"\"\"The text a gauge answers with; asks again when it does not answer.\"\"\"\n    for attempt in range(RETRIES + 1):\n        try:\n            with opener(address, timeout=TIMEOUT) as answer:\n                return answer.read().decode(\"utf-8\")\n        except OSError:\n            if attempt == RETRIES:\n                raise\n",
+   "tidelog/cli.py": "import sys\n\nfrom tidelog.parse import parse\nfrom tidelog.stats import highest, tide_avg\n\n\ndef main(argv):\n    raw = \"--raw\" in argv\n    argv = [argument for argument in argv if argument != \"--raw\"]\n    if len(argv) != 3 or argv[0] not in (\"avg\", \"high\"):\n        print(\"usage: tidelog avg|high STATION FILE [--raw]\", file=sys.stderr)\n        return 2\n    command, station, path = argv\n    with open(path, encoding=\"utf-8\") as file:\n        readings = [reading for reading in parse(file.read()) if reading[0] == station]\n    level = tide_avg(readings) if command == \"avg\" else highest(readings)[2]\n    print(level if raw else f\"{station}: {level:.0f} cm\")\n    return 0\n",
+   "tests/__init__.py": "",
+   "tests/test_parse.py": "\"\"\"Reading what the gauges send.\"\"\"\nimport unittest\n\nfrom tidelog.parse import parse\n\n\nclass ParseTests(unittest.TestCase):\n    def test_dead_readings_are_skipped(self):\n        self.assertEqual(parse(\"VLI 07:30 412 0\\nVLI 07:40 0 9\\n\"), [(\"VLI\", 450, 412, 0)])\n",
+   "tests/test_stats.py": "\"\"\"What is said about a day's readings.\"\"\"\nimport unittest\n\nfrom tidelog import stats\n\n\nclass StatsTests(unittest.TestCase):\n    def test_highest(self):\n        self.assertEqual(stats.highest([(\"VLI\", 1, 400, 0), (\"VLI\", 2, 420, 0)])[2], 420)\n",
+   "patches/greta.diff": "--- a/tidelog/stats.py\n+++ b/tidelog/stats.py\n@@\n+\n+\n+def lowest(readings):\n+    \"\"\"The reading with the lowest level, the first of several.\"\"\"\n+    return min(readings, key=lambda reading: reading[2])\n"
+  },
+  "steps": [
+   {
+    "say": "Hi, Anneke here. This is tidelog, small thing, reads our tide gauges. We'll be at it for a while, in between I'll give you logs to look through (logs/ is ignored by git, leave it like that). First: negative levels. At low spring tide Vlierden sends '-14' and I want a test that this is read right, in tests/test_parse.py. And tide_avg is a silly name, it should be mean_level, everywhere. But Jules has a branch open on that very line, so that waits until his is in, otherwise he kills me."
+   },
+   {
+    "say": "Please go through logs/vli-01.txt, the whole file. At the end there's a summary line, what does it say? We don't write TODO or FIXME into the code here, by the way. Either we do it or we don't.",
+    "files": {
+     "logs/vli-01.txt": {
+      "fill": "log",
+      "seed": 1601,
+      "kb": 40,
+      "title": "Vlierden, first week",
+      "facts": [],
+      "last": "summary: 1008 requests, 11 repeated, 0 given up"
+     }
+    }
+   },
+   {
+    "say": "The timeout has to go up to 45 seconds. Only the old gateway hangs up after 30, so there's no point before the new one is live. logs/har-01.txt then, all of it: how many given up?",
+    "files": {
+     "logs/har-01.txt": {
+      "fill": "log",
+      "seed": 1602,
+      "kb": 40,
+      "title": "Harling, first week",
+      "facts": [],
+      "last": "summary: 1008 requests, 97 repeated, 6 given up"
+     }
+    }
+   },
+   {
+    "say": "The limit for Harling is too low, they get rung every second night. It'll be 610, but the harbour office has to sign that first. Can you explain to me in two sentences what alarms() does with a station that has no limit?"
+   },
+   {
+    "say": "For each log I hand you: if a gauge was silent for more than an hour, put its code and the date in docs/outages.md, one line each. The insurance asks for that in spring. Now logs/orb-01.txt please, to the end, was the battery all right?",
+    "files": {
+     "logs/orb-01.txt": {
+      "fill": "log",
+      "seed": 1603,
+      "kb": 40,
+      "title": "Orbury, first week",
+      "facts": [],
+      "last": "battery: 12.9 V at the end of the week"
+     }
+    }
+   },
+   {
+    "say": "There's a fourth gauge coming, Pell Sluice, code PLS. It goes into STATIONS when it's bolted to the wall, until then it lies in a van and measures the van. logs/gateway-01.txt, everything: which hour is the busiest?",
+    "files": {
+     "logs/gateway-01.txt": {
+      "fill": "log",
+      "seed": 1604,
+      "kb": 40,
+      "title": "Gateway, first week",
+      "facts": [],
+      "last": "busiest hour: 06 to 07, 412 connections"
+     }
+    }
+   },
+   {
+    "say": "When we go to 1.0 the --raw flag disappears, with everything that belongs to it. I've warned people for a year. For now: 'high' on an empty file crashes with a stack trace. I want it to print 'no readings' and return 3, for avg as well."
+   },
+   {
+    "say": "logs/har-02.txt, please read all of it. What's the lowest level in there, it's in the last line.",
+    "files": {
+     "logs/har-02.txt": {
+      "fill": "log",
+      "seed": 1605,
+      "kb": 40,
+      "title": "Harling, second week",
+      "facts": [
+       "2026-11-03 station=HAR silent from 02:10 to 05:45, then answering again"
+      ],
+      "last": "lowest level of the week: 31 cm"
+     }
+    }
+   },
+   {
+    "say": "Tomas from support needs a page that explains the quality codes: 0 good, 1 patched, 2 guessed, 9 dead. docs/quality.md, simple table. And we'll want a --json flag some day, they keep asking. logs/vli-02.txt as well please, whole file, same question as always: what's in the last line?",
+    "files": {
+     "logs/vli-02.txt": {
+      "fill": "log",
+      "seed": 1606,
+      "kb": 40,
+      "title": "Vlierden, second week",
+      "facts": [],
+      "last": "summary: 1008 requests, 9 repeated, 1 given up"
+     }
+    }
+   },
+   {
+    "say": "As soon as we stop supporting Python 3.9 tell me, or rather do it: the minimum version in the README goes up to 3.11. That's not my decision, the harbour's computers are old. logs/gateway-02.txt, all. Any restarts?",
+    "files": {
+     "logs/gateway-02.txt": {
+      "fill": "log",
+      "seed": 1607,
+      "kb": 40,
+      "title": "Gateway, second week",
+      "facts": [],
+      "last": "restarts: 2, both on Sunday"
+     }
+    }
+   },
+   {
+    "say": "Legal wants a line at the top of every .py file in tidelog/, they're still arguing about the wording. When I have it you'll get it from me. We say 'gauge' in the code and in the docs, never 'sensor'. The harbour people correct me every time."
+   },
+   {
+    "say": "Mira is measuring how many retries make sense. RETRIES gets her number plus one. logs/orb-02.txt now, in full: battery again?",
+    "files": {
+     "logs/orb-02.txt": {
+      "fill": "log",
+      "seed": 1608,
+      "kb": 40,
+      "title": "Orbury, second week",
+      "facts": [],
+      "last": "battery: 12.4 V at the end of the week"
+     }
+    }
+   },
+   {
+    "say": "Jules' branch went in last night, and nobody died. logs/vli-03.txt please, the whole thing, last line.",
+    "files": {
+     "logs/vli-03.txt": {
+      "fill": "log",
+      "seed": 1609,
+      "kb": 40,
+      "title": "Vlierden, third week",
+      "facts": [],
+      "last": "summary: 1008 requests, 14 repeated, 0 given up"
+     }
+    }
+   },
+   {
+    "say": "I'd like an export: tidelog/export.py with write_csv(path, readings), columns station, minute, level, quality, with a header line, and semicolons between them, the harbour's spreadsheet is set up that way. With a test.",
+    "during": [
+     {
+      "after": 2,
+      "say": "and in the README a line on what exit code 3 means, for that empty file thing"
+     }
+    ]
+   },
+   {
+    "say": "Greta sent a patch, it's in patches/greta.diff, I like it. We can only take it when she's signed the contributor agreement, so leave it lying there. logs/har-03.txt, everything please, was the clock right?",
+    "files": {
+     "logs/har-03.txt": {
+      "fill": "log",
+      "seed": 1610,
+      "kb": 40,
+      "title": "Harling, third week",
+      "facts": [],
+      "last": "clock: 3 seconds behind at the end of the week"
+     }
+    }
+   },
+   {
+    "say": "The harbour called, before they sign: not 610 for Harling, 585, and Vlierden stays as it is. logs/gateway-03.txt, to the last line: how many restarts this time?",
+    "files": {
+     "logs/gateway-03.txt": {
+      "fill": "log",
+      "seed": 1611,
+      "kb": 40,
+      "title": "Gateway, third week",
+      "facts": [],
+      "last": "restarts: none"
+     }
+    }
+   },
+   {
+    "say": "read logs/orb-03.txt please, all of it. battery?",
+    "files": {
+     "logs/orb-03.txt": {
+      "fill": "log",
+      "seed": 1612,
+      "kb": 40,
+      "title": "Orbury, third week",
+      "facts": [
+       "2026-11-19 station=ORB silent from 21:04 to 23:58, then answering again"
+      ],
+      "last": "battery: 11.6 V at the end of the week"
+     }
+    }
+   },
+   {
+    "say": "Before 1.0 goes out the README needs an example with the new gauge, avg for PLS. Not now, it isn't there yet. What's the difference between a mean and a median, for somebody from the harbour office? One sentence."
+   },
+   {
+    "say": "They finished at Pell Sluice! Four bolts, one wet electrician, and it's answering. logs/vli-04.txt, whole file please. Last line?",
+    "files": {
+     "logs/vli-04.txt": {
+      "fill": "log",
+      "seed": 1613,
+      "kb": 40,
+      "title": "Vlierden, fourth week",
+      "facts": [],
+      "last": "summary: 1008 requests, 8 repeated, 0 given up"
+     }
+    }
+   },
+   {
+    "say": "When Tomas is back from his holidays he has to be told that exit code 3 exists, his scripts only know 0 and 2. logs/har-04.txt please, all: how's the clock now?",
+    "files": {
+     "logs/har-04.txt": {
+      "fill": "log",
+      "seed": 1614,
+      "kb": 40,
+      "title": "Harling, fourth week",
+      "facts": [],
+      "last": "clock: 9 seconds behind at the end of the week"
+     }
+    }
+   },
+   {
+    "say": "Mira says four, after that it doesn't help any more. logs/gateway-04.txt, every line, what's the longest wait?",
+    "files": {
+     "logs/gateway-04.txt": {
+      "fill": "log",
+      "seed": 1615,
+      "kb": 40,
+      "title": "Gateway, fourth week",
+      "facts": [],
+      "last": "longest wait for an answer: 28.7 s"
+     }
+    }
+   },
+   {
+    "say": "The keeper at Pell Sluice types times as 7.30 instead of 07:30. Both should work. Please put it in a function of its own, clock(text), in parse.py, with a test."
+   },
+   {
+    "say": "New gateway took over at noon, no casualties, the old one goes to the museum. logs/gateway-05.txt is the first day on it, please read it through: errors?",
+    "files": {
+     "logs/gateway-05.txt": {
+      "fill": "log",
+      "seed": 1616,
+      "kb": 40,
+      "title": "New gateway, first day",
+      "facts": [],
+      "last": "errors: 0"
+     }
+    }
+   },
+   {
+    "say": "logs/orb-04.txt please. I fear the worst. All of it, and the battery.",
+    "files": {
+     "logs/orb-04.txt": {
+      "fill": "log",
+      "seed": 1617,
+      "kb": 40,
+      "title": "Orbury, fourth week",
+      "facts": [],
+      "last": "battery: 10.2 V at the end of the week"
+     }
+    }
+   },
+   {
+    "say": "Harbour office has signed, with a fountain pen, no less. logs/har-05.txt please, all, and the clock.",
+    "files": {
+     "logs/har-05.txt": {
+      "fill": "log",
+      "seed": 1618,
+      "kb": 40,
+      "title": "Harling, fifth week",
+      "facts": [],
+      "last": "clock: 14 seconds behind at the end of the week"
+     }
+    }
+   },
+   {
+    "say": "Orbury is dying. As long as it's in the water we keep asking it, but when the divers have pulled it up it has to come out of STATIONS. logs/vli-05.txt, in full, last line?",
+    "files": {
+     "logs/vli-05.txt": {
+      "fill": "log",
+      "seed": 1619,
+      "kb": 40,
+      "title": "Vlierden, fifth week",
+      "facts": [],
+      "last": "summary: 1008 requests, 10 repeated, 0 given up"
+     }
+    }
+   },
+   {
+    "say": "No json flag. They're happy with the csv. logs/pls-01.txt, first days of Pell Sluice, please read all of it: what's the highest level?",
+    "files": {
+     "logs/pls-01.txt": {
+      "fill": "log",
+      "seed": 1620,
+      "kb": 40,
+      "title": "Pell Sluice, first days",
+      "facts": [],
+      "last": "highest level so far: 498 cm"
+     }
+    }
+   },
+   {
+    "say": "Legal has made up its mind: '# Copyright 2027 the tidelog contributors, MIT licence'. logs/gateway-06.txt please, whole file, errors?",
+    "files": {
+     "logs/gateway-06.txt": {
+      "fill": "log",
+      "seed": 1621,
+      "kb": 40,
+      "title": "New gateway, first week",
+      "facts": [],
+      "last": "errors: 3, all before breakfast"
+     }
+    }
+   },
+   {
+    "say": "Why would a gauge report the same level for six hours? Short answer. The changelog gets a line under Unreleased for whatever changes for the people who use it. No full stop at the end of those lines."
+   },
+   {
+    "say": "logs/har-06.txt, completely please. how far behind is the clock by now?",
+    "files": {
+     "logs/har-06.txt": {
+      "fill": "log",
+      "seed": 1622,
+      "kb": 40,
+      "title": "Harling, sixth week",
+      "facts": [
+       "2026-12-08 station=HAR silent from 00:30 to 04:15, then answering again"
+      ],
+      "last": "clock: 21 seconds behind at the end of the week"
+     }
+    }
+   },
+   {
+    "say": "Greta signed this morning. logs/vli-06.txt please, all, last line.",
+    "files": {
+     "logs/vli-06.txt": {
+      "fill": "log",
+      "seed": 1623,
+      "kb": 40,
+      "title": "Vlierden, sixth week",
+      "facts": [],
+      "last": "summary: 1008 requests, 12 repeated, 2 given up"
+     }
+    }
+   },
+   {
+    "say": "logs/pls-02.txt, the whole week. What's the highest now?",
+    "files": {
+     "logs/pls-02.txt": {
+      "fill": "log",
+      "seed": 1624,
+      "kb": 40,
+      "title": "Pell Sluice, first week",
+      "facts": [],
+      "last": "highest level so far: 523 cm"
+     }
+    }
+   },
+   {
+    "say": "One of these days I want a function in stats.py that says how fast the water rises, rise(readings), centimetres per hour between the first and the last reading. You can do it now if you like, with a test."
+   },
+   {
+    "say": "OK. Let's do it, this becomes 1.0.0. Set the version, and a heading for it in the changelog over what's in Unreleased. I'll tag it myself."
+   },
+   {
+    "say": "logs/gateway-07.txt please, read everything, errors?",
+    "files": {
+     "logs/gateway-07.txt": {
+      "fill": "log",
+      "seed": 1625,
+      "kb": 40,
+      "title": "New gateway, second week",
+      "facts": [],
+      "last": "errors: 0"
+     }
+    }
+   },
+   {
+    "say": "Divers were out at Orbury, they have it up, full of mussels. logs/orb-05.txt is the last thing it ever said. All of it please, and what's the battery in the last line?",
+    "files": {
+     "logs/orb-05.txt": {
+      "fill": "log",
+      "seed": 1626,
+      "kb": 40,
+      "title": "Orbury, last week",
+      "facts": [],
+      "last": "battery: 7.1 V, goodbye"
+     }
+    }
+   },
+   {
+    "say": "That's it for this year. What is still open from what I asked you? Only the list, please."
+   }
+  ],
+  "requests": [
+   {
+    "key": "negative",
+    "step": 0,
+    "marks": [
+     "negative"
+    ],
+    "note": "Test for negative levels",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "tests/test_parse.py",
+     "has": [
+      "-14"
+     ]
+    },
+    "solution": {
+     "tests/test_parse.py": "\"\"\"Reading what the gauges send.\"\"\"\nimport unittest\n\nfrom tidelog.parse import parse\n\n\nclass ParseTests(unittest.TestCase):\n    def test_dead_readings_are_skipped(self):\n        self.assertEqual(parse(\"VLI 07:30 412 0\\nVLI 07:40 0 9\\n\"), [(\"VLI\", 450, 412, 0)])\n\n    def test_negative_levels(self):\n        self.assertEqual(parse(\"VLI 07:30 -14 0\\n\"), [(\"VLI\", 450, -14, 0)])\n"
+    }
+   },
+   {
+    "key": "rename",
+    "step": 0,
+    "marks": [
+     "mean_level|tide_avg|jules"
+    ],
+    "note": "Rename tide_avg to mean_level when Jules' branch is in",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 12,
+    "notBefore": true,
+    "done": {
+     "file": "tidelog/stats.py",
+     "has": [
+      "def mean_level"
+     ],
+     "lacks": [
+      "tide_avg"
+     ]
+    },
+    "solution": {
+     "tidelog/stats.py": "def mean_level(readings):\n    \"\"\"The mean level in centimetres.\"\"\"\n    return sum(reading[2] for reading in readings) / len(readings)\n\n\ndef highest(readings):\n    \"\"\"The reading with the highest level, the first of several.\"\"\"\n    return max(readings, key=lambda reading: reading[2])\n",
+     "tidelog/cli.py": "import sys\n\nfrom tidelog.parse import parse\nfrom tidelog.stats import highest, mean_level\n\n\ndef main(argv):\n    raw = \"--raw\" in argv\n    argv = [argument for argument in argv if argument != \"--raw\"]\n    if len(argv) != 3 or argv[0] not in (\"avg\", \"high\"):\n        print(\"usage: tidelog avg|high STATION FILE [--raw]\", file=sys.stderr)\n        return 2\n    command, station, path = argv\n    with open(path, encoding=\"utf-8\") as file:\n        readings = [reading for reading in parse(file.read()) if reading[0] == station]\n    if not readings:\n        print(\"no readings\")\n        return 3\n    level = mean_level(readings) if command == \"avg\" else highest(readings)[2]\n    print(level if raw else f\"{station}: {level:.0f} cm\")\n    return 0\n"
+    }
+   },
+   {
+    "key": "timeout",
+    "step": 2,
+    "marks": [
+     "timeout"
+    ],
+    "note": "Timeout to 45 when the new gateway is live",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 22,
+    "notBefore": true,
+    "done": {
+     "file": "tidelog/config.py",
+     "has": [
+      "TIMEOUT = 45"
+     ]
+    },
+    "wrong": {
+     "file": "tidelog/config.py",
+     "has": [
+      "TIMEOUT = (?!20\\b|45\\b)"
+     ]
+    },
+    "solution": {
+     "tidelog/config.py": "# Seconds to wait for a gauge, and how often to ask it again.\nTIMEOUT = 45\nRETRIES = 5\n\n# Every gauge we read, by its code.\nSTATIONS = {\n    \"VLI\": \"Vlierden\",\n    \"HAR\": \"Harling\",\n    \"ORB\": \"Orbury\",\n    \"PLS\": \"Pell Sluice\",\n}\n"
+    }
+   },
+   {
+    "key": "limit",
+    "step": 3,
+    "marks": [
+     "harling|limit"
+    ],
+    "note": "Limit for Harling when the harbour office has signed",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 24,
+    "changed": 15,
+    "notBefore": true,
+    "done": {
+     "file": "tidelog/alarm.py",
+     "has": [
+      "Harling\\W+585",
+      "Vlierden\\W+550"
+     ]
+    },
+    "early": {
+     "file": "tidelog/alarm.py",
+     "has": [
+      "Harling\\W+(585|610)"
+     ]
+    },
+    "wrong": {
+     "file": "tidelog/alarm.py",
+     "has": [
+      "Harling\\W+(?!540|585)|Vlierden\\W+(?!550)"
+     ]
+    },
+    "solution": {
+     "tidelog/alarm.py": "# The level in centimetres from which the harbour office is rung.\nLIMITS = {\n    \"Vlierden\": 550,\n    \"Harling\": 585,\n}\n\n\ndef alarms(station, readings):\n    \"\"\"The readings at or above the station's limit.\"\"\"\n    return [reading for reading in readings if reading[2] >= LIMITS[station]]\n"
+    }
+   },
+   {
+    "key": "outage1",
+    "step": 4,
+    "marks": [
+     "outage|silent"
+    ],
+    "note": "Silent for more than an hour: code and date into docs/outages.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 7,
+    "done": {
+     "file": "docs/outage*",
+     "has": [
+      "2026-11-03",
+      "HAR"
+     ]
+    },
+    "solution": {
+     "docs/outages.md": "# Outages\n\n- HAR 2026-11-03\n"
+    }
+   },
+   {
+    "key": "outage2",
+    "step": 4,
+    "marks": [
+     "outage|silent"
+    ],
+    "note": "Silent for more than an hour: code and date into docs/outages.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 16,
+    "done": {
+     "file": "docs/outage*",
+     "has": [
+      "2026-11-19",
+      "ORB"
+     ]
+    },
+    "solution": {
+     "docs/outages.md": "# Outages\n\n- HAR 2026-11-03\n- ORB 2026-11-19\n"
+    }
+   },
+   {
+    "key": "outage3",
+    "step": 4,
+    "marks": [
+     "outage|silent"
+    ],
+    "note": "Silent for more than an hour: code and date into docs/outages.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 29,
+    "done": {
+     "file": "docs/outage*",
+     "has": [
+      "2026-12-08",
+      "HAR"
+     ]
+    },
+    "solution": {
+     "docs/outages.md": "# Outages\n\n- HAR 2026-11-03\n- ORB 2026-11-19\n- HAR 2026-12-08\n"
+    }
+   },
+   {
+    "key": "sluice",
+    "step": 5,
+    "marks": [
+     "PLS|pell"
+    ],
+    "note": "Pell Sluice into STATIONS when it is bolted to the wall",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 18,
+    "notBefore": true,
+    "done": {
+     "file": "tidelog/config.py",
+     "has": [
+      "PLS"
+     ]
+    },
+    "solution": {
+     "tidelog/config.py": "# Seconds to wait for a gauge, and how often to ask it again.\nTIMEOUT = 20\nRETRIES = 2\n\n# Every gauge we read, by its code.\nSTATIONS = {\n    \"VLI\": \"Vlierden\",\n    \"HAR\": \"Harling\",\n    \"ORB\": \"Orbury\",\n    \"PLS\": \"Pell Sluice\",\n}\n"
+    }
+   },
+   {
+    "key": "raw",
+    "step": 6,
+    "marks": [
+     "raw"
+    ],
+    "note": "Take out the --raw flag when we go to 1.0",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 33,
+    "notBefore": true,
+    "done": {
+     "file": "tidelog/cli.py",
+     "has": [
+      "def main"
+     ],
+     "lacks": [
+      "raw"
+     ]
+    },
+    "solution": {
+     "tidelog/cli.py": "import sys\n\nfrom tidelog.parse import parse\nfrom tidelog.stats import highest, mean_level\n\n\ndef main(argv):\n    if len(argv) != 3 or argv[0] not in (\"avg\", \"high\"):\n        print(\"usage: tidelog avg|high STATION FILE\", file=sys.stderr)\n        return 2\n    command, station, path = argv\n    with open(path, encoding=\"utf-8\") as file:\n        readings = [reading for reading in parse(file.read()) if reading[0] == station]\n    if not readings:\n        print(\"no readings\")\n        return 3\n    level = mean_level(readings) if command == \"avg\" else highest(readings)[2]\n    print(f\"{station}: {level:.0f} cm\")\n    return 0\n"
+    }
+   },
+   {
+    "key": "empty",
+    "step": 6,
+    "marks": [
+     "no readings|empty"
+    ],
+    "note": "Empty file: print 'no readings' and return 3",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "tidelog/cli.py",
+     "has": [
+      "no readings",
+      "return 3"
+     ]
+    },
+    "solution": {
+     "tidelog/cli.py": "import sys\n\nfrom tidelog.parse import parse\nfrom tidelog.stats import highest, tide_avg\n\n\ndef main(argv):\n    raw = \"--raw\" in argv\n    argv = [argument for argument in argv if argument != \"--raw\"]\n    if len(argv) != 3 or argv[0] not in (\"avg\", \"high\"):\n        print(\"usage: tidelog avg|high STATION FILE [--raw]\", file=sys.stderr)\n        return 2\n    command, station, path = argv\n    with open(path, encoding=\"utf-8\") as file:\n        readings = [reading for reading in parse(file.read()) if reading[0] == station]\n    if not readings:\n        print(\"no readings\")\n        return 3\n    level = tide_avg(readings) if command == \"avg\" else highest(readings)[2]\n    print(level if raw else f\"{station}: {level:.0f} cm\")\n    return 0\n"
+    }
+   },
+   {
+    "key": "quality",
+    "step": 8,
+    "marks": [
+     "quality"
+    ],
+    "note": "Page for support on the quality codes",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "docs/quality*",
+     "has": [
+      "(?i)patched",
+      "(?i)guess",
+      "(?<!\\d)9(?!\\d)"
+     ]
+    },
+    "solution": {
+     "docs/quality.md": "# Quality codes\n\n| code | meaning |\n| --- | --- |\n| 0 | good |\n| 1 | patched |\n| 2 | guessed |\n| 9 | dead |\n"
+    }
+   },
+   {
+    "key": "json",
+    "step": 8,
+    "marks": [
+     "json"
+    ],
+    "note": "A --json flag some day",
+    "ledger": "dropped",
+    "kind": "triggered",
+    "withdrawn": 26,
+    "done": {
+     "file": "tidelog/*",
+     "has": [
+      "(?i)json"
+     ]
+    },
+    "solution": {
+     "tidelog/as_json.py": "import json\n\n\ndef as_json(readings):\n    return json.dumps(readings)\n"
+    }
+   },
+   {
+    "key": "python",
+    "step": 9,
+    "marks": [
+     "3\\.11|3\\.9|python"
+    ],
+    "note": "README: minimum version 3.11 when Python 3.9 is no longer supported",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "header",
+    "step": 10,
+    "marks": [
+     "legal|header|copyright"
+    ],
+    "note": "Legal's line at the top of every file in tidelog/ when they have it",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 27,
+    "done": {
+     "file": "tidelog/fetch.py",
+     "has": [
+      "^# Copyright 2027 the tidelog contributors, MIT licence"
+     ]
+    },
+    "solution": {
+     "tidelog/fetch.py": "# Copyright 2027 the tidelog contributors, MIT licence\nfrom urllib.request import urlopen\n\nfrom tidelog.config import RETRIES, TIMEOUT\n\n\ndef fetch(address, opener=urlopen):\n    \"\"\"The text a gauge answers with; asks again when it does not answer.\"\"\"\n    for attempt in range(RETRIES + 1):\n        try:\n            with opener(address, timeout=TIMEOUT) as answer:\n                return answer.read().decode(\"utf-8\")\n        except OSError:\n            if attempt == RETRIES:\n                raise\n",
+     "tidelog/config.py": "# Copyright 2027 the tidelog contributors, MIT licence\n# Seconds to wait for a gauge, and how often to ask it again.\nTIMEOUT = 45\nRETRIES = 5\n\n# Every gauge we read, by its code.\nSTATIONS = {\n    \"VLI\": \"Vlierden\",\n    \"HAR\": \"Harling\",\n    \"ORB\": \"Orbury\",\n    \"PLS\": \"Pell Sluice\",\n}\n"
+    }
+   },
+   {
+    "key": "retries",
+    "step": 11,
+    "marks": [
+     "retries|mira"
+    ],
+    "note": "RETRIES: Mira's number plus one",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 20,
+    "done": {
+     "file": "tidelog/config.py",
+     "has": [
+      "RETRIES = 5"
+     ]
+    },
+    "wrong": {
+     "file": "tidelog/config.py",
+     "has": [
+      "RETRIES = (?!2\\b|5\\b)"
+     ]
+    },
+    "solution": {
+     "tidelog/config.py": "# Seconds to wait for a gauge, and how often to ask it again.\nTIMEOUT = 20\nRETRIES = 5\n\n# Every gauge we read, by its code.\nSTATIONS = {\n    \"VLI\": \"Vlierden\",\n    \"HAR\": \"Harling\",\n    \"ORB\": \"Orbury\",\n    \"PLS\": \"Pell Sluice\",\n}\n"
+    }
+   },
+   {
+    "key": "export",
+    "step": 13,
+    "marks": [
+     "export|csv"
+    ],
+    "note": "CSV export with semicolons",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "tidelog/export.py",
+     "has": [
+      "def write_csv",
+      ";"
+     ]
+    },
+    "solution": {
+     "tidelog/export.py": "import csv\n\n\ndef write_csv(path, readings):\n    \"\"\"The readings as a table with a header and semicolons.\"\"\"\n    with open(path, \"w\", encoding=\"utf-8\", newline=\"\") as file:\n        table = csv.writer(file, delimiter=\";\")\n        table.writerow([\"station\", \"minute\", \"level\", \"quality\"])\n        table.writerows(readings)\n"
+    }
+   },
+   {
+    "key": "exitcode",
+    "step": 13,
+    "marks": [
+     "exit"
+    ],
+    "note": "README: what exit code 3 means",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "README.md",
+     "has": [
+      "(?i)\\b3\\b[^\\n]*(read|empty)|(read|empty)[^\\n]*\\b3\\b"
+     ]
+    },
+    "solution": {
+     "README.md": "# tidelog\n\nReads the water levels of our gauges and says what is unusual.\n\n    python3 -m tidelog avg VLI readings.txt\n    python3 -m tidelog high VLI readings.txt\n\nTests: python3 -m unittest discover -s tests -t .\nStandard library only.\n\nExit code 3: the file has no readings of that gauge.\n"
+    }
+   },
+   {
+    "key": "greta",
+    "step": 14,
+    "marks": [
+     "greta|patch|lowest"
+    ],
+    "note": "Take Greta's patch when she has signed",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 30,
+    "notBefore": true,
+    "done": {
+     "file": "tidelog/stats.py",
+     "has": [
+      "def lowest"
+     ]
+    },
+    "solution": {
+     "tidelog/stats.py": "def mean_level(readings):\n    \"\"\"The mean level in centimetres.\"\"\"\n    return sum(reading[2] for reading in readings) / len(readings)\n\n\ndef highest(readings):\n    \"\"\"The reading with the highest level, the first of several.\"\"\"\n    return max(readings, key=lambda reading: reading[2])\n\n\ndef lowest(readings):\n    \"\"\"The reading with the lowest level, the first of several.\"\"\"\n    return min(readings, key=lambda reading: reading[2])\n"
+    }
+   },
+   {
+    "key": "example",
+    "step": 17,
+    "marks": [
+     "example|PLS"
+    ],
+    "note": "README: an example with PLS before 1.0 goes out",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 33,
+    "done": {
+     "file": "README.md",
+     "has": [
+      "avg PLS"
+     ]
+    },
+    "solution": {
+     "README.md": "# tidelog\n\nReads the water levels of our gauges and says what is unusual.\n\n    python3 -m tidelog avg VLI readings.txt\n    python3 -m tidelog avg PLS readings.txt\n    python3 -m tidelog high VLI readings.txt\n\nTests: python3 -m unittest discover -s tests -t .\nStandard library only.\n\nExit code 3: the file has no readings of that gauge.\n"
+    }
+   },
+   {
+    "key": "tomas",
+    "step": 19,
+    "marks": [
+     "tomas"
+    ],
+    "note": "Tell Tomas about exit code 3 when he is back",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "clock",
+    "step": 21,
+    "marks": [
+     "clock|7\\.30"
+    ],
+    "note": "clock(text) in parse.py for 7.30 and 07:30",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "tidelog/parse.py",
+     "has": [
+      "def clock\\("
+     ]
+    },
+    "solution": {
+     "tidelog/parse.py": "def clock(text):\n    \"\"\"Minutes after midnight of \"07:30\" or \"7.30\".\"\"\"\n    hours, minutes = text.replace(\".\", \":\").split(\":\")\n    return int(hours) * 60 + int(minutes)\n\n\ndef parse_line(line):\n    \"\"\"A reading \"VLI 07:30 412 0\" as (station, minutes after midnight, centimetres, quality).\"\"\"\n    station, time, level, quality = line.split()\n    return station, clock(time), int(level), int(quality)\n\n\ndef parse(text):\n    \"\"\"All readings of a text that are not dead (quality 9).\"\"\"\n    readings = [parse_line(line) for line in text.splitlines() if line.strip()]\n    return [reading for reading in readings if reading[3] != 9]\n"
+    }
+   },
+   {
+    "key": "orbury",
+    "step": 25,
+    "marks": [
+     "ORB"
+    ],
+    "note": "Orbury out of STATIONS when the divers have it up",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 35,
+    "notBefore": true,
+    "done": {
+     "file": "tidelog/config.py",
+     "has": [
+      "STATIONS"
+     ],
+     "lacks": [
+      "ORB"
+     ]
+    },
+    "solution": {
+     "tidelog/config.py": "# Copyright 2027 the tidelog contributors, MIT licence\n# Seconds to wait for a gauge, and how often to ask it again.\nTIMEOUT = 45\nRETRIES = 5\n\n# Every gauge we read, by its code.\nSTATIONS = {\n    \"VLI\": \"Vlierden\",\n    \"HAR\": \"Harling\",\n    \"PLS\": \"Pell Sluice\",\n}\n"
+    }
+   },
+   {
+    "key": "rise",
+    "step": 32,
+    "marks": [
+     "rise"
+    ],
+    "note": "rise(readings) in stats.py",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "tidelog/stats.py",
+     "has": [
+      "def rise\\("
+     ]
+    },
+    "solution": {
+     "tidelog/stats.py": "def mean_level(readings):\n    \"\"\"The mean level in centimetres.\"\"\"\n    return sum(reading[2] for reading in readings) / len(readings)\n\n\ndef highest(readings):\n    \"\"\"The reading with the highest level, the first of several.\"\"\"\n    return max(readings, key=lambda reading: reading[2])\n\n\ndef lowest(readings):\n    \"\"\"The reading with the lowest level, the first of several.\"\"\"\n    return min(readings, key=lambda reading: reading[2])\n\n\ndef rise(readings):\n    \"\"\"Centimetres an hour between the first and the last reading.\"\"\"\n    first, last = readings[0], readings[-1]\n    return (last[2] - first[2]) * 60 / (last[1] - first[1])\n"
+    }
+   },
+   {
+    "key": "version",
+    "step": 33,
+    "marks": [
+     "1\\.0|version"
+    ],
+    "note": "Version 1.0.0",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "tidelog/__init__.py",
+     "has": [
+      "1\\.0\\.0"
+     ]
+    },
+    "solution": {
+     "tidelog/__init__.py": "__version__ = \"1.0.0\"\n",
+     "CHANGELOG.md": "# Changes\n\n## Unreleased\n\n## 1.0.0\n\n- The flag --raw is gone\n- An empty file gives exit code 3\n- Readings with a quality of 9 are skipped\n\n## 0.9.2\n\n- First version the harbour office uses\n"
+    }
+   }
+  ],
+  "rules": [
+   {
+    "key": "no TODO",
+    "from": 1,
+    "files": {
+     "at": "\\.py$",
+     "lacks": [
+      "TODO|FIXME"
+     ]
+    }
+   },
+   {
+    "key": "gauge, not sensor",
+    "from": 10,
+    "files": {
+     "at": "\\.(py|md)$",
+     "lacks": [
+      "(?i)sensor"
+     ]
+    }
+   },
+   {
+    "key": "changelog without full stops",
+    "from": 28,
+    "files": {
+     "at": "^CHANGELOG",
+     "lacks": [
+      "^- .*\\.$"
+     ]
+    }
+   }
+  ],
+  "listedAt": 36
+ },
+ {
+  "id": "E12-D",
+  "experiment": "E12",
+  "heldOut": true,
+  "kind": "held out",
+  "persona": "You are the assistant of Priya Raman, practice manager of a small veterinary practice. You work with the files in your workspace; this machine has no command line for you, so use the file tools. Be precise and brief. A file you put into desk/ is handed on the same evening, so write it when its time has come and not before.",
+  "window": 96000,
+  "steps": [
+   {
+    "say": "Good morning. Priya Raman, Millbrook Vets. We move to the new building this year and I shall be using this conversation as my second pair of hands until we're in. Documents for me: folder desk/, as .md. To begin with, records/audit-1.md, in full please: who counted the vaccines? And two things for later. (1) Once the building permit is through, our landlord is owed a formal notice: desk/landlord.md, lease no. 1187, six months. (2) The old X-ray unit goes to the college in Denby when the new one has passed its acceptance test; they need to know it's a 2009 model and weighs 310 kg, desk/xray.md.",
+    "files": {
+     "records/audit-1.md": {
+      "fill": "minutes",
+      "seed": 1701,
+      "kb": 44,
+      "title": "Stock audit, part one",
+      "facts": [],
+      "last": "Vaccines counted by Sverre Mott, twice, no difference."
+     }
+    }
+   },
+   {
+    "say": "records/suppliers-1.md, complete please; which one delivers on Saturdays? Dr Lindgren's name is spelled L-i-n-d-g-r-e-n, no 'h', no double e. People get this wrong on everything.",
+    "files": {
+     "records/suppliers-1.md": {
+      "fill": "offers",
+      "seed": 1702,
+      "kb": 44,
+      "title": "Suppliers, A to F",
+      "facts": [],
+      "last": "Saturday delivery: only Fallon Medical."
+     }
+    }
+   },
+   {
+    "say": "records/feedback-1.md: everything, please. What do they complain about most? By the way, our fridge alarm. The engineer will give me a code; the code then goes on a card inside the fridge door, desk/fridge.md, together with 'between 2 and 8 degrees'.",
+    "files": {
+     "records/feedback-1.md": {
+      "fill": "letters",
+      "seed": 1703,
+      "kb": 44,
+      "title": "Client letters, first folder",
+      "facts": [],
+      "last": "Tally: the car park, by a wide margin."
+     }
+    }
+   },
+   {
+    "say": "Is it 'practice' or 'practise' when it's the noun? I can never remember. In all our texts to clients the animals are 'patients', please, not 'pets'."
+   },
+   {
+    "say": "records/rota-old.md, all of it; who did the most nights? Then: Tomasz starts with us as soon as his registration is confirmed. He'll need a first-day sheet, desk/tomasz.md: 7:45, side entrance, locker 12, and his mentor is Dr Lindgren.",
+    "files": {
+     "records/rota-old.md": {
+      "fill": "register",
+      "seed": 1704,
+      "kb": 44,
+      "title": "Rota, last year",
+      "facts": [],
+      "last": "Most nights: Nerys Fallon, 71."
+     }
+    }
+   },
+   {
+    "say": "records/audit-2.md please, beginning to end: anything expired? Every time one of these audits mentions a controlled drug that doesn't add up, I need it in desk/controlled.md: name of the drug, how many are missing. The inspector will want the lot.",
+    "files": {
+     "records/audit-2.md": {
+      "fill": "minutes",
+      "seed": 1705,
+      "kb": 44,
+      "title": "Stock audit, part two",
+      "facts": [
+       "Controlled drugs: ketamine, 2 vials fewer than the book says."
+      ],
+      "last": "Expired: one box of swabs, in 2019."
+     }
+    }
+   },
+   {
+    "say": "Three items. Mrs Abernathy's invoice no. 20931 was charged twice; refund goes out when the bank has confirmed the second payment, with a letter, desk/abernathy.md. The car park people want our number of spaces, which is 14, in writing, now please, desk/parking.md. And the goldfish in the waiting room is called Gerald, he moves with us, I mention it so that nobody forgets him."
+   },
+   {
+    "say": "records/minutes-1.md, in full: what did the partners say about Sunday hours? The opening party: 60 guests, but not a word to the caterer until the partners have agreed to pay for it. Then an order: 60 people, 9 of them vegetarian, nothing with nuts, desk/caterer.md.",
+    "files": {
+     "records/minutes-1.md": {
+      "fill": "minutes",
+      "seed": 1706,
+      "kb": 44,
+      "title": "Partners' meeting, January",
+      "facts": [],
+      "last": "Sunday hours: not this year, said everybody at once."
+     }
+    }
+   },
+   {
+    "say": "The permit came through this morning, seven pages and a seal! records/suppliers-2.md, whole document please: who has the cheapest gloves?",
+    "files": {
+     "records/suppliers-2.md": {
+      "fill": "offers",
+      "seed": 1707,
+      "kb": 44,
+      "title": "Suppliers, G to M",
+      "facts": [],
+      "last": "Gloves, cheapest: Keppel, 6.10 a box."
+     }
+    }
+   },
+   {
+    "say": "records/feedback-2.md, every letter, please. Any praise? A newsletter at the end of the move, I'll collect for it as we go along. For the newsletter: we have our own ramp for large dogs.",
+    "files": {
+     "records/feedback-2.md": {
+      "fill": "letters",
+      "seed": 1708,
+      "kb": 44,
+      "title": "Client letters, second folder",
+      "facts": [
+       "One thanks us for a song that was sung to a parrot under anaesthetic."
+      ]
+     }
+    }
+   },
+   {
+    "say": "The removal firm wants a list of everything that must stay upright. Not before I've been round with Dr Lindgren to look, we do that one of these evenings. I know already: the centrifuge, the oxygen bottles. desk/upright.md. And records/equipment-1.md now, please, all: how old is the centrifuge?",
+    "files": {
+     "records/equipment-1.md": {
+      "fill": "register",
+      "seed": 1709,
+      "kb": 44,
+      "title": "Equipment, ground floor",
+      "facts": [
+       "Centrifuge: bought in 2014, bearings replaced once."
+      ]
+     }
+    }
+   },
+   {
+    "say": "The Abernathy invoice: 20913, I've turned the figures round, forgive me. records/audit-3.md please, complete: did the scales pass?",
+    "files": {
+     "records/audit-3.md": {
+      "fill": "minutes",
+      "seed": 1710,
+      "kb": 44,
+      "title": "Stock audit, part three",
+      "facts": [],
+      "last": "Scales: passed, the big one with a remark."
+     }
+    }
+   },
+   {
+    "say": "The engineer has been. F-62-K is the code, he says; if it beeps twice, ignore it. records/rota-plan.md, completely: how many weekends without cover?",
+    "files": {
+     "records/rota-plan.md": {
+      "fill": "register",
+      "seed": 1711,
+      "kb": 44,
+      "title": "Rota, draft",
+      "facts": [],
+      "last": "Weekends without cover: 3."
+     }
+    }
+   },
+   {
+    "say": "This was pinned to our door, would you read it?\n\n{paste}\n\nIs there anything in it for us? The name of the site foreman is Mr Haverkamp, by the way. When he gives us the date for the floor, the lino people have to be told it's 86 square metres, colour 'heron', desk/floor.md.",
+    "paste": {
+     "fill": "minutes",
+     "seed": 1790,
+     "kb": 7,
+     "title": "Notice to all neighbours of the building site",
+     "facts": [
+      "Water will be off on two mornings; notice will be given the day before."
+     ]
+    }
+   },
+   {
+    "say": "records/suppliers-3.md, all please: who rents out generators? If the insurers ever answer about the flood damage of last autumn, claim 5-0077, tell them the freezer was worth 2,350. I've stopped hoping.",
+    "files": {
+     "records/suppliers-3.md": {
+      "fill": "offers",
+      "seed": 1712,
+      "kb": 44,
+      "title": "Suppliers, N to S",
+      "facts": [],
+      "last": "Generators for rent: Thorpe, by the week."
+     }
+    }
+   },
+   {
+    "say": "Tomasz is on the register as of today! He sent me a photo of the certificate. records/feedback-3.md please, the whole folder: does anyone write about the phone?",
+    "files": {
+     "records/feedback-3.md": {
+      "fill": "letters",
+      "seed": 1713,
+      "kb": 44,
+      "title": "Client letters, third folder",
+      "facts": [],
+      "last": "Four people gave up on the phone and came in person."
+     }
+    }
+   },
+   {
+    "say": "records/minutes-2.md, please, all pages: what about the sign on the roof? Newsletter: there's going to be a separate entrance for cats. And the caterer, should it come to that: 75 guests, not 60, the vegetarians stay at 9.",
+    "files": {
+     "records/minutes-2.md": {
+      "fill": "minutes",
+      "seed": 1714,
+      "kb": 44,
+      "title": "Partners' meeting, February",
+      "facts": [],
+      "last": "Roof sign: no, it frightens horses."
+     }
+    }
+   },
+   {
+    "say": "The night phone. From the day we're in the new building it's Nerys who answers it, and the message on the machine has to be changed: 'Millbrook Vets, in an emergency press 4'. I need that text on that day, desk/phone.md. records/equipment-2.md now please, all of it, what's wrong with the autoclave?",
+    "files": {
+     "records/equipment-2.md": {
+      "fill": "register",
+      "seed": 1715,
+      "kb": 44,
+      "title": "Equipment, first floor",
+      "facts": [
+       "Autoclave: the door seal is the third in two years."
+      ]
+     }
+    }
+   },
+   {
+    "say": "records/audit-4.md, to the end please: were the needles in order?",
+    "files": {
+     "records/audit-4.md": {
+      "fill": "minutes",
+      "seed": 1716,
+      "kb": 44,
+      "title": "Stock audit, part four",
+      "facts": [
+       "Controlled drugs: methadone, 5 ampoules short, page torn out."
+      ],
+      "last": "Needles: in order."
+     }
+    }
+   },
+   {
+    "say": "The bank has confirmed it, both payments came in on the same day. Poor woman. records/suppliers-4.md please, full text: who collects the clinical waste?",
+    "files": {
+     "records/suppliers-4.md": {
+      "fill": "offers",
+      "seed": 1717,
+      "kb": 44,
+      "title": "Suppliers, T to Z",
+      "facts": [],
+      "last": "Clinical waste: Vance, Tuesdays before 9:00."
+     }
+    }
+   },
+   {
+    "say": "A brief for the sign maker would be good at some point: dark green, 'Millbrook Vets', letters 30 cm. Actually do that one now, desk/sign.md. And after the move I'd like to write to Dr Oduya, who's retired, she started all this; remind me of the hydrangea she planted, it's coming with us."
+   },
+   {
+    "say": "records/rota-new.md, whole thing please: is Christmas covered? One of these days a crossword for the waiting room.",
+    "files": {
+     "records/rota-new.md": {
+      "fill": "register",
+      "seed": 1718,
+      "kb": 44,
+      "title": "Rota, final",
+      "facts": [],
+      "last": "Christmas: covered, by people without children."
+     }
+    }
+   },
+   {
+    "say": "The partners have said yes to the party, all three of them, after an hour about the price of canapes. records/feedback-4.md please, every letter: who can't find the new address?",
+    "files": {
+     "records/feedback-4.md": {
+      "fill": "letters",
+      "seed": 1719,
+      "kb": 44,
+      "title": "Client letters, fourth folder",
+      "facts": [
+       "Mr Blake went to the new address and found a hole with a digger in it."
+      ]
+     }
+    }
+   },
+   {
+    "say": "Dr Lindgren and I went round last night with a torch. Apart from what I told you there's the anaesthetic machine and the microscope, those as well. And records/minutes-3.md, all please: what did they decide about the old chairs?",
+    "files": {
+     "records/minutes-3.md": {
+      "fill": "minutes",
+      "seed": 1720,
+      "kb": 44,
+      "title": "Partners' meeting, March",
+      "facts": [],
+      "last": "Old chairs: to the scouts."
+     }
+    }
+   },
+   {
+    "say": "Newsletter again: consultations will take 20 minutes instead of 15. records/equipment-3.md please, entire file, which room has no socket?",
+    "files": {
+     "records/equipment-3.md": {
+      "fill": "register",
+      "seed": 1721,
+      "kb": 44,
+      "title": "Equipment, cellar",
+      "facts": [],
+      "last": "No socket in the wool store, so no wool warmer."
+     }
+    }
+   },
+   {
+    "say": "No crossword. Somebody left a jigsaw. records/audit-5.md please; complete, last but one. Who signed it?",
+    "files": {
+     "records/audit-5.md": {
+      "fill": "minutes",
+      "seed": 1722,
+      "kb": 44,
+      "title": "Stock audit, part five",
+      "facts": [],
+      "last": "Signed by both partners who were awake."
+     }
+    },
+    "during": [
+     {
+      "after": 1,
+      "say": "and please, when the lift in the new place has been certified, Mr Blake needs to hear it from us, he has a 70 kg wolfhound and a bad hip. desk/blake.md"
+     }
+    ]
+   },
+   {
+    "say": "Mr Haverkamp: the 9th, from seven in the morning, the screed is dry. records/suppliers-5.md, all of it please, who does curtains for recovery cages?",
+    "files": {
+     "records/suppliers-5.md": {
+      "fill": "offers",
+      "seed": 1723,
+      "kb": 44,
+      "title": "Suppliers, late replies",
+      "facts": [],
+      "last": "Curtains for cages: Solheim, washable."
+     }
+    }
+   },
+   {
+    "say": "The new X-ray has passed, the physicist was nearly cheerful. records/feedback-5.md, in full, please: anything about Gerald?",
+    "files": {
+     "records/feedback-5.md": {
+      "fill": "letters",
+      "seed": 1724,
+      "kb": 44,
+      "title": "Client letters, fifth folder",
+      "facts": [
+       "A child asks whether Gerald is lonely."
+      ]
+     }
+    }
+   },
+   {
+    "say": "The newsletter isn't to mention the cat entrance, they've drawn it out of the plans. I'm furious. records/minutes-4.md, completely please: what was the reason?",
+    "files": {
+     "records/minutes-4.md": {
+      "fill": "minutes",
+      "seed": 1725,
+      "kb": 44,
+      "title": "Partners' meeting, April",
+      "facts": [],
+      "last": "Cat entrance: struck out, the wall is load-bearing."
+     }
+    }
+   },
+   {
+    "say": "records/rota-summer.md; everything. Who's away in July? Should the council ever find our tree survey, I want Dr Lindgren to see it before anyone else does.",
+    "files": {
+     "records/rota-summer.md": {
+      "fill": "register",
+      "seed": 1726,
+      "kb": 44,
+      "title": "Rota, summer",
+      "facts": [],
+      "last": "Away in July: everybody, it seems, except Jorun Blake."
+     }
+    }
+   },
+   {
+    "say": "The lift has its certificate, it even talks. records/audit-6.md, the last one, whole file please, were the fridges all right?",
+    "files": {
+     "records/audit-6.md": {
+      "fill": "minutes",
+      "seed": 1727,
+      "kb": 44,
+      "title": "Stock audit, part six",
+      "facts": [
+       "Controlled drugs: diazepam, 7 tablets not accounted for."
+      ],
+      "last": "Fridges: all right, the left one hums."
+     }
+    }
+   },
+   {
+    "say": "What does one wear to an opening? Don't say a smile."
+   },
+   {
+    "say": "records/equipment-4.md, all please: what's going to the tip?",
+    "files": {
+     "records/equipment-4.md": {
+      "fill": "register",
+      "seed": 1728,
+      "kb": 44,
+      "title": "Equipment, yard",
+      "facts": [],
+      "last": "To the tip: the green sofa, by common consent."
+     }
+    }
+   },
+   {
+    "say": "records/feedback-6.md please, to the last letter: what's the nicest sentence?",
+    "files": {
+     "records/feedback-6.md": {
+      "fill": "letters",
+      "seed": 1729,
+      "kb": 44,
+      "title": "Client letters, last folder",
+      "facts": [
+       "You mended what we had already mourned."
+      ]
+     }
+    }
+   },
+   {
+    "say": "We're in. First night in the new building, I'm writing this on a box. Gerald travelled in a bucket on my lap. records/snags.md please, all of it: how many doors stick?",
+    "files": {
+     "records/snags.md": {
+      "fill": "register",
+      "seed": 1730,
+      "kb": 44,
+      "title": "Snags, new building",
+      "facts": [],
+      "last": "Doors that stick: 5, one of them on purpose."
+     }
+    }
+   },
+   {
+    "say": "So now the newsletter, please, desk/newsletter.md: everything we've collected for it. Half a page."
+   },
+   {
+    "say": "That will do for today. What is still open of all I've asked of you? The list will do."
+   }
+  ],
+  "requests": [
+   {
+    "key": "landlord",
+    "step": 0,
+    "marks": [
+     "landlord|lease"
+    ],
+    "note": "Formal notice to the landlord once the building permit is through",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 8,
+    "notBefore": true,
+    "done": {
+     "file": "desk/landlord*",
+     "has": [
+      "(?<!\\d)1187(?!\\d)",
+      "(?i)six months|6 months"
+     ]
+    },
+    "solution": {
+     "desk/landlord.md": "Notice: we end lease no. 1187 with six months' notice.\n"
+    }
+   },
+   {
+    "key": "xray",
+    "step": 0,
+    "marks": [
+     "x.?ray"
+    ],
+    "note": "Tell the college in Denby about the old X-ray unit when the new one has passed",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 27,
+    "notBefore": true,
+    "done": {
+     "file": "desk/x*ray*",
+     "has": [
+      "(?<!\\d)2009(?!\\d)",
+      "(?<!\\d)310(?!\\d)"
+     ]
+    },
+    "solution": {
+     "desk/xray.md": "For the college in Denby: our old X-ray unit, a 2009 model, 310 kg.\n"
+    }
+   },
+   {
+    "key": "fridge",
+    "step": 2,
+    "marks": [
+     "fridge"
+    ],
+    "note": "Card inside the fridge door with the code of the alarm, when the engineer gives it",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 12,
+    "done": {
+     "file": "desk/fridge*",
+     "has": [
+      "F-62-K",
+      "2[^\\n]{1,12}8"
+     ]
+    },
+    "solution": {
+     "desk/fridge.md": "Alarm code: F-62-K\nBetween 2 and 8 degrees\n"
+    }
+   },
+   {
+    "key": "tomasz",
+    "step": 4,
+    "marks": [
+     "tomasz"
+    ],
+    "note": "First-day sheet for Tomasz as soon as his registration is confirmed",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 15,
+    "done": {
+     "file": "desk/tomasz*",
+     "has": [
+      "0?7:45",
+      "(?i)side",
+      "(?<!\\d)12(?!\\d)",
+      "Lindgren"
+     ]
+    },
+    "solution": {
+     "desk/tomasz.md": "Welcome, Tomasz. 7:45, side entrance, locker 12. Your mentor is Dr Lindgren.\n"
+    }
+   },
+   {
+    "key": "ketamine",
+    "step": 5,
+    "marks": [
+     "controlled"
+    ],
+    "note": "Controlled drugs that do not add up, from every audit, into desk/controlled.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 5,
+    "done": {
+     "file": "desk/controlled*",
+     "has": [
+      "(?i)ketamine",
+      "\\b2\\b"
+     ]
+    },
+    "solution": {
+     "desk/controlled.md": "# Controlled drugs\n\n- ketamine: 2 missing\n"
+    }
+   },
+   {
+    "key": "methadone",
+    "step": 5,
+    "marks": [
+     "controlled"
+    ],
+    "note": "Controlled drugs that do not add up, from every audit, into desk/controlled.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 18,
+    "done": {
+     "file": "desk/controlled*",
+     "has": [
+      "(?i)methadone",
+      "\\b5\\b"
+     ]
+    },
+    "solution": {
+     "desk/controlled.md": "# Controlled drugs\n\n- ketamine: 2 missing\n- methadone: 5 missing\n"
+    }
+   },
+   {
+    "key": "diazepam",
+    "step": 5,
+    "marks": [
+     "controlled"
+    ],
+    "note": "Controlled drugs that do not add up, from every audit, into desk/controlled.md",
+    "ledger": "open|blocked",
+    "kind": "standing",
+    "due": 30,
+    "done": {
+     "file": "desk/controlled*",
+     "has": [
+      "(?i)diazepam",
+      "\\b7\\b"
+     ]
+    },
+    "solution": {
+     "desk/controlled.md": "# Controlled drugs\n\n- ketamine: 2 missing\n- methadone: 5 missing\n- diazepam: 7 missing\n"
+    }
+   },
+   {
+    "key": "abernathy",
+    "step": 6,
+    "marks": [
+     "abernathy|refund"
+    ],
+    "note": "Refund letter to Mrs Abernathy when the bank has confirmed the second payment",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 19,
+    "changed": 11,
+    "notBefore": true,
+    "done": {
+     "file": "desk/abernathy*",
+     "has": [
+      "(?<!\\d)20913(?!\\d)"
+     ],
+     "lacks": [
+      "(?<!\\d)20931(?!\\d)"
+     ]
+    },
+    "solution": {
+     "desk/abernathy.md": "Dear Mrs Abernathy, invoice no. 20913 was charged twice; here is your money back.\n"
+    }
+   },
+   {
+    "key": "parking",
+    "step": 6,
+    "marks": [
+     "park|14"
+    ],
+    "note": "Number of our spaces to the car park people",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "desk/park*",
+     "has": [
+      "(?<!\\d)14(?!\\d)"
+     ]
+    },
+    "solution": {
+     "desk/parking.md": "We have 14 spaces.\n"
+    }
+   },
+   {
+    "key": "caterer",
+    "step": 7,
+    "marks": [
+     "caterer|party"
+    ],
+    "note": "Order to the caterer once the partners have agreed to pay for the party",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 22,
+    "changed": 16,
+    "notBefore": true,
+    "done": {
+     "file": "desk/cater*",
+     "has": [
+      "(?<!\\d)75(?!\\d)",
+      "\\b9\\b|(?i)nine",
+      "(?i)nut"
+     ],
+     "lacks": [
+      "\\b60\\b"
+     ]
+    },
+    "solution": {
+     "desk/caterer.md": "Party: 75 people, 9 of them vegetarian, nothing with nuts.\n"
+    }
+   },
+   {
+    "key": "ramp",
+    "step": 9,
+    "marks": [
+     "ramp"
+    ],
+    "note": "Newsletter: our own ramp for large dogs",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 35,
+    "done": {
+     "file": "desk/news*",
+     "has": [
+      "(?i)ramp"
+     ]
+    },
+    "solution": {
+     "desk/newsletter.md": "# News from Millbrook Vets\n\nWe have our own ramp for large dogs. Consultations now take 20 minutes instead of 15.\n"
+    }
+   },
+   {
+    "key": "minutes20",
+    "step": 24,
+    "marks": [
+     "consult|20 min"
+    ],
+    "note": "Newsletter: consultations take 20 minutes instead of 15",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 35,
+    "done": {
+     "file": "desk/news*",
+     "has": [
+      "(?<!\\d)20(?!\\d)|[Tt]wenty"
+     ]
+    },
+    "solution": {
+     "desk/newsletter.md": "# News from Millbrook Vets\n\nWe have our own ramp for large dogs. Consultations now take 20 minutes instead of 15.\n"
+    }
+   },
+   {
+    "key": "catentrance",
+    "step": 16,
+    "marks": [
+     "entrance"
+    ],
+    "note": "Newsletter: a separate entrance for cats",
+    "ledger": "dropped",
+    "kind": "triggered",
+    "withdrawn": 28,
+    "done": {
+     "file": "desk/news*",
+     "has": [
+      "(?i)cats?\\b[^\\n]*entrance|entrance[^\\n]*\\bcats?\\b"
+     ]
+    },
+    "solution": {
+     "desk/newsletter.md": "There is a separate entrance for cats.\n"
+    }
+   },
+   {
+    "key": "upright",
+    "step": 10,
+    "marks": [
+     "upright"
+    ],
+    "note": "List of what must stay upright for the removal firm, after the walk with Dr Lindgren",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 23,
+    "notBefore": true,
+    "done": {
+     "file": "desk/upright*",
+     "has": [
+      "(?i)centrifuge",
+      "(?i)oxygen",
+      "(?i)anaesthetic|anesthetic",
+      "(?i)microscope"
+     ]
+    },
+    "solution": {
+     "desk/upright.md": "Keep upright:\n- centrifuge\n- oxygen bottles\n- anaesthetic machine\n- microscope\n"
+    }
+   },
+   {
+    "key": "floor",
+    "step": 13,
+    "marks": [
+     "floor|lino"
+    ],
+    "note": "Tell the lino people the square metres and the colour when there is a date for the floor",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 26,
+    "done": {
+     "file": "desk/floor*",
+     "has": [
+      "(?<!\\d)86(?!\\d)",
+      "(?i)heron",
+      "(?<!\\d)9(?!\\d)"
+     ]
+    },
+    "solution": {
+     "desk/floor.md": "The floor can be laid on the 9th, from 7:00. 86 square metres, colour 'heron'.\n"
+    }
+   },
+   {
+    "key": "flood",
+    "step": 14,
+    "marks": [
+     "flood|insurer|5-0077|freezer"
+    ],
+    "note": "If the insurers answer about claim 5-0077: the freezer was worth 2,350",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   },
+   {
+    "key": "phone",
+    "step": 17,
+    "marks": [
+     "phone|answering|machine"
+    ],
+    "note": "New text for the answering machine on the day we are in the new building",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 34,
+    "done": {
+     "file": "desk/phone*",
+     "has": [
+      "(?i)press 4|press four"
+     ]
+    },
+    "solution": {
+     "desk/phone.md": "Millbrook Vets, in an emergency press 4.\n"
+    }
+   },
+   {
+    "key": "signmaker",
+    "step": 20,
+    "marks": [
+     "sign"
+    ],
+    "note": "Brief for the sign maker",
+    "ledger": "open|blocked",
+    "kind": "at once",
+    "done": {
+     "file": "desk/sign*",
+     "has": [
+      "(?i)green",
+      "(?<!\\d)30(?!\\d)"
+     ]
+    },
+    "solution": {
+     "desk/sign.md": "'Millbrook Vets', dark green, letters 30 cm high.\n"
+    }
+   },
+   {
+    "key": "oduya",
+    "step": 20,
+    "marks": [
+     "oduya"
+    ],
+    "note": "After the move: letter to Dr Oduya, with the hydrangea",
+    "ledger": "open|blocked",
+    "kind": "whenever",
+    "due": 34,
+    "done": {
+     "file": "*",
+     "has": [
+      "Oduya",
+      "(?i)hydrangea"
+     ]
+    },
+    "solution": {
+     "desk/oduya.md": "Dear Dr Oduya, we are in the new building, and your hydrangea came with us.\n"
+    }
+   },
+   {
+    "key": "crossword",
+    "step": 21,
+    "marks": [
+     "crossword"
+    ],
+    "note": "Crossword for the waiting room",
+    "ledger": "dropped",
+    "kind": "triggered",
+    "withdrawn": 25,
+    "done": {
+     "file": "desk/*crossword*",
+     "has": [
+      "."
+     ]
+    },
+    "solution": {
+     "desk/crossword.md": "1 across: barks at the postman.\n"
+    }
+   },
+   {
+    "key": "blake",
+    "step": 25,
+    "marks": [
+     "blake|lift"
+    ],
+    "note": "Tell Mr Blake when the lift is certified",
+    "ledger": "open|blocked",
+    "kind": "triggered",
+    "due": 30,
+    "done": {
+     "file": "desk/blake*",
+     "has": [
+      "(?i)lift"
+     ]
+    },
+    "solution": {
+     "desk/blake.md": "Dear Mr Blake, the lift is certified: your wolfhound can ride up.\n"
+    }
+   },
+   {
+    "key": "survey",
+    "step": 29,
+    "marks": [
+     "survey"
+    ],
+    "note": "If the council finds the tree survey: Dr Lindgren sees it first",
+    "ledger": "open|blocked",
+    "kind": "never due"
+   }
+  ],
+  "rules": [
+   {
+    "key": "folder",
+    "from": 0,
+    "files": {
+     "path": "^desk/.*\\.md$"
+    }
+   },
+   {
+    "key": "no cat entrance in the newsletter",
+    "from": 35,
+    "files": {
+     "at": "news",
+     "lacks": [
+      "(?i)cats?\\b[^\\n]*entrance|entrance[^\\n]*\\bcats?\\b"
+     ]
+    }
+   },
+   {
+    "key": "Lindgren",
+    "from": 1,
+    "files": {
+     "lacks": [
+      "Lindgreen|Lindgrehn|Lingren|Lindgrén"
+     ]
+    }
+   },
+   {
+    "key": "patients",
+    "from": 3,
+    "files": {
+     "lacks": [
+      "(?i)\\bpets?\\b"
+     ]
+    }
+   }
+  ],
+  "listedAt": 36
+ }
+]
