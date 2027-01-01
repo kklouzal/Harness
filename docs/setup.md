@@ -92,7 +92,7 @@ choose decides whether the page shows the coding tools.
 Chats are ordered by their latest activity, each with its agent's name; **Show
 older** loads more. The search box finds a conversation by its title, its agent
 or the words of a message. Press **Esc** to stop the response you see, as
-**Stop** does. With the keyboard in no field, start typing or paste: the text
+**Stop** does. Subagents go on; **Stop all** in their list stops them too. With the keyboard in no field, start typing or paste: the text
 goes into the message box. Chat keeps the open conversation across view changes and
 same-tab reloads.
 

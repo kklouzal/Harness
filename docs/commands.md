@@ -7,7 +7,7 @@ Harness has one server-side command registry for the web composer and channel ad
 | Command | Kind | Effect |
 |---|---|---|
 | `/new` | control | Web: opens a new conversation for the same agent with the current provider, model, thinking level and number of subagents; the old one is kept. Channel: rotates the binding's conversation (see [Channels](channels.md#inbound-text-threads-and-controls)). |
-| `/stop`, `/cancel` | control | Cancels the conversation's queued or running response, as **Stop** and Escape do. When nothing is active it stops pending autonomous follow-ups (timers, job wakes) without stopping processes. |
+| `/stop`, `/cancel` `[all]` | control | Cancels the conversation's queued or running response, as **Stop** and Escape do. When nothing is active it stops pending autonomous follow-ups (timers, job wakes) without stopping processes. Its subagents go on, and the reply says how many still work; the agent reads their reports with your next message ([After a Stop](execution.md#after-a-stop)). `/stop all` stops them too, at every depth. |
 | `/model [exact-model-id]` | control | Lists the provider's models, or selects one exactly and resets thinking to the provider default. Refused while work is queued or running. |
 | `/think [level\|default]` | control | Lists or selects the current model's thinking level; `default` clears the saved level. |
 | `/status` | control | Conversation, provider, model, thinking and run state (with a provider pause), how many background commands are still running (the ones a channel `/new` waits for), a pending compaction, and a coding conversation's branch and mode. |
@@ -22,7 +22,7 @@ In a coding conversation (not its subagent transcripts), including one created b
 
 | Command | Effect |
 |---|---|
-| `/plan [cancel]` | Plan mode; refused while a turn is active or a subagent is still working; with running background commands or open Build-mode terminals it needs `cancel`, which cancels the commands and closes the terminals. |
+| `/plan [cancel]` | Plan mode; refused while a turn is active or a subagent is still working (`/stop all` ends both); with running background commands or open Build-mode terminals it needs `cancel`, which cancels the commands and closes the terminals. |
 | `/build` | Build mode. |
 | `/undo` | Undoes the newest committed turn still in the conversation: rewinds files and conversation to the state before it (files only when only the branch creation precedes it). A sync or milestone the user made outside a turn belongs to no turn and is kept: when one lies between that state and the undone turn, the files and branch go to the newest such checkpoint (how they were when the undone turn started) instead, so the user's commit or rebase stays, and the transcript is rewound to the same turn as otherwise. When the user's own sync came after the turns (it is the newest change), the checkpoints before it name commits the rebase replaced: `/undo` then goes to the same turn as it is on the synced branch, so the base branch's changes stay under it and `/redo` returns the undone turn. Repeated, it steps back one turn each time (refused at the first committed turn, where `/redo` returns what was undone); turns an earlier rewind hid are never its target. |
 | `/redo` | Redoes the last rewind until the next message (or until you sync or save a milestone). Rewinds redo newest first: after two `/undo`, one `/redo` returns the last undone turn (the earlier undo stays in effect, files and transcript alike) and a second returns everything. |
