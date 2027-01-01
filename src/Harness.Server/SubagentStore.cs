@@ -1949,14 +1949,19 @@ internal sealed class SubagentStore(
     internal sealed record TeamStatus(string Lines, int? BoardThrough);
 
     /// <summary>
-    /// For an agent in a team (a root with members, or a member), the lines its next runtime status carries: children
-    /// waiting for its reply, one digest line per new board post (not its own, not one pushed to it; at most
-    /// <see cref="MaximumDigestPosts"/>, then a count), and the team's token use when a budget is set. Appended to a frame
-    /// that is recorded with the run's input and replayed unchanged, so provider prefix caches keep hitting and no call is
-    /// added. A coding conversation's main agent (<paramref name="lead"/>, <see cref="CodingLead"/>) also gets its turn's rule,
-    /// its <see cref="TaskLedger"/> (<paramref name="ledger"/>, with what <paramref name="shown"/> adds) and its subagents by state, with or without a team, before them the user's main goal in one of the forms of <paramref name="goals"/>; also in a run its subagents' reports started, whose status is
-    /// written anew after a compaction, when the team line in its input is out of date. A subagent gets its own handle and its siblings (<see cref="SiblingsAsync"/>). Null when there is nothing
-    /// to say. With no subagents wanted (<paramref name="number"/> 0, <see cref="SubagentNumber"/>) nobody leads, and those left over still show. All stays within <paramref name="room"/> characters, for a status beyond its bound fails the turn: the ledger shrinks first, then the goal, then the names in the other lines are counted. Read-only: the caller advances the read position (<see cref="RecordDigestAsync"/>) once the frame is recorded.
+    /// For an agent in a team (a root with members, or a member), the lines its next runtime status carries: children waiting
+    /// for its reply, one digest line per new board post (not its own, not one pushed to it; at most <see
+    /// cref="MaximumDigestPosts"/>, then a count), and the team's token use when a budget is set. Appended to a frame that is
+    /// recorded with the run's input and replayed unchanged, so provider prefix caches keep hitting and no call is added. A
+    /// coding conversation's main agent (<paramref name="lead"/>, <see cref="CodingLead"/>) also gets its turn's rule, its
+    /// <see cref="TaskLedger"/> (<paramref name="ledger"/>, with what <paramref name="shown"/> adds) and its subagents by
+    /// state, with or without a team, before them the user's main goal in one of the forms of <paramref name="goals"/>; also
+    /// in a run its subagents' reports started, whose status is written anew after a compaction, when the team line in its
+    /// input is out of date. A subagent gets its own handle and its siblings (<see cref="SiblingsAsync"/>). Null when there
+    /// is nothing to say. With no subagents wanted (<paramref name="number"/> 0, <see cref="SubagentNumber"/>) nobody leads,
+    /// and those left over still show. All stays within <paramref name="room"/> characters, for a status beyond its bound
+    /// fails the turn: the ledger shrinks first, then the goal, then the names in the other lines are counted. Read-only: the
+    /// caller advances the read position (<see cref="RecordDigestAsync"/>) once the frame is recorded.
     /// </summary>
     internal static async Task<TeamStatus?> TeamStatusAsync(string connectionString, RunWorker.RunClaim claim, bool lead, bool ledger,
         CancellationToken token, int number = SubagentNumber.Automatic, TaskLedger.Shown? shown = null,

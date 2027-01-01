@@ -40,7 +40,7 @@ export function ConversationGoalSection({ goal, runActive, questionOpen, busy, r
     ended()
   }
   return (
-    <section aria-labelledby={headingId} className="ledger-goal" data-status={goal.status}>
+    <section aria-labelledby={headingId} className="ledger-goal">
       <h3 id={headingId}>Main goal</h3>
       <span className="ledger-goal-status">{goalStatusText(goal, runActive, questionOpen)}</span>
       {followUps && <small>{followUps}</small>}
