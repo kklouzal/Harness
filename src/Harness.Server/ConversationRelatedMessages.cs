@@ -20,14 +20,11 @@ internal static class ConversationRelatedMessages
 
     private sealed record Found(ConversationMessageSearch.Hit Hit, string Content, bool Shown, Guid[] Parts, int[] PartStarts);
 
-    // Also without what a rewind to a step within a run took back: the index keeps its rows.
-    private static readonly string VisibleSql = $"{ConversationMessageSearch.FindableSql("m")} AND {TranscriptVisibility.MessageSql("m")}";
-
     internal static readonly string WordsSql = $"""
         WITH {MemoryStore.WordRankingSql($"own.owner_user_id=@owner AND {ConversationMessageSearch.ListedSql("own.id")}")}
         SELECT m.id, ARRAY(SELECT found.messages::integer FROM found ORDER BY found.position)
         FROM ranked JOIN messages m ON m.id=ranked.message_id AND m.owner_user_id=@owner
-        WHERE {VisibleSql}
+        WHERE {ConversationMessageSearch.FindableSql("m")}
         ORDER BY ranked.every_word DESC, ranked.weight DESC, ranked.created_at DESC, ranked.message_id
         LIMIT @candidates;
         """;
@@ -53,7 +50,7 @@ internal static class ConversationRelatedMessages
             ORDER BY cosine DESC, part.created_at DESC, part.source_message_id
         )
         SELECT n.source_message_id FROM nearest n
-        WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id=n.source_message_id AND m.owner_user_id=@owner AND {VisibleSql})
+        WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id=n.source_message_id AND m.owner_user_id=@owner AND {ConversationMessageSearch.FindableSql("m")})
           -- Its text changed since.
           AND NOT EXISTS (SELECT 1 FROM memory_index_jobs job WHERE job.source_message_id=n.source_message_id)
         ORDER BY n.cosine DESC, n.created_at DESC, n.source_message_id

@@ -191,6 +191,9 @@ public sealed class RelatedSearchPostgreSqlTests : IAsyncLifetime
             INSERT INTO memory_index_jobs (source_message_id) VALUES (@edited) ON CONFLICT DO NOTHING;
             """, ("rewound", rewound), ("run_less", runLess), ("step", step), ("owner", _user.Id), ("agent", _agent), ("cron", cron), ("parent", visible),
             ("child", child), ("edited", edited));
+        // A branch's copy is found only when its original is not: also when a step back took that away.
+        await ExecuteAsync(Cs, "UPDATE messages SET copied_from_id=@original WHERE id=@found", ("original", step), ("found", found));
+        Assert.Equal([found], await SearchAsync("fuse greenhouse pump"));
 
         foreach (var down in new[] { false, true })
         {

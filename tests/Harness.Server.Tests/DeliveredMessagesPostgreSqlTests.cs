@@ -72,6 +72,13 @@ public sealed class DeliveredMessagesPostgreSqlTests
         var prompt = await PromptAsync();
         Assert.StartsWith("Original work\n\n[User steering follow-up]\nEarly.|[[2, 13,", prompt, StringComparison.Ordinal);
         Assert.DoesNotContain("Late", prompt, StringComparison.Ordinal);
+        // The search finds only what can still be opened.
+        async Task<IEnumerable<string>> FoundAsync(string query) =>
+            (await fixture.GetAsync("/api/conversations/message-search?q=" + query)).Select(hit => hit.GetProperty("snippet").GetString()!);
+        Assert.Empty(await FoundAsync("late"));
+        Assert.Empty(await FoundAsync("done"));
+        Assert.DoesNotContain("Late", Assert.Single(await FoundAsync("early")), StringComparison.Ordinal);
+        Assert.Single(await FoundAsync("original"));
         // Back to the end of step 2: the message that followed that very step had not been sent yet at its end.
         await fixture.ExecuteAsync("UPDATE runs SET visible_through_sequence=2 WHERE id=@id", ("id", run));
         Assert.Equal("Original work|none", await PromptAsync());
