@@ -137,7 +137,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Send your first message</h4>
             <ol>
               <li>Open <strong>Chat</strong>. On a phone, use the menu beside the Harness logo.</li>
-              <li>Select <strong>New conversation</strong>, choose an agent and select <strong>Start chat</strong>. With one agent the chat starts at once.</li>
+              <li>Select <strong>New</strong> beside <strong>Chats</strong>, choose an agent and select <strong>Start chat</strong>. With one agent the chat starts at once.</li>
               <li>Type your message and select <strong>Send</strong> or press <kbd>Enter</kbd>.</li>
             </ol>
             <h4>Find a view or conversation</h4>
@@ -165,10 +165,17 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-chat">
             <WorkspaceSurfaceHeader title="Chat" description="Each conversation keeps its own provider, model, thinking level and number of subagents." />
             <h4>Start or find a conversation</h4>
-            <p><strong>Conversations</strong> lists everything in one place. <strong>Projects</strong> holds your coding conversations, each under its project. <strong>Chats</strong> holds the chats with all your agents, the latest first, with the agent’s name under the title. Select a conversation to open it. <strong>Show older</strong> lists earlier chats.</p>
-            <p><strong>New conversation</strong> asks which agent to talk with. The one you used last is already chosen, so <kbd>Enter</kbd> starts the chat. Your first message becomes the title unless you type one. On a phone, <strong>New chat</strong> above the messages does the same. Use <strong>Manage selected</strong> to rename or delete the open conversation.</p>
+            <p>The list on the left holds everything in one place. <strong>Projects</strong> holds your coding conversations, each under its project. <strong>Chats</strong> holds the chats with all your agents, the latest first, with the agent’s name under the title. Select a conversation to open it. <strong>Show older</strong> lists earlier chats.</p>
+            <p><strong>New</strong> beside <strong>Chats</strong> asks which agent to talk with. The one you used last is already chosen, so <kbd>Enter</kbd> starts the chat. Your first message becomes the title unless you type one. On a phone, <strong>New chat</strong> above the messages does the same. Use <strong>Manage selected</strong> to rename or delete the open conversation.</p>
             <p>The search box looks through titles, agent names and messages. A message result briefly highlights the matching message. <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
-            <p>A conversation moves to the top when a turn starts, even from another tab, device or channel. A badge marks conversations linked to Cloak. Messages you type here stay out of that channel.</p>
+            <p>A conversation moves to the top when a turn starts, even from another tab, device or channel, unless you gave the list your own order. A badge marks conversations linked to Cloak. Messages you type here stay out of that channel.</p>
+            <h4>Arrange the list</h4>
+            <ul>
+              <li>Drag a chat, a project or a project’s conversation to where you want it. On a touchscreen, hold it for a moment first. With the keyboard, focus it and press <kbd>Alt</kbd>+<kbd>↑</kbd> or <kbd>Alt</kbd>+<kbd>↓</kbd>.</li>
+              <li>Your order is the same on all your devices. New chats and projects come in at the top. <strong>Sort by latest activity</strong>, at the right of the heading, goes back to the automatic order.</li>
+              <li>Harness remembers which projects you opened and closed in this browser.</li>
+              <li>Drag the line between the list and the conversation to change the list’s width, or focus the line and use the arrow keys. Double-click it for the usual width. Drag it all the way to the left to close the list. The handle that stays opens it again, and shows a dot when an agent waits for you.</li>
+            </ul>
             <h4>Write and edit</h4>
             <ul>
               <li>Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line. Choose <strong>Attach files</strong>, drop files anywhere on the conversation, or paste a file into the box.</li>
@@ -236,7 +243,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-coding">
             <WorkspaceSurfaceHeader title="Coding" description="Work with an agent on a Git repository managed by Harness." />
             <h4>Choose a project and branch</h4>
-            <p>In Chat, select <strong>New project</strong>. Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Open the project under <strong>Projects</strong> and select <strong>New conversation</strong> there. Each coding conversation has its own branch and working folder.</p>
+            <p>In Chat, select <strong>New</strong> beside <strong>Projects</strong>. Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Open the project under <strong>Projects</strong> and select <strong>New conversation</strong> there. Each coding conversation has its own branch and working folder.</p>
             <p>Coding works on a one-machine installation (k3s) and on Kubernetes clusters. A server that runs with Docker Compose has no execution environments, so it offers Chat only.</p>
             <p>The bar above the messages shows the branch and its state. Use <strong>Plan</strong> to read and propose changes without editing files. Switch to <strong>Build</strong> to carry them out. Harness commits file changes to the conversation’s branch when a turn finishes.</p>
             <p>The project’s files, commands and git stay on Harness. To let the agent use one of your computers as well, for its screen, its files or a test there, choose it under <strong>Device</strong> above the messages. In Plan mode the agent can only look at a device: it cannot run commands, change files or use the mouse and keyboard there.</p>
@@ -420,7 +427,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li>Choose <strong>Add provider</strong> in Settings → Providers. Connections also offers it on a new installation. <strong>Discover models</strong> lists models the server offers.</li>
               <li>Harness uses the first chat-capable provider for new conversations. To change it, open <strong>Connections → Default providers</strong>. You can also assign providers for compaction, memory, embeddings, speech and other tasks.</li>
               <li>Harness runs as many conversations and subagents at once as the provider says it serves. If it does not say, or you may use only part of it, set <strong>Requests at once</strong> on the provider. After a provider limits its rate, Harness sends less until it accepts more.</li>
-              <li>Open <strong>Chat</strong> and select <strong>New conversation</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
+              <li>Open <strong>Chat</strong> and select <strong>New</strong> beside <strong>Chats</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
             </ol>
             <p>Only administrators can add shared providers. Other users can ask an administrator or connect their own Codex or Claude Code subscription in Account.</p>
             <h4>Manage accounts</h4>
