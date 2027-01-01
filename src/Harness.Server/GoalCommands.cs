@@ -48,7 +48,8 @@ internal sealed class GoalCommands(IConfiguration configuration, AssistantDeltaB
         switch (invocation.Arguments?.ToLowerInvariant())
         {
             case null:
-                return CommandResult.Completed("command_goal", goal is null ? NoGoal : Describe(goal));
+                var ledger = await TaskLedgerStore.ReadViewAsync(connection, transaction, owner, conversation, cancellationToken);
+                return CommandResult.Completed("command_goal", (goal is null ? NoGoal : Describe(goal)) + (ledger is null ? "" : Describe(ledger)));
             case "stop" or "pause" or "resume" when goal is null:
                 return CommandResult.Completed("command_goal", NoGoal);
             case "stop":
@@ -80,6 +81,28 @@ internal sealed class GoalCommands(IConfiguration configuration, AssistantDeltaB
             await transaction.CommitAsync(cancellationToken);
             broadcaster.NotifyDurableStateChanged(owner, conversation);
             return CommandResult.Completed("command_goal", reply);
+        }
+    }
+
+    /// <summary>The task ledger in words, for a person without the web app's panel: what is to do, what waits, the rules and what was closed last.</summary>
+    internal static string Describe(TaskLedgerStore.View ledger)
+    {
+        const int Listed = 20, LastClosed = 5;
+        var closed = ledger.Parts.Where(part => part.State is TaskLedger.Done or TaskLedger.Dropped).ToArray();
+        return string.Concat(new[]
+        {
+            List("To do", ledger.Parts.Where(part => part.State is not (TaskLedger.Blocked or TaskLedger.Rule or TaskLedger.Done or TaskLedger.Dropped))),
+            List("Waiting", ledger.Parts.Where(part => part.State == TaskLedger.Blocked)),
+            List("Rules", ledger.Parts.Where(part => part.State == TaskLedger.Rule)),
+            List("Last closed", closed.TakeLast(LastClosed), closed: true)
+        }) is { Length: > 0 } lists ? "\n\nTask Ledger" + lists : "";
+
+        static string List(string heading, IEnumerable<TaskLedgerStore.ViewPart> items, bool closed = false)
+        {
+            var parts = items.ToArray();
+            return parts.Length == 0 ? "" : $"\n{heading}:" + string.Concat(parts.Take(Listed).Select(part =>
+                $"\n- {part.Title}{(closed ? $" ({part.State})" : "")}{(!closed && part.Note is not null ? $" ({part.Note})" : "")}"))
+                + (parts.Length > Listed ? $"\n- and {parts.Length - Listed} more" : "");
         }
     }
 
