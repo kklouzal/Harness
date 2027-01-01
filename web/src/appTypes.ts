@@ -64,7 +64,7 @@ export type RuntimeSettings = {
   deviceCaptureRetentionDays?: number
   /** Whether agents keep a Task Ledger (taskLedger.ts). */
   taskLedgerEnabled: boolean
-  /** How often in a row, without progress, Harness sends a lead back to work; 0 never lets an agent go on by itself. */
+  /** How often in a row, without progress, Harness sends a coding lead back to work; 0: never. */
   taskLedgerMaximumContinuations: number
   /** Times the agent of a conversation with a goal is sent on until the goal pauses (goal.ts). */
   goalMaximumFollowUps: number

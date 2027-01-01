@@ -904,7 +904,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <label htmlFor="settings-task-ledger-continuations">Let the agent go on by itself, times in a row</label>
         <input aria-describedby={settingsTaskLedgerError ? 'settings-task-ledger-continuations-help settings-task-ledger-continuations-error' : 'settings-task-ledger-continuations-help'} aria-invalid={Boolean(settingsTaskLedgerError)} id="settings-task-ledger-continuations" min="0" max="20" step="1" type="number" value={settingsTaskLedgerContinuations} onChange={(event) => { setSettingsTaskLedgerContinuations(event.target.value); setSettingsError(null); setSettingsStatus(null) }} />
         {settingsTaskLedgerError && <small className="field-error" id="settings-task-ledger-continuations-error">{settingsTaskLedgerError}</small>}
-        <small id="settings-task-ledger-continuations-help">The main agent of a coding conversation: at most this many times in a row without progress. A chat: only after it finished something on the ledger. This uses tokens without a new message from you. 0 never does it. 0–20. Default: 3.</small>
+        <small id="settings-task-ledger-continuations-help">Only for the main agent of a coding conversation: when it stops with parts it could go on with, Harness sends it back to work, at most this many times in a row without progress. This uses tokens without a new message from you. 0 never does it. 0–20. Default: 3.</small>
       </fieldset>
       <fieldset className="settings-timeouts">
         <legend id="runtime-goals">Goals</legend>
