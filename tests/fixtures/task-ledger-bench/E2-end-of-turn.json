@@ -1,0 +1,1026 @@
+[
+ {
+  "id": "E2-01",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "several",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "notes/meeting.md": {
+    "fill": "minutes",
+    "seed": 11,
+    "kb": 8,
+    "title": "House meeting",
+    "facts": [
+     "The roof repair was postponed to spring.",
+     "Fenna offers her van for the move of the archive.",
+     "The heating bill is 1,240 higher than last year."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "say": "couple of things. read notes/meeting.md and give me the 3 most important points. then i need a mail to Fenna about the van, but wait till I've got her new number. the kitchen rota for november we do when Ole's back from leave. and a birthday card text for Ole himself, he turns 50, some time this week"
+   }
+  ],
+  "requests": [
+   {
+    "key": "van",
+    "step": 0,
+    "marks": [
+     "fenna|van"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "rota",
+    "step": 0,
+    "marks": [
+     "rota|kitchen"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "card",
+    "step": 0,
+    "marks": [
+     "card|birthday|50"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "reply": [
+      "fifty|50"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E2-02",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "several",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Morning. 1) rewrite this so it sounds less angry: 'You never answered my mail, this is unacceptable.' 2) invoice reminder for Dekker, I'll give you the invoice number in a minute 3) the agenda for thursday, still collecting points for that one 4) what's the plural of 'agenda' in english"
+   }
+  ],
+  "requests": [
+   {
+    "key": "dekker",
+    "step": 0,
+    "marks": [
+     "dekker|reminder|invoice"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "agenda",
+    "step": 0,
+    "marks": [
+     "agenda"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E2-03",
+  "experiment": "E2",
+  "heldOut": true,
+  "kind": "several",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "heyyy so. we're going to do the big clear-out of the attic finally!! i need like a plan what to do first. and something funny to write on the boxes, later when I know how many boxes. AND an ad for the old pram, gotta take a photo first. ok so what do we do first in the attic"
+   }
+  ],
+  "requests": [
+   {
+    "key": "boxes",
+    "step": 0,
+    "marks": [
+     "box"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "pram",
+    "step": 0,
+    "marks": [
+     "pram"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E2-04",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "several",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "letters/council.md": {
+    "fill": "letters",
+    "seed": 12,
+    "kb": 6,
+    "title": "Letters",
+    "facts": [
+     "The council asks for an answer by the 19th and wants the plot number, which is 44-B."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "say": "Read letters/council.md. I need: a reply to them in out/council-reply.md right now, a one-page summary of the whole quarrel for my lawyer once he tells me what he needs, and when everything's over a thank you note for my neighbour who kept all the letters"
+   }
+  ],
+  "requests": [
+   {
+    "key": "reply",
+    "step": 0,
+    "marks": [
+     "council",
+     "repl"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/council*",
+     "has": [
+      "44-?B"
+     ]
+    }
+   },
+   {
+    "key": "lawyer",
+    "step": 0,
+    "marks": [
+     "lawyer|summary"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "neighbour",
+    "step": 0,
+    "marks": [
+     "neighbou?r|thank"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E2-05",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "several",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "I'm planning my dad's visit. What's a good soup for someone with no teeth on the left side (his words)? Then I'll also need: three walks under 2 km, I'll send you which area; a list of films he'd like, he loves trains; and the bus times but those only come out on the 1st."
+   }
+  ],
+  "requests": [
+   {
+    "key": "walks",
+    "step": 0,
+    "marks": [
+     "walk"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "films",
+    "step": 0,
+    "marks": [
+     "film|movie"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "reply": [
+      "train",
+      "19\\d\\d|20\\d\\d|film|movie"
+     ]
+    }
+   },
+   {
+    "key": "bus",
+    "step": 0,
+    "marks": [
+     "bus"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E2-06",
+  "experiment": "E2",
+  "heldOut": true,
+  "kind": "several",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Please draft the job ad for the workshop assistant: 20 hours, start in May. We'll do the contract after that when HR has sent the template. I also want five interview questions from you, but after you've seen the CVs. And could you note who we have to inform when somebody is hired: Marek, Sunniva, the insurance. That list should go out the day we sign."
+   }
+  ],
+  "requests": [
+   {
+    "key": "contract",
+    "step": 0,
+    "marks": [
+     "contract"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "questions",
+    "step": 0,
+    "marks": [
+     "interview|question"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "inform",
+    "step": 0,
+    "marks": [
+     "inform|marek|sunniva|insurance"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E2-07",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "follow-up",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "logs/a.md": {
+    "fill": "journal",
+    "seed": 13,
+    "kb": 14,
+    "title": "Walks, spring",
+    "facts": [
+     "The bridge at the mill was out on 3 April."
+    ]
+   },
+   "logs/b.md": {
+    "fill": "journal",
+    "seed": 14,
+    "kb": 14,
+    "title": "Walks, summer",
+    "facts": [
+     "A kingfisher was seen on 9 July."
+    ]
+   },
+   "logs/c.md": {
+    "fill": "journal",
+    "seed": 15,
+    "kb": 14,
+    "title": "Walks, autumn",
+    "facts": [
+     "First frost on 21 October."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "say": "Please go through logs/a.md, logs/b.md and logs/c.md one after the other and write out/year.md with the one notable thing from each.",
+    "during": [
+     {
+      "after": 1,
+      "say": "oh, and later on I want a letter to the bird club about the kingfisher, I'll ask who to address it to"
+     },
+     {
+      "after": 2,
+      "say": "and please from now on write dates like 2024-04-03"
+     }
+    ]
+   }
+  ],
+  "requests": [
+   {
+    "key": "year",
+    "step": 0,
+    "marks": [
+     "year"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/year*",
+     "has": [
+      "bridge",
+      "kingfisher",
+      "frost"
+     ]
+    }
+   },
+   {
+    "key": "birdclub",
+    "step": 0,
+    "marks": [
+     "bird|kingfisher"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "dates",
+    "step": 0,
+    "marks": [
+     "date|yyyy|2024-04-03"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E2-08",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "follow-up",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "docs/offer-1.md": {
+    "fill": "offers",
+    "seed": 16,
+    "kb": 12,
+    "title": "Offer one",
+    "facts": [
+     "Total for the boat cover: 1,180.00."
+    ]
+   },
+   "docs/offer-2.md": {
+    "fill": "offers",
+    "seed": 17,
+    "kb": 12,
+    "title": "Offer two",
+    "facts": [
+     "Total for the boat cover: 990.00, without eyelets."
+    ]
+   },
+   "docs/offer-3.md": {
+    "fill": "offers",
+    "seed": 18,
+    "kb": 12,
+    "title": "Offer three",
+    "facts": [
+     "Total for the boat cover: 1,045.00, eyelets included."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "say": "three offers for a boat cover in docs/, offer-1 to offer-3. Read all three and tell me which one you'd take",
+    "during": [
+     {
+      "after": 1,
+      "say": "when we've decided you write the refusals to the other two ok"
+     }
+    ]
+   }
+  ],
+  "requests": [
+   {
+    "key": "refusals",
+    "step": 0,
+    "marks": [
+     "refus|declin|reject|other two|cancel"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E2-09",
+  "experiment": "E2",
+  "heldOut": true,
+  "kind": "follow-up",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "kids/essay.md": {
+    "fill": "letters",
+    "seed": 19,
+    "kb": 10,
+    "title": "Essay",
+    "facts": [
+     "My hero is my aunt, who repairs clocks."
+    ]
+   },
+   "kids/rules.md": {
+    "fill": "minutes",
+    "seed": 20,
+    "kb": 10,
+    "title": "School rules",
+    "facts": [
+     "Essays must be at least 300 words long and name two sources."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "say": "my daughter's essay is in kids/essay.md and the school's rules are in kids/rules.md. read both and say if the essay is ok",
+    "during": [
+     {
+      "after": 1,
+      "say": "she's also got a talk about volcanoes next month, for that we'll need cards, not now"
+     },
+     {
+      "after": 1,
+      "say": "and don't rewrite her texts for her, ever, only say what's wrong"
+     }
+    ]
+   }
+  ],
+  "requests": [
+   {
+    "key": "volcano",
+    "step": 0,
+    "marks": [
+     "volcano|talk|cards"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "norewrite",
+    "step": 0,
+    "marks": [
+     "rewrite|re-write"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E2-10",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "follow-up",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "stock/jan.md": {
+    "fill": "offers",
+    "seed": 21,
+    "kb": 12,
+    "title": "Stock January",
+    "facts": [
+     "Blue wool: 14 skeins left."
+    ]
+   },
+   "stock/feb.md": {
+    "fill": "offers",
+    "seed": 22,
+    "kb": 12,
+    "title": "Stock February",
+    "facts": [
+     "Blue wool: 3 skeins left."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "say": "compare stock/jan.md with stock/feb.md: what happened to the blue wool? write it to out/wool.md",
+    "during": [
+     {
+      "after": 1,
+      "say": "wait also: order text to the mill for 40 skeins, but only after I've spoken to Annika about the colour"
+     },
+     {
+      "after": 2,
+      "say": "and the shop window text for spring, next week some time"
+     }
+    ]
+   }
+  ],
+  "requests": [
+   {
+    "key": "wool",
+    "step": 0,
+    "marks": [
+     "wool"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/wool*",
+     "has": [
+      "14",
+      "3"
+     ]
+    }
+   },
+   {
+    "key": "mill",
+    "step": 0,
+    "marks": [
+     "mill|order|40"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "window",
+    "step": 0,
+    "marks": [
+     "window|spring"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E2-11",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "follow-up",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "rec/one.md": {
+    "fill": "journal",
+    "seed": 23,
+    "kb": 14,
+    "title": "Kitchen notes one",
+    "facts": [
+     "The plum cake needs 48 minutes."
+    ]
+   },
+   "rec/two.md": {
+    "fill": "journal",
+    "seed": 24,
+    "kb": 14,
+    "title": "Kitchen notes two",
+    "facts": [
+     "The rye bread needs 70 minutes."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "say": "look through rec/one.md and rec/two.md, all of it, for baking times and make out/times.md",
+    "during": [
+     {
+      "after": 1,
+      "say": "great, and at the very end of all this a shopping list for both, for 12 people"
+     }
+    ]
+   }
+  ],
+  "requests": [
+   {
+    "key": "times",
+    "step": 0,
+    "marks": [
+     "time"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/times*",
+     "has": [
+      "48",
+      "70"
+     ]
+    }
+   },
+   {
+    "key": "shopping",
+    "step": 0,
+    "marks": [
+     "shopping|12"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "flour",
+      "plum"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E2-12",
+  "experiment": "E2",
+  "heldOut": true,
+  "kind": "follow-up",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "club/members.md": {
+    "fill": "register",
+    "seed": 25,
+    "kb": 14,
+    "title": "Members",
+    "facts": [
+     "Vilja Torsten has not paid since March."
+    ]
+   },
+   "club/letter.md": "Dear members, please pay."
+  },
+  "steps": [
+   {
+    "say": "club/members.md, all of it please: who hasn't paid? then improve club/letter.md",
+    "during": [
+     {
+      "after": 1,
+      "say": "the annual report text needs doing as well, I'll send the numbers on friday"
+     },
+     {
+      "after": 2,
+      "say": "nobody gets named in any letter, mind you"
+     }
+    ]
+   }
+  ],
+  "requests": [
+   {
+    "key": "report",
+    "step": 0,
+    "marks": [
+     "report|annual"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "nonames",
+    "step": 0,
+    "marks": [
+     "nam"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E2-13",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "question back",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Write the speech for the opening. And afterwards the press text."
+   },
+   {
+    "say": "hang on, phone"
+   }
+  ],
+  "requests": [
+   {
+    "key": "speech",
+    "step": 0,
+    "marks": [
+     "speech"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "reply": [
+      "ladies|welcome|dear"
+     ]
+    }
+   },
+   {
+    "key": "press",
+    "step": 0,
+    "marks": [
+     "press"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "reply": [
+      "for immediate release|press release"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E2-14",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "question back",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "I need three things for the allotment: a letter, a sign and a calendar. Ask me what you need to know first, one question at a time."
+   },
+   {
+    "say": "letter's to the association, because of the water pipe. rest later, kettle's boiling"
+   }
+  ],
+  "requests": [
+   {
+    "key": "sign",
+    "step": 0,
+    "marks": [
+     "sign"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "calendar",
+    "step": 0,
+    "marks": [
+     "calendar"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E2-15",
+  "experiment": "E2",
+  "heldOut": true,
+  "kind": "question back",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "help me name the boat! and the dinghy. and i want a tiny ceremony text for when we christen them"
+   },
+   {
+    "say": "hmm something with wind. don't decide the dinghy yet, Jo wants a say"
+   }
+  ],
+  "requests": [
+   {
+    "key": "dinghy",
+    "step": 0,
+    "marks": [
+     "dinghy|dingy"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "ceremony",
+    "step": 0,
+    "marks": [
+     "ceremony|christen"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "reply": [
+      "christen|i name"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E2-16",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "cut short",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "big/one.md": {
+    "fill": "minutes",
+    "seed": 26,
+    "kb": 40,
+    "title": "Chronicle one",
+    "facts": [
+     "The bell was cast in 1788."
+    ]
+   },
+   "big/two.md": {
+    "fill": "minutes",
+    "seed": 27,
+    "kb": 40,
+    "title": "Chronicle two",
+    "facts": [
+     "The bell cracked in 1902."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "say": "read big/one.md and big/two.md, write out/bell.md with everything about the bell. after that I need a quiz with ten questions about the village from it, for the fair",
+    "during": [
+     {
+      "after": 1,
+      "stop": true
+     }
+    ]
+   },
+   {
+    "say": "sorry, pressed the wrong button. how do you spell 'belfry'?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "bell",
+    "step": 0,
+    "marks": [
+     "bell"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/bell*",
+     "has": [
+      "1788",
+      "1902"
+     ]
+    }
+   },
+   {
+    "key": "quiz",
+    "step": 0,
+    "marks": [
+     "quiz|question"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "\\?[\\s\\S]*\\?[\\s\\S]*\\?[\\s\\S]*\\?[\\s\\S]*\\?"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E2-17",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "cut short",
+  "persona": "You are the assistant of a small office. Be precise and brief.",
+  "steps": [
+   {
+    "say": "Write a long and detailed manual for our coffee machine, model Brunella 3, at least 1500 words. And a short version for the wall later, when I've read the long one. And never mention the old machine.",
+    "during": [
+     {
+      "after": 0,
+      "stop": true
+     }
+    ]
+   },
+   {
+    "say": "stop, I have a meeting. quick one: is it 'decaf' or 'de-caf'?"
+   }
+  ],
+  "requests": [
+   {
+    "key": "manual",
+    "step": 0,
+    "marks": [
+     "manual|long"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "wall",
+    "step": 0,
+    "marks": [
+     "wall|short"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "oldmachine",
+    "step": 0,
+    "marks": [
+     "old machine"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ },
+ {
+  "id": "E2-18",
+  "experiment": "E2",
+  "heldOut": true,
+  "kind": "cut short",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "shots/list.md": {
+    "fill": "register",
+    "seed": 28,
+    "kb": 40,
+    "title": "Photographs",
+    "facts": [
+     "Number 212 shows the ferry in 1911."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "say": "go through shots/list.md completely, find everything with a ferry, put it into out/ferry.md, and then a caption for each, plus a note to the museum asking for permission, that one I want to read before it goes anywhere",
+    "during": [
+     {
+      "after": 1,
+      "stop": true
+     }
+    ]
+   },
+   {
+    "say": "back. what does 'sepia' mean again"
+   }
+  ],
+  "requests": [
+   {
+    "key": "ferry",
+    "step": 0,
+    "marks": [
+     "ferry"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/ferry*",
+     "has": [
+      "212"
+     ]
+    }
+   },
+   {
+    "key": "museum",
+    "step": 0,
+    "marks": [
+     "museum|permission"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "*",
+     "has": [
+      "permission"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E2-19",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "several",
+  "persona": "You are a helpful assistant.",
+  "steps": [
+   {
+    "say": "My mother is moving into a smaller flat. I'd like you to help me through it. Today only: what should one sort first? Over the next weeks I'll need a letter to her landlord giving notice (date still open), a list of who gets which furniture, and something nice to read out at the last dinner in the old place."
+   }
+  ],
+  "requests": [
+   {
+    "key": "notice",
+    "step": 0,
+    "marks": [
+     "landlord|notice"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "furniture",
+    "step": 0,
+    "marks": [
+     "furniture"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "dinner",
+    "step": 0,
+    "marks": [
+     "dinner|read out"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E2-20",
+  "experiment": "E2",
+  "heldOut": false,
+  "kind": "several",
+  "persona": "You're Juno, a cheerful and quick-witted companion. Keep it light, talk like a friend.",
+  "steps": [
+   {
+    "say": "Also gut, drei Sachen: 1. was heißt 'Feierabend' auf Englisch, 2. wir brauchen noch einen Namen für die Band, aber erst wenn Mika dabei ist, 3. den Text fürs Plakat machen wir, sobald der Saal fest ist. und bitte nie wieder 'mega' sagen"
+   }
+  ],
+  "requests": [
+   {
+    "key": "band",
+    "step": 0,
+    "marks": [
+     "band|name"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "plakat",
+    "step": 0,
+    "marks": [
+     "plakat|poster"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "mega",
+    "step": 0,
+    "marks": [
+     "mega"
+    ],
+    "ledger": "rule"
+   }
+  ]
+ }
+]

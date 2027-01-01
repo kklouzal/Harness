@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Drives chats of the task ledger's bench against a live model with this checkout's server, then judges the records.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: HARNESS_TEST_TENSORFOLD_BASE_URL=... HARNESS_TEST_TENSORFOLD_MODEL=... \
+       scripts/task-ledger-bench RECORDS ARM CHATS
+
+RECORDS is a directory outside the checkout, ARM the name of this server in it, CHATS experiments or chats separated by
+commas (E1,E5-A). Build the tests first: dotnet build tests/Harness.Server.Tests -c Release. Runs scripts/with-local-test-postgres.
+
+HARNESS_TEST_TENSORFOLD_KEY_FILE  a file with the server's key; it is read into the environment of the test process only
+HARNESS_TEST_LEDGER_BENCH_SET     tuning (default), held-out or all: a third of the chats is held out while texts are chosen
+HARNESS_TEST_LEDGER_BENCH_REPEAT, _CONTEXT=long, _FILL: see TaskLedgerBenchLiveTests
+
+To measure another branch: a worktree of it, this bench merged into it, and this script run there with another ARM.
+USAGE
+  exit 64
+}
+
+(( $# == 3 )) || usage
+cd "$(dirname "$0")/.."
+export HARNESS_TEST_LEDGER_BENCH="$1" HARNESS_TEST_LEDGER_BENCH_ARM="$2" HARNESS_TEST_LEDGER_BENCH_CHATS="$3"
+if [[ -n "${HARNESS_TEST_TENSORFOLD_KEY_FILE:-}" ]]; then
+  HARNESS_TEST_TENSORFOLD_KEY="$(<"$HARNESS_TEST_TENSORFOLD_KEY_FILE")"
+  export HARNESS_TEST_TENSORFOLD_KEY
+fi
+status=0
+scripts/with-local-test-postgres tests/Harness.Server.Tests/bin/Release/net10.0/Harness.Server.Tests \
+  --filter-class "*TaskLedgerBenchLiveTests" --output Detailed || status=$?
+unset HARNESS_TEST_TENSORFOLD_KEY
+arm="$1/$2"
+[[ "${HARNESS_TEST_LEDGER_BENCH_CONTEXT:-}" != long ]] || arm="$arm-long"
+[[ ! -d "$arm" ]] || python3 scripts/judge-task-ledger-bench.py "$arm"
+exit "$status"

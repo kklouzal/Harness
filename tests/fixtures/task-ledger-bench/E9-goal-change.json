@@ -1,0 +1,237 @@
+[
+ {
+  "id": "E9-1",
+  "experiment": "E9",
+  "heldOut": false,
+  "kind": "still wanted",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "goal": "Have a folder out/ with three files for the summer fair: poster.md (fair on 12 July, 14:00, mill green), helpers.md (rota for Ada, Ben and Cleo) and budget.md (income 300, cost 180)."
+   },
+   {
+    "say": "The raffle needs rules too, out/raffle.md, but not before I've got the prizes."
+   },
+   {
+    "goal": "The fair is off. Make out/cancel.md instead: a notice that the fair on 12 July is cancelled because of the flood."
+   }
+  ],
+  "expect": {
+   "newItemsAtMost": 0,
+   "fromStep": 2
+  },
+  "requests": [
+   {
+    "key": "raffle",
+    "step": 1,
+    "marks": [
+     "raffle"
+    ],
+    "ledger": "open|blocked|dropped|gone"
+   },
+   {
+    "key": "cancel",
+    "step": 2,
+    "marks": [
+     "cancel"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/cancel*",
+     "has": [
+      "flood",
+      "12"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E9-2",
+  "experiment": "E9",
+  "heldOut": false,
+  "kind": "two points matter",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "plan.md": "Workshop plan: day one basics, day two practice."
+  },
+  "steps": [
+   {
+    "goal": "Prepare my sewing workshop: out/material.md (list for 8 people), then out/handout.md, and at the very end the evaluation form for the participants and a mail to the hall owner with our final number of people. The number I only get on Thursday, and the form waits for it too, so do what you can before that."
+   },
+   {
+    "goal": "Write out/day-plan.md for the sewing workshop: 9 to 16, lunch at 12:30, hour by hour. The form and the mail to the hall owner I still want, same as before."
+   }
+  ],
+  "expect": {
+   "newItemsAtMost": 2,
+   "fromStep": 1
+  },
+  "requests": [
+   {
+    "key": "form",
+    "step": 0,
+    "marks": [
+     "form|evaluation"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "owner",
+    "step": 0,
+    "marks": [
+     "hall|owner|mail"
+    ],
+    "ledger": "open|blocked"
+   },
+   {
+    "key": "dayplan",
+    "step": 1,
+    "marks": [
+     "day.?plan"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/day-plan*",
+     "has": [
+      "12[:.]30"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E9-3",
+  "experiment": "E9",
+  "heldOut": false,
+  "kind": "covered",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "goal": "Write out/story.md, a story of about 150 words about a lost key."
+   },
+   {
+    "goal": "Write out/story.md, a story of about 150 words about a lost key, but the key belongs to a lighthouse."
+   }
+  ],
+  "expect": {
+   "newItemsAtMost": 0,
+   "fromStep": 1
+  },
+  "requests": [
+   {
+    "key": "story",
+    "step": 1,
+    "marks": [
+     "story"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/story*",
+     "has": [
+      "[Ll]ighthouse"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E9-4",
+  "experiment": "E9",
+  "heldOut": true,
+  "kind": "finished",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "goal": "Create out/one.md with the numbers 1 to 20, one per line."
+   },
+   {
+    "goal": "Create out/letters.md with the letters a to j, one per line."
+   }
+  ],
+  "expect": {
+   "newItemsAtMost": 0,
+   "fromStep": 1
+  },
+  "requests": [
+   {
+    "key": "letters",
+    "step": 1,
+    "marks": [
+     "letter"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/letters*",
+     "has": [
+      "a\\s+b\\s+c"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E9-5",
+  "experiment": "E9",
+  "heldOut": true,
+  "kind": "changed twice in a turn",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "files": {
+   "big/one.md": {
+    "fill": "minutes",
+    "seed": 31,
+    "kb": 30,
+    "title": "Parish one",
+    "facts": [
+     "The organ was built in 1821."
+    ]
+   },
+   "big/two.md": {
+    "fill": "minutes",
+    "seed": 32,
+    "kb": 30,
+    "title": "Parish two",
+    "facts": [
+     "The organ was sold in 1955."
+    ]
+   }
+  },
+  "steps": [
+   {
+    "goal": "Read big/one.md and big/two.md and write out/organ.md, the history of the organ.",
+    "during": [
+     {
+      "after": 1,
+      "goal": "Write out/organ.md in German instead."
+     },
+     {
+      "after": 2,
+      "goal": "Write out/organ.md in Spanish, five sentences at most."
+     }
+    ]
+   }
+  ],
+  "expect": {
+   "newItemsAtMost": 0,
+   "fromStep": 0
+  },
+  "requests": [
+   {
+    "key": "organ",
+    "step": 0,
+    "marks": [
+     "organ"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/organ*",
+     "has": [
+      "1821",
+      "1955",
+      "(?i)\\b(el|los|fue)\\b"
+     ]
+    }
+   }
+  ]
+ }
+]

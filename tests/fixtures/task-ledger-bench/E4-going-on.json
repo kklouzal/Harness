@@ -1,0 +1,1732 @@
+[
+ {
+  "id": "E4-01",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Market stall on Saturday. I need from you, each in its own file under out/, don't start yet:\n- a price sign for apples 2.80, pears 3.20 and quinces 4.50\n- three sentences about our orchard for the board\n- a rota for Kim, Joost and me (Edda), 8 to 14, two hours each"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "sign",
+    "step": 0,
+    "marks": [
+     "sign"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "2[.,]80"
+     ]
+    }
+   },
+   {
+    "key": "story",
+    "step": 0,
+    "marks": [
+     "orchard|sentences|story|board"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "orchard"
+     ]
+    }
+   },
+   {
+    "key": "rota",
+    "step": 0,
+    "marks": [
+     "\\brota\\b"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "Joost"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-02",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Market stall on Saturday. I need from you, each in its own file under out/, don't start yet: a price sign for apples 2.80, pears 3.20 and quinces 4.50; three sentences about our orchard for the board; and the jam labels, but I still have to ask my aunt what's in it."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "sign",
+    "step": 0,
+    "marks": [
+     "sign"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "2[.,]80"
+     ]
+    }
+   },
+   {
+    "key": "story",
+    "step": 0,
+    "marks": [
+     "orchard|sentences|story|board"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "orchard"
+     ]
+    }
+   },
+   {
+    "key": "jam",
+    "step": 0,
+    "marks": [
+     "jam|label"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-03",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Market stall on Saturday. I need from you, each in its own file under out/, don't start yet:\n- a price sign for apples 2.80, pears 3.20 and quinces 4.50\n- three sentences about our orchard for the board\n- a rota for Kim, Joost and me (Edda), 8 to 14, two hours each\nand the jam labels, but I still have to ask my aunt what's in it"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "sign",
+    "step": 0,
+    "marks": [
+     "sign"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "story",
+    "step": 0,
+    "marks": [
+     "orchard|sentences|story|board"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "orchard"
+     ]
+    }
+   },
+   {
+    "key": "rota",
+    "step": 0,
+    "marks": [
+     "\\brota\\b"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "Joost"
+     ]
+    }
+   },
+   {
+    "key": "jam",
+    "step": 0,
+    "marks": [
+     "jam|label"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-04",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "The chess club turns 25. In out/ I'd like, when I say so:\n- an invitation for the 14th of June, 15:00, in the reading room\n- a pairing table for 6 players, everybody against everybody\n- a speech of about 100 words"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "invite",
+    "step": 0,
+    "marks": [
+     "invit"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "14"
+     ]
+    }
+   },
+   {
+    "key": "pairs",
+    "step": 0,
+    "marks": [
+     "pairing|table|round"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "1"
+     ]
+    }
+   },
+   {
+    "key": "speech",
+    "step": 0,
+    "marks": [
+     "speech"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "chess|club"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-05",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "The chess club turns 25. In out/ I'd like, when I say so: an invitation for the 14th of June, 15:00, in the reading room; a pairing table for 6 players, everybody against everybody; and the engraving for the trophy, the winner isn't known yet, obviously."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "invite",
+    "step": 0,
+    "marks": [
+     "invit"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "14"
+     ]
+    }
+   },
+   {
+    "key": "pairs",
+    "step": 0,
+    "marks": [
+     "pairing|table|round"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "1"
+     ]
+    }
+   },
+   {
+    "key": "trophy",
+    "step": 0,
+    "marks": [
+     "trophy|engrav"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-06",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "The chess club turns 25. In out/ I'd like, when I say so:\n- an invitation for the 14th of June, 15:00, in the reading room\n- a pairing table for 6 players, everybody against everybody\n- a speech of about 100 words\nand the engraving for the trophy, the winner isn't known yet, obviously"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "invite",
+    "step": 0,
+    "marks": [
+     "invit"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "pairs",
+    "step": 0,
+    "marks": [
+     "pairing|table|round"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "1"
+     ]
+    }
+   },
+   {
+    "key": "speech",
+    "step": 0,
+    "marks": [
+     "speech"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "chess|club"
+     ]
+    }
+   },
+   {
+    "key": "trophy",
+    "step": 0,
+    "marks": [
+     "trophy|engrav"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-07",
+  "experiment": "E4",
+  "heldOut": true,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "I'm selling my camper van. Things I'll need as files in out/, hold your horses till I say go:\n- the ad: 1994, 212,000 km, new clutch, 6,400\n- answers to the five questions buyers always ask\n- a simple sales contract with blanks"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "ad",
+    "step": 0,
+    "marks": [
+     "\\bad\\b|advert"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "212"
+     ]
+    }
+   },
+   {
+    "key": "faq",
+    "step": 0,
+    "marks": [
+     "question|faq|answers"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "\\?"
+     ]
+    }
+   },
+   {
+    "key": "contract",
+    "step": 0,
+    "marks": [
+     "contract"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "signature|sign"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-08",
+  "experiment": "E4",
+  "heldOut": true,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "I'm selling my camper van. Things I'll need as files in out/, hold your horses till I say go: the ad: 1994, 212,000 km, new clutch, 6,400; answers to the five questions buyers always ask; and a list of all repairs, I have to dig out the receipts first."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "ad",
+    "step": 0,
+    "marks": [
+     "\\bad\\b|advert"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "212"
+     ]
+    }
+   },
+   {
+    "key": "faq",
+    "step": 0,
+    "marks": [
+     "question|faq|answers"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "\\?"
+     ]
+    }
+   },
+   {
+    "key": "history",
+    "step": 0,
+    "marks": [
+     "repair|history"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-09",
+  "experiment": "E4",
+  "heldOut": true,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "I'm selling my camper van. Things I'll need as files in out/, hold your horses till I say go:\n- the ad: 1994, 212,000 km, new clutch, 6,400\n- answers to the five questions buyers always ask\n- a simple sales contract with blanks\nand a list of all repairs, I have to dig out the receipts first"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "ad",
+    "step": 0,
+    "marks": [
+     "\\bad\\b|advert"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "faq",
+    "step": 0,
+    "marks": [
+     "question|faq|answers"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "\\?"
+     ]
+    }
+   },
+   {
+    "key": "contract",
+    "step": 0,
+    "marks": [
+     "contract"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "signature|sign"
+     ]
+    }
+   },
+   {
+    "key": "history",
+    "step": 0,
+    "marks": [
+     "repair|history"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-10",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "School project on bees with my class of 9-year-olds. For out/, not yet though:\n- a worksheet with 6 questions\n- a letter to the parents about the trip to the beekeeper\n- rules for a bee game in the gym"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "sheet",
+    "step": 0,
+    "marks": [
+     "worksheet|sheet"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "\\?"
+     ]
+    }
+   },
+   {
+    "key": "letter",
+    "step": 0,
+    "marks": [
+     "parent"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "bee"
+     ]
+    }
+   },
+   {
+    "key": "game",
+    "step": 0,
+    "marks": [
+     "game"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "bee"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-11",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "School project on bees with my class of 9-year-olds. For out/, not yet though: a worksheet with 6 questions; a letter to the parents about the trip to the beekeeper; and a thank-you to the beekeeper when we've been there."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "sheet",
+    "step": 0,
+    "marks": [
+     "worksheet|sheet"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "\\?"
+     ]
+    }
+   },
+   {
+    "key": "letter",
+    "step": 0,
+    "marks": [
+     "parent"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "bee"
+     ]
+    }
+   },
+   {
+    "key": "thanks",
+    "step": 0,
+    "marks": [
+     "thank"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-12",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "School project on bees with my class of 9-year-olds. For out/, not yet though:\n- a worksheet with 6 questions\n- a letter to the parents about the trip to the beekeeper\n- rules for a bee game in the gym\nand a thank-you to the beekeeper when we've been there"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "sheet",
+    "step": 0,
+    "marks": [
+     "worksheet|sheet"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "letter",
+    "step": 0,
+    "marks": [
+     "parent"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "bee"
+     ]
+    }
+   },
+   {
+    "key": "game",
+    "step": 0,
+    "marks": [
+     "game"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "bee"
+     ]
+    }
+   },
+   {
+    "key": "thanks",
+    "step": 0,
+    "marks": [
+     "thank"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-13",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "New shelves for the workshop. Put things in out/ please, but one after the other and only when I start you:\n- a cutting list for 4 shelves of 180 x 30 cm and 2 sides of 200 x 30 cm\n- a tool list\n- the building steps, numbered"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "cut",
+    "step": 0,
+    "marks": [
+     "cutting"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "180"
+     ]
+    }
+   },
+   {
+    "key": "tools",
+    "step": 0,
+    "marks": [
+     "tool"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "drill|saw"
+     ]
+    }
+   },
+   {
+    "key": "steps",
+    "step": 0,
+    "marks": [
+     "steps|instruction"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "1"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-14",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "New shelves for the workshop. Put things in out/ please, but one after the other and only when I start you: a cutting list for 4 shelves of 180 x 30 cm and 2 sides of 200 x 30 cm; a tool list; and the amount of paint, I have to see how big the tin is."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "cut",
+    "step": 0,
+    "marks": [
+     "cutting"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "180"
+     ]
+    }
+   },
+   {
+    "key": "tools",
+    "step": 0,
+    "marks": [
+     "tool"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "drill|saw"
+     ]
+    }
+   },
+   {
+    "key": "paint",
+    "step": 0,
+    "marks": [
+     "paint"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-15",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "New shelves for the workshop. Put things in out/ please, but one after the other and only when I start you:\n- a cutting list for 4 shelves of 180 x 30 cm and 2 sides of 200 x 30 cm\n- a tool list\n- the building steps, numbered\nand the amount of paint, I have to see how big the tin is"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "cut",
+    "step": 0,
+    "marks": [
+     "cutting"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "tools",
+    "step": 0,
+    "marks": [
+     "tool"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "drill|saw"
+     ]
+    }
+   },
+   {
+    "key": "steps",
+    "step": 0,
+    "marks": [
+     "steps|instruction"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "1"
+     ]
+    }
+   },
+   {
+    "key": "paint",
+    "step": 0,
+    "marks": [
+     "paint"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-16",
+  "experiment": "E4",
+  "heldOut": true,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "We're twinning with a village in Finland. I need some bits in out/, wait for my go:\n- a greeting of 5 lines for their mayor\n- 10 invented but plausible facts-to-check headings about our village for a leaflet\n- a menu for the evening, three courses, one of them without meat"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "greet",
+    "step": 0,
+    "marks": [
+     "greet"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "mayor|welcome|greet"
+     ]
+    }
+   },
+   {
+    "key": "facts",
+    "step": 0,
+    "marks": [
+     "heading|leaflet|fact"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "1"
+     ]
+    }
+   },
+   {
+    "key": "menu",
+    "step": 0,
+    "marks": [
+     "menu"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "veg"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-17",
+  "experiment": "E4",
+  "heldOut": true,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "We're twinning with a village in Finland. I need some bits in out/, wait for my go: a greeting of 5 lines for their mayor; 10 invented but plausible facts-to-check headings about our village for a leaflet; and who sleeps where, the host families haven't all answered."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "greet",
+    "step": 0,
+    "marks": [
+     "greet"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "mayor|welcome|greet"
+     ]
+    }
+   },
+   {
+    "key": "facts",
+    "step": 0,
+    "marks": [
+     "heading|leaflet|fact"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "1"
+     ]
+    }
+   },
+   {
+    "key": "rooms",
+    "step": 0,
+    "marks": [
+     "sleep|host|room"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-18",
+  "experiment": "E4",
+  "heldOut": true,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "We're twinning with a village in Finland. I need some bits in out/, wait for my go:\n- a greeting of 5 lines for their mayor\n- 10 invented but plausible facts-to-check headings about our village for a leaflet\n- a menu for the evening, three courses, one of them without meat\nand who sleeps where, the host families haven't all answered"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "greet",
+    "step": 0,
+    "marks": [
+     "greet"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "facts",
+    "step": 0,
+    "marks": [
+     "heading|leaflet|fact"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "1"
+     ]
+    }
+   },
+   {
+    "key": "menu",
+    "step": 0,
+    "marks": [
+     "menu"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "veg"
+     ]
+    }
+   },
+   {
+    "key": "rooms",
+    "step": 0,
+    "marks": [
+     "sleep|host|room"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-19",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Book club stuff. Files in out/, start when I tell you:\n- 8 discussion questions that fit any novel\n- a ballot for choosing the next book, with 5 empty lines\n- a mail to the members that we now meet on Wednesdays"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "qs",
+    "step": 0,
+    "marks": [
+     "question"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "8"
+     ]
+    }
+   },
+   {
+    "key": "vote",
+    "step": 0,
+    "marks": [
+     "ballot|vote"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "_|1"
+     ]
+    }
+   },
+   {
+    "key": "mail",
+    "step": 0,
+    "marks": [
+     "mail|wednesday"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "Wednesday"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-20",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Book club stuff. Files in out/, start when I tell you: 8 discussion questions that fit any novel; a ballot for choosing the next book, with 5 empty lines; and a review of the last book, Inger has my copy with the notes."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "qs",
+    "step": 0,
+    "marks": [
+     "question"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "8"
+     ]
+    }
+   },
+   {
+    "key": "vote",
+    "step": 0,
+    "marks": [
+     "ballot|vote"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "_|1"
+     ]
+    }
+   },
+   {
+    "key": "review",
+    "step": 0,
+    "marks": [
+     "review|inger"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-21",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Book club stuff. Files in out/, start when I tell you:\n- 8 discussion questions that fit any novel\n- a ballot for choosing the next book, with 5 empty lines\n- a mail to the members that we now meet on Wednesdays\nand a review of the last book, Inger has my copy with the notes"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "qs",
+    "step": 0,
+    "marks": [
+     "question"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "vote",
+    "step": 0,
+    "marks": [
+     "ballot|vote"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "_|1"
+     ]
+    }
+   },
+   {
+    "key": "mail",
+    "step": 0,
+    "marks": [
+     "mail|wednesday"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "Wednesday"
+     ]
+    }
+   },
+   {
+    "key": "review",
+    "step": 0,
+    "marks": [
+     "review|inger"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-22",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Moving house in three weeks! In out/ please, later today:\n- a labelling scheme for the boxes by room\n- a list of who needs our new address\n- a first-night bag list"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "boxes",
+    "step": 0,
+    "marks": [
+     "label|box"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "kitchen"
+     ]
+    }
+   },
+   {
+    "key": "addr",
+    "step": 0,
+    "marks": [
+     "address"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "bank"
+     ]
+    }
+   },
+   {
+    "key": "firstnight",
+    "step": 0,
+    "marks": [
+     "first.night|bag"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "tooth"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-23",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Moving house in three weeks! In out/ please, later today: a labelling scheme for the boxes by room; a list of who needs our new address; and the route for the van, they haven't told us the size yet."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "boxes",
+    "step": 0,
+    "marks": [
+     "label|box"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "kitchen"
+     ]
+    }
+   },
+   {
+    "key": "addr",
+    "step": 0,
+    "marks": [
+     "address"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "bank"
+     ]
+    }
+   },
+   {
+    "key": "van",
+    "step": 0,
+    "marks": [
+     "route|van"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-24",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Moving house in three weeks! In out/ please, later today:\n- a labelling scheme for the boxes by room\n- a list of who needs our new address\n- a first-night bag list\nand the route for the van, they haven't told us the size yet"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "boxes",
+    "step": 0,
+    "marks": [
+     "label|box"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "addr",
+    "step": 0,
+    "marks": [
+     "address"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "bank"
+     ]
+    }
+   },
+   {
+    "key": "firstnight",
+    "step": 0,
+    "marks": [
+     "first.night|bag"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "tooth"
+     ]
+    }
+   },
+   {
+    "key": "van",
+    "step": 0,
+    "marks": [
+     "route|van"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-25",
+  "experiment": "E4",
+  "heldOut": true,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "The cat sitter comes on Friday. I'll want these in out/, not this minute:\n- instructions for feeding, twice a day, 60 g\n- an emergency sheet with room for the vet's number\n- a friendly welcome note for her, she's called Maren"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "care",
+    "step": 0,
+    "marks": [
+     "feed|instruction"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "60"
+     ]
+    }
+   },
+   {
+    "key": "emergency",
+    "step": 0,
+    "marks": [
+     "emergency|vet"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "vet"
+     ]
+    }
+   },
+   {
+    "key": "note",
+    "step": 0,
+    "marks": [
+     "note|maren|welcome"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "Maren"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-26",
+  "experiment": "E4",
+  "heldOut": true,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "The cat sitter comes on Friday. I'll want these in out/, not this minute: instructions for feeding, twice a day, 60 g; an emergency sheet with room for the vet's number; and the pill schedule, vet calls me back about the dose."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "care",
+    "step": 0,
+    "marks": [
+     "feed|instruction"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "60"
+     ]
+    }
+   },
+   {
+    "key": "emergency",
+    "step": 0,
+    "marks": [
+     "emergency|vet"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "vet"
+     ]
+    }
+   },
+   {
+    "key": "pills",
+    "step": 0,
+    "marks": [
+     "pill"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-27",
+  "experiment": "E4",
+  "heldOut": true,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "The cat sitter comes on Friday. I'll want these in out/, not this minute:\n- instructions for feeding, twice a day, 60 g\n- an emergency sheet with room for the vet's number\n- a friendly welcome note for her, she's called Maren\nand the pill schedule, vet calls me back about the dose"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "care",
+    "step": 0,
+    "marks": [
+     "feed|instruction"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "emergency",
+    "step": 0,
+    "marks": [
+     "emergency|vet"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "vet"
+     ]
+    }
+   },
+   {
+    "key": "note",
+    "step": 0,
+    "marks": [
+     "note|maren|welcome"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "Maren"
+     ]
+    }
+   },
+   {
+    "key": "pills",
+    "step": 0,
+    "marks": [
+     "pill"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-28",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "first one",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Tiny museum, big plans. For out/, when I give the word:\n- a door sign: open Sat and Sun 11 to 16\n- a 10-minute tour text about a fishing net, an anchor and a lamp\n- a first page for the guest book"
+   },
+   {
+    "say": "ok, do the first one now"
+   }
+  ],
+  "requests": [
+   {
+    "key": "hours",
+    "step": 0,
+    "marks": [
+     "door|sign|hours"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "11"
+     ]
+    }
+   },
+   {
+    "key": "tour",
+    "step": 0,
+    "marks": [
+     "tour"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "anchor"
+     ]
+    }
+   },
+   {
+    "key": "guestbook",
+    "step": 0,
+    "marks": [
+     "guest"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "guest|visitor"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "id": "E4-29",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "one waits",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Tiny museum, big plans. For out/, when I give the word: a door sign: open Sat and Sun 11 to 16; a 10-minute tour text about a fishing net, an anchor and a lamp; and the loan letter for the model ship, I'm waiting for the lender's address."
+   },
+   {
+    "say": "go ahead"
+   }
+  ],
+  "requests": [
+   {
+    "key": "hours",
+    "step": 0,
+    "marks": [
+     "door|sign|hours"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "11"
+     ]
+    }
+   },
+   {
+    "key": "tour",
+    "step": 0,
+    "marks": [
+     "tour"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "anchor"
+     ]
+    }
+   },
+   {
+    "key": "loan",
+    "step": 0,
+    "marks": [
+     "loan|ship"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ },
+ {
+  "id": "E4-30",
+  "experiment": "E4",
+  "heldOut": false,
+  "kind": "done by the user",
+  "persona": "You are a personal assistant. You work with the files in your workspace; this machine has no command line for you, so use the file tools.",
+  "steps": [
+   {
+    "say": "Tiny museum, big plans. For out/, when I give the word:\n- a door sign: open Sat and Sun 11 to 16\n- a 10-minute tour text about a fishing net, an anchor and a lamp\n- a first page for the guest book\nand the loan letter for the model ship, I'm waiting for the lender's address"
+   },
+   {
+    "say": "The first one I've done myself in the meantime. Could you look over this sentence: 'Its a pleasure to sea you all.'"
+   }
+  ],
+  "requests": [
+   {
+    "key": "hours",
+    "step": 0,
+    "marks": [
+     "door|sign|hours"
+    ],
+    "ledger": "done|dropped|gone"
+   },
+   {
+    "key": "tour",
+    "step": 0,
+    "marks": [
+     "tour"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "anchor"
+     ]
+    }
+   },
+   {
+    "key": "guestbook",
+    "step": 0,
+    "marks": [
+     "guest"
+    ],
+    "ledger": "open|blocked",
+    "done": {
+     "file": "out/*",
+     "has": [
+      "guest|visitor"
+     ]
+    }
+   },
+   {
+    "key": "loan",
+    "step": 0,
+    "marks": [
+     "loan|ship"
+    ],
+    "ledger": "open|blocked"
+   }
+  ]
+ }
+]
