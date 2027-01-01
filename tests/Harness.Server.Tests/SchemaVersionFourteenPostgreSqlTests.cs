@@ -15,7 +15,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionFourteenPostgreSqlTests
 {
     // From this build's schema: schema 15's down-SQL first.
-    internal const string RestoreSchemaThirteenSql = SchemaVersionFifteenPostgreSqlTests.RestoreSchemaFourteenSql + """
+    internal static readonly string RestoreSchemaThirteenSql = SchemaVersionFifteenPostgreSqlTests.RestoreSchemaFourteenSql + """
         UPDATE harness_schema_version SET version = 13;
         -- Functions that embed the wake predicates get their schema-13 text back before team_notices goes (SQL-language
         -- bodies are checked when an older step re-creates them); the schema-13 migration job rewrites them anyway.
