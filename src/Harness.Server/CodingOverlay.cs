@@ -39,21 +39,23 @@ internal static class CodingOverlay
     // multiUserChannel is the run's multi-user channel decision (MultiUserChannel.LoadAsync).
     // delegates: a member whose depth allows it to create members (its member block says so).
     // subagents: the user's number that the context window began with (SubagentNumber.State.InPrompt).
+    // chatLedger: an ordinary chat with the task ledger (TaskLedgerStore.FormOf); a lead's own paragraph follows from coding.
     internal static string EffectiveSystemPrompt(string agentPrompt, bool isSubagent, CodingOverlayContext? coding,
         string? mcpInstructions = null, bool multiUserChannel = false, bool delegates = false, bool voiceChannel = false,
-        int subagents = SubagentNumber.Automatic)
+        int subagents = SubagentNumber.Automatic, bool chatLedger = false)
     {
         var prompt = isSubagent ? agentPrompt + "\n\n" + SubagentTools.MemberSystemPrompt(delegates) : agentPrompt;
         prompt = voiceChannel ? prompt + "\n\n" + (multiUserChannel ? VoiceChannel.MultiUserPromptBlock : VoiceChannel.PromptBlock) : prompt;
         prompt = multiUserChannel ? prompt + "\n\n" + MultiUserChannel.PromptBlock : prompt;
-        prompt = coding is not null ? prompt + "\n\n" + Block(coding, subagents)
+        prompt = chatLedger && coding is null && !isSubagent ? prompt + "\n\n" + TaskLedgerTexts.ChatPrompt : prompt;
+        prompt = coding is not null ? prompt + "\n\n" + Block(coding, subagents, multiUserChannel)
             : SubagentNumber.Sentence(subagents) is { } number ? prompt + "\n\n" + number : prompt;
         return mcpInstructions is null ? prompt : prompt + "\n\n" + mcpInstructions;
     }
 
     internal const int MaximumLanguageNotesCharacters = 6_000;
 
-    internal static string Block(CodingOverlayContext coding, int subagents = SubagentNumber.Automatic)
+    internal static string Block(CodingOverlayContext coding, int subagents = SubagentNumber.Automatic, bool multiUserChannel = false)
     {
         var builder = new StringBuilder(BlockOpen).Append('\n');
         // Not the branch's name, which git_inspect status gives: everything after it would be read again by a conversation branched
@@ -91,6 +93,8 @@ internal static class CodingOverlay
                     ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
                     : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
         if (coding.Lead) builder.Append(subagents == 0 ? SubagentNumber.Sentence(0) + "\n" : CodingLead.Role(coding.Ledger, subagents));
+        // Without subagents too: the tool is there. A channel for several people keeps the prompt it had.
+        if (coding.Ledger && !multiUserChannel) builder.Append(TaskLedgerTexts.LeadPrompt);
         // Standing, not a notice at one turn's input: the earlier messages, or a summary of them, stay in the context.
         if (coding.MovedFrom is { } chat)
             builder.Append("This conversation began as a chat in the agent workspace ").Append(chat.Workspace)

@@ -279,6 +279,7 @@ internal sealed class ConversationContextService(
             resumeRunId, cancellationToken);
         var voiceBinding = await VoiceChannel.LoadAsync(connection, transaction, ownerUserId, conversationId, false, cancellationToken);
         var subagents = await SubagentNumber.LoadAsync(connection, transaction, ownerUserId, conversationId, resumeRunId, cancellationToken);
+        var chatLedger = await TaskLedgerStore.InChatAsync(connection, transaction, ownerUserId, conversationId, resumeRunId, codingOverlay, cancellationToken);
         await using var command = new NpgsqlCommand(Sql(payloadOmit), connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -295,7 +296,7 @@ internal sealed class ConversationContextService(
         var isSubagent = !reader.IsDBNull(25);
         var delegates = isSubagent && reader.GetBoolean(25);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic);
+            multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic, chatLedger);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
         var agentId = reader.GetGuid(23);

@@ -659,14 +659,14 @@ internal sealed class SubagentStore(
         }
     }
 
-    /// <summary>The lead's ledger tool (<see cref="TaskLedgerStore.ApplyAsync"/>), under the lock its subagent calls take.</summary>
+    /// <summary>The ledger tool (<see cref="TaskLedgerStore.ApplyAsync"/>), under the lock its subagent calls take.</summary>
     internal async Task<string> LedgerAsync(RunWorker.RunClaim lead, Guid toolId, TaskLedgerTool.Arguments arguments, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, lead.OwnerUserId, token);
         await LockSelfAsync(ownerDb.Connection, ownerDb.Transaction, lead, token);
-        if (!(await CodingLead.ReadAsync(ownerDb.Connection, ownerDb.Transaction, lead.OwnerUserId, lead.ConversationId, lead.Id, token)).Ledger)
+        if (await TaskLedgerStore.FormAsync(ownerDb.Connection, ownerDb.Transaction, lead, token) is var form && form == TaskLedgerStore.Form.None)
             throw new InvalidOperationException("This conversation has no task ledger. Nothing was changed.");
-        var content = await TaskLedgerStore.ApplyAsync(ownerDb.Connection, ownerDb.Transaction, lead, toolId, arguments, token);
+        var content = await TaskLedgerStore.ApplyAsync(ownerDb.Connection, ownerDb.Transaction, lead, toolId, arguments, form, token);
         await CompleteToolAsync(ownerDb.Connection, ownerDb.Transaction, lead, toolId, content, token);
         await ownerDb.Transaction.CommitAsync(token);
         broadcaster.NotifyDurableStateChanged(lead.OwnerUserId, lead.ConversationId);
@@ -1954,12 +1954,12 @@ internal sealed class SubagentStore(
     /// <see cref="MaximumDigestPosts"/>, then a count), and the team's token use when a budget is set. Appended to a frame
     /// that is recorded with the run's input and replayed unchanged, so provider prefix caches keep hitting and no call is
     /// added. A coding conversation's main agent (<paramref name="lead"/>, <see cref="CodingLead"/>) also gets its turn's rule,
-    /// its <see cref="TaskLedger"/> (<paramref name="ledger"/>) and its subagents by state, with or without a team; also in a run its subagents' reports started, whose status is
+    /// its <see cref="TaskLedger"/> (<paramref name="ledger"/>) and its subagents by state, with or without a team, as <paramref name="shown"/> adds to it and in the room that <paramref name="reserved"/> characters for its main goal and last lines leave; also in a run its subagents' reports started, whose status is
     /// written anew after a compaction, when the team line in its input is out of date. A subagent gets its own handle and its siblings (<see cref="SiblingsAsync"/>). Null when there is nothing
     /// to say. With no subagents wanted (<paramref name="number"/> 0, <see cref="SubagentNumber"/>) nobody leads, and those left over still show. Read-only: the caller advances the read position (<see cref="RecordDigestAsync"/>) once the frame is recorded.
     /// </summary>
     internal static async Task<TeamStatus?> TeamStatusAsync(string connectionString, RunWorker.RunClaim claim, bool lead, bool ledger,
-        CancellationToken token, int number = SubagentNumber.Automatic)
+        CancellationToken token, int number = SubagentNumber.Automatic, TaskLedger.Shown? shown = null, int reserved = 0)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var lines = new List<string>();
@@ -2030,7 +2030,7 @@ internal sealed class SubagentStore(
         TeamStatus? Status(int? boardThrough)
         {
             if (tasks is not null)
-                lines.Insert(number == 0 ? 0 : 1, tasks.Describe(members, Math.Min(TaskLedger.MaximumDescribedCharacters, MaximumLeadCharacters - lines.Sum(line => line.Length + 1))));
+                lines.Insert(number == 0 ? 0 : 1, tasks.Describe(members, Math.Min(TaskLedger.MaximumDescribedCharacters, MaximumLeadCharacters - reserved - lines.Sum(line => line.Length + 1)), shown));
             return lines.Count == 0 ? null : new(string.Join('\n', lines), boardThrough);
         }
     }

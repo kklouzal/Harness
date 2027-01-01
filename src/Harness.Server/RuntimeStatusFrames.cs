@@ -365,10 +365,10 @@ internal static class RuntimeStatusFrames
 // rendered frame is reused and no new status is created or counted.
 internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, bool recorded,
     Func<bool, string, CancellationToken, Task<bool>> record,
-    Func<CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
+    Func<int, CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
     Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null, bool multiUserChannel = false,
     string? scheduleLine = null, string? mcpLine = null, bool datesPrompt = false, string? questionLine = null,
-    string? branchLine = null)
+    string? branchLine = null, TaskLedgerStatus? ledger = null, Func<string, CancellationToken, Task>? replacedGoalTold = null)
 {
     /// <summary>The provider's template writes the day the context began at the start of the prompt (ProviderThinkingProfile.Date).</summary>
     internal bool DatesPrompt { get; } = datesPrompt;
@@ -388,9 +388,17 @@ internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, 
     /// <summary>The run's multi-user channel decision: its new status carries MultiUserChannel.FrameRule.</summary>
     internal bool MultiUserChannel { get; } = multiUserChannel;
 
+    /// <summary>What the run's new status says of its task ledger and of the user's goal; null without the ledger.</summary>
+    internal TaskLedgerStatus? Ledger { get; } = ledger;
+
     /// <summary>The run's team lines for its new status (none outside a team).</summary>
-    internal Task<SubagentStore.TeamStatus?> ReadTeamAsync(CancellationToken cancellationToken) =>
-        team is null ? Task.FromResult<SubagentStore.TeamStatus?>(null) : team(cancellationToken);
+    /// <param name="reserved">The characters of their room that a lead's main goal and last lines take.</param>
+    internal Task<SubagentStore.TeamStatus?> ReadTeamAsync(int reserved, CancellationToken cancellationToken) =>
+        team is null ? Task.FromResult<SubagentStore.TeamStatus?>(null) : team(reserved, cancellationToken);
+
+    /// <summary>The recorded status tells of the goal that the user's newer one replaced (ConversationGoals.RecordToldAsync).</summary>
+    internal Task RecordReplacedGoalAsync(string replaced, CancellationToken cancellationToken) =>
+        replacedGoalTold is null ? Task.CompletedTask : replacedGoalTold(replaced, cancellationToken);
 
     internal Task RecordTeamAsync(SubagentStore.TeamStatus status, CancellationToken cancellationToken) =>
         teamRecorded is null ? Task.CompletedTask : teamRecorded(status, cancellationToken);
