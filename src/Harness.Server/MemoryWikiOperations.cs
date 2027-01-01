@@ -388,8 +388,9 @@ internal sealed partial class MemoryWikiStore
         return await command.ExecuteScalarAsync(token) is long revision ? revision : 0;
     }
 
+    // The pages of first lead, in their order; the others follow by the query's words.
     internal async Task<IReadOnlyList<DirectoryEntry>> TopicDirectoryAsync(Guid owner, Guid agent, string query,
-        CancellationToken token)
+        IReadOnlyCollection<Guid> first, CancellationToken token)
     {
         // Metadata is cheap discovery, not authority to overwrite unseen bodies.
         const string sql = """
@@ -397,7 +398,7 @@ internal sealed partial class MemoryWikiStore
                 WHERE char_length(term)>=2 ORDER BY term LIMIT 32)
             SELECT id,path,title,updated_at,revision,octet_length(markdown),created_at
             FROM agent_memory_wiki_pages page WHERE owner_user_id=@owner AND agent_id=@agent
-            ORDER BY (lower(path)=lower(@query) OR lower(title)=lower(@query)) DESC,
+            ORDER BY array_position(@first,id),(lower(path)=lower(@query) OR lower(title)=lower(@query)) DESC,
                 (SELECT count(*) FROM terms WHERE strpos(lower(path||' '||title),term)>0) DESC,
                 updated_at DESC,path COLLATE "C" LIMIT 60;
             """;
@@ -406,6 +407,7 @@ internal sealed partial class MemoryWikiStore
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         command.Parameters.AddWithValue("query", query);
+        command.Parameters.AddWithValue("first", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Uuid, first.ToArray());
         var result = new List<DirectoryEntry>(); var bytes = 2;
         await using var reader = await command.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token))
