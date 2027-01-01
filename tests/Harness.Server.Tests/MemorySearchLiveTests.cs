@@ -9,23 +9,27 @@ namespace Harness.Server.Tests;
 
 /// <summary>
 /// How often memory_search shows the text that answers, opt-in and with real models: the invented questions, pages and
-/// messages of tests/fixtures/memory-search-recall.json on the test database, the real tool, once without and once with a
-/// reranking default. Right hits by group and side go to report.md in HARNESS_TEST_MEMORY_SEARCH_OUTPUT; questions.json
-/// holds both lists, and up to 20 hits of each side with the reranker's score for the text the tool shows, so that other
-/// ways to choose can be compared without a new request. The servers, their models and key: <see cref="LiveRecallServer"/>,
-/// whose answers stay in the same directory. About 90 embedding and 600 reranking requests the first time.
+/// messages of two sets in tests/fixtures on the test database, the real tool, once without and once with a reranking
+/// default. In HARNESS_TEST_MEMORY_SEARCH_OUTPUT each set has a directory: report.md holds the right hits by group and side,
+/// questions.json both lists, every page found and every message read, with the reranker's score for the text the tool
+/// shows, so that other ways to choose can be compared without a new request. The servers, their models and key:
+/// <see cref="LiveRecallServer"/>, whose answers stay beside the two. About 200 embedding and 3,000 reranking requests the
+/// first time.
 /// </summary>
 public sealed class MemorySearchLiveTests(ITestOutputHelper output)
 {
     private const int Limit = MemoryTools.DefaultSearchLimit;
-    private const int Pool = 20;
+    // So many results make the search read 160 messages.
+    private const int Widest = 20;
 
     private sealed record Shown(string Key, bool Answers);
 
     private sealed record Question(string Group, string Side, string Text, string[] Right, string? Value, string[]? Old);
 
-    [PostgreSqlFact]
-    public async Task HowOftenTheAnswerIsAmongTheResultsWithAndWithoutTheReranker()
+    [PostgreSqlTheory]
+    [InlineData("memory-search-recall")]
+    [InlineData("memory-search-recall-2")]
+    public async Task HowOftenTheAnswerIsAmongTheResultsWithAndWithoutTheReranker(string set)
     {
         if (LiveRecallServer.Setting("EMBEDDING_URL") is not { } embeddingUrl || LiveRecallServer.Setting("RERANKER_URL") is not { } rerankerUrl
             || Environment.GetEnvironmentVariable("HARNESS_TEST_MEMORY_SEARCH_OUTPUT") is not { Length: > 0 } directory)
@@ -33,9 +37,9 @@ public sealed class MemorySearchLiveTests(ITestOutputHelper output)
             Assert.Skip($"Set {LiveRecallServer.Variables} and HARNESS_TEST_MEMORY_SEARCH_OUTPUT to measure memory_search with real models.");
             return;
         }
-        Directory.CreateDirectory(directory);
         var token = TestContext.Current.CancellationToken;
-        using var server = new LiveRecallServer(embeddingUrl, rerankerUrl, Path.Combine(directory, "answers.jsonl"));
+        using var server = new LiveRecallServer(embeddingUrl, rerankerUrl, Path.Combine(Directory.CreateDirectory(directory).FullName, "answers.jsonl"));
+        directory = Directory.CreateDirectory(Path.Combine(directory, set)).FullName;
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
         var cs = schema.ConnectionString;
@@ -61,8 +65,10 @@ public sealed class MemorySearchLiveTests(ITestOutputHelper output)
         var provider = (await registry.GetDefaultEmbeddingAsync(owner, token))!;
 
         using var dataset = JsonDocument.Parse(await File.ReadAllTextAsync(
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../tests/fixtures/memory-search-recall.json")), token));
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, $"../../../../../tests/fixtures/{set}.json")), token));
         var keys = new Dictionary<Guid, string>();
+        // Of the searches in their order, first those without, then those with the reranker.
+        var (times, characters) = (new List<double>(), new List<int>());
         await SeedAsync();
 
         var questions = dataset.RootElement.GetProperty("questions").EnumerateArray()
@@ -76,7 +82,7 @@ public sealed class MemorySearchLiveTests(ITestOutputHelper output)
         var asked = server.Reranks > 0;
         var details = new List<object>();
         foreach (var (question, index) in questions.Select((question, index) => (question, index)))
-            details.Add(await DetailsAsync(question, today[index], reranked[index]));
+            details.Add(await DetailsAsync(question, index, today[index], reranked[index]));
         await File.WriteAllTextAsync(Path.Combine(directory, "questions.json"), JsonSerializer.Serialize(details, JsonSerializerOptions.Web), token);
         var report = (asked ? "" : "memory_search did not ask the reranker: both columns are the same list.\n\n") + Report(questions, today, reranked);
         output.WriteLine(report);
@@ -139,45 +145,53 @@ public sealed class MemorySearchLiveTests(ITestOutputHelper output)
             var lists = new List<Shown[]>();
             foreach (var question in questions)
             {
-                using var result = JsonDocument.Parse(await tool.SearchAsync(new(question.Text, Limit), Guid.NewGuid(), null, token));
+                var before = server.Reranks;
+                var text = await tool.SearchAsync(new(question.Text, Limit), Guid.NewGuid(), null, token);
+                using var result = JsonDocument.Parse(text);
+                characters.Add(text.Length);
+                times.Add(server.Reranks == before ? 0 : server.RerankMilliseconds);
                 lists.Add([.. result.RootElement.GetProperty("results").EnumerateArray().Select(hit =>
                     new Shown(keys[Guid.Parse(Text(hit, "id")["memory:".Length..])], Answers(question, Text(hit, "snippet"))))]);
             }
             return [.. lists];
         }
 
-        // What each side found beyond the results, in its own order, with the score the tool orders both by.
-        async Task<object> DetailsAsync(Question question, Shown[] without, Shown[] with)
+        // Everything each side found, with the score the tool orders both by.
+        async Task<object> DetailsAsync(Question question, int index, Shown[] without, Shown[] with)
         {
             var words = RecallWords.Parse(question.Text);
             var (searchWords, literal) = ActiveMemoryText.SearchWords(question.Text);
             var embedding = await store.EmbedQueryAsync(owner, question.Text, token);
             var saved = (await wiki.Recall.SearchAsync(owner, agent, searchWords, embedding, new(Transcripts: false, ExcludeConversation: null,
                 ExplicitRemembers: true, WholePageFallback: true, literal, words), MemoryRecallSearch.ListSize, token)).Candidates;
-            var texts = new HashSet<string>(StringComparer.Ordinal);
-            var first = MemoryRecallSearch.ToolResults(saved, MemoryTools.MaxLimit, words, texts);
-            var known = first.Select(page => page.Id).ToHashSet();
-            ActiveMemoryCandidate[] others = [.. saved.Where(candidate => !known.Contains(candidate.SourceId))];
-            var pages = first.Concat(others.Length == 0 ? [] : MemoryRecallSearch.ToolResults(others, Pool - MemoryTools.MaxLimit, words, texts))
-                .Select(page => (Key: keys[page.Id], Score: page.Cosine + 0.08 * words.Share(page.Text) + 0.02, page.Cosine, Text: page.Snippet)).ToArray();
-            var messages = (await store.SearchAsync(owner, agent, question.Text, Pool, token, embedding))
-                .Select(message => (Key: keys[message.Id], Score: (double?)(message.SemanticScore + 0.08 * words.Share(message.Content) + 0.02 * message.RecencyScore),
-                    Cosine: (double?)message.SemanticScore, Text: words.Cut(message.Content, MemoryTools.MaxSnippetLength).Text)).ToArray();
+            var pages = MemoryRecallSearch.ToolResults(saved, MemoryRecallSearch.ListSize, words, new HashSet<string>(StringComparer.Ordinal));
+            var read = await store.CandidatesAsync(owner, agent, question.Text, Widest, token, embedding);
+            var nearest = read.OrderByDescending(message => message.SemanticScore).ThenByDescending(message => message.CreatedAt).ThenBy(message => message.Id).ToList();
+            var (pageScores, messageScores) = (await ScoresAsync([.. pages.Select(page => page.Snippet)]),
+                await ScoresAsync([.. read.Select(message => words.Cut(message.Content, MemoryTools.MaxSnippetLength).Text)]));
             return new
             {
                 question.Group, question.Side, question.Text, question.Right, question.Old, today = without, reranked = with,
-                pages = await ScoredAsync(pages), messages = await ScoredAsync(messages)
+                milliseconds = times[questions.Length + index],
+                characters = new[] { characters[index], characters[questions.Length + index] },
+                pages = pages.Select((page, place) => new
+                {
+                    Key = keys[page.Id], Score = page.Cosine + 0.08 * words.Share(page.Text) + 0.02, rerank = pageScores[place], answers = Answers(question, page.Snippet)
+                }),
+                // In the order of the search; nearest: the place by meaning alone, which decides what a smaller search reads.
+                messages = read.Select((message, place) => new
+                {
+                    Key = keys[message.Id], Score = message.SemanticScore + 0.08 * words.Share(message.Content) + 0.02 * message.RecencyScore, rerank = messageScores[place],
+                    answers = Answers(question, words.Cut(message.Content, MemoryTools.MaxSnippetLength).Text), nearest = nearest.IndexOf(message) + 1, message.ConversationId
+                })
             };
 
-            async Task<object> ScoredAsync((string Key, double? Score, double? Cosine, string Text)[] hits)
+            async Task<List<double>> ScoresAsync(string[] texts)
             {
-                if (hits.Length == 0) return new { ms = 0.0, hits = Array.Empty<object>() };
-                var scores = await new LlamaCppRerankTransport(server).RerankAsync(reranking, question.Text, [.. hits.Select(hit => hit.Text)], token);
-                return new
-                {
-                    ms = server.RerankMilliseconds,
-                    hits = hits.Select((hit, index) => new { hit.Key, hit.Score, hit.Cosine, rerank = scores[index], hit.Text.Length, answers = Answers(question, hit.Text) })
-                };
+                var scores = new List<double>();
+                foreach (var some in texts.Chunk(LiveRecallServer.MaximumTexts))
+                    scores.AddRange(await new LlamaCppRerankTransport(server).RerankAsync(reranking, question.Text, some, token));
+                return scores;
             }
         }
     }
