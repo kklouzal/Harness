@@ -578,6 +578,17 @@ public sealed class MemoryRecallToolPostgreSqlTests
         Assert.Equal(far, Shown(await RawAsync(scene, 6))[0]);
         scene.Services.Reranker.Failure = new HttpRequestException("down");
         Assert.Equal(today, await RawAsync(scene, 6));
+
+        // The context holds the texts of all 48: without scores no message is left and the note says so, with them the far one is found.
+        var context = new MessagesInContext(Guid.NewGuid(), [.. Enumerable.Range(0, 50).Select(index =>
+            new HarnessDurableMessage(Guid.NewGuid(), null, null, "user", $"Pump item{index}", DateTime.UtcNow))], []);
+        var result = await scene.SearchAsync(PumpQuery, inContext: context);
+        Assert.Empty(Snippets(result));
+        Assert.Equal(MemoryRecallTool.InContextNote, result.GetProperty("note").GetString());
+        scene.Services.Reranker.Failure = null;
+        result = await scene.SearchAsync(PumpQuery, inContext: context);
+        Assert.Equal([far], Snippets(result));
+        Assert.False(result.TryGetProperty("note", out _));
     }
 
     [PostgreSqlFact]

@@ -60,6 +60,7 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
         // Whatever was not searched is said, so that an empty or short result never passes for complete recall.
         IReadOnlyList<MemoryStore.MemorySearchResult> read = [], found = [];
         string? note = null;
+        var noMessage = false;
         var reranker = embedding is null ? null : await RerankerAsync(runId, cancellationToken);
         if (messages is not null)
         {
@@ -77,7 +78,7 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
                     (found, words) = await messages.SearchWordsAsync(owner, agent, words, arguments.Limit, inContext, cancellationToken);
                     note = unavailable!.Message + " Everything was searched by words only: try other words before concluding that nothing is known.";
                 }
-                if (found.Count == 0 && inContext is not null) note = ToolResultNote.Join(note, InContextNote);
+                noMessage = found.Count == 0 && inContext is not null;
             }
             catch (Exception exception) when (!cancellationToken.IsCancellationRequested && (pages.Count > 0 || IsTimeout(exception)))
             {
@@ -95,6 +96,8 @@ internal sealed class MemoryRecallTool(Guid owner, Guid agent, Guid conversation
                 .Select(message => new Found(Score(message.SemanticScore, message.Content, message.RecencyScore), Message: message))],
             arguments.Limit, hit => hit.Score);
         if (reranker is not null) hits = await RerankedAsync(reranker, hits, saved.Candidates, read, inContext, arguments, words, runId, cancellationToken);
+        // The reranker may have chosen a message beyond those the list without it comes from.
+        if (noMessage && hits.All(hit => hit.Message is null)) note = ToolResultNote.Join(note, InContextNote);
         var sources = messages is null ? new Dictionary<Guid, MessageSource>()
             : await messages.SourcesAsync(owner, [.. hits.Where(hit => hit.Message is not null).Select(hit => hit.Message!.SourceMessageId)], cancellationToken);
         var results = hits.Select(hit => hit.Page is { } page ? Result(page) : Result(hit.Message!, words, sources)).ToArray();
